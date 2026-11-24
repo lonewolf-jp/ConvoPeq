@@ -75,7 +75,7 @@
 | `destroyTsNs` | `uint64_t` | 破棄の直前 |
 
 **`0` を欠測の番兵にしない。** `epoch` も `currentEpoch` も周回で 0 を取り得るので、欠測は `t0Source` と `currentEpochValid` で表す。
-`minReaderEpochAtScan` は `getMinReaderEpoch()` の戻り値（Reader が居なければ `currentEpoch`）であり、0 も正当な値である。
+`getMinReaderEpoch()` の戻り値が `minReaderEpochAtScan` であり（Reader が居なければ `currentEpoch`）、0 も正当な値である。
 
 次の値は**保存せず、dump 時に他のリングから導出する**。
 
@@ -95,7 +95,7 @@
 
 **書き手ごとに 1 本ずつ使う**（2.6）。1 本を複数のスレッドで共有しない。dump は実行ごとに 1 ファイルなので、複数実行分を保持しない。
 
-`currentEpoch` は `reclaim` の呼出し側が同じ domain で読んで渡す（`minReaderEpoch` と同じ境界で取る）。
+`reclaim` の呼出し側が、同じ domain で `currentEpoch` を読んで渡す（`minReaderEpoch` と同じ境界で取る）。
 API を変えずに渡せない経路では `currentEpochValid = 0` とし、`currentEpochMissing` に数える。
 
 ### 2.2 tick リング（新規）
