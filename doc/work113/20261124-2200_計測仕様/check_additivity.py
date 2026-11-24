@@ -482,18 +482,30 @@ class RecorderState:
     def writer_exit(self):
         self.inflight -= 1
 
-    def writer_exit_release(self, slot, gen):
-        """TLS 終了時の解放（2.6）。closed / 世代不一致では触らない。"""
+    def writer_exit_enter(self):
+        """TLS 終了処理の admission 開始（inflight++）。"""
         self.inflight += 1
-        if self.closed:
-            self.inflight -= 1
-            return "closed"
-        if self.generation != gen:
-            self.inflight -= 1
-            return "stale"
-        self.free[slot] = True
+
+    def writer_exit_admitted(self):
+        """admission 開始後に closed を読む。"""
+        return not self.closed
+
+    def writer_exit_finish(self, slot, gen, admitted):
+        """admission の終了。closed / 世代不一致ではスロットに触らない。"""
+        if not admitted:
+            result = "closed"
+        elif self.generation != gen:
+            result = "stale"
+        else:
+            self.free[slot] = True
+            result = "released"
         self.inflight -= 1
-        return "released"
+        return result
+
+    def writer_exit_release(self, slot, gen):
+        """begin から finish までを続けて行う短縮形（割り込みなし）。"""
+        self.writer_exit_enter()
+        return self.writer_exit_finish(slot, gen, self.writer_exit_admitted())
 
 
 def check_reset_order():
@@ -562,13 +574,14 @@ def check_tls_exit():
     # 終了処理が inflight を増やした直後に reset が閉鎖する順序
     r4 = RecorderState(1)
     r4.writer_enter(); s4 = r4.writer_acquire(); g4 = r4.writer_generation(); r4.writer_exit()
-    r4.inflight += 1                     # 終了処理の step 1
-    r4.reset_close()
+    r4.writer_exit_enter()               # TLS 終了処理が inflight を 1 増やす
+    r4.reset_close()                     # その直後に reset が閉鎖する
     assert r4.reset_wait() is False      # 終了処理が入っているので reset は進めない
+    admitted = r4.writer_exit_admitted()  # 終了処理が closed を読む
+    assert admitted is False
     before4 = list(r4.free)
-    assert r4.writer_exit_release(s4, g4) == "closed"
-    assert r4.free == before4
-    r4.inflight -= 1
+    assert r4.writer_exit_finish(s4, g4, admitted) == "closed"
+    assert r4.free == before4 and r4.inflight == 0
     assert r4.reset_wait() is True
     r4.reset_bump()
     assert r4.generation == g4 + 1
