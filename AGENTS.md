@@ -1092,6 +1092,15 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
 - **v6.6 を計測仕様の確定版として承認（2026-11-25 00:31）。** 承認は `spec.md`（v6.5 本文）と
   参照モデルに限る。実装着手・測定・B-11 gate 変更・PR 作成/push/merge は別承認のまま。
   承認記録は `doc/work113/20261124-2200_計測仕様/APPROVAL.md`。
+- **Phase 0（実装前調査）完了（2026-11-25 00:52・`doc/work113/20261125-0046_実装前調査/report.md`）**。
+  仕様が名指す 3 ファイルの配置は現行と一致するが、計測器は単一 512 スロット（8 range × 64）で、
+  4 リング・per-ring TLS・admission・世代付き reset・`publishedTs`・tick/publish/sample リングは未実装。
+  既存 `RetireLatencyRecorder` は残し、per-entry 系を併設する方針。Phase 1 の着手前に 2 点の判断が要る。
+  (1) `publishedTs` の保存先 — `DeletionEntry` は 56/64 B 固定の `static_assert` があり 8 B 追加で破れる。
+  推奨はキュー内の並列配列（`publishedTsNs[4096]`、非 RT の enqueue だけが書く）。
+  (2) TSan は MSVC で不可（`CMakeLists.txt` 2604 が明示拒否、`CONVOPEQ_ENABLE_TSAN_SUBSTRATE` は
+  Linux clang 前提）。Phase 2 は未実施と明記し、ASan Debug と反復ストレスで代替する。
+  実装ブランチは未作成（`docs/isr-tail-20261124` は文書のみ）。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ
