@@ -15,8 +15,8 @@
 | --- | --- | --- |
 | `enqueueDelay` | `publishedTs - requestTs`（要求の記録からキューへの公開まで） | 無い（`recordRequest` の時刻しかない） |
 | `driverWait` | `firstScanTs - publishedTs`（公開から最初の評価まで） | 無い（`firstScanTs` だけ） |
-| `ebrWait` | `safeConditionTs - firstScanTs`（評価から安全条件の成立まで） | `safeTs` はあるが、破棄の直前に書かれる |
-| `execWait` | `completionTs - safeConditionTs`（安全条件の成立から破棄まで） | 無い（`safeTs` を流用している） |
+| `ebrWait` | `safeConditionTs - firstScanTs`（評価から、安全条件が成立したと最初に観測した時点まで） | `safeTs` はあるが、破棄の直前に書かれる |
+| `execWait` | `completionTs - safeConditionTs`（観測した成立から破棄まで。遅い側にだけぶれる） | 無い（`safeTs` を流用している） |
 
 `driverWait` はさらに 4 成分に分ける。**和は `driverWait` に一致し、重ならない。**
 
