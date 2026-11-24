@@ -1,0 +1,21 @@
+run,kind,exit_ms,repeat,rc,seconds,eq_count,eq_over50,eq_max_ms,isr_count,isr_over50,isr_max_ms,isr_driver_over50,isr_driver_max_ms,isr_ebr_over50,isr_ebr_max_ms,requests,completions,excluded,scenario,scenario_reason,observations,scenario_max_ms,callbacks,device,status
+1,baseline,20000,1,0,22.02,123,40,907.3,10,0,40.3,0,35.2,0,35.2,133,133,63,fail,latency_exceeds_threshold,70,907.3,3787,Voicemeeter Virtual ASIO,violation
+2,baseline,20000,2,0,22.01,123,40,787.8,10,0,41.0,0,38.8,0,38.8,133,133,63,fail,latency_exceeds_threshold,70,787.8,3794,Voicemeeter Virtual ASIO,violation
+3,baseline,20000,3,0,22.0,123,40,794.5,10,0,36.2,0,32.5,0,32.5,133,133,63,fail,latency_exceeds_threshold,70,794.5,3791,Voicemeeter Virtual ASIO,violation
+4,baseline,20000,4,0,22.0,123,40,787.8,10,0,38.3,0,33.9,0,33.9,133,133,63,fail,latency_exceeds_threshold,70,787.8,3794,Voicemeeter Virtual ASIO,violation
+5,baseline,20000,5,0,22.01,123,40,816.8,10,0,45.2,0,41.5,0,41.5,133,133,63,fail,latency_exceeds_threshold,70,816.8,3792,Voicemeeter Virtual ASIO,violation
+6,baseline,20000,6,0,22.01,123,40,775.0,10,0,45.5,0,41.4,0,41.4,133,133,63,fail,latency_exceeds_threshold,70,775.0,3792,Voicemeeter Virtual ASIO,violation
+7,baseline,20000,7,0,22.0,123,40,783.2,10,0,38.1,0,35.2,0,35.2,133,133,63,fail,latency_exceeds_threshold,70,783.2,3792,Voicemeeter Virtual ASIO,violation
+8,baseline,20000,8,0,21.99,123,40,779.6,10,0,46.0,0,43.2,0,43.1,133,133,63,fail,latency_exceeds_threshold,70,779.6,3790,Voicemeeter Virtual ASIO,violation
+9,baseline,20000,9,0,22.01,123,40,789.3,10,0,41.8,0,38.2,0,38.2,133,133,63,fail,latency_exceeds_threshold,70,789.3,3795,Voicemeeter Virtual ASIO,violation
+10,baseline,20000,10,0,22.01,123,40,777.6,10,0,35.4,0,32.5,0,32.5,133,133,63,fail,latency_exceeds_threshold,70,777.6,3793,Voicemeeter Virtual ASIO,violation
+11,baseline,20000,11,0,22.0,123,40,823.3,10,0,37.2,0,34.3,0,34.3,133,133,63,fail,latency_exceeds_threshold,70,823.3,3795,Voicemeeter Virtual ASIO,violation
+12,baseline,20000,12,0,21.98,123,40,783.4,10,0,34.8,0,31.9,0,31.9,133,133,63,fail,latency_exceeds_threshold,70,783.4,3791,Voicemeeter Virtual ASIO,violation
+13,baseline,20000,13,0,21.99,123,40,773.5,10,0,34.6,0,31.7,0,31.7,133,133,63,fail,latency_exceeds_threshold,70,773.5,3793,Voicemeeter Virtual ASIO,violation
+14,baseline,20000,14,0,21.97,123,40,793.4,10,0,45.1,0,41.3,0,41.3,133,133,63,fail,latency_exceeds_threshold,70,793.4,3794,Voicemeeter Virtual ASIO,violation
+15,baseline,20000,15,0,21.99,123,40,757.0,10,0,33.7,0,30.8,0,30.8,133,133,63,fail,latency_exceeds_threshold,70,757.0,3796,Voicemeeter Virtual ASIO,violation
+16,baseline,20000,16,0,21.97,123,40,763.6,10,0,35.1,0,31.0,0,31.0,133,133,63,fail,latency_exceeds_threshold,70,763.6,3794,Voicemeeter Virtual ASIO,violation
+17,baseline,20000,17,0,22.01,123,40,755.9,10,0,41.6,0,38.8,0,38.8,133,133,63,fail,latency_exceeds_threshold,70,755.9,3794,Voicemeeter Virtual ASIO,violation
+18,baseline,20000,18,0,21.97,123,40,776.3,10,0,33.9,0,30.4,0,30.4,133,133,63,fail,latency_exceeds_threshold,70,776.3,3792,Voicemeeter Virtual ASIO,violation
+19,baseline,20000,19,0,21.99,123,40,762.4,10,0,38.0,0,34.2,0,34.1,133,133,63,fail,latency_exceeds_threshold,70,762.4,3792,Voicemeeter Virtual ASIO,violation
+20,baseline,20000,20,0,21.99,123,40,764.6,10,0,40.2,0,37.1,0,37.1,133,133,63,fail,latency_exceeds_threshold,70,764.6,3796,Voicemeeter Virtual ASIO,violation
