@@ -845,9 +845,47 @@ public:
         //   ShutdownRuntimeIdentity::epochGeneration の実供給源（T10 / Permit ABA 防止）。
         (void)convo::fetchAddAtomic(epochGeneration_, static_cast<uint64_t>(1),
                                     std::memory_order_acq_rel);
-        return convo::fetchAddAtomic(globalEpoch,
-                                     static_cast<uint64_t>(1),
+        const uint64_t epochBefore = currentEpoch();
+        // fetch_add は「加算前」の値を返すため、前進後の値は +1 で求める。
+        (void) convo::fetchAddAtomic(globalEpoch, static_cast<uint64_t>(1),
                                      std::memory_order_acq_rel);
+        const uint64_t epochAfter = epochBefore + 1u;
+
+        // ★ v6.6 2.3: publish リング（無効時は instance() が nullptr を返し、以降の処理をしない）。
+        if (auto* perEntry = convo::isr::RetirePerEntryRecorder::instance())
+        {
+            const uint64_t index = perEntry->nextPublishIndex();
+            if (index != 0u)
+            {
+                convo::isr::PerPublishRecord p;
+                p.publishIndex = index;
+                p.tsNs = convo::isr::RetirePerEntryRecorder::steadyNowNs();
+                p.epochBefore = epochBefore;
+                p.epochAfter = epochAfter;
+                switch (domainId_)
+                {
+                    case RetireDomainId::EngineISR:
+                        p.domain = static_cast<std::uint8_t> (convo::isr::PerEntryDomain::EngineISR);
+                        break;
+                    case RetireDomainId::EQ:
+                        p.domain = static_cast<std::uint8_t> (convo::isr::PerEntryDomain::EQ);
+                        break;
+                    case RetireDomainId::Unknown:
+                        p.domain = static_cast<std::uint8_t> (convo::isr::PerEntryDomain::Unknown);
+                        break;
+                    default:
+                        p.domain = static_cast<std::uint8_t> (convo::isr::PerEntryDomain::Unstamped);
+                        break;
+                }
+                p.reason = static_cast<std::uint8_t> (convo::isr::RetirePerEntryRecorder::publishReasonHint());
+                p.source = static_cast<std::uint8_t> (convo::isr::RetirePerEntryRecorder::publishSourceHint());
+                p.minReaderEpochAfter = getMinReaderEpoch();
+                p.headIdAtPublish = 0xFFFFFFFFFFFFFFFFull;   // 不明（peek しない）
+                perEntry->recordPublish (p);
+            }
+        }
+
+        return epochAfter;
     }
 
     uint64_t current() const noexcept
@@ -1066,7 +1104,7 @@ public:
             reclaimAttemptCount_.fetch_add(kCounterAggregationInterval, std::memory_order_relaxed);
         }
         auto q = borrow();
-        const auto n = (q != nullptr) ? q->reclaim(getMinReaderEpoch())
+        const auto n = (q != nullptr) ? q->reclaim(getMinReaderEpoch(), currentEpoch(), true)
                                       : static_cast<decltype(q->reclaim(getMinReaderEpoch()))>(0);
         reclaimSuccessCount_.fetch_add(n, std::memory_order_relaxed);
     }
@@ -1152,7 +1190,8 @@ public:
         auto q = borrow();
         if (! q)
             return false;
-        return q->enqueue(ptr, deleter, epoch, domainId_);
+        // ★ v6.6 2.1: 非 RT 経路なので公開時刻の代理値を記録する。
+        return q->enqueueMeasured(ptr, deleter, epoch, DeletionEntryType::Generic, domainId_);
     }
 
     // ★ WORK113: RT 専用（生ポインタのみ・mutex も shared_ptr も触らない）。
@@ -1172,7 +1211,7 @@ public:
         auto q = borrow();
         if (! q)
             return false;
-        return q->enqueue(ptr, deleter, epoch, type, domainId_);
+        return q->enqueueMeasured(ptr, deleter, epoch, type, domainId_);
     }
 
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS

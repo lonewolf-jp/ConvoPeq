@@ -2014,6 +2014,7 @@ set(CONVOPEQ_ALL_SOURCES
                 src/audioengine/ISRRetireRuntimeEx.cpp
                 src/audioengine/FrozenRuntimeWorld.cpp          # ★ Phase4
                 src/audioengine/ISREvidenceExporter.cpp
+                src/audioengine/RetirePerEntryDump.cpp   # ★ v6.6: per-entry 計測の出力
                 src/audioengine/RuntimeHealthMonitor.cpp
                 src/audioengine/RuntimePolicyEngine.cpp    # ★ work37 Phase 0
                 src/audioengine/RetryScheduler.cpp       # ★ D-5-2 Step 4-A: Delayed intent scheduler
@@ -3044,6 +3045,20 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     endif()
     add_dependencies(PolyphaseGainMetrics ConvoPeq)
     add_test(NAME PolyphaseGainMetrics COMMAND PolyphaseGainMetrics)
+
+    # ★ v6.6: 退役遅延の per-entry 計測（リング・TLS・reset・出力）の単体検証。
+    add_executable(RetirePerEntryRecorderTests
+        src/tests/RetirePerEntryRecorderTests.cpp
+        src/audioengine/RetirePerEntryDump.cpp
+    )
+    target_include_directories(RetirePerEntryRecorderTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/audioengine
+    )
+    target_compile_features(RetirePerEntryRecorderTests PRIVATE cxx_std_20)
+    target_compile_options(RetirePerEntryRecorderTests PRIVATE /EHsc /utf-8)
+    add_test(NAME RetirePerEntryRecorderTests COMMAND RetirePerEntryRecorderTests)
 
     # ★ RES2-07: test-only overhead measurement of the U5 instrument (env-selected mode).
     add_executable(RtMeasureOverheadTests

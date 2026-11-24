@@ -1,0 +1,665 @@
+/*
+    RetirePerEntryRecorder.h
+    ---------------------------------------------------------------------------
+    退役遅延の per-entry 計測（EQ と EngineISR の分離）— v6.6 承認仕様の実装。
+
+    設計の要点（spec.md v6.6）:
+      - eqentry / tick / publish / safety sample の 4 種類のリングを別々に持つ。
+      - リングは書き手ごとに分ける（entry 8 × 1024、tick 1 × 1024、
+        publish 4 × 128、sample 8 × 64）。1 本の中は単一書き手。
+      - 空きリングは slotFree の CAS で取る。TLS はリング種別ごとに
+        {ring, generation} を保持し、スレッド終了時は admission を通して解放する。
+      - reset は「closed を立てる → 全 inflight が 0 を待つ → 世代を進める」。
+        0 にならなければ世代を進めず resetDeferred を数える。
+      - 記憶領域はプロセス終了まで解放しない（TLS デストラクタの寿命を保証する）。
+
+    既存の RetireLatencyRecorder（50 ms 判定・HB 出力）とは独立した責務であり、
+    そちらを置き換えない。RT スレッドからは呼ばない。
+*/
+
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <thread>
+
+namespace convo::isr
+{
+
+// --- 列挙（値を変えない。末尾にのみ追加する） ------------------------------
+
+enum class PerEntryScanThread : std::uint8_t
+{
+    Unknown = 0,
+    CoordinatorLoop = 1,
+    EngineTimerCallback = 2,
+    WaitForDrain = 3,
+    ReleaseResources = 4,
+    Destructor = 5,
+    TestHook = 6
+};
+
+enum class PerEntryStopReason : std::uint8_t
+{
+    NotRecorded = 0,
+    ScannedToEnd = 1,
+    HeadBlocked = 2,
+    Budget = 3,
+    NotRun = 4
+};
+
+enum class PerEntryPublishReason : std::uint8_t
+{
+    Unknown = 0,
+    Prepare = 1,
+    Release = 2,
+    TimerPending = 3,
+    Explicit = 4
+};
+
+enum class PerEntryPublishSource : std::uint8_t
+{
+    Unknown = 0,
+    Bootstrap = 1,
+    Executor = 2,
+    Drain = 3,
+    Shutdown = 4
+};
+
+// `t0` の出所（spec 2.4）
+enum class PerEntryT0Source : std::uint8_t
+{
+    Unknown = 0,
+    Published = 1,   // publishedTs を取れた
+    RtRequest = 2,   // RT 経路の要求時刻で代用
+    RequestOnly = 3  // 非 RT だが publishedTs を取れなかった
+};
+
+enum class PerEntryDomain : std::uint8_t
+{
+    Unstamped = 0,
+    Unknown = 1,
+    EngineISR = 2,
+    EQ = 3
+};
+
+// --- ペイロード（trivially copyable。読み手は inflight==0 の後にだけ読む） ---
+
+struct PerEntryRecord
+{
+    std::uint64_t requestId = 0;
+    std::uint64_t epoch = 0;
+    std::uint64_t requestTsNs = 0;
+    std::uint64_t publishedTsNs = 0;
+    std::uint64_t firstScanTsNs = 0;
+    std::uint64_t minReaderEpochAtScan = 0;
+    std::uint64_t currentEpochAtScan = 0;
+    std::uint64_t destroyTsNs = 0;
+    std::uint8_t domain = 0;
+    std::uint8_t t0Source = 0;
+    std::uint8_t currentEpochValid = 0;
+    std::uint8_t scanThread = 0;
+    std::uint8_t path = 0;
+    std::uint8_t pad[3] {};
+};
+
+struct PerTickRecord
+{
+    std::uint64_t tickIndex = 0;
+    std::uint64_t tsNs = 0;
+    std::uint64_t prevTsNs = 0;
+    std::uint64_t intervalNs = 0;
+    std::uint64_t scanStartTsNs = 0;
+    std::uint64_t scanEndTsNs = 0;
+    std::uint64_t headId = 0;
+    std::uint64_t minReaderEpochAtScan = 0;
+    std::uint64_t currentEpochAtScan = 0;
+    std::uint32_t entriesScanned = 0;
+    std::uint8_t domain = 0;
+    std::uint8_t stopReason = 0;
+    std::uint8_t pad[2] {};
+};
+
+struct PerPublishRecord
+{
+    std::uint64_t publishIndex = 0;
+    std::uint64_t tsNs = 0;
+    std::uint64_t epochBefore = 0;
+    std::uint64_t epochAfter = 0;
+    std::uint64_t minReaderEpochAfter = 0;
+    std::uint64_t headIdAtPublish = 0;
+    std::uint8_t domain = 0;
+    std::uint8_t reason = 0;
+    std::uint8_t source = 0;
+    std::uint8_t pad[5] {};
+};
+
+struct PerSampleRecord
+{
+    std::uint64_t tsNs = 0;
+    std::uint64_t minReaderEpoch = 0;
+    std::uint64_t currentEpoch = 0;
+    std::uint8_t domain = 0;
+    std::uint8_t currentEpochValid = 0;
+    std::uint8_t scanThread = 0;
+    std::uint8_t pad[5] {};
+};
+
+// --- Recorder ---------------------------------------------------------------
+
+class RetirePerEntryRecorder
+{
+public:
+    static constexpr std::uint32_t kInvalidRing = 0xFFFFFFFFu;
+
+    static constexpr std::size_t kEntryRings = 8;
+    static constexpr std::size_t kEntryCapacity = 1024;
+    static constexpr std::size_t kTickRings = 1;
+    static constexpr std::size_t kTickCapacity = 1024;
+    static constexpr std::size_t kPublishRings = 4;
+    static constexpr std::size_t kPublishCapacity = 128;
+    static constexpr std::size_t kSampleRings = 8;
+    static constexpr std::size_t kSampleCapacity = 64;
+
+    // 有効化されていなければ nullptr。呼出し側は必ず nullptr を許容する。
+    static RetirePerEntryRecorder* instance() noexcept;
+
+    [[nodiscard]] bool enabled() const noexcept
+    {
+        return enabled_.load (std::memory_order_acquire);
+    }
+
+    // 有効化の手順（spec 4）: reset の成功確認 → closed = false
+    bool enableAndReset() noexcept;
+
+    // 停止後の 1 回の読み出し（spec 2.6）
+    void closeForDump() noexcept;
+
+    // --- 書き込み（非 RT のみ） -------------------------------------------
+    void recordEntry (const PerEntryRecord& r) noexcept;
+    void recordTick (const PerTickRecord& r) noexcept;
+    void recordPublish (const PerPublishRecord& r) noexcept;
+    void recordSample (const PerSampleRecord& r) noexcept;
+
+    // --- 出力 ---------------------------------------------------------------
+    bool dumpAll() noexcept;
+    bool dumpAllTo (const char* entriesPath) noexcept;
+
+    // --- 診断値 -------------------------------------------------------------
+    struct Counters
+    {
+        std::uint64_t writerOverflow = 0;
+        std::uint64_t resetDeferred = 0;
+        std::uint64_t resetCount = 0;
+        std::uint64_t publishTsMissing = 0;
+        std::uint64_t currentEpochMissing = 0;
+        std::uint64_t publishedOrderErrors = 0;
+        std::uint64_t publishIndexExhausted = 0;
+        std::uint64_t allocFailed = 0;
+        std::uint64_t droppedEntries = 0;
+        std::uint64_t droppedTicks = 0;
+        std::uint64_t droppedPublishes = 0;
+        std::uint64_t droppedSamples = 0;
+        std::uint64_t skippedAtDump = 0;
+        std::uint64_t dumpedRuns = 0;
+    };
+
+    [[nodiscard]] Counters counters() const noexcept;
+
+    [[nodiscard]] static std::uint64_t steadyNowNs() noexcept
+    {
+        using namespace std::chrono;
+        return static_cast<std::uint64_t> (
+            duration_cast<nanoseconds> (steady_clock::now().time_since_epoch()).count());
+    }
+
+private:
+    struct TlsHandle
+    {
+        std::uint32_t ring = kInvalidRing;
+        std::uint64_t generation = 0;
+    };
+
+    struct EntryTls
+    {
+        TlsHandle h;
+        ~EntryTls()
+        {
+            if (auto* r = RetirePerEntryRecorder::instance())
+                r->releaseEntryRing (h.ring, h.generation);
+        }
+    };
+    struct TickTls
+    {
+        TlsHandle h;
+        ~TickTls()
+        {
+            if (auto* r = RetirePerEntryRecorder::instance())
+                r->releaseTickRing (h.ring, h.generation);
+        }
+    };
+    struct PublishTls
+    {
+        TlsHandle h;
+        ~PublishTls()
+        {
+            if (auto* r = RetirePerEntryRecorder::instance())
+                r->releasePublishRing (h.ring, h.generation);
+        }
+    };
+    struct SampleTls
+    {
+        TlsHandle h;
+        ~SampleTls()
+        {
+            if (auto* r = RetirePerEntryRecorder::instance())
+                r->releaseSampleRing (h.ring, h.generation);
+        }
+    };
+
+    inline static thread_local EntryTls tlsEntry_ {};
+    inline static thread_local TickTls tlsTick_ {};
+    inline static thread_local PublishTls tlsPublish_ {};
+    inline static thread_local SampleTls tlsSample_ {};
+    inline static thread_local std::uint8_t scanThreadTls_ = 0;
+    inline static thread_local std::uint8_t publishReasonTls_ = 0;
+    inline static thread_local std::uint8_t publishSourceTls_ = 0;
+    inline static thread_local std::uint64_t sampleMinReaderTls_ = 0;
+    inline static thread_local std::uint64_t sampleCurrentEpochTls_ = 0;
+    inline static thread_local std::uint8_t sampleValidTls_ = 0;
+
+    template <typename Payload, std::size_t Rings, std::size_t Cap>
+    struct RingSet
+    {
+        std::atomic<bool> slotFree[Rings];
+        std::atomic<std::uint64_t> generation { 0 };
+        std::atomic<std::uint32_t> inflight { 0 };
+        std::atomic<bool> closed { true };
+        std::atomic<std::uint64_t> totalWrites[Rings];
+        std::atomic<std::uint64_t> dropped { 0 };
+        std::atomic<std::uint64_t> overflow { 0 };
+        mutable std::atomic<std::uint64_t> skippedAtDump { 0 };
+        Payload payload[Rings][Cap];
+
+        RingSet() noexcept
+        {
+            for (std::size_t i = 0; i < Rings; ++i)
+            {
+                slotFree[i].store (true, std::memory_order_relaxed);
+                totalWrites[i].store (0, std::memory_order_relaxed);
+            }
+        }
+
+        std::uint32_t acquireRing() noexcept
+        {
+            for (std::size_t i = 0; i < Rings; ++i)
+            {
+                bool expected = true;
+                if (slotFree[i].compare_exchange_strong (expected, false,
+                                                         std::memory_order_acq_rel,
+                                                         std::memory_order_acquire))
+                    return static_cast<std::uint32_t> (i);
+            }
+            return kInvalidRing;
+        }
+
+        void write (const Payload& p, TlsHandle& tls) noexcept
+        {
+            inflight.fetch_add (1, std::memory_order_seq_cst);
+
+            if (closed.load (std::memory_order_seq_cst))
+            {
+                inflight.fetch_sub (1, std::memory_order_release);
+                return;
+            }
+
+            const std::uint64_t genNow = generation.load (std::memory_order_seq_cst);
+
+            if (tls.ring == kInvalidRing || tls.generation != genNow)
+            {
+                // 世代が違う TLS はスロットを手放すだけ（slotFree には触らない）
+                tls.ring = acquireRing();
+                tls.generation = genNow;
+            }
+
+            if (tls.ring == kInvalidRing)
+            {
+                overflow.fetch_add (1, std::memory_order_relaxed);
+                inflight.fetch_sub (1, std::memory_order_release);
+                return;
+            }
+
+            const std::size_t ring = static_cast<std::size_t> (tls.ring);
+            const std::uint64_t index = totalWrites[ring].load (std::memory_order_relaxed);
+            payload[ring][static_cast<std::size_t> (index % Cap)] = p;
+
+            if (index >= Cap)
+                dropped.fetch_add (1, std::memory_order_relaxed);
+
+            totalWrites[ring].store (index + 1u, std::memory_order_release);
+            inflight.fetch_sub (1, std::memory_order_release);
+        }
+
+        // TLS 終了時の解放（admission を通す）
+        void release (std::uint32_t ring, std::uint64_t gen) noexcept
+        {
+            inflight.fetch_add (1, std::memory_order_seq_cst);
+
+            if (closed.load (std::memory_order_seq_cst)
+                || generation.load (std::memory_order_seq_cst) != gen
+                || ring == kInvalidRing)
+            {
+                inflight.fetch_sub (1, std::memory_order_release);
+                return;
+            }
+
+            slotFree[ring].store (true, std::memory_order_release);
+            inflight.fetch_sub (1, std::memory_order_release);
+        }
+
+        [[nodiscard]] bool waitIdle (int maxWaitUs) const noexcept
+        {
+            int waited = 0;
+            while (inflight.load (std::memory_order_seq_cst) != 0)
+            {
+                if (waited >= maxWaitUs)
+                    return false;
+                std::this_thread::sleep_for (std::chrono::microseconds (100));
+                waited += 100;
+            }
+            return true;
+        }
+
+        bool reset() noexcept
+        {
+            closed.store (true, std::memory_order_seq_cst);
+
+            if (! waitIdle (50'000))
+                return false;
+
+            generation.fetch_add (1, std::memory_order_seq_cst);
+            for (std::size_t i = 0; i < Rings; ++i)
+                slotFree[i].store (true, std::memory_order_release);
+
+            return true;
+        }
+
+        void open() noexcept { closed.store (false, std::memory_order_seq_cst); }
+
+        void close() noexcept { closed.store (true, std::memory_order_seq_cst); }
+    };
+
+    RetirePerEntryRecorder() noexcept = default;
+
+    struct decode_result
+    {
+        std::uint64_t count = 0;
+        bool ok = true;
+    };
+
+    RingSet<PerEntryRecord, kEntryRings, kEntryCapacity> entries_;
+    RingSet<PerTickRecord, kTickRings, kTickCapacity> ticks_;
+    RingSet<PerPublishRecord, kPublishRings, kPublishCapacity> publishes_;
+    RingSet<PerSampleRecord, kSampleRings, kSampleCapacity> samples_;
+
+    std::atomic<bool> enabled_ { false };
+    std::atomic<std::uint64_t> resetCount_ { 0 };
+    std::atomic<std::uint64_t> resetDeferred_ { 0 };
+    std::atomic<std::uint64_t> publishTsMissing_ { 0 };
+    std::atomic<std::uint64_t> currentEpochMissing_ { 0 };
+    std::atomic<std::uint64_t> publishedOrderErrors_ { 0 };
+    std::atomic<std::uint64_t> publishIndex_ { 0 };
+    std::atomic<std::uint64_t> publishIndexExhausted_ { 0 };
+    std::atomic<std::uint64_t> allocFailed_ { 0 };
+    std::atomic<std::uint64_t> skippedAtDump_ { 0 };
+    std::atomic<std::uint64_t> dumpedRuns_ { 0 };
+
+public:
+    // TLS デストラクタ用（public にして .cpp から呼ぶ）
+    void releaseEntryRing (std::uint32_t ring, std::uint64_t gen) noexcept
+    {
+        entries_.release (ring, gen);
+    }
+    void releaseTickRing (std::uint32_t ring, std::uint64_t gen) noexcept
+    {
+        ticks_.release (ring, gen);
+    }
+    void releasePublishRing (std::uint32_t ring, std::uint64_t gen) noexcept
+    {
+        publishes_.release (ring, gen);
+    }
+    void releaseSampleRing (std::uint32_t ring, std::uint64_t gen) noexcept
+    {
+        samples_.release (ring, gen);
+    }
+
+    // dump 用のアクセサ（.cpp からのみ使う）
+    template <typename Fn>
+    void forEachEntry (Fn&& fn) const
+    {
+        forEach_ (entries_, fn);
+    }
+    template <typename Fn>
+    void forEachTick (Fn&& fn) const
+    {
+        forEach_ (ticks_, fn);
+    }
+    template <typename Fn>
+    void forEachPublish (Fn&& fn) const
+    {
+        forEach_ (publishes_, fn);
+    }
+    template <typename Fn>
+    void forEachSample (Fn&& fn) const
+    {
+        forEach_ (samples_, fn);
+    }
+
+    [[nodiscard]] std::uint64_t nextPublishIndex() noexcept
+    {
+        const std::uint64_t next = publishIndex_.fetch_add (1, std::memory_order_relaxed) + 1u;
+        if (next == 0u || next == UINT64_MAX)
+        {
+            publishIndexExhausted_.fetch_add (1, std::memory_order_relaxed);
+            return 0u;   // 0 は記録しない
+        }
+        return next;
+    }
+
+    void notePublishIndexExhausted() noexcept
+    {
+        publishIndexExhausted_.fetch_add (1, std::memory_order_relaxed);
+    }
+
+    // 走査を実行しているスレッドの種別（完了記録に載せる）
+    static void setScanThread (PerEntryScanThread t) noexcept
+    {
+        scanThreadTls_ = static_cast<std::uint8_t> (t);
+    }
+
+    [[nodiscard]] static PerEntryScanThread scanThread() noexcept
+    {
+        return static_cast<PerEntryScanThread> (scanThreadTls_);
+    }
+
+    // publish の理由・出所（呼出し側が分かる場合だけ設定する）
+    static void setPublishHint (PerEntryPublishReason reason, PerEntryPublishSource source) noexcept
+    {
+        publishReasonTls_ = static_cast<std::uint8_t> (reason);
+        publishSourceTls_ = static_cast<std::uint8_t> (source);
+    }
+
+    static void clearPublishHint() noexcept
+    {
+        publishReasonTls_ = static_cast<std::uint8_t> (PerEntryPublishReason::Unknown);
+        publishSourceTls_ = static_cast<std::uint8_t> (PerEntryPublishSource::Unknown);
+    }
+
+    [[nodiscard]] static PerEntryPublishReason publishReasonHint() noexcept
+    {
+        return static_cast<PerEntryPublishReason> (publishReasonTls_);
+    }
+
+    [[nodiscard]] static PerEntryPublishSource publishSourceHint() noexcept
+    {
+        return static_cast<PerEntryPublishSource> (publishSourceTls_);
+    }
+
+    // 同一スレッドで同じ (minReaderEpoch, currentEpoch) を繰り返し観測しても
+    // 新しい情報は無いため、値が変わったときだけ sample を書く（最初に真になった観測を残す）。
+    static bool sampleChanged (std::uint64_t minReader, std::uint64_t currentEpoch) noexcept
+    {
+        if (sampleValidTls_ != 0 && sampleMinReaderTls_ == minReader
+            && sampleCurrentEpochTls_ == currentEpoch)
+            return false;
+
+        sampleValidTls_ = 1;
+        sampleMinReaderTls_ = minReader;
+        sampleCurrentEpochTls_ = currentEpoch;
+        return true;
+    }
+
+    void noteAllocFailed() noexcept
+    {
+        allocFailed_.fetch_add (1, std::memory_order_relaxed);
+    }
+
+private:
+    template <typename Payload, std::size_t Rings, std::size_t Cap, typename Fn>
+    static void forEach_ (const RingSet<Payload, Rings, Cap>& set, Fn&& fn)
+    {
+        for (std::size_t ring = 0; ring < Rings; ++ring)
+        {
+            if (! set.waitIdle (50'000))
+            {
+                set.skippedAtDump.fetch_add (1, std::memory_order_relaxed);
+                continue;
+            }
+
+            const std::uint64_t total = set.totalWrites[ring].load (std::memory_order_acquire);
+            const std::uint64_t n = total < Cap ? total : Cap;
+            for (std::uint64_t k = 0; k < n; ++k)
+            {
+                const std::uint64_t index = total - n + k;
+                fn (set.payload[ring][static_cast<std::size_t> (index % Cap)], ring);
+            }
+        }
+    }
+
+    friend struct RetirePerEntryDumpAccess;
+};
+
+// --- inline 定義（ヘッダのみで完結させる。dump だけ .cpp） -------------------
+
+inline RetirePerEntryRecorder* RetirePerEntryRecorder::instance() noexcept
+{
+    // 環境変数は 1 回だけ読む。記憶領域はプロセス終了まで解放しない（spec 2.7）。
+    struct Holder
+    {
+        RetirePerEntryRecorder* recorder;
+        Holder() noexcept : recorder (nullptr)
+        {
+            const char* v = std::getenv ("CONVOPEQ_RETIRE_RING");
+            if (v == nullptr || v[0] != '1' || v[1] != '\0')
+                return;
+
+            recorder = new (std::nothrow) RetirePerEntryRecorder();
+            if (recorder != nullptr)
+                (void) recorder->enableAndReset();
+        }
+    };
+
+    static Holder holder;
+    return holder.recorder;
+}
+
+inline bool RetirePerEntryRecorder::enableAndReset() noexcept
+{
+    if (entries_.reset() && ticks_.reset() && publishes_.reset() && samples_.reset())
+    {
+        entries_.open();
+        ticks_.open();
+        publishes_.open();
+        samples_.open();
+        resetCount_.fetch_add (1, std::memory_order_relaxed);
+        enabled_.store (true, std::memory_order_release);
+        return true;
+    }
+
+    resetDeferred_.fetch_add (1, std::memory_order_relaxed);
+    enabled_.store (false, std::memory_order_release);
+    return false;
+}
+
+inline void RetirePerEntryRecorder::closeForDump() noexcept
+{
+    entries_.close();
+    ticks_.close();
+    publishes_.close();
+    samples_.close();
+}
+
+inline void RetirePerEntryRecorder::recordEntry (const PerEntryRecord& r) noexcept
+{
+    if (! enabled_.load (std::memory_order_relaxed))
+        return;
+
+    // 欠測・順序不整合は記録時に数える（0 埋めしない）。
+    if (r.t0Source != static_cast<std::uint8_t> (PerEntryT0Source::Published))
+        publishTsMissing_.fetch_add (1, std::memory_order_relaxed);
+    if (r.currentEpochValid == 0)
+        currentEpochMissing_.fetch_add (1, std::memory_order_relaxed);
+    if (r.publishedTsNs != 0ull && r.publishedTsNs < r.requestTsNs)
+        publishedOrderErrors_.fetch_add (1, std::memory_order_relaxed);
+
+    entries_.write (r, tlsEntry_.h);
+}
+
+inline void RetirePerEntryRecorder::recordTick (const PerTickRecord& r) noexcept
+{
+    if (! enabled_.load (std::memory_order_relaxed))
+        return;
+    ticks_.write (r, tlsTick_.h);
+}
+
+inline void RetirePerEntryRecorder::recordPublish (const PerPublishRecord& r) noexcept
+{
+    if (! enabled_.load (std::memory_order_relaxed))
+        return;
+    publishes_.write (r, tlsPublish_.h);
+}
+
+inline void RetirePerEntryRecorder::recordSample (const PerSampleRecord& r) noexcept
+{
+    if (! enabled_.load (std::memory_order_relaxed))
+        return;
+    samples_.write (r, tlsSample_.h);
+}
+
+inline RetirePerEntryRecorder::Counters RetirePerEntryRecorder::counters() const noexcept
+{
+    Counters c;
+    c.writerOverflow = entries_.overflow.load (std::memory_order_relaxed)
+                       + ticks_.overflow.load (std::memory_order_relaxed)
+                       + publishes_.overflow.load (std::memory_order_relaxed)
+                       + samples_.overflow.load (std::memory_order_relaxed);
+    c.resetDeferred = resetDeferred_.load (std::memory_order_relaxed);
+    c.resetCount = resetCount_.load (std::memory_order_relaxed);
+    c.publishTsMissing = publishTsMissing_.load (std::memory_order_relaxed);
+    c.currentEpochMissing = currentEpochMissing_.load (std::memory_order_relaxed);
+    c.publishedOrderErrors = publishedOrderErrors_.load (std::memory_order_relaxed);
+    c.publishIndexExhausted = publishIndexExhausted_.load (std::memory_order_relaxed);
+    c.allocFailed = allocFailed_.load (std::memory_order_relaxed);
+    c.droppedEntries = entries_.dropped.load (std::memory_order_relaxed);
+    c.droppedTicks = ticks_.dropped.load (std::memory_order_relaxed);
+    c.droppedPublishes = publishes_.dropped.load (std::memory_order_relaxed);
+    c.droppedSamples = samples_.dropped.load (std::memory_order_relaxed);
+    c.skippedAtDump = skippedAtDump_.load (std::memory_order_relaxed);
+    c.dumpedRuns = dumpedRuns_.load (std::memory_order_relaxed);
+    return c;
+}
+
+} // namespace convo::isr

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <new>
+#include "RetirePerEntryRecorder.h"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -62,8 +64,9 @@ public:
 
     static RetireLatencyRecorder& instance() noexcept
     {
-        static RetireLatencyRecorder recorder;
-        return recorder;
+        // ★ v6.6 2.7: TLS デストラクタが本記録に触れるため、記憶領域はプロセス終了まで保持する。
+        static RetireLatencyRecorder* const recorder = new (std::nothrow) RetireLatencyRecorder();
+        return *recorder;
     }
 
     // 要求を記録する。戻り値 0 は「記録できなかった」（容量不足・ID 枯渇）。
@@ -133,6 +136,7 @@ public:
             slots_[i].epoch.store (epoch, std::memory_order_relaxed);
             slots_[i].minReaderEpoch.store (minReaderEpoch, std::memory_order_relaxed);
             slots_[i].minReaderSlot.store (minReaderSlot, std::memory_order_relaxed);
+            slots_[i].rtPath.store (0, std::memory_order_relaxed);   // ★ v6.6: 非 RT 経路
             convo::publishAtomic (slots_[i].state, kStateReady, std::memory_order_release);
 
             addCount (requests_);
@@ -196,6 +200,7 @@ public:
             slots_[i].epoch.store (epoch, std::memory_order_relaxed);
             slots_[i].minReaderEpoch.store (minReaderEpoch, std::memory_order_relaxed);
             slots_[i].minReaderSlot.store (0xFFFFFFFFu, std::memory_order_relaxed);
+            slots_[i].rtPath.store (1, std::memory_order_relaxed);   // ★ v6.6: RT 経路
             convo::publishAtomic (slots_[i].state, kStateReady, std::memory_order_release);
 
             addCount (requests_);
@@ -316,7 +321,12 @@ public:
     // ★ domain tag (v2.9 §4.2/§5): domain は enqueue 時の刻印（Unstamped=刻印漏れ・Unknown=意図的未特定）。
     //   providerAbsent は Router の provider_ == nullptr（防御的・現行 API では到達不能）のときだけ true。
     void recordComplete (const void* object, Path path, RetireDomainId domain,
-                         std::uint64_t firstScanTsNs = 0, bool providerAbsent = false) noexcept
+                         std::uint64_t firstScanTsNs = 0, bool providerAbsent = false,
+                         std::uint64_t publishedTsNs = 0,
+                         std::uint64_t minReaderEpochAtScan = 0,
+                         std::uint64_t currentEpochAtScan = 0,
+                         bool currentEpochValid = false,
+                         std::uint8_t scanThread = 0) noexcept
     {
         // ★ W-2: shutdown 相以降の完了を要求拒否数とは別に数える
         if (convo::consumeAtomic (shutdownPhase_, std::memory_order_acquire))
@@ -336,9 +346,47 @@ public:
         const std::uint64_t epoch = slots_[index].epoch.load (std::memory_order_relaxed);
         const std::uint64_t minReaderEpoch = slots_[index].minReaderEpoch.load (std::memory_order_relaxed);
         const std::uint32_t minReaderSlot = slots_[index].minReaderSlot.load (std::memory_order_relaxed);
+        const std::uint8_t rtPath = slots_[index].rtPath.load (std::memory_order_relaxed);
         convo::publishAtomic (slots_[index].state, kStateFree, std::memory_order_release);
 
         const std::uint64_t now = nowNs();
+
+        // ★ v6.6: per-entry 計測（別リング・別 Recorder）。既存の判定と集計は変えない。
+        if (auto* perEntry = RetirePerEntryRecorder::instance())
+        {
+            PerEntryRecord r;
+            r.requestId = id;
+            r.epoch = epoch;
+            r.requestTsNs = ts;
+            r.publishedTsNs = publishedTsNs;
+            r.firstScanTsNs = firstScanTsNs;
+            r.minReaderEpochAtScan = minReaderEpochAtScan;
+            r.currentEpochAtScan = currentEpochAtScan;
+            r.currentEpochValid = currentEpochValid ? 1u : 0u;
+            r.scanThread = (scanThread != 0u)
+                               ? scanThread
+                               : static_cast<std::uint8_t> (RetirePerEntryRecorder::scanThread());
+            r.destroyTsNs = now;
+            r.domain = static_cast<std::uint8_t> (domainIndexFor (domain));  // placeholder, replaced below
+            r.path = static_cast<std::uint8_t> (path);
+
+            switch (domain)
+            {
+                case RetireDomainId::EngineISR: r.domain = static_cast<std::uint8_t> (PerEntryDomain::EngineISR); break;
+                case RetireDomainId::EQ:        r.domain = static_cast<std::uint8_t> (PerEntryDomain::EQ); break;
+                case RetireDomainId::Unknown:   r.domain = static_cast<std::uint8_t> (PerEntryDomain::Unknown); break;
+                default:                        r.domain = static_cast<std::uint8_t> (PerEntryDomain::Unstamped); break;
+            }
+
+            if (publishedTsNs != 0u)
+                r.t0Source = static_cast<std::uint8_t> (PerEntryT0Source::Published);
+            else if (rtPath != 0u)
+                r.t0Source = static_cast<std::uint8_t> (PerEntryT0Source::RtRequest);
+            else
+                r.t0Source = static_cast<std::uint8_t> (PerEntryT0Source::RequestOnly);
+
+            perEntry->recordEntry (r);
+        }
         const std::uint64_t latency = (now >= ts) ? (now - ts) : 0u;
 
         addCount (completions_);
@@ -843,6 +891,10 @@ public:
         convo::publishAtomic (observationCount_, 0, std::memory_order_release);
         convo::publishAtomic (nextId_, 0, std::memory_order_release);
         convo::publishAtomic (nextRange_, 0, std::memory_order_release);
+
+        // ★ v6.6: per-entry 計測も同じ境界で初期化する（有効時のみ）。
+        if (auto* perEntry = RetirePerEntryRecorder::instance())
+            (void) perEntry->enableAndReset();
         convo::publishAtomic (ebrCount_, 0, std::memory_order_release);
         convo::publishAtomic (ebrSumNs_, 0, std::memory_order_release);
         convo::publishAtomic (ebrMaxNs_, 0, std::memory_order_release);
@@ -1018,6 +1070,7 @@ private:
         std::atomic<std::uint64_t> epoch{0};       // enqueueEpoch
         std::atomic<std::uint64_t> minReaderEpoch{0};
         std::atomic<std::uint32_t> minReaderSlot{0xFFFFFFFFu};
+        std::atomic<std::uint8_t> rtPath{0};       // ★ v6.6: RT 経路の要求か（t0Source の決定用）
     };
 
     RetireLatencyRecorder() { reset(); }
