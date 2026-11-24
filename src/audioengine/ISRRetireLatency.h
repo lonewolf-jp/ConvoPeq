@@ -378,10 +378,12 @@ public:
                 default:                        r.domain = static_cast<std::uint8_t> (PerEntryDomain::Unstamped); break;
             }
 
-            if (publishedTsNs != 0u)
-                r.t0Source = static_cast<std::uint8_t> (PerEntryT0Source::Published);
-            else if (rtPath != 0u)
+            // RT 経路は publishedTs を取らないので、rtPath を優先する
+            //   （古い世代の値が残っていても Published と誤認しない）。
+            if (rtPath != 0u)
                 r.t0Source = static_cast<std::uint8_t> (PerEntryT0Source::RtRequest);
+            else if (publishedTsNs != 0u)
+                r.t0Source = static_cast<std::uint8_t> (PerEntryT0Source::Published);
             else
                 r.t0Source = static_cast<std::uint8_t> (PerEntryT0Source::RequestOnly);
 
