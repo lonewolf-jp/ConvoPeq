@@ -1,4 +1,5 @@
-"""spec.md 5.2 / 5.3 / 5.5 の定義を参照実装し、加算性・端点・帰属・リング規約を確認する。
+"""spec.md 5.2 / 5.3 / 5.5 と 2.6 の定義を参照実装し、加算性・端点・帰属・EBR 分岐・
+admission protocol の順序を確認する（並行性の証明ではない）。
 
 実装（C++）の検証ではない。定義の整合だけを見る。
     python check_additivity.py
@@ -148,73 +149,171 @@ def check_latency_identity():
     assert latency_parts(0.0, 4.0, 10.0, 20.0, 19.0) == {"error": "completeBeforeSafe"}
 
 
-def check_ebr_split():
-    def split(first_scan, safe_condition, publishes, epoch_after, entry_epoch=3):
-        t_pub = None
-        for ts, after in publishes:
-            if ts >= first_scan and after > entry_epoch:
-                t_pub = ts
-                break
-        if t_pub is None or t_pub > safe_condition:
-            return 0.0, safe_condition - first_scan
-        return t_pub - first_scan, safe_condition - t_pub
+def ebr_split(first_scan, entry_epoch, min_reader_at_scan, current_epoch_at_scan,
+              samples, publishes, destroy_ts=None, domain=1):
+    """5.5 の式。samples は (ts, minReaderEpoch, domain)、
+    publishes は (ts, epochBefore, epochAfter, minReaderEpochAfter, publishIndex, domain)。"""
+    if min_reader_at_scan > entry_epoch:
+        return {"kind": "immediate", "ebrPublishWait": 0.0, "ebrReaderWait": 0.0,
+                "safeConditionTs": first_scan, "publishIndexAtSafe": 0}
 
-    # 公開 -> Reader の順（両方必要）
-    pub, reader = split(0, 250, [(100, 4)], 4)
-    assert pub == 100 and reader == 150, (pub, reader)
-    # Reader が先（公開は後）-> 公開待ち 0
-    pub, reader = split(0, 120, [(300, 4)], 4)
-    assert pub == 0 and reader == 120, (pub, reader)
-    # 公開が不要（評価時にすでに新しい epoch）-> 公開待ち 0
-    pub, reader = split(0, 90, [], 4)
-    assert pub == 0 and reader == 90
+    safe_ts = []
+    for ts, mre, d in samples:
+        if d == domain and ts >= first_scan and mre > entry_epoch:
+            safe_ts.append(ts)
+    for ts, _before, _after, mrea, _idx, d in publishes:
+        if d == domain and ts >= first_scan and mrea > entry_epoch:
+            safe_ts.append(ts)
+
+    if not safe_ts:
+        safe = destroy_ts
+        kind = "destroy_only"
+    else:
+        safe = min(safe_ts)
+        kind = "observed"
+
+    if current_epoch_at_scan > entry_epoch:
+        t_pub, pub_index = first_scan, 0
+    else:
+        candidates = [(ts, idx) for ts, _b, after, _m, idx, d in publishes
+                      if d == domain and ts >= first_scan and after > entry_epoch]
+        t_pub, pub_index = min(candidates) if candidates else (None, 0)
+
+    if t_pub is not None and t_pub <= safe:
+        return {"kind": kind, "ebrPublishWait": t_pub - first_scan,
+                "ebrReaderWait": safe - t_pub, "safeConditionTs": safe,
+                "publishIndexAtSafe": pub_index}
+    return {"kind": kind, "ebrPublishWait": 0.0,
+            "ebrReaderWait": safe - first_scan, "safeConditionTs": safe,
+            "publishIndexAtSafe": 0, "safeWithoutPublish": True}
+
+
+def check_ebr_split():
+    # 1) 初回評価時点ですでに安全 -> どちらも 0（規則 1）
+    r = ebr_split(0, 5, min_reader_at_scan=6, current_epoch_at_scan=5,
+                  samples=[], publishes=[])
+    assert r == {"kind": "immediate", "ebrPublishWait": 0.0, "ebrReaderWait": 0.0,
+                 "safeConditionTs": 0, "publishIndexAtSafe": 0}, r
+    # 2) 公開してから Reader が追い越す
+    r = ebr_split(0, 5, min_reader_at_scan=5, current_epoch_at_scan=5,
+                  samples=[(50, 5, 1), (150, 6, 1)],
+                  publishes=[(100, 5, 6, 5, 1, 1)])
+    assert r["ebrPublishWait"] == 100 and r["ebrReaderWait"] == 50, r
+    assert r["publishIndexAtSafe"] == 1 and r["kind"] == "observed", r
+    # 3) Reader が公開より先に追い越す
+    r = ebr_split(0, 5, min_reader_at_scan=5, current_epoch_at_scan=5,
+                  samples=[(50, 6, 1)],
+                  publishes=[(100, 5, 5, 5, 1, 1)])
+    assert r["ebrPublishWait"] == 0 and r["ebrReaderWait"] == 50, r
+    assert r.get("safeWithoutPublish") is True and r["publishIndexAtSafe"] == 0, r
+    # 2b) 公開は不要（評価時点で currentEpoch が既に新しい）が Reader はまだ
+    r = ebr_split(0, 5, min_reader_at_scan=5, current_epoch_at_scan=6,
+                  samples=[(50, 6, 1)], publishes=[])
+    assert r["ebrPublishWait"] == 0 and r["ebrReaderWait"] == 50, r
+    assert r["publishIndexAtSafe"] == 0, r
+    # 4) 別ドメインの publish は使わない
+    r = ebr_split(0, 5, min_reader_at_scan=5, current_epoch_at_scan=5,
+                  samples=[(150, 6, 1)],
+                  publishes=[(100, 5, 6, 5, 1, 2)])
+    assert r["ebrPublishWait"] == 0 and r["ebrReaderWait"] == 150, r
+    # 5) 観測が無ければ破棄時刻で代用（過大になる）
+    r = ebr_split(0, 5, min_reader_at_scan=5, current_epoch_at_scan=5,
+                  samples=[(50, 5, 1)], publishes=[], destroy_ts=200)
+    assert r["kind"] == "destroy_only" and r["ebrReaderWait"] == 200, r
 
 
 class Ring:
-    """単一書き手リングの規約（2.6）を Python で模す。"""
+    """2.6 の admission protocol を逐次で模す（並行性の証明ではない）。"""
 
-    def __init__(self, capacity=512):
+    def __init__(self, capacity=4):
         self.capacity = capacity
         self.payload = [None] * capacity
-        self.total = 0          # totalWrites
+        self.total = 0
         self.inflight = 0
         self.closed = False
 
-    def write(self, value, pause=False):
-        if self.closed:
-            return False
-        self.inflight += 1
-        index = self.total
-        self.payload[index % self.capacity] = value
-        self.total = index + 1
-        if pause:
-            return "paused"         # 書き手がここで止まった状態
-        self.inflight -= 1
-        return True
+    def writer_enter(self):
+        self.inflight += 1          # seq_cst
 
-    def dump(self, timeout_ok=True):
+    def writer_check_closed(self):
+        return self.closed          # seq_cst
+
+    def writer_payload(self, value, index):
+        self.payload[index % self.capacity] = value
+
+    def writer_publish(self, index):
+        self.total = index + 1      # release
+
+    def writer_exit(self):
+        self.inflight -= 1          # release
+
+    def dumper_close(self):
+        self.closed = True          # seq_cst
+
+    def dumper_wait(self):
+        return self.inflight == 0   # acquire
+
+    def dumper_copy(self):
         read = min(self.total, self.capacity)
-        if self.inflight != 0:
-            return [], read if timeout_ok else 0
+        if self.inflight != 0:      # 待ちがタイムアウトした場合
+            return [], read
         start = self.total - read
         return [self.payload[i % self.capacity] for i in range(start, self.total)], 0
 
 
+def simulate(order, value=1):
+    r = Ring(capacity=4)
+    index = None
+    result = None
+    waited = None
+    for step in order:
+        if step == "w_enter":
+            r.writer_enter()
+        elif step == "w_check":
+            if r.writer_check_closed():
+                r.writer_exit()
+                index = "closed"
+        elif step == "w_payload":
+            if index != "closed":
+                index = r.total
+                r.writer_payload(value, index)
+        elif step == "w_publish":
+            if index not in (None, "closed"):
+                r.writer_publish(index)
+                r.writer_exit()
+                index = "done"
+        elif step == "d_close":
+            r.dumper_close()
+        elif step == "d_wait":
+            waited = r.dumper_wait()
+        elif step == "d_copy":
+            if waited is False:
+                result = ([], min(r.total, r.capacity))   # 待ちがタイムアウト
+            else:
+                result = r.dumper_copy()
+    return r, result
+
+
 def check_ring():
-    r = Ring(capacity=8)
-    for i in range(20):
-        assert r.write(i)
-    out, skipped = r.dump()
-    assert out == list(range(12, 20)), out          # 最新 8 件
-    assert skipped == 0, skipped
-    # 書き込み中のリングは読まず、読まなかった件数を数える
-    r2 = Ring(capacity=8)
-    r2.write("a", pause=True)
-    out, skipped = r2.dump()
-    assert out == [] and skipped == 1, (out, skipped)
-    # 閉じた後に新しい書き込みは入らない
-    r2.closed = True
-    assert r2.write("b") is False and r2.total == 1
+    # 閉鎖前に書き終えた entry は読める
+    r, res = simulate(["w_enter", "w_check", "w_payload", "w_publish",
+                       "d_close", "d_wait", "d_copy"])
+    assert r.total == 1 and res == ([1], 0), (r.total, res)
+    # 書き込み中に閉鎖 -> 読み手は 0 を見ない（待ちがタイムアウト）
+    r, res = simulate(["w_enter", "w_check", "d_close", "d_wait",
+                       "w_payload", "w_publish", "d_copy"])
+    assert res == ([], 1), res
+    # 閉鎖後に入口へ来た書き手はペイロードに触れない
+    r, res = simulate(["d_close", "w_enter", "w_check", "w_payload", "d_copy"])
+    assert r.payload[0] is None and r.total == 0, (r.payload, r.total)
+    assert res == ([], 0), res
+    # 巡回で最新だけ残る
+    r = Ring(capacity=4)
+    for i in range(10):
+        r.writer_enter(); assert not r.writer_check_closed()
+        r.writer_payload(i, r.total); r.writer_publish(r.total); r.writer_exit()
+    out, skipped = r.dumper_copy()
+    assert out == [6, 7, 8, 9] and skipped == 0, (out, skipped)
 
 
 def check_random(n=50000, seed=7):
@@ -241,4 +340,5 @@ if __name__ == "__main__":
     check_ring()
     check_random()
     print("ok: example, 5 endpoints, attribution (4 head states), latency identity,"
-          " ebr split, ring reuse, 50000 random cases")
+          " ebr split (immediate/publish-first/reader-first/no-publish/domain/destroy),"
+          " admission interleavings, ring reuse, 50000 random cases")
