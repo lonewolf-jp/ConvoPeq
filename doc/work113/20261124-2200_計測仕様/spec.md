@@ -220,7 +220,7 @@ driverWait = tickWait + queueWait + stallWait + scanDelay + noTickResidual + res
 | リング | 容量超過で `dropped` が増え、直近の entry が残ることを確認する |
 | 無効時 | `CONVOPEQ_RETIRE_RING` 未設定で 1 件も書かれず、出力ファイルも作られないことを確認する |
 | 並行性 | 2 スレッドから完了させ、index の重複が無いこと・件数が一致することを確認する |
-| ミューテーション | tick リングを外すと `(a)` と `(b)` が区別できなくなる（`stallWait` が常に 0 になる）ことを検出できるテストにする |
+| ミューテーション | tick リングを外すと `tickWait` と `stallWait` が区別できなくなる（`stallWait` が常に 0 になる）ことを検出できるテストにする |
 | 性能 | 無効時のオーバーヘッドが測定誤差以下であることを、ループ回数と所要時間で確認する |
 
 仕様モデルの確認（2026-11-24）: この定義をそのまま参照実装した Python モデルで、ランダムなギャップ・走査状態・`headId` の
