@@ -101,7 +101,7 @@ A-1〜A-5 を実装し、ローカルで検証した。measured の意味、実�
 | `isr-verify-proof-scope.ps1` | PASS |
 | `isr-verify-gate-wiring.ps1` | PASS |
 | seed モードの provenance 検証（既定 CI 経路） | PASS（8 artifact + manifest） |
-| `isr-run-tiered-verification.ps1 -Tier standard` | 21 検証 PASS の後、`isr-verify-authority-freeze.ps1` が inventory 未生成で停止（ローカル環境要因。CI は前段で生成する） |
+| `isr-run-tiered-verification.ps1 -Tier standard` | 完走。160 PASS / 0 FAIL（初回は inventory 未生成で停止したため `isr-generate-authority-inventory.ps1` を実行してから再実行） |
 
 ## 決定と未解決
 
