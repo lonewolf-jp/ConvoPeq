@@ -1061,3 +1061,19 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   このため strict runtime gate は現状合格できない（未測定を合格に読み替えない）。
 - 試験: `ISREvidenceExporterTests`（ctest 登録）、`pwsh -File .github\scripts\test-isr-verify-evidence-provenance.ps1`（13 ケース）。
 - 根拠: `doc/work113/20261124-1330_B11実装/report.md`
+
+## 退役遅延の実測 — EQ は周期、EngineISR は裾（2026-11-24・40 実行）
+
+- **EQ の 50 ms 超は系統的である。** baseline 36 実行で 40/123（33%）。公開を駆動すると `count` は 533 に増え、
+  起動分を差し引いた定常状態の退役でも 43.9〜48.8% が 50 ms を超える。最大は 755.9〜963.9 ms。
+- **原因は EQ 退役ドライバの周期。** `driveRetireReclaimNonRt()` はメッセージスレッドの `startTimer(100)` から
+  呼ばれ（`AudioEngine.Timer.cpp`）、起動中は最大 907 ms 止まる。100 ms 周期に対して 50 ms の**最大値**基準は
+  達成できない。したがって「ウォームアップを除く」だけの判定窓変更では合格しない。
+- **EngineISR の 50 ms 超はまれ。** 40 実行で 2 回（5.0%）、最大 67.3 ms、継続時間に依存しない（20 秒 24 実行で 1 回）。
+  `driverWait` と `ebrWait` が各 1 件で、1 ms の Coordinator ループでは説明できない。per-entry の時刻は記録して
+  いないため、原因の特定には計測用のダンプが要る。EQ と混ぜず、別の基準（例: 20 回連続で最大 ≤ 100 ms）にする。
+- **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
+- 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
+  `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ
+  （`%TEMP%\opencode\isrtail_<csv 名>`）を分ける。同じ名前を使い回すと前回の raw 証跡を消す。
+- 根拠: `doc/work113/20261124-1610_ISR裾測定/report.md`、判断は `doc/work113/20261124-1420_B11判断/report.md`。
