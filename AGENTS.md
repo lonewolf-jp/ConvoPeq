@@ -1036,3 +1036,28 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
 - 試験: `CONVOPEQ_NS_RESTORE_SYNC_TEST=1 build\Release\AudioEngineHarness.exe`（約 2 秒・opt-in）。
   `CONVOPEQ_NS_STATE_RACE_TEST=1` は従来どおり係数バンクの torn read を見る。
 - 根拠: `doc/work113/20261124-0800_B07同期/report.md`
+
+## B-11 実測証跡の意味と検証（2026-11-24 実装・PR 承認待ち）
+
+- **`artifactDetail[].measured` は「実測由来か」**である（`fileExistsAndNonEmpty` ではない）。判定は artifact 自身の
+  `provenance` / `status` / `runId` / `generatedAtNs` を見て、`provenance=runtime` かつ `runId` 一致かつ
+  `generatedAtNs>0` かつ `status!=not_measured` のときだけ true。迷う入力は未測定へ倒す。
+- **エクスポータは既存ファイルの provenance を書き換えない。** 出所不明は `unattributed`。実測 emitter
+  （closure graph / HB trace / HB 違反レポート / retire timeline / shutdown trace）が自分で `provenance="runtime"` を書く。
+- **`isr-generate-runtime-evidence.ps1` と `isr-run-runtime-evidence.ps1` の合成物は実測ではない。**
+  `provenance=synthesized` / `status=not_measured` / `reason` 付きで書き、収集スクリプトは provenance を上書きしない。
+  これが無いと runtime evidence gate は fixture だけで通る。
+- **検証器 `isr-verify-evidence-provenance.ps1` は実行モード別の必須集合**を持つ。常時（mutation / closure /
+  retire timeline / shutdown trace）、Debug・CI（HB trace / HB 違反レポート）、CI シナリオ（`scenarioRun=true` のとき
+  retire latency / payload tier）、live（`live_runtime_evidence.json`）。必須 artifact は manifest の申告と
+  実ファイルの両方で確認する。`proofLevel=off` で HB が measured なら矛盾として拒否する。
+- **`shutdown_trace.json` は v1 と v4 の両方**を検証器が許す。v1 は placeholder / seed、v4 は実測 emitter。
+- **live 証跡モード**（`--verify-runtime-evidence-live`）はプロセス内の強制証跡モードを有効にし、
+  `shutdown()` の最後（`mainWindow.reset()` の後）で解除する。manifest は終了処理の後に書き直す。
+- **TelemetrySnapshot** は `emitEvidenceTickNonRt`（非 RT・1 秒）で取り、Exporter へ渡す。snapshot が無い run は
+  `status=not_measured` と理由を書く（空を実測として出さない）。
+- **既知の未解決**: `closure_graph.json` は transition publish でしか書かれない / `retire_latency_report.json` と
+  `payload_tier_report.json` に実測者がいない / `isr-verification.yml` に音声デバイスが無い。
+  このため strict runtime gate は現状合格できない（未測定を合格に読み替えない）。
+- 試験: `ISREvidenceExporterTests`（ctest 登録）、`pwsh -File .github\scripts\test-isr-verify-evidence-provenance.ps1`（13 ケース）。
+- 根拠: `doc/work113/20261124-1330_B11実装/report.md`
