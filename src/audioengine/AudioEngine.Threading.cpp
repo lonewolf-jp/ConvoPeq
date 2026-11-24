@@ -344,6 +344,20 @@ bool AudioEngine::waitForDrain(int timeoutMs, int pollIntervalMs) noexcept
     const int boundedTimeoutMs = juce::jlimit(1, 10000, timeoutMs);
     const int boundedPollIntervalMs = juce::jlimit(1, 5, pollIntervalMs);
 
+    // ★ v6.6 2.5: この待機ループで走査するスレッド種別を記録する（完了記録に載せる）。
+    convo::isr::RetirePerEntryRecorder::setScanThread (
+        convo::isr::PerEntryScanThread::WaitForDrain);
+
+    // ★ v6.6 4: shutdown の drain が完了した時点で per-entry 計測を 1 回だけ書き出す。
+    //   書き出しは非 RT で行い、閉じた後は記録しない（spec 2.6 の読み手）。
+    const auto maybeDumpPerEntry = []() noexcept {
+        if (auto* perEntry = convo::isr::RetirePerEntryRecorder::instance())
+        {
+            if (perEntry->counters().dumpedRuns == 0)
+                (void) perEntry->dumpAll();
+        }
+    };
+
     const double startMs = juce::Time::getMillisecondCounterHiRes();
 
     // ★ C3-D (2026-11-13, Owner 承認): 待機ループ内で epoch を前進させてから drain する。
@@ -385,11 +399,19 @@ bool AudioEngine::waitForDrain(int timeoutMs, int pollIntervalMs) noexcept
 
         const double elapsedMs = juce::Time::getMillisecondCounterHiRes() - startMs;
         if (elapsedMs >= static_cast<double>(boundedTimeoutMs))
+        {
+            convo::isr::RetirePerEntryRecorder::setScanThread (
+                convo::isr::PerEntryScanThread::Unknown);
+            maybeDumpPerEntry();
             return false;
+        }
 
         juce::Thread::sleep(boundedPollIntervalMs);
     }
 
+    convo::isr::RetirePerEntryRecorder::setScanThread (
+        convo::isr::PerEntryScanThread::Unknown);
+    maybeDumpPerEntry();
     return true;
 }
 

@@ -1101,6 +1101,17 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   (2) TSan は MSVC で不可（`CMakeLists.txt` 2604 が明示拒否、`CONVOPEQ_ENABLE_TSAN_SUBSTRATE` は
   Linux clang 前提）。Phase 2 は未実施と明記し、ASan Debug と反復ストレスで代替する。
   実装ブランチは未作成（`docs/isr-tail-20261124` は文書のみ）。
+- **Phase 1（per-entry 計測の実装）完了（2026-11-25 01:37・`doc/work113/20261125-0137_実装/report.md`）**。
+  既存 `RetireLatencyRecorder` は残し、`RetirePerEntryRecorder`（新規ヘッダ + `RetirePerEntryDump.cpp`）を併設した。
+  entry 8×1024 / tick 1×1024 / publish 4×128 / sample 8×64、リング単位の `slotFree` CAS、種別ごとの TLS、
+  admission、世代付き reset、プロセス寿命（`new (std::nothrow)` を解放しない）、`publishedTs` はキュー内の
+  並列配列（`publishedTsNs_[4096]`、非 RT 専用 `enqueueMeasured` の producer だけが `seq` 公開前に書く）。
+  **RT producer は実在する**（`retireRT` → `EpochDomain::enqueueRetireRt` → `enqueue`）ため、RT には計測処理を足していない。
+  ctest 71/71 PASS、参照モデル rc 0、12 秒実測で EQ `path=queue` 60 件中 50 ms 超 40 件（66.7%・2026-11-24 と一致）。
+  **未達 3 点**: tick の走査詳細（`driverWait` の成分分解。`tryReclaim` が結果を返さないため）、
+  `scanThread` の Coordinator/Release/Destructor、publish の `source`/`headIdAtPublish`。いずれも承認済み変更対象の外
+  （`ISRRetireRouter.h` / `AudioEngine.h` / `CtorDtor.cpp` / `ReleaseResources.cpp` / `SnapshotCoordinator.h` / `EQProcessor.h`）。
+  TSan は MSVC で未実施（残余リスク未解消）。dump は `waitForDrain` の終了時に 1 回（最終 `drainAll` の前）。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ

@@ -12,6 +12,7 @@
 
 #include "audioengine/ISRRetireLatency.h"   // ★ A(D1): 退役要求→解放完了の測定
 #include "core/RetireDomain.h"              // ★ domain tag (v2.9): entry への刻印
+#include "audioengine/RetirePerEntryRecorder.h"   // ★ v6.6: per-entry 計測（非 RT のみ）
 
 #include <atomic>
 #include <array>
@@ -205,7 +206,8 @@ public:
 private:
     bool enqueueImpl(void* ptr, void (*deleter)(void*), uint64_t epoch, DeletionEntryType type,
                      uint64_t publicationSequenceId, uint64_t generation,
-                     convo::RetireDomainId domain, const RetireMeta* meta) noexcept {
+                     convo::RetireDomainId domain, const RetireMeta* meta,
+                     bool capturePublishTs = false) noexcept {
         uint32_t pos = convo::consumeAtomic(enqueuePos, std::memory_order_acquire); // acquire: 前回 enqueue の CAS acq_rel と HB し最新の enqueuePos を観測
         while (true) {
             auto& seq_atom = sequences[pos & kMask];
@@ -233,6 +235,8 @@ private:
                     if (meta != nullptr)
                         writeMeta(pos & kMask, pos + 1, *meta);
 #endif
+                    if (capturePublishTs)
+                        publishedTsNs_[pos & kMask] = steadyNowNs();   // ★ v6.6 2.1: 公開直前の代理値（非 RT のみ）
                     convo::publishAtomic(seq_atom, pos + 1, std::memory_order_release); // release: dequeue の seq acquire と HB しエントリ書き込み完了を公知
                     return true;
                 }
@@ -247,7 +251,9 @@ private:
 public:
 
     // Message Thread / Timer から呼ばれる。
-    uint32_t reclaim(uint64_t minReaderEpoch) {
+    uint32_t reclaim(uint64_t minReaderEpoch,
+                     uint64_t currentEpochAtScan = 0,
+                     bool currentEpochValid = false) {
         // ★ kMaxScan / scanned は現在の実装ではループの上限として機能していない
         //   （先頭が reclaim 不可の場合は即 break するため）。
         //   将来 FIFO 逆転への先読みスキャンを再実装する場合に再利用可能。
@@ -256,6 +262,7 @@ public:
         uint32_t scanPos = deqPos;
         int scanned = 0;
         uint32_t reclaimed = 0;  // ★ A-1: 解放件数カウンタ
+        bool sampledOnce = false;  // ★ v6.6: 1 回の走査につき safety sample は 1 件
 
         while (scanned < kMaxScan) {
             auto& seq_atom = sequences[scanPos & kMask];
@@ -267,6 +274,27 @@ public:
             }
 
             auto& entry = ringBuffer[scanPos & kMask];
+            // ★ v6.6 2.1: consumer は seq の acquire 後に読み、スロット解放より前に読み終える。
+            const std::uint64_t entryPublishedTs = publishedTsNs_[scanPos & kMask];
+            if (! sampledOnce && scanPos == deqPos)
+            {
+                sampledOnce = true;
+                if (auto* perEntry = convo::isr::RetirePerEntryRecorder::instance();
+                    perEntry != nullptr
+                    && convo::isr::RetirePerEntryRecorder::sampleChanged (minReaderEpoch,
+                                                                          currentEpochAtScan))
+                {
+                    convo::isr::PerSampleRecord sample;
+                    sample.tsNs = steadyNowNs();
+                    sample.minReaderEpoch = minReaderEpoch;
+                    sample.currentEpoch = currentEpochAtScan;
+                    sample.currentEpochValid = currentEpochValid ? 1u : 0u;
+                    sample.domain = static_cast<std::uint8_t> (entry.domainId);
+                    sample.scanThread = static_cast<std::uint8_t> (
+                        convo::isr::RetirePerEntryRecorder::scanThread());
+                    perEntry->recordSample (sample);
+                }
+            }
             // ★ 段階③: この entry が最初にreclaim走査で評価された時刻を一度だけ記録する。
             //   consumer（この関数）だけが書くため CAS は不要（seq の acquire 後）。
             if (entry.firstScanTsNs == 0)
@@ -296,7 +324,14 @@ public:
                         convo::isr::RetireLatencyRecorder::instance().recordComplete (
                             entry.ptr, convo::isr::RetireLatencyRecorder::Path::Queue,
                             entry.domainId,   // ★ domain tag: entry の刻印をそのまま記録
-                            entry.firstScanTsNs);   // ★ A(D1) + 段階③: 初回走査時刻
+                            entry.firstScanTsNs,   // ★ A(D1) + 段階③
+                            false,
+                            entryPublishedTs,
+                            minReaderEpoch,
+                            currentEpochAtScan,
+                            currentEpochValid,
+                            static_cast<std::uint8_t> (
+                                convo::isr::RetirePerEntryRecorder::scanThread()));
                         entry.deleter(entry.ptr);
                         // ★ T1 (D86): type==World の terminal deleter 実行後 → world 破棄観測（release observation・案 B）。
                         //   telemetry 識別 metadata のみ・lifetime authority にしない（D86 非交渉条件 2）。
@@ -364,6 +399,13 @@ public:
             }
         }
         return reclaimed;  // ★ A-1: 解放件数を返す
+    }
+
+    // ★ v6.6 2.1: 非 RT 経路専用。公開時刻の代理値を並列配列へ記録する。
+    //   RT 経路（enqueueRetireRt）はこの API を使わない（時刻取得も store もしない）。
+    bool enqueueMeasured(void* ptr, void (*deleter)(void*), uint64_t epoch,
+                         DeletionEntryType type, convo::RetireDomainId domain) noexcept {
+        return enqueueImpl(ptr, deleter, epoch, type, 0, 0, domain, nullptr, true);
     }
 
     // Shutdown 専用: epoch 判定を無視して全エントリを回収する。
@@ -532,6 +574,11 @@ private:
 
     static constexpr uint32_t kQueueSize = 4096;
     static constexpr uint32_t kMask = kQueueSize - 1;
+
+    // ★ v6.6 2.1: 公開時刻の代理値（キュー物理スロットと同番）。非 RT の enqueue だけが書き、
+    //   consumer は seq の acquire 後に読む。スロット再利用は seq の release で公知されるため、
+    //   読み書きが同じ世代のスロットで重なることはない。
+    std::uint64_t publishedTsNs_[kQueueSize] {};
 
     alignas(64) std::array<DeletionEntry, kQueueSize> ringBuffer;
     alignas(64) std::array<std::atomic<uint32_t>, kQueueSize> sequences;
