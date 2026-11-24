@@ -1081,14 +1081,17 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   成分の分離には per-entry の時刻リング（承認要）が要る。EQ と EngineISR の測定仕様と状態は
   `doc/work113/20261124-2200_計測仕様/` の `spec.md`（リング拡張・tick リング・publish リング）と
   `criteria.md`（統計表記の規則・分母・合否状態）に分けてある。EQ は成分分離まで基準を確定しない。
-- **per-entry 仕様の改訂（2026-11-25 レビュー反映・未承認のまま）**: `tickWait` は
+- **per-entry 仕様の改訂（2026-11-25 v6.6 で承認済み）**: `tickWait` は
   `cadence = min(gap, 周期+許容)` と `stall = max(0, gap - 周期 - 許容)` に分け、
-  `driverWait = tickWait + queueWait + stallWait + scanDelay + noTickResidual + residual` を満たす。
+  `driverWait = tickWait + queueWait + stallWait + scanDelay + noTickResidual + nonTimerWait + residual` を満たす。
   `t0` は `recordRequest` ではなくキュー公開時刻（`publishedTs`）を使い、`enqueueDelay` を別に出す。
   `HeadBlocked` かつ `headId == 自分` は起こる（tick 入口 < 評価時刻）ので `tickWait` に分類する。
-  リングは書き手ごとに分ける（entry 8×512、publish 4×128、tick 1×1024、safety sample 8×64）。
+  リングは書き手ごとに分ける（entry 8×1024、publish 4×128、tick 1×1024、safety sample 8×64）。スロットと世代はリング種別ごとに独立。
   `ebrWait` は公開待ちと Reader 待ちに割り、`safeConditionTs` は最初に真を観測した時刻（遅い側にぶれる）。
   整合は `python doc\work113\20261124-2200_計測仕様\check_additivity.py` で確認する。
+- **v6.6 を計測仕様の確定版として承認（2026-11-25 00:31）。** 承認は `spec.md`（v6.5 本文）と
+  参照モデルに限る。実装着手・測定・B-11 gate 変更・PR 作成/push/merge は別承認のまま。
+  承認記録は `doc/work113/20261124-2200_計測仕様/APPROVAL.md`。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ
