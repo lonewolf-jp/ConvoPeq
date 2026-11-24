@@ -149,20 +149,29 @@ def check_latency_identity():
     assert latency_parts(0.0, 4.0, 10.0, 20.0, 19.0) == {"error": "completeBeforeSafe"}
 
 
+U64_MASK = (1 << 64) - 1
+U64_HALF = 1 << 63
+
+
+def is_older(a, b):
+    """C++ の isOlder(a, b) = static_cast<int64_t>(a - b) < 0 と同じ。"""
+    return ((a - b) & U64_MASK) >= U64_HALF
+
+
 def ebr_split(first_scan, entry_epoch, min_reader_at_scan, current_epoch_at_scan,
               samples, publishes, destroy_ts=None, domain=1):
     """5.5 の式。samples は (ts, minReaderEpoch, domain)、
     publishes は (ts, epochBefore, epochAfter, minReaderEpochAfter, publishIndex, domain)。"""
-    if min_reader_at_scan > entry_epoch:
+    if is_older(entry_epoch, min_reader_at_scan):
         return {"kind": "immediate", "ebrPublishWait": 0.0, "ebrReaderWait": 0.0,
                 "safeConditionTs": first_scan, "publishIndexAtSafe": 0}
 
     safe_ts = []
     for ts, mre, d in samples:
-        if d == domain and ts >= first_scan and mre > entry_epoch:
+        if d == domain and ts >= first_scan and is_older(entry_epoch, mre):
             safe_ts.append(ts)
     for ts, _before, _after, mrea, _idx, d in publishes:
-        if d == domain and ts >= first_scan and mrea > entry_epoch:
+        if d == domain and ts >= first_scan and is_older(entry_epoch, mrea):
             safe_ts.append(ts)
 
     if not safe_ts:
@@ -172,11 +181,11 @@ def ebr_split(first_scan, entry_epoch, min_reader_at_scan, current_epoch_at_scan
         safe = min(safe_ts)
         kind = "observed"
 
-    if current_epoch_at_scan > entry_epoch:
+    if is_older(entry_epoch, current_epoch_at_scan):
         t_pub, pub_index = first_scan, 0
     else:
         candidates = [(ts, idx) for ts, _b, after, _m, idx, d in publishes
-                      if d == domain and ts >= first_scan and after > entry_epoch]
+                      if d == domain and ts >= first_scan and is_older(entry_epoch, after)]
         t_pub, pub_index = min(candidates) if candidates else (None, 0)
 
     if t_pub is not None and t_pub <= safe:
@@ -316,6 +325,22 @@ def check_ring():
     assert out == [6, 7, 8, 9] and skipped == 0, (out, skipped)
 
 
+def check_epoch_compare():
+    assert is_older(5, 5) is False
+    assert is_older(4, 5) is True
+    assert is_older(U64_MASK, 0) is True            # 最大値は 0 より古い（周回）
+    assert is_older(0, U64_MASK) is False
+    # 半周差は両方向とも「古い」と判定される（区別できない）。差は 2^63 未満に保つ前提。
+    assert is_older(U64_HALF, 0) is True
+    assert is_older(0, U64_HALF) is True
+
+
+def check_rt_path():
+    # publishedTs 未記録（RT 経路）は enqueueDelay 0、driverWait は request 起点
+    parts = latency_parts(10.0, 0.0, 60.0, 70.0, 71.0)
+    assert parts["enqueueDelay"] == 0.0 and parts["driverWait"] == 50.0, parts
+
+
 def check_random(n=50000, seed=7):
     random.seed(seed)
     for _ in range(n):
@@ -337,8 +362,11 @@ if __name__ == "__main__":
     check_attribution()
     check_latency_identity()
     check_ebr_split()
+    check_epoch_compare()
+    check_rt_path()
     check_ring()
     check_random()
     print("ok: example, 5 endpoints, attribution (4 head states), latency identity,"
           " ebr split (immediate/publish-first/reader-first/no-publish/domain/destroy),"
-          " admission interleavings, ring reuse, 50000 random cases")
+          " wrap-safe epoch compare, rt path fallback, admission interleavings,"
+          " ring reuse, 50000 random cases")

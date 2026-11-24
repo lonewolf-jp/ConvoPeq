@@ -46,6 +46,7 @@
 ### 3.2 測るもの
 
 - `enqueueDelay` / `driverWait` / `ebrWait` / `execWait` / `unclassified` の p50 / p95 / p99 / 最大。`ebrWait` は公開待ちと Reader 待ちに割る。
+- RT 経路の entry は `publishedTs` を持たないので `enqueueDelay` を測らない（`publishTsMissing`）。RT と非 RT の割合を domain ごとに併記する。
 - 50 ms と 100 ms の超過率（分母と件数を併記）。
 - ティック間隔の p95 / 最大。
 - **成分分離後**は `enqueueDelay` / `tickWait` / `queueWait` / `stallWait` / `scanDelay` / `ebrPublishWait` / `ebrReaderWait` を追加する（`doc/work113/20261124-2200_計測仕様/spec.md`）。

@@ -36,28 +36,55 @@
 
 **旧案の `tickWait`（最後のティックまでの経過）は `stallWait` と時間が重複する。** 例: ティックが 100 / 200 / 500 ms、走査が 550 ms のとき、旧 `tickWait` は 500 ms、旧 `stallWait` は 195 ms（旧式 `interval - 周期 - 許容`）で和が 695 ms になり、`driverWait` 550 ms を超える。許容を引かない数え方なら 295 ms で和は 795 ms になる。現在の定義は 5.2 のとおりギャップを 2 分割するので、この重複は起きない。
 
+### 1.2 この文書の読み方
+
+数値はすべて単調時計（`steady_clock`）の差であり、壁時計は使わない。区間の境界は半開区間で扱い、丸めは最後に一度だけ行う。欠測は欠測として残し、推定で埋めない。過大と過小の区別は、観測が遅れる側にだけ偏る性質から導く。帰属の判断は、時刻の順序と、どのスレッドがどの記録を書いたかで決める。測定者が被測者を変えてしまう交絡（証跡書き出しによる停止など）は、条件を分けて比較し、差を報告する。中央値だけでなく裾と外れ値を見るのは、停止や競合が裾に出るためである。再現手順は、同じバイナリと同じ環境で繰り返せることを条件にする。
+
+### 1.1 用語
+
+| 用語 | この文書での意味 |
+| --- | --- |
+| cadence | ティック間隔のうち、公称周期と許容に収まる部分 |
+| stall | 間隔が公称周期と許容を超えた超過分 |
+| 先頭詰まり（head-of-line） | FIFO の先頭が回収できず、後続が評価されない状態 |
+| 安全条件 | `isOlder(epoch, minReaderEpoch)` が真であること |
+| safety sample | `reclaim` の呼出しごとに残す観測記録 |
+| admission | 書き手がリングへ入る手続き（`inflight` と `recordingClosed`） |
+| 代理時刻 | 実際に公開可能になった瞬間より直前の `publishedTs` |
+| 周回（wrap） | `uint64` の epoch が最大値から 0 へ戻ること |
+| dump | 停止後にリングを読み、JSON Lines と summary を書く処理 |
+
 ## 2. 追加する記録
 
 ### 2.1 entry リング（既存の拡張）
 
-| 追加フィールド | 型 | 意味 |
+**entry リングを書くのは `recordComplete` の呼出し元だけ**である。走査・公開・sample は別のリングに書き、entry へは書かない（2.6）。
+そのため entry に残すのは、完了時に呼出し元が持っている値だけにする。
+
+| 保存するフィールド | 型 | 意味 |
 | --- | --- | --- |
 | `domain` | `uint8_t` | `RetireDomainId`（EngineISR / EQ） |
-| `publishedTsNs` | `uint64_t` | 公開時刻の**代理値**。`enqueueImpl` が `seq` の release store 直前に取る（実際の公開可能時刻よりわずかに早い。0 = 未記録） |
-| `lastTickAtOrBeforeScanNs` | `uint64_t` | `firstScanTs` 以前（同時を含む）で最も新しいティック時刻（0 = 未観測） |
-| `tickIndexAtScan` | `uint32_t` | そのティックの通し番号（tick リングとの突き合わせ用） |
-| `epochAtScan` | `uint64_t` | 走査時点の epoch |
-| `minReaderEpochAtScan` | `uint64_t` | 走査時点の `minReaderEpoch`（`isOlder(epoch, minReaderEpoch)` の判定に使った値） |
-| `safeConditionTsNs` | `uint64_t` | 安全条件が成立したと**最初に観測した**時刻（0 = 未観測） |
-| `safeObservedBy` | `uint8_t` | 観測した場所（0 = 不明、1 = 走査、2 = 公開） |
-| `publishIndexAtSafe` | `uint32_t` | `tPub` の公開番号（0 = 公開不要・不明） |
-| `destroyTsNs` | `uint64_t` | 破棄の直前（`recordSafe` の時刻） |
+| `epoch` | `uint64_t` | entry の epoch |
+| `publishedTsNs` | `uint64_t` | 公開時刻の代理値。`seq` の release store 直前に取る（実際の公開可能時刻よりわずかに早い。0 = 未記録・RT 経路） |
+| `firstScanTsNs` | `uint64_t` | 初回評価時刻（0 = 未走査） |
+| `minReaderEpochAtScan` | `uint64_t` | 初回評価時の `minReaderEpoch` |
+| `currentEpochAtScan` | `uint64_t` | 初回評価時の `currentEpoch`（同じ domain から取る。0 = 不明） |
 | `scanThread` | `uint8_t` | 走査したスレッドの種別（2.5 の表） |
+| `destroyTsNs` | `uint64_t` | 破棄の直前 |
+
+次の値は**保存せず、dump 時に他のリングから導出する**。
+
+| 導出する値 | 導出元 |
+| --- | --- |
+| `lastTickAtOrBeforeScanNs`、`tickIndexAtScan` | tick リング（`firstScanTs` 以前で最も新しいティック） |
+| `safeConditionTsNs`、`safeObservedBy` | safety sample と publish（`minReaderEpoch` が epoch を追い越した最初の観測） |
+| `publishIndexAtSafe` | その観測に対応する publish（5.5） |
+| `tickWait` / `queueWait` / `stallWait` / `scanDelay` | tick リングとの突き合わせ（5.2） |
+| `ebrPublishWait` / `ebrReaderWait` | publish と sample（5.5） |
 
 **容量は 8 本 × 512 件 = 4096 件**にする。1 実行あたり EQ 533 + EngineISR 30 + 除外 273 の合計 836 件を収め、5 実行ぶんを保持する。
-確保は静的配列だけで、`new` を使わない。サイズは推定で書かず、実装時に `static_assert(sizeof(Observation) <= 160)` で固定する
-（160 B × 4096 = 655,360 B = **640 KiB が最大**。実際のサイズが 160 B 未満なら実使用量はそれより小さい。
-既存フィールドは 8 バイト境界で 112 B 程度、追加分を足して 144 B 前後の見込み）。
+確保は静的配列だけで、`new` を使わない。実装時に `static_assert(sizeof(Observation) <= 160)` で固定する
+（160 B × 4096 = 655,360 B = **640 KiB が最大**。実際のサイズが 160 B 未満なら実使用量はそれより小さい）。
 
 **書き手ごとに 1 本ずつ使う**（2.6）。1 本を複数のスレッドで共有しない。
 
@@ -89,7 +116,7 @@ epoch を前進させた箇所（`publishEpoch` / `flushPendingEpochAdvance`）�
 
 | フィールド | 意味 |
 | --- | --- |
-| `publishIndex` | 公開イベントの一意な通し番号（全体で 1 始まり。スロット番号とは別） |
+| `publishIndex` | `uint64_t`。公開イベントの一意な通し番号（全体で 1 始まり、0 は予約。スロット番号とは別） |
 | `domain` | 対象ドメイン（`RetireDomainId`） |
 | `tsNs` | 前進時刻 |
 | `epochBefore` / `epochAfter` | 前後の epoch |
@@ -99,7 +126,8 @@ epoch を前進させた箇所（`publishEpoch` / `flushPendingEpochAdvance`）�
 | `headIdAtPublish` | その時点のキューの先頭 `requestId`（不明なら `0xFFFFFFFFFFFFFFFF`、空なら 0） |
 
 容量は 4 本 × 128 件 = 512。公開は複数のスレッドから起こり得るため、**書き手ごとに 1 本**を使う（2.6）。
-`publishIndex` はリングとは独立した全体の atomic カウンタで払い出す（1 始まり、0 は予約）。これにより、書き手の異なる公開を統合しても番号が重複しない。
+`publishIndex` はリングとは独立した全体の atomic カウンタ（64 bit）で払い出す（1 始まり、0 は予約）。これにより、書き手の異なる公開を統合しても番号が重複しない。
+`uint64_t` の上限に達したら記録を止め、`publishIndexExhausted` を数える（0 に戻さない）。
 `minReaderEpochAfter` は、公開だけでは安全条件が成立しないことを記録に残すために取る。
 
 ### 2.4 番号と 0 の予約（実装契約）
@@ -109,7 +137,7 @@ epoch を前進させた箇所（`publishEpoch` / `flushPendingEpochAdvance`）�
 | `requestId` | 1 | 無効（未設定）。要求は必ず 1 以上 |
 | `publishIndex` | 1 | 不明（`publishIndexAtSafe = 0` は「safe を成立させた公開が分からない・公開不要」）。**全体で一意**の通し番号で、リングのスロット番号とは別 |
 | `tickIndex` | 1 | ティックなし |
-| `publishedTsNs` | 実時刻 | 未記録（この場合 `requestTs` で代用し、`publishTsMissing` を数える） |
+| `publishedTsNs` | 実時刻 | 未記録（RT 経路など。この場合 `requestTs` で代用し、`publishTsMissing` を数える） |
 | リングのスロット番号 | 0 | **有効なスロット**。空の意味に使わない |
 
 - スロットは**書き手ごとのリング内**で `localIndex % 容量` とする（0 始まり。entry は 512、publish は 128、tick は 1024）。全体の通し番号を全体容量で割った値ではない（2.6）。
@@ -150,9 +178,12 @@ epoch を前進させた箇所（`publishEpoch` / `flushPendingEpochAdvance`）�
 | publish | 4 × 128 | `publishEpoch` / `flushPendingEpochAdvance` の呼出し元 |
 | safety sample | 8 × 64 | `reclaim` を呼ぶスレッド |
 
+**データの所有権**: entry は `recordComplete` の呼出し元だけが書き、tick は `timerCallback`、publish は publish 実行スレッド、safety sample は `reclaim` 実行スレッドが書く。**あるリングの値を別のリングへ書き戻さない。** 結合は dump で行う（5.5）。
+
 publish と safety sample は `domain` を持ち、EBR の照合は同じ `domain` の中だけで行う（5.5）。
 
-**書き手の割り当て**: 初回に `writerSlot = counter.fetch_add(1) % N` を取り、`thread_local` に覚える。`fetch_add` は割り当ての 1 回だけで、スロットへの書き込みには使わない。N を超えたら `writerOverflow` を数え、記録しない（同一スロットへの相乗りはしない）。
+**書き手の割り当て**: `ticket = counter.fetch_add(1, acq_rel)` を取り、**modulo を取る前に** `ticket >= N` を判定する。超えていれば `writerOverflow` を数え、記録しない（`ticket % N` を先に取ると、N を超えた書き手が既存スロットへ相乗りする）。`ticket < N` なら `slot = ticket` とする。
+スロットは `thread_local` の保持者がスレッド終了時に返却し、次の書き手が CAS で取る。空きが無い状態で N を超えたら overflow とする。N = 8 は固定の役割（Coordinator / Timer / Drain / Release / Destructor / Terminal / Test）を収める値であり、計測期間中に 8 本を超える書き手が同時に生きる設計にしない。
 
 **1 本の中は単一書き手**なので、次の順序で書く。**閉鎖との競合窓を残さないため、`inflight` を先に増やしてから閉鎖を確認する。**
 
@@ -162,12 +193,12 @@ publish と safety sample は `domain` を持ち、EBR の照合は同じ `domai
 4. `totalWrites = localIndex + 1` を `release` で書く。
 5. `inflight` を `1` 減らす（`release`）。
 
-**読み手（停止後の 1 回）**: `recordingClosed` を `seq_cst` で立てる。次にリングごとに `inflight` が 0 になるまで待つ（上限 50 ms、`acquire` 読み）。
+**読み手（停止後の 1 回）**: `recordingClosed` を `seq_cst` で立てる。次にリングごとに `inflight` が 0 になるまで待つ（上限 50 ms、**`seq_cst` 読み**）。
 0 になったら `totalWrites` を `acquire` で読み、直近 `min(totalWrites, 容量)` 件をコピーする。0 にならないリングは**読まずに飛ばし**、`skippedAtDump` に件数を数える。
 
-**なぜこの順序で足りるか**: `inflight` の増加と `recordingClosed` の読みを `seq_cst` にすると、
-書き手の「増加 → 閉鎖読み」と読み手の「閉鎖書き → 増加読み」は全順序に並ぶ。書き手が閉鎖を偽と見たなら、その増加は読み手の読みより前にあるので読み手は 0 を見ない。
-読み手が 0 を見たなら、書き手の閉鎖読みは閉鎖書きより後なので、書き手は偽を見ない。どちらか一方しか成立しない。
+**なぜこの順序で足りるか**: `inflight` の増加・`recordingClosed` の読み書き・`inflight` の読みの**4 つすべてを `seq_cst`** にすると、書き手の「増加 → 閉鎖読み」と読み手の「閉鎖書き → 増加読み」は 1 本の全順序に並ぶ。
+書き手が閉鎖を偽と見たなら、その増加は読み手の読みより前にあるので読み手は 0 を見ない。読み手が 0 を見たなら、書き手の閉鎖読みは閉鎖書きより後なので、書き手は偽を見ない。どちらか一方しか成立しない。
+書き手の減算は `release` で行う。読み手が 0 を観測したとき、その減算より前のペイロード書き込みは happens-before で可視になる。
 
 **ペイロードは `std::atomic` にしない。** 読み手は `inflight == 0` を観測してから読むので、書き手と同時に触れない。seqlock のつもりで通常の store と load を競合させない。
 
@@ -179,6 +210,7 @@ publish と safety sample は `domain` を持ち、EBR の照合は同じ `domai
 - 追加するのは固定配列への store と `std::atomic` の store/load だけである。**ロック・動的確保・ファイル I/O・新規スレッドを足さない。**
 - 時刻取得は走査 1 回につき 1 回（`steady_clock::now()`）にし、`firstScanTs` と safety sample で同じ値を使い回す。
 - 書き手は初回に `thread_local` でリングを 1 本確保する（2.6）。スロットへの書き込みに `fetch_add` を使わない。
+- RT 経路の enqueue では計測用の時刻取得も store も行わない（5.1）。
 - 計測無効時は入口で `std::atomic<bool>` を 1 回 `relaxed` 読みするだけ。分岐の内側に重い処理を置かない。
 - dump の前に `recordingClosed` を立て、書き手を止めてから読む（2.6）。閉じた後の書き込みは捨てる。
 
@@ -216,6 +248,10 @@ publish と safety sample は `domain` を持ち、EBR の照合は同じ `domai
 `tr` を `t0` に使うとキューの外（Router の試行・リトライ）の時間が `driverWait` に混ざる。**`driverWait` は `t0` から数える。**
 `latency` は `tr` から数え、`enqueueDelay = t0 - tr` を別に出す。全体は `latency = enqueueDelay + driverWait + ebrWait + execWait + residual` を満たす。
 
+**RT 経路（`retireRT` → `RetireDomain::enqueueRetireRt`）では `publishedTs` を取らない。** 音声スレッドに時刻取得も計測用の store も足さないためである（3 章）。RT 経路の entry は `publishedTs = 0` となり、`publishTsMissing` に数える。
+この場合の `t0` は `recordRequestRT` の時刻（既存の取得）を使う。要求記録から enqueue までは同じ RT 呼出しの中なので、混ざるのは enqueue の実行時間（ロックも確保も無い経路）だけであり、`driverWait` の誤差は µs 程度に収まる。
+**RT 経路の割合を domain ごとに報告する**（`publishTsMissing` の件数と、`t0` の出所別の内訳）。RT 経路が多い domain では `enqueueDelay` を 0 として扱い、Queue 外の時間を測っていないと明記する。
+
 ### 5.2 ギャップの 2 分割（重複しない）
 
 各ギャップ `g_j` を次の 2 つに分ける。和は `g_j` に一致し、重なりはない。
@@ -239,14 +275,15 @@ publish と safety sample は `domain` を持ち、EBR の照合は同じ `domai
 - `queueWait = Σ cadence_j`（`HeadBlocked` かつ別 entry、または `Budget` で届かなかった分）
 - `stallWait = Σ stall_j`
 - `scanDelay = t1 - τ_k`（`k ≥ 1`。`k = 0` なら 0）
-- `k = 0`（`t0` と `t1` の間にティックがない）: 成分はすべて 0、`noTickResidual = driverWait`。drain / sync 経路で起きる
+- `k = 0`（`t0` と `t1` の間にティックがない）: 成分はすべて 0、`noTickResidual = driverWait`。
+- **ティック分解は `scanThread == EngineTimerCallback` の走査にだけ適用する。** それ以外（Coordinator / WaitForDrain / ReleaseResources / Destructor）は、ティックとの対応が定義できないので `nonTimerWait = driverWait` とし、`tickWait` などの統計から外す（`driverWait` の統計には含める）。
 
 **`headId == 自分` は起こる。** tick の `tsNs` は `timerCallback` の入口、`firstScanTs` はその後の `reclaim()` が entry を評価した時刻であり、両者は同じではない。自分が先頭で epoch 条件を満たさず停止した場合、そのティックは `τ_j ≤ t1` を満たしたまま `headId == 自分` になる。このとき評価はすでに起きているので、待ちは「走査機会が来るまで」であり `tickWait` が正しい。ティック入口から評価までの残りは `scanDelay` に入る。
 
 ### 5.3 合計（加算性）
 
 ```text
-driverWait = tickWait + queueWait + stallWait + scanDelay + noTickResidual + residual
+driverWait = tickWait + queueWait + stallWait + scanDelay + noTickResidual + nonTimerWait + residual
 latency    = enqueueDelay + driverWait + ebrWait + execWait + residualTotal
 ebrWait    = ebrPublishWait + ebrReaderWait
 ```
@@ -271,18 +308,27 @@ ebrWait    = ebrPublishWait + ebrReaderWait
 
 ### 5.5 `ebrWait` の分解（観測点を決めてから式を決める）
 
-安全条件は `isOlder(entry.epoch, minReaderEpoch)` である。`entry.epoch` は変わらないので、条件が真になるのは `minReaderEpoch` が `entry.epoch` を追い越したときだけである。`minReaderEpoch` は Reader の退出・移動で進む。公開（epoch の前進）は、Reader が新しい epoch へ移るための前提であって、それ自体では条件を真にしない。
+安全条件は `isOlder(entry.epoch, minReaderEpoch)` である。実装の `isOlder` は `static_cast<int64_t>(a - b) < 0` であり、
+uint64 の周回を考慮した比較である。**参照モデルも同じ関数で比較する**（通常の `<` では `entry = 2^64-1`、`minReader = 0` を取り違える）。
+比較が一意になるのは epoch の差が 2^63 未満のときだけであり、それを前提とする。差がちょうど 2^63 のときは**両方向とも「古い」**と判定される（区別できない）。`entry.epoch` は変わらないので、条件が真になるのは `minReaderEpoch` が `entry.epoch` を追い越したときだけである。`minReaderEpoch` は Reader の退出・移動で進む。公開（epoch の前進）は、Reader が新しい epoch へ移るための前提であって、それ自体では条件を真にしない。
 
 #### 観測点
 
 | 観測 | 記録するもの | いつ |
 | --- | --- | --- |
-| entry の初回評価 | `domain`、`epoch`、`firstScanTs`、`minReaderEpochAtScan`、`destroyTs` | 評価時と破棄時 |
+| entry の初回評価 | `domain`、`epoch`、`firstScanTs`、`minReaderEpochAtScan`、`currentEpochAtScan`、`destroyTs` | 評価時と破棄時 |
 | safety sample | `domain`、`ts`、`minReaderEpoch`、`currentEpoch`、`headId`、`headEpoch` | `reclaim` を呼ぶたび（非 RT） |
 | publish | `domain`、`ts`、`epochBefore`、`epochAfter`、`minReaderEpochAfter`、`publishIndex` | epoch を前進させるたび |
 
 **`domain` が一致する記録だけを照合する。** ドメインをまたいだ epoch の比較・対応付けはしない（EQ の `epoch=5` に EngineISR の `epochAfter=6` を対応させない）。
 `minReaderEpoch` もドメインごとに独立である。
+
+**結合は dump で行う。** entry リングは `recordComplete` だけが書き、走査・公開・sample は自分のリングに書く（2.6）。
+dump は同じ `domain` の entry・publish・safety sample を時刻で並べ、次を導出する。
+
+- `safeConditionTs` と `safeObservedBy`: 初回評価の `minReaderEpochAtScan`、以降の safety sample の `minReaderEpoch`、publish の `minReaderEpochAfter` のうち、`isOlder(epoch, minReaderEpoch)` が最初に真になったもの。
+- `tPub` と `publishIndexAtSafe`: 同じ domain の publish のうち、`isOlder(epoch, epochAfter)` が最初に真になったもの。評価時に `isOlder(epoch, currentEpochAtScan)` が真なら公開は不要で、`publishIndexAtSafe = 0`。
+- 成分（`tickWait` など）: tick リングとの突き合わせ（5.2）。
 
 #### 式
 
@@ -290,7 +336,7 @@ ebrWait    = ebrPublishWait + ebrReaderWait
 2. そうでなければ、**同じドメイン**の観測（初回評価以降の safety sample の `minReaderEpoch` と publish の `minReaderEpochAfter`）から、
    `isOlder(epoch, minReaderEpoch)` が最初に真になった時刻 `safeConditionTs` を求める。初回評価そのものも候補に含め、
    別の `reclaim` 呼び出しの safety sample が最初の真になることもある。
-3. 公開が要る場合の `tPub` は、**同じドメイン**の publish 記録から、`firstScanTs` 以降で最初に `isOlder(epoch, epochAfter)` が真になった公開の時刻とする。評価時点で `isOlder(epoch, currentEpoch)` が真なら `tPub = firstScanTs`（公開待ち 0）。 このとき `publishIndexAtSafe` はその公開の `publishIndex` とし、公開が不要か見つからなければ 0 とする。
+3. 公開が要る場合の `tPub` は、**同じドメイン**の publish 記録から、`firstScanTs` 以降で最初に `isOlder(epoch, epochAfter)` が真になった公開の時刻とする。評価時点で `isOlder(epoch, currentEpochAtScan)` が真なら `tPub = firstScanTs`（公開待ち 0）。 このとき `publishIndexAtSafe` はその公開の `publishIndex` とし、公開が不要か見つからなければ 0 とする。
 4. `tPub` が存在し `tPub ≤ safeConditionTs` なら、
    `ebrPublishWait = tPub - firstScanTs`、`ebrReaderWait = safeConditionTs - tPub`。
 5. `tPub` が無い、または `tPub > safeConditionTs` なら、`ebrPublishWait = 0`、`ebrReaderWait = safeConditionTs - firstScanTs`、`safeWithoutPublish` を数える（Reader が公開を待たずに追い越した、または公開を取りこぼした）。
@@ -321,9 +367,9 @@ ebrWait    = ebrPublishWait + ebrReaderWait
 
 | 対象 | 指標 |
 | --- | --- |
-| EQ | `queue` 経路の p50 / p95 / p99 / 最大（`enqueueDelay` / `driverWait` / `tickWait` / `queueWait` / `stallWait` / `scanDelay` / `ebrWait` / `ebrPublishWait` / `ebrReaderWait` / `execWait` ごと）、50 ms・100 ms の超過率、ティック間隔の p95 / 最大 |
+| EQ | `queue` 経路の p50 / p95 / p99 / 最大（`enqueueDelay` / `driverWait` / `tickWait` / `queueWait` / `stallWait` / `scanDelay` / `nonTimerWait` / `ebrWait` / `ebrPublishWait` / `ebrReaderWait` / `execWait` ごと）、50 ms・100 ms の超過率、ティック間隔の p95 / 最大 |
 | EngineISR | 同じ指標。加えて `publishIndexAtSafe` から見た「公開待ち」と「走査待ち」の比 |
-| 共通の診断値 | `headUnknown` / `headInvalid` / `noTickResidual` / `residual`（0 期待）/ `dropped` / `skippedAtDump` / `writerOverflow` / `publishTsMissing` / `publishedOrderErrors` / `safeWithoutPublish` / `safeAtDestroyOnly` / `observationSparse` |
+| 共通の診断値 | `headUnknown` / `headInvalid` / `noTickResidual` / `nonTimerWait` / `residual`（0 期待）/ `dropped` / `skippedAtDump` / `writerOverflow` / `publishTsMissing` / `publishedOrderErrors` / `safeWithoutPublish` / `safeAtDestroyOnly` / `observationSparse` / `currentEpochMissing` / `publishIndexExhausted` |
 | 観測の粗さ | `safeObservationLag` の p50 / p95 / 最大（5.5） |
 | 共通 | 起動区間（最初の音声コールバックから 2 秒）と定常区間を分けて集計する |
 
@@ -338,6 +384,9 @@ ebrWait    = ebrPublishWait + ebrReaderWait
 | 公開時刻 | `publishedTs < requestTs` のとき `publishedOrderErrors` が増え `unclassified` に落ちること。`publishedTs` 未記録で `publishTsMissing` が増え、`driverWait` が `tr` 起点になること |
 | リング | `inflight` が 0 にならないリングを読み手が飛ばし、`skippedAtDump` に数えること。`recordingClosed` の後に新しい書き込みが入らないこと。巡回で最新 512 件が残ること |
 | 旧定義の検出 | 5.4 の例で、旧式（`lastTick - t0` と停止時間の単純和）に戻すと和が `driverWait` を超えて負値が出ることをテストで固定する |
+| epoch 比較 | `isOlder` の周回境界を固定する（等値、1 つ古い、`2^64-1 → 0`、`0 → 2^64-1`、半周差）。参照モデルも同じ比較を使う |
+| RT 経路 | `publishedTs = 0` の entry で `publishTsMissing` が増え、`enqueueDelay = 0`・`driverWait` が `requestTs` 起点になること |
+| 非タイマー走査 | `scanThread != EngineTimerCallback` で `nonTimerWait = driverWait` となり、`tickWait` の統計に入らないこと |
 | リング | 容量超過で `dropped` が増え、直近の entry が残ることを確認する |
 | 無効時 | `CONVOPEQ_RETIRE_RING` 未設定で 1 件も書かれず、出力ファイルも作られないことを確認する |
 | 並行性 | 2 スレッドから完了させ、index の重複が無いこと・件数が一致することを確認する |
@@ -355,8 +404,9 @@ ebrWait    = ebrPublishWait + ebrReaderWait
 | 性質 | 参照モデル（`check_additivity.py`） | C++ 実装 |
 | --- | --- | --- |
 | 加算性・端点・headId の分類 | 確認する | 同じ値を再現すること |
+| `isOlder` の周回比較 | 確認する（境界 5 種） | 同じ比較器を使うこと |
 | `enqueueDelay` と `latency` の恒等式 | 確認する | 記録値で成立すること |
-| EBR の 3 分岐と domain の一致 | 確認する（シーケンスモデル） | 実際の観測で一致すること |
+| EBR の分岐（即時・公開先行・Reader 先行・公開不要・別ドメイン・破棄時刻） | 確認する（シーケンスモデル） | 実際の観測で一致すること |
 | `recordingClosed` と `inflight` の競合窓 | 順序の筋道だけを確認する（並行性の証明ではない） | TSan と反復試験で確認する |
 | 書き手の一意割り当て | 確認しない | 同時実行試験で確認する |
 | `publishIndex` と `publishIndexAtSafe` の対応 | 確認しない | dump から参照整合性を確認する |
