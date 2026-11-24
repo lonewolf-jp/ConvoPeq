@@ -3,6 +3,7 @@
 - 作業日時: 2026-11-24 22:00
 - 対象: `RetireLatencyRecorder`（`src/audioengine/ISRRetireLatency.h`）、EQ 退役ドライバ（`AudioEngine.Timer.cpp`）、Coordinator ループ（`AudioEngine.Threading.cpp`）
 - 前提: 99 実行の測定（`doc/work113/20261124-1610_ISR裾測定/report.md`）で、EQ は `queue` 経路の 66.7% / 84.6% が 50 ms を超え、EngineISR は 8/99（8.1%）だった。`driverWait` は複数成分（ティック待ち・停止・先頭詰まり）の混合で、集計値では分離できない
+- 改訂: 2026-11-24 22:40 時間成分の重複を解消（旧 `tickWait` の定義を撤回し、ギャップの 2 分割に変更）
 - 制約: 閾値・gate・シナリオは変更しない。RT スレッドに動的確保・ロック・ファイル I/O を足さない。退役の挙動（回収時期・順序）を変えない
 
 ## 1. 何を分離するか
@@ -17,7 +18,7 @@
 | `scanDelay` | 最後のティックから走査までの時間 | 無い |
 | `ebrWait` | 走査から `safeTs` まで（epoch の安全条件待ち）。`driverWait` の外側 | `ebrWaitNs` にある（公開時刻との対応は無い） |
 
-**旧案の `tickWait = lastTick - enqueueTs` は `stallWait` と時間が重複する。** 例: ティックが 100 / 200 / 500 ms、走査が 550 ms のとき、旧 `tickWait` は 500 ms、旧 `stallWait` は 195 ms（旧式 `interval - 周期 - 許容`）で和が 695 ms になり、`driverWait` 550 ms を超える。許容を引かない数え方なら 295 ms で和は 795 ms になる。どちらでも超える。現在の定義は 5.2 のとおりギャップを 2 分割するので、この重複は起きない。
+**旧案は `tickWait` を「最後のティックまでの経過」と定義していたため、`stallWait` と時間が重複する。** 例: ティックが 100 / 200 / 500 ms、走査が 550 ms のとき、旧 `tickWait` は 500 ms、旧 `stallWait` は 195 ms（旧式 `interval - 周期 - 許容`）で和が 695 ms になり、`driverWait` 550 ms を超える。許容を引かない数え方なら 295 ms で和は 795 ms になる。どちらでも超える。現在の定義は 5.2 のとおりギャップを 2 分割するので、この重複は起きない。
 
 既存の `Observation` 構造体には `enqueueTsNs` / `firstScanTsNs` / `safeTsNs` / `driverWaitNs` / `ebrWaitNs` / `execWaitNs` / `path` / `epoch` / `minReaderEpoch` がすでに入っている（`kObservationCapacity = 256`）。**新しいリングを起こすのではなく、このリングを拡張して dump する。**
 
