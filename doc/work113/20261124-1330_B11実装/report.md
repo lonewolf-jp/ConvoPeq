@@ -99,6 +99,8 @@ A-1〜A-5 を実装し、ローカルで検証した。measured の意味、実�
 | `ISREvidenceExporterTests` | 21 項目すべて PASS |
 | `test-isr-verify-evidence-provenance.ps1` | 13 ケース PASS（合格 5・拒否 8） |
 | Release `ctest` | 70/70（新規テスト 1 件を含む） |
+| Debug ビルド（`ConvoPeq` と `ISREvidenceExporterTests`） | 成功（110 ステップ） |
+| Debug の `ISREvidenceExporterTests` | PASS（ctest -C Debug で 1/1） |
 | `isr-verify-proof-scope.ps1` | PASS |
 | `isr-verify-gate-wiring.ps1` | PASS |
 | seed モードの provenance 検証（既定 CI 経路） | PASS（8 artifact + manifest） |
