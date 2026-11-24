@@ -14,7 +14,8 @@
 | v4 | 2026-11-24 22:55 | admission protocol、publish / sample の domain、`publishIndex`、EBR の観測点と式 |
 | v5 | 2026-11-24 23:05 | RT 経路を計測対象外、entry リングの所有権、wrap-safe `isOlder`、`currentEpochAtScan` |
 | v6 | 2026-11-24 23:12 | writer slot の再利用、リング容量、0 を欠測にしない、dump 順、criteria の式、参照モデル |
-| v6.1 | 2026-11-24 23:30 | 2.4 の容量を 1024 に修正、非タイマー走査と 3 残差を参照モデルへ追加、reset と TLS の世代管理 |
+| v6.1 | 2026-11-24 23:26 | 2.4 の容量を 1024 に修正、非タイマー走査と 3 残差を参照モデルへ追加、reset と TLS の世代管理 |
+| v6.2 | 2026-11-24 23:35 | 世代確認を admission の後に固定、reset 後の再開条件、古い TLS を解放しない規則、時刻の整合 |
 
 ## v6 で直した点（レビュー A〜F）
 

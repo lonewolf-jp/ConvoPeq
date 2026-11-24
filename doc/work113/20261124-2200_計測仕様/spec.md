@@ -1,12 +1,13 @@
 # 退役遅延の per-entry 計測仕様（EQ と EngineISR を分離する）
 
-- 作業日時: 2026-11-24 22:00（改訂 2026-11-24 23:12）
+- 作業日時: 2026-11-24 22:00（改訂 2026-11-24 23:35）
 - 対象: `RetireLatencyRecorder`（`src/audioengine/ISRRetireLatency.h`）、EQ 退役ドライバ（`AudioEngine.Timer.cpp`）、Coordinator ループ（`AudioEngine.Threading.cpp`）
 - 前提: 99 実行の測定（`doc/work113/20261124-1610_ISR裾測定/report.md`）で、EQ は `queue` 経路の 66.7% / 84.6% が 50 ms を超え、EngineISR は 8/99（8.1%）だった。`driverWait` は複数成分（ティック待ち・停止・先頭詰まり）の混合で、集計値では分離できない
 - 改訂: 2026-11-24 22:40 時間成分の重複を解消（旧 `tickWait` の定義を撤回し、ギャップの 2 分割に変更）
 - 改訂: 2026-11-24 23:05 レビュー指摘 4 点を反映（`headId == 自分` を許容、`publishedTs` の導入、書き手ごとのリング、EBR の観測点と式）
 - 改訂: 2026-11-24 23:12 レビュー A〜F を反映（スロット再利用、容量、0 の扱い、dump 順、criteria、参照モデル）
-- 改訂: 2026-11-24 23:30 レビュー v6.1 を反映（2.4 の容量、参照モデルの非タイマー・残差、reset と TLS の世代）
+- 改訂: 2026-11-24 23:26 レビュー v6.1 を反映（2.4 の容量、参照モデルの非タイマー・残差、reset と TLS の世代）
+- 改訂: 2026-11-24 23:35 レビュー v6.2 を反映（reset の順序、`recordingClosed` の再開条件、時刻の整合）
 - 制約: 閾値・gate・シナリオは変更しない。RT スレッドに動的確保・ロック・ファイル I/O を足さない。退役の挙動（回収時期・順序）を変えない
 
 ## 1. 何を分離するか
@@ -200,15 +201,17 @@ publish と safety sample は `domain` を持ち、EBR の照合は同じ `domai
 **`fetch_add` の ticket で上限を判定しない**（返却したスロットがあっても ticket は増え続けるため、再利用と両立しない）。
 
 **reset と TLS の世代**: Recorder は初期化時に `reset()` され得る（`AudioEngine` のコンストラクタ）。
-TLS は `slot` と `slotGeneration` の組を保持し、書き込みの前に `slotGeneration` を読む。世代が古ければそのスロットには書かず、空きを CAS で取り直す。取り直せなければ `writerOverflow` を数える。
-`reset()` の手順は次の順序に固定する。
+TLS は `slot` と `slotGeneration` の組を保持する。`reset()` の手順は次の順序に固定する。
 
 1. `recordingClosed` を `seq_cst` で立てる。
 2. 全リングの `inflight` が 0 になるまで待つ（上限 50 ms）。
-3. 0 になったら `slotGeneration` を 1 進め、`slotFree` を空に戻す。
-4. 50 ms で 0 にならなければ、**世代を進めず**、closed のまま `resetDeferred` を数えて戻る（次の有効化でやり直す）。
+3. 0 になったら `slotGeneration` を 1 進め、`slotFree` をすべて空に戻す。**この時点でも `recordingClosed` は立てたままにする。**
+4. 50 ms で 0 にならなければ、**世代を進めず**、closed のまま `resetDeferred` を数えて戻る。
 
-この順序なら、reset は書き込み中のスロットを再割り当てしない。長寿命スレッドの TLS は次の書き込みで世代違いに気づき、取り直す。
+**再開の条件**: `recordingClosed` を戻すのは `reset()` ではなく、**有効化の手順**である。有効化は「リングの確保 → reset の成功確認 → `recordingClosed = false`」の順に行う。
+`resetDeferred` のときは closed を維持し、次の有効化で reset からやり直す。**reset の成功を確認するまで書き込みは許可しない。**
+
+**古い TLS の扱い**: 世代違いで TLS を捨てるとき、そのスロットは reset 後の別の書き手が持っている可能性がある。**TLS を空にするだけで、`slotFree` を true にしてはいけない。** 解放はそのスロットを現在持つ書き手だけが行う。
 リングの `totalWrites` と `localIndex` は**スロットに属する**。書き手が変わっても値を引き継ぎ、リセットしない（再開位置は `totalWrites` から決まる）。
 N = 8 は固定の役割（Coordinator / Timer / Drain / Release / Destructor / Terminal / Test の 7 つ）に**予備 1 本**を足した値である。
 
@@ -216,9 +219,14 @@ N = 8 は固定の役割（Coordinator / Timer / Drain / Release / Destructor / 
 
 1. `inflight` を `1` 増やす（`seq_cst`）。
 2. `recordingClosed` を `seq_cst` で読む。立っていれば、ペイロードに触れず `inflight` を戻して終了する。
-3. フィールドを書く（通常の store）。
-4. `totalWrites = localIndex + 1` を `release` で書く。
-5. `inflight` を `1` 減らす（`release`）。
+3. `slotGeneration` を `seq_cst` で読む。
+4. TLS の世代と比較する。違えば、TLS のスロットを**手放すだけ**にして（`slotFree` には触れない）、空きを CAS で取り直す。取り直せなければ `writerOverflow`。
+5. フィールドを書く（通常の store）。
+6. `totalWrites = localIndex + 1` を `release` で書く。
+7. `inflight` を `1` 減らす（`release`）。
+
+**世代確認は admission（1〜2）の後に行う。** `inflight` を増やしてから閉鎖を読むので、reset はこの書き手を見落とさない（2.6 の全順序）。
+reset は `inflight` が 0 になるまで世代を進めないため、**admission が成立している間は `slotGeneration` が変わらない**。これが 3〜4 の比較を安全にする根拠である。
 
 **読み手（停止後の 1 回）**: `recordingClosed` を `seq_cst` で立てる。次にリングごとに `inflight` が 0 になるまで待つ（上限 50 ms、**`seq_cst` 読み**）。
 0 になったら `totalWrites` を `acquire` で読み、直近 `min(totalWrites, 容量)` 件をコピーする。0 にならないリングは**読まずに飛ばし**、`skippedAtDump` に件数を数える。
@@ -254,6 +262,9 @@ N = 8 は固定の役割（Coordinator / Timer / Drain / Release / Destructor / 
 | 上限 | 容量を超えた分は古い方から落とし、`dropped`（リングごと）と `skippedAtDump` を summary に書く（黙って捨てない） |
 | 書き手 | `writerOverflow`（8 本を超えた書き手）と、どのリングに何件入ったかを summary に書く |
 | 強制証跡モードとの関係 | **この dump は `--verify-runtime-evidence-live` に依存させない。** 1 秒周期の書き出しが `stallWait` を大きくし得るため、リング計測は通常モードでも取れるようにする |
+
+**有効化の順序**: 環境変数が有効なとき、リングを非 RT で確保 → `reset()` の成功確認 → `recordingClosed = false` の順に行う。
+確保に失敗した場合（`allocFailed`）や `resetDeferred` の場合は closed のままにし、記録しない。dump の前に closed を立て、終了後も closed を維持する。
 
 ## 5. 成分の計算方法（加算可能な分解）
 
@@ -432,10 +443,10 @@ dump は同じ `domain` の entry・publish・safety sample を時刻で並べ�
 | ミューテーション | tick リングを外すと `tickWait` と `stallWait` が区別できなくなる（`stallWait` が常に 0 になる）ことを検出できるテストにする |
 | 性能 | 無効時のオーバーヘッドが測定誤差以下であることを、ループ回数と所要時間で確認する |
 
-仕様モデルの確認（2026-11-24 23:20）: この定義をそのまま参照実装した `check_additivity.py` で、例、端点 5 ケース、
+仕様モデルの確認（2026-11-24 23:26）: この定義をそのまま参照実装した `check_additivity.py` で、例、端点 5 ケース、
 `headId` の 4 状態、`latency` の全体式と順序不整合 4 種、`ebrWait` の 6 分岐（即時・公開先行・Reader 先行・公開不要・
 別ドメインの除外・破棄時刻での代用）、非タイマー走査（`nonTimerWait`）、3 残差（`residual` / `ebrResidual` / `residualTotal`）の 0、
-admission protocol の 3 つの順序、スロットの再利用、リングの巡回、ランダム 50,000 ケースを試した。
+admission protocol の 3 つの順序、reset と admission の逐次順序、スロットの再利用、リングの巡回、ランダム 50,000 ケースを試した。
 加算の最大誤差 2.3e-13、負値 0 件。`python check_additivity.py` で再実行できる。
 **実装の検証ではなく、定義の整合と順序の確認である**（並行性の証明ではない。7.1）。
 
@@ -448,6 +459,7 @@ admission protocol の 3 つの順序、スロットの再利用、リングの�
 | `enqueueDelay` と `latency` の恒等式 | 確認する | 記録値で成立すること |
 | EBR の分岐（即時・公開先行・Reader 先行・公開不要・別ドメイン・破棄時刻） | 確認する（シーケンスモデル） | 実際の観測で一致すること |
 | 非タイマー走査と 3 残差 | 確認する | 実装値で同じ 0 と一致すること |
+| reset と admission の順序 | 逐次で確認する（世代を進めない条件） | 同時実行と世代更新の境界を TSan と反復試験で確認する |
 | `recordingClosed` と `inflight` の競合窓 | 順序の筋道だけを確認する（並行性の証明ではない） | TSan と反復試験で確認する |
 | 書き手の一意割り当て | 空きスロットの取得・返却・再利用を確認する | 同時実行試験で一意性を確認する |
 | `publishIndex` と `publishIndexAtSafe` の対応 | 確認しない | dump から参照整合性を確認する |

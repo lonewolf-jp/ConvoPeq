@@ -436,6 +436,90 @@ def check_slot_reuse():
     assert rings[c].total == 2 and rings[c].payload[1] == "y", rings[c].total
 
 
+class RecorderState:
+    """reset と admission の順序（2.6）を逐次で模す。並行性の証明ではない。"""
+
+    def __init__(self, slots=2):
+        self.closed = False
+        self.inflight = 0
+        self.generation = 0
+        self.free = [True] * slots
+        self.reset_deferred = 0
+
+    # reset side
+    def reset_close(self):
+        self.closed = True
+
+    def reset_wait(self):
+        return self.inflight == 0
+
+    def reset_bump(self):
+        assert self.closed
+        self.generation += 1
+        self.free = [True] * len(self.free)
+
+    # writer side
+    def writer_enter(self):
+        self.inflight += 1
+
+    def writer_closed(self):
+        return self.closed
+
+    def writer_generation(self):
+        return self.generation
+
+    def writer_acquire(self):
+        for i, is_free in enumerate(self.free):
+            if is_free:
+                self.free[i] = False
+                return i
+        return None
+
+    def writer_discard_tls(self):
+        """TLS を空にするだけ。slotFree には触れない。"""
+        return None
+
+    def writer_exit(self):
+        self.inflight -= 1
+
+
+def check_reset_order():
+    # 書き手が admission を通った後、reset は inflight 0 を待てないので世代を進めない
+    r = RecorderState()
+    r.writer_enter()
+    assert r.writer_closed() is False
+    gen_seen = r.writer_generation()
+    r.reset_close()
+    assert r.reset_wait() is False          # 書き込み中は待てない
+    r.reset_deferred += 1
+    assert r.generation == gen_seen, "reset must not bump while a writer is in flight"
+
+    # 書き手が抜けた後だけ reset が世代を進める
+    r.writer_exit()
+    assert r.reset_wait() is True
+    r.reset_bump()
+    assert r.generation == gen_seen + 1 and all(r.free)
+
+    # reset 後は closed のまま。有効化が false に戻すまで書き込みは入らない
+    r.writer_enter()
+    assert r.writer_closed() is True
+    r.writer_exit()
+
+    # 古い TLS（世代 0）は世代不一致で捨て、再取得する。捨てる際に slotFree を触らない
+    r.enable = None
+    r.closed = False                        # 有効化が完了した状態を模す
+    tls_slot, tls_gen = 0, gen_seen         # 古い TLS
+    r.writer_enter()
+    assert r.writer_closed() is False
+    if r.writer_generation() != tls_gen:
+        r.writer_discard_tls()
+        assert sum(r.free) == 2, "discarding stale TLS must not free a slot"
+        new_slot = r.writer_acquire()
+        assert new_slot == 0 and sum(r.free) == 1
+    r.writer_exit()
+    assert r.inflight == 0
+
+
 def check_random(n=50000, seed=7):
     random.seed(seed)
     for _ in range(n):
@@ -463,12 +547,14 @@ if __name__ == "__main__":
     check_epoch_zero_valid()
     check_non_timer()
     check_residuals()
+    check_reset_order()
     check_slot_reuse()
     check_ring()
     check_random()
     print("ok: example, 5 endpoints, attribution (4 head states), latency identity,"
           " ebr split (immediate/publish-first/reader-first/no-publish/domain/destroy),"
           " wrap-safe epoch compare, epoch zero validity, non-timer split, residuals,"
+          " reset order,"
           " rt path fallback,"
           " slot reuse, admission interleavings,"
           " ring reuse, 50000 random cases")
