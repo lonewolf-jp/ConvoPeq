@@ -6,6 +6,7 @@
 - 改訂: 2026-11-24 22:40 時間成分の重複を解消（旧 `tickWait` の定義を撤回し、ギャップの 2 分割に変更）
 - 改訂: 2026-11-24 23:05 レビュー指摘 4 点を反映（`headId == 自分` を許容、`publishedTs` の導入、書き手ごとのリング、EBR の観測点と式）
 - 改訂: 2026-11-24 23:12 レビュー A〜F を反映（スロット再利用、容量、0 の扱い、dump 順、criteria、参照モデル）
+- 改訂: 2026-11-24 23:30 レビュー v6.1 を反映（2.4 の容量、参照モデルの非タイマー・残差、reset と TLS の世代）
 - 制約: 閾値・gate・シナリオは変更しない。RT スレッドに動的確保・ロック・ファイル I/O を足さない。退役の挙動（回収時期・順序）を変えない
 
 ## 1. 何を分離するか
@@ -91,7 +92,8 @@
 
 **容量は 1 実行ぶんを保持する大きさにする。** 1 実行あたり最大 836 件（EQ 533 + EngineISR 30 + 除外 273）だが、書き手が偏ると
 1 本に 806 件（EQ 533 + drain 273）が来る。そこで **1 本 1024 件 × 8 本 = 8192 件**とする。
-`static_assert(sizeof(Observation) <= 160)` を置き、最大 160 B × 8192 = 1,310,720 B = **1.25 MiB** とする。
+`static_assert(sizeof(Observation) <= 160)` を置き、entry リングの最大は 160 B × 8192 = 1,310,720 B = **1.25 MiB** である。
+これは entry リングだけの上限であり、計測機構全体ではない（全体は tick 約 64 KiB、publish 約 32 KiB、safety sample 約 24 KiB を足して **1.5 MiB 未満**）。
 リング領域は計測を有効にしたときに 1 回だけ非 RT で確保し（`new (std::nothrow)`）、dump の後に解放する。確保に失敗したら計測を無効にし、`allocFailed` を残す。
 
 **書き手ごとに 1 本ずつ使う**（2.6）。1 本を複数のスレッドで共有しない。dump は実行ごとに 1 ファイルなので、複数実行分を保持しない。
@@ -151,7 +153,7 @@ epoch を前進させた箇所（`publishEpoch` / `flushPendingEpochAdvance`）�
 | `publishedTsNs` | 実時刻 | 未記録（RT 経路など）。この場合 `requestTs` で代用し、`t0Source = 2`（RT）または 3（その他）として区別する。`publishTsMissing` は 0 の件数 |
 | リングのスロット番号 | 0 | **有効なスロット**。空の意味に使わない |
 
-- スロットは**書き手ごとのリング内**で `localIndex % 容量` とする（0 始まり。entry は 512、publish は 128、tick は 1024）。全体の通し番号を全体容量で割った値ではない（2.6）。
+- スロットは**書き手ごとのリング内**で `localIndex % 容量` とする（0 始まり。entry は 1024、publish は 128、tick は 1024、safety sample は 64）。全体の通し番号を全体容量で割った値ではない（2.6）。
 - `headId = 0` は「停止した先頭がない」、`headId = 0xFFFFFFFFFFFFFFFF` は「停止したが ID 不明」を表す。この 2 つを同じにしない。
 - `HeadBlocked` かつ `headId = 0` は**不正な組み合わせ**である（停止したのに先頭がない）。`headInvalid` を数え、`tickWait` に分類する。
 - `publishedTsNs < requestTs` は順序不整合である。`driverWait` を計算せず `unclassified` に落とし、`publishedOrderErrors` を数える。
@@ -196,8 +198,19 @@ publish と safety sample は `domain` を持ち、EBR の照合は同じ `domai
 **書き手の割り当て**: 空きスロットを CAS で取る。`slotFree[i]` を `true → false` に CAS できた `i` を使い、`thread_local` に覚える。
 どの `i` も取れなければ `writerOverflow` を数え、記録しない。スレッド終了時に `slotFree[i]` を `true`（`release`）へ戻し、次の書き手が再利用できる。
 **`fetch_add` の ticket で上限を判定しない**（返却したスロットがあっても ticket は増え続けるため、再利用と両立しない）。
+
+**reset と TLS の世代**: Recorder は初期化時に `reset()` され得る（`AudioEngine` のコンストラクタ）。
+TLS は `slot` と `slotGeneration` の組を保持し、書き込みの前に `slotGeneration` を読む。世代が古ければそのスロットには書かず、空きを CAS で取り直す。取り直せなければ `writerOverflow` を数える。
+`reset()` の手順は次の順序に固定する。
+
+1. `recordingClosed` を `seq_cst` で立てる。
+2. 全リングの `inflight` が 0 になるまで待つ（上限 50 ms）。
+3. 0 になったら `slotGeneration` を 1 進め、`slotFree` を空に戻す。
+4. 50 ms で 0 にならなければ、**世代を進めず**、closed のまま `resetDeferred` を数えて戻る（次の有効化でやり直す）。
+
+この順序なら、reset は書き込み中のスロットを再割り当てしない。長寿命スレッドの TLS は次の書き込みで世代違いに気づき、取り直す。
 リングの `totalWrites` と `localIndex` は**スロットに属する**。書き手が変わっても値を引き継ぎ、リセットしない（再開位置は `totalWrites` から決まる）。
-N = 8 は固定の役割（Coordinator / Timer / Drain / Release / Destructor / Terminal / Test）を収める値である。
+N = 8 は固定の役割（Coordinator / Timer / Drain / Release / Destructor / Terminal / Test の 7 つ）に**予備 1 本**を足した値である。
 
 **1 本の中は単一書き手**なので、次の順序で書く。**閉鎖との競合窓を残さないため、`inflight` を先に増やしてから閉鎖を確認する。**
 
@@ -391,7 +404,7 @@ dump は同じ `domain` の entry・publish・safety sample を時刻で並べ�
 | --- | --- |
 | EQ | `queue` 経路の p50 / p95 / p99 / 最大（`enqueueDelay` / `driverWait` / `tickWait` / `queueWait` / `stallWait` / `scanDelay` / `nonTimerWait` / `ebrWait` / `ebrPublishWait` / `ebrReaderWait` / `execWait` ごと）、50 ms・100 ms の超過率、ティック間隔の p95 / 最大 |
 | EngineISR | 同じ指標。加えて `publishIndexAtSafe` から見た「公開待ち」と「走査待ち」の比 |
-| 共通の診断値 | `headUnknown` / `headInvalid` / `noTickResidual` / `nonTimerWait` / `residual` / `ebrResidual` / `residualTotal`（いずれも 0 期待）/ `dropped` / `skippedAtDump` / `writerOverflow` / `publishTsMissing` / `t0Source` の内訳 / `enqueueDelayMeasured` / `publishedOrderErrors` / `safeWithoutPublish` / `safeAtDestroyOnly` / `observationSparse` / `currentEpochMissing` / `publishIndexExhausted` / `allocFailed` |
+| 共通の診断値 | `headUnknown` / `headInvalid` / `noTickResidual` / `nonTimerWait` / `residual` / `ebrResidual` / `residualTotal`（いずれも 0 期待）/ `dropped` / `skippedAtDump` / `writerOverflow` / `publishTsMissing` / `t0Source` の内訳 / `enqueueDelayMeasured` / `publishedOrderErrors` / `safeWithoutPublish` / `safeAtDestroyOnly` / `observationSparse` / `currentEpochMissing` / `publishIndexExhausted` / `allocFailed` / `resetDeferred` |
 | 観測の粗さ | `safeObservationLag` の p50 / p95 / 最大（5.5） |
 | 共通 | 起動区間（最初の音声コールバックから 2 秒）と定常区間を分けて集計する |
 
@@ -410,6 +423,7 @@ dump は同じ `domain` の entry・publish・safety sample を時刻で並べ�
 | RT 経路 | `publishedTs = 0` の entry で `publishTsMissing` が増え、`enqueueDelay = 0`・`driverWait` が `requestTs` 起点になること |
 | 非タイマー走査 | `scanThread != EngineTimerCallback` で `nonTimerWait = driverWait` となり、`tickWait` の統計に入らないこと |
 | スロット再利用 | 返却したスロットを別スレッドが取得でき、`totalWrites` を引き継ぐこと（0 に戻さない） |
+| reset | 書き込み中に `reset()` が呼ばれたら世代を進めず `resetDeferred` を数え、書き手は次の書き込みで世代違いに気づいて取り直すこと（C++ 側） |
 | epoch 0 | `currentEpochValid == 1` かつ値 0 を欠測として扱わないこと（周回後の正当値） |
 | 統合順 | `publishedTs = 0` の entry が `effectiveT0` で並び、時刻 0 の先頭へ固まらないこと |
 | リング | 容量超過で `dropped` が増え、直近の entry が残ることを確認する |
@@ -418,9 +432,10 @@ dump は同じ `domain` の entry・publish・safety sample を時刻で並べ�
 | ミューテーション | tick リングを外すと `tickWait` と `stallWait` が区別できなくなる（`stallWait` が常に 0 になる）ことを検出できるテストにする |
 | 性能 | 無効時のオーバーヘッドが測定誤差以下であることを、ループ回数と所要時間で確認する |
 
-仕様モデルの確認（2026-11-25）: この定義をそのまま参照実装した `check_additivity.py` で、例、端点 5 ケース、
+仕様モデルの確認（2026-11-24 23:20）: この定義をそのまま参照実装した `check_additivity.py` で、例、端点 5 ケース、
 `headId` の 4 状態、`latency` の全体式と順序不整合 4 種、`ebrWait` の 6 分岐（即時・公開先行・Reader 先行・公開不要・
-別ドメインの除外・破棄時刻での代用）、admission protocol の 3 つの順序、リングの巡回、ランダム 50,000 ケースを試した。
+別ドメインの除外・破棄時刻での代用）、非タイマー走査（`nonTimerWait`）、3 残差（`residual` / `ebrResidual` / `residualTotal`）の 0、
+admission protocol の 3 つの順序、スロットの再利用、リングの巡回、ランダム 50,000 ケースを試した。
 加算の最大誤差 2.3e-13、負値 0 件。`python check_additivity.py` で再実行できる。
 **実装の検証ではなく、定義の整合と順序の確認である**（並行性の証明ではない。7.1）。
 
@@ -432,6 +447,7 @@ dump は同じ `domain` の entry・publish・safety sample を時刻で並べ�
 | `isOlder` の周回比較 | 確認する（境界 5 種） | 同じ比較器を使うこと |
 | `enqueueDelay` と `latency` の恒等式 | 確認する | 記録値で成立すること |
 | EBR の分岐（即時・公開先行・Reader 先行・公開不要・別ドメイン・破棄時刻） | 確認する（シーケンスモデル） | 実際の観測で一致すること |
+| 非タイマー走査と 3 残差 | 確認する | 実装値で同じ 0 と一致すること |
 | `recordingClosed` と `inflight` の競合窓 | 順序の筋道だけを確認する（並行性の証明ではない） | TSan と反復試験で確認する |
 | 書き手の一意割り当て | 空きスロットの取得・返却・再利用を確認する | 同時実行試験で一意性を確認する |
 | `publishIndex` と `publishIndexAtSafe` の対応 | 確認しない | dump から参照整合性を確認する |

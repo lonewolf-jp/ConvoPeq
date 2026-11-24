@@ -14,6 +14,7 @@
 | v4 | 2026-11-24 22:55 | admission protocol、publish / sample の domain、`publishIndex`、EBR の観測点と式 |
 | v5 | 2026-11-24 23:05 | RT 経路を計測対象外、entry リングの所有権、wrap-safe `isOlder`、`currentEpochAtScan` |
 | v6 | 2026-11-24 23:12 | writer slot の再利用、リング容量、0 を欠測にしない、dump 順、criteria の式、参照モデル |
+| v6.1 | 2026-11-24 23:30 | 2.4 の容量を 1024 に修正、非タイマー走査と 3 残差を参照モデルへ追加、reset と TLS の世代管理 |
 
 ## v6 で直した点（レビュー A〜F）
 
@@ -26,5 +27,5 @@
 
 ## 参照モデルの確認範囲
 
-- 確認する: 加算性、端点 5 ケース、`headId` の 4 状態、`latency` の恒等式と順序不整合、EBR の 6 分岐、wrap-safe 比較、epoch 0、RT フォールバック、admission の 3 順序、スロット再利用、リング巡回、ランダム 50,000 ケース。
+- 確認する: 加算性、端点 5 ケース、`headId` の 4 状態、`latency` の恒等式と順序不整合、EBR の 6 分岐、非タイマー走査、3 残差、wrap-safe 比較、epoch 0、RT フォールバック、admission の 3 順序、スロット再利用、リング巡回、ランダム 50,000 ケース。
 - 確認しない: C++ のメモリモデル上の安全性、複数スレッドの同時実行、`publishIndex` の参照整合性。これらは実装側の TSan・反復試験で確認する。

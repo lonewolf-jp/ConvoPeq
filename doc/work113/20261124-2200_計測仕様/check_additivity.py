@@ -18,17 +18,23 @@ def filter_ticks(t0, t1, ticks):
 
 
 def decompose(t0, t1, ticks, period=P, tolerance=T, states=None, heads=None,
-              self_id=SELF_ID):
-    """driverWait を tickWait / queueWait / stallWait / scanDelay に分ける。
+              self_id=SELF_ID, scan_thread="EngineTimerCallback"):
+    """driverWait を成分に分ける（5.2）。
 
-    ticks は t0 <= tau <= t1 を満たす昇順のティック時刻（t1 と同時も含む）。
-    states は各ティックの stopReason、heads は各ティックの headId
-    （None = 不明、0 = 先頭なし = HeadBlocked では不正）。
+    scan_thread が EngineTimerCallback 以外なら、ティックとの対応が無いので
+    nonTimerWait = driverWait とし、tick 系はすべて 0 にする。
+    返す dict には residual（driverWait の残差）を含める。0 を期待する。
     """
     ticks = filter_ticks(t0, t1, ticks)
     parts = dict(tickWait=0.0, queueWait=0.0, stallWait=0.0,
-                 scanDelay=0.0, noTickResidual=0.0)
+                 scanDelay=0.0, noTickResidual=0.0, nonTimerWait=0.0,
+                 residual=0.0)
     counters = dict(headUnknown=0, headInvalid=0)
+
+    if scan_thread != "EngineTimerCallback":
+        parts["nonTimerWait"] = t1 - t0
+        return parts, counters
+
     prev = t0
     for i, x in enumerate(ticks):
         gap = x - prev
@@ -58,6 +64,11 @@ def decompose(t0, t1, ticks, period=P, tolerance=T, states=None, heads=None,
         parts["scanDelay"] = t1 - ticks[-1]
     else:
         parts["noTickResidual"] = t1 - t0
+
+    inside = (parts["tickWait"] + parts["queueWait"] + parts["stallWait"]
+              + parts["scanDelay"] + parts["noTickResidual"]
+              + parts["nonTimerWait"])
+    parts["residual"] = (t1 - t0) - inside
     return parts, counters
 
 
@@ -68,7 +79,8 @@ def total(parts):
 def check_example():
     parts, counters = decompose(0, 550, [100, 200, 500])
     assert parts == {"tickWait": 305.0, "queueWait": 0.0, "stallWait": 195.0,
-                     "scanDelay": 50.0, "noTickResidual": 0.0}, parts
+                     "scanDelay": 50.0, "noTickResidual": 0.0,
+                     "nonTimerWait": 0.0, "residual": 0.0}, parts
     assert total(parts) == 550 and counters == {"headUnknown": 0, "headInvalid": 0}
 
 
@@ -126,27 +138,58 @@ def latency_parts(request_ms, published_ms, first_scan_ms, safe_ms, completion_m
         return {"error": "safeBeforeScan"}
     if completion_ms < safe_ms:
         return {"error": "completeBeforeSafe"}
+    enqueue = origin - request_ms
+    driver = first_scan_ms - origin
+    ebr = safe_ms - first_scan_ms
+    exe = completion_ms - safe_ms
     return {
-        "enqueueDelay": origin - request_ms,
-        "driverWait": first_scan_ms - origin,
-        "ebrWait": safe_ms - first_scan_ms,
-        "execWait": completion_ms - safe_ms,
+        "enqueueDelay": enqueue,
+        "driverWait": driver,
+        "ebrWait": ebr,
+        "execWait": exe,
+        "enqueueDelayMeasured": published_ms != 0,
+        "residualTotal": (completion_ms - request_ms) - (enqueue + driver + ebr + exe),
     }
 
 
 def check_latency_identity():
     parts = latency_parts(0.0, 2.0, 552.0, 600.0, 601.0)
-    assert parts == {"enqueueDelay": 2.0, "driverWait": 550.0,
-                     "ebrWait": 48.0, "execWait": 1.0}, parts
-    assert abs(sum(parts.values()) - 601.0) < 1e-9
-    # published 未記録 -> request 起点、enqueueDelay 0
+    assert parts["enqueueDelay"] == 2.0 and parts["driverWait"] == 550.0, parts
+    assert parts["ebrWait"] == 48.0 and parts["execWait"] == 1.0, parts
+    assert parts["residualTotal"] == 0.0 and parts["enqueueDelayMeasured"] is True, parts
+    assert abs(sum(parts[k] for k in ("enqueueDelay", "driverWait",
+                                      "ebrWait", "execWait")) - 601.0) < 1e-9
+    # published 未記録 -> request 起点、enqueueDelay 0、未測定
     parts = latency_parts(0.0, 0.0, 550.0, 560.0, 561.0)
     assert parts["enqueueDelay"] == 0.0 and parts["driverWait"] == 550.0, parts
+    assert parts["enqueueDelayMeasured"] is False and parts["residualTotal"] == 0.0, parts
     # 順序不整合は理由付きで落とす
     assert latency_parts(5.0, 4.0, 10.0, 20.0, 21.0) == {"error": "publishedOrder"}
     assert latency_parts(0.0, 4.0, 3.0, 20.0, 21.0) == {"error": "scanBeforePublish"}
     assert latency_parts(0.0, 4.0, 10.0, 9.0, 21.0) == {"error": "safeBeforeScan"}
     assert latency_parts(0.0, 4.0, 10.0, 20.0, 19.0) == {"error": "completeBeforeSafe"}
+
+
+def check_non_timer():
+    parts, _ = decompose(0, 550, [100, 200, 500], scan_thread="WaitForDrain")
+    assert parts["nonTimerWait"] == 550.0, parts
+    for k in ("tickWait", "queueWait", "stallWait", "scanDelay", "noTickResidual"):
+        assert parts[k] == 0.0, (k, parts)
+    assert parts["residual"] == 0.0 and total(parts) == 550.0, parts
+
+
+def check_residuals():
+    # driverWait の残差はタイマー走査で 0
+    for ticks, states, heads in [([100, 200, 500], None, None),
+                                 ([100, 200, 500], ["HeadBlocked"] * 3, [99, 99, 99]),
+                                 ([], None, None)]:
+        parts, _ = decompose(0, 550, ticks, states=states, heads=heads)
+        assert parts["residual"] == 0.0, parts
+        assert abs(total(parts) - 550.0) < 1e-9, parts
+    # ebrWait の残差は 0（公開待ち + Reader 待ち）
+    r = ebr_split(0, 5, 5, 5, samples=[(50, 5, 1), (150, 6, 1)],
+                  publishes=[(100, 5, 6, 5, 1, 1)])
+    assert r["ebrPublishWait"] + r["ebrReaderWait"] == 150.0, r
 
 
 U64_MASK = (1 << 64) - 1
@@ -404,6 +447,7 @@ def check_random(n=50000, seed=7):
         heads = [random.choice([SELF_ID, 99, None, 0]) for _ in ticks]
         parts, counters = decompose(0, t1, ticks, states=states, heads=heads)
         assert abs(total(parts) - t1) < 1e-9, (t1, ticks, states, parts)
+        assert abs(parts["residual"]) < 1e-9, parts
         assert all(v >= -1e-12 for v in parts.values()), parts
         assert all(v >= 0 for v in counters.values()), counters
 
@@ -417,11 +461,14 @@ if __name__ == "__main__":
     check_epoch_compare()
     check_rt_path()
     check_epoch_zero_valid()
+    check_non_timer()
+    check_residuals()
     check_slot_reuse()
     check_ring()
     check_random()
     print("ok: example, 5 endpoints, attribution (4 head states), latency identity,"
           " ebr split (immediate/publish-first/reader-first/no-publish/domain/destroy),"
-          " wrap-safe epoch compare, epoch zero validity, rt path fallback,"
+          " wrap-safe epoch compare, epoch zero validity, non-timer split, residuals,"
+          " rt path fallback,"
           " slot reuse, admission interleavings,"
           " ring reuse, 50000 random cases")
