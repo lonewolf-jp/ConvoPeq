@@ -1514,6 +1514,35 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     # ★ B-1: AudioSegmentBuffer::create() の例外安全（RAII）
     #   確保関数が例外を投げたときに確保済みバッファが解放されることを固定する。
     #------------------------------------------------------------
+    #------------------------------------------------------------
+    # ★ B-11 A-1: evidence_manifest の measured 判定（provenance / status）
+    #------------------------------------------------------------
+    juce_add_console_app(ISREvidenceExporterTests)
+    target_sources(ISREvidenceExporterTests PRIVATE
+        src/tests/ISREvidenceExporterTests.cpp
+        src/audioengine/ISREvidenceExporter.cpp
+    )
+    target_include_directories(ISREvidenceExporterTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/audioengine
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    )
+    target_include_directories(ISREvidenceExporterTests SYSTEM PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/JUCE/modules
+    )
+    target_compile_definitions(ISREvidenceExporterTests PRIVATE
+        JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1
+        JUCE_USE_SIMD=1
+        _UNICODE UNICODE NOMINMAX _CRT_SECURE_NO_WARNINGS
+    )
+    target_compile_options(ISREvidenceExporterTests PRIVATE /utf-8 /EHsc)
+    add_test(NAME ISREvidenceExporterTests COMMAND ISREvidenceExporterTests)
+    juce_generate_juce_header(ISREvidenceExporterTests)
+    target_link_libraries(ISREvidenceExporterTests PRIVATE
+        juce::juce_core juce::juce_events
+    )
+
     juce_add_console_app(AudioSegmentBufferTests)
     target_sources(AudioSegmentBufferTests PRIVATE
         src/tests/AudioSegmentBufferTests.cpp

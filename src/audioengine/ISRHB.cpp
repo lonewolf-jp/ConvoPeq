@@ -60,6 +60,8 @@ void HBTraceRuntime::emitTrace(const std::filesystem::path& outputPath)
 
     file << "{\n";
     file << "  \"schema\": \"hb_trace_v1\",\n";
+    // ★ B-11 A-1: 記録済みイベントから書いた trace であることを生成主体が名乗る。
+    file << "  \"provenance\": \"runtime\",\n";
     file << "  \"eventCount\": "
          << convo::consumeAtomic(eventCount_, std::memory_order_acquire)
          << ",\n";
@@ -187,6 +189,8 @@ void HBVerifierRuntime::emitViolationReport(const std::filesystem::path& outputP
 
     file << "{\n";
     file << "  \"schema\": \"hb_violation_report_v1\",\n";
+    // ★ B-11 A-1: 記録済み trace を評価した結果であることを生成主体が名乗る。
+    file << "  \"provenance\": \"runtime\",\n";
     file << "  \"status\": \"" << (ok ? "ok" : "violation") << "\",\n";
     file << "  \"violations\": [";
     bool wroteViolation = false;
