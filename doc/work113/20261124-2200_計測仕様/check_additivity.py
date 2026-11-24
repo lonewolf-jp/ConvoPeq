@@ -482,6 +482,19 @@ class RecorderState:
     def writer_exit(self):
         self.inflight -= 1
 
+    def writer_exit_release(self, slot, gen):
+        """TLS 終了時の解放（2.6）。closed / 世代不一致では触らない。"""
+        self.inflight += 1
+        if self.closed:
+            self.inflight -= 1
+            return "closed"
+        if self.generation != gen:
+            self.inflight -= 1
+            return "stale"
+        self.free[slot] = True
+        self.inflight -= 1
+        return "released"
+
 
 def check_reset_order():
     # 書き手が admission を通った後、reset は inflight 0 を待てないので世代を進めない
@@ -518,6 +531,38 @@ def check_reset_order():
         assert new_slot == 0 and sum(r.free) == 1
     r.writer_exit()
     assert r.inflight == 0
+
+
+def check_tls_exit():
+    r = RecorderState(2)
+    # A が slot 0（世代 0）を取って終了（いったん TLS を保持したまま）
+    r.writer_enter(); a = r.writer_acquire(); gen_a = r.writer_generation(); r.writer_exit()
+    assert a == 0
+
+    # reset 成功 -> 世代 1、全スロット空き。B が slot 0 を取る
+    r.reset_close(); assert r.reset_wait() is True; r.reset_bump(); r.closed = False
+    r.writer_enter(); b = r.writer_acquire(); assert b == 0 and r.writer_generation() == gen_a + 1; r.writer_exit()
+
+    # 古い TLS（世代 0）の終了処理は slot 0 を解放してはいけない
+    assert r.writer_exit_release(a, gen_a) == "stale"
+    assert r.free[0] is False, "stale TLS must not free a slot owned by B"
+
+    # 次の書き手 C は別スロットを取り、B と衝突しない
+    r.writer_enter(); c = r.writer_acquire(); r.writer_exit()
+    assert c == 1 and b != c
+
+    # closed 中の終了処理は触らない
+    r2 = RecorderState(1)
+    r2.writer_enter(); s0 = r2.writer_acquire(); g0 = r2.writer_generation(); r2.writer_exit()
+    r2.reset_close()
+    before = list(r2.free)
+    assert r2.writer_exit_release(s0, g0) == "closed"
+    assert r2.free == before
+
+    # 世代が一致していれば解放する
+    r3 = RecorderState(1)
+    r3.writer_enter(); s1 = r3.writer_acquire(); g1 = r3.writer_generation(); r3.writer_exit()
+    assert r3.writer_exit_release(s1, g1) == "released" and r3.free[s1] is True
 
 
 def check_per_ring_tls():
@@ -582,13 +627,14 @@ if __name__ == "__main__":
     check_residuals()
     check_reset_order()
     check_per_ring_tls()
+    check_tls_exit()
     check_slot_reuse()
     check_ring()
     check_random()
     print("ok: example, 5 endpoints, attribution (4 head states), latency identity,"
           " ebr split (immediate/publish-first/reader-first/no-publish/domain/destroy),"
           " wrap-safe epoch compare, epoch zero validity, non-timer split, residuals,"
-          " reset order, per-ring tls,"
+          " reset order, per-ring tls, tls exit,"
           " rt path fallback,"
           " slot reuse, admission interleavings,"
           " ring reuse, 50000 random cases")

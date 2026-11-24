@@ -1,6 +1,6 @@
 # 退役遅延の per-entry 計測仕様（EQ と EngineISR を分離する）
 
-- 作業日時: 2026-11-24 22:00（改訂 2026-11-24 23:52）
+- 作業日時: 2026-11-24 22:00（改訂 2026-11-25 00:01）
 - 対象: `RetireLatencyRecorder`（`src/audioengine/ISRRetireLatency.h`）、EQ 退役ドライバ（`AudioEngine.Timer.cpp`）、Coordinator ループ（`AudioEngine.Threading.cpp`）
 - 前提: 99 実行の測定（`doc/work113/20261124-1610_ISR裾測定/report.md`）で、EQ は `queue` 経路の 66.7% / 84.6% が 50 ms を超え、EngineISR は 8/99（8.1%）だった。`driverWait` は複数成分（ティック待ち・停止・先頭詰まり）の混合で、集計値では分離できない
 - 改訂: 2026-11-24 22:40 時間成分の重複を解消（旧 `tickWait` の定義を撤回し、ギャップの 2 分割に変更）
@@ -9,6 +9,7 @@
 - 改訂: 2026-11-24 23:26 レビュー v6.1 を反映（2.4 の容量、参照モデルの非タイマー・残差、reset と TLS の世代）
 - 改訂: 2026-11-24 23:37 レビュー v6.2 を反映（reset の順序、`recordingClosed` の再開条件、時刻の整合）
 - 改訂: 2026-11-24 23:52 レビュー v6.3 を反映（TLS をリング種別ごとに保持、7 章の加算式に `nonTimerWait`）
+- 改訂: 2026-11-25 00:01 レビュー v6.4 を反映（TLS 終了時の解放に admission を適用）
 - 制約: 閾値・gate・シナリオは変更しない。RT スレッドに動的確保・ロック・ファイル I/O を足さない。退役の挙動（回収時期・順序）を変えない
 
 ## 1. 何を分離するか
@@ -198,7 +199,7 @@ epoch を前進させた箇所（`publishEpoch` / `flushPendingEpochAdvance`）�
 publish と safety sample は `domain` を持ち、EBR の照合は同じ `domain` の中だけで行う（5.5）。
 
 **書き手の割り当て**: 空きスロットを CAS で取る。`slotFree[i]` を `true → false` に CAS できた `i` を使い、`thread_local` に覚える。
-どの `i` も取れなければ `writerOverflow` を数え、記録しない。スレッド終了時に `slotFree[i]` を `true`（`release`）へ戻し、次の書き手が再利用できる。
+どの `i` も取れなければ `writerOverflow` を数え、記録しない。スレッド終了時の解放も admission を通す（下の「スレッド終了時の解放」）。
 **`fetch_add` の ticket で上限を判定しない**（返却したスロットがあっても ticket は増え続けるため、再利用と両立しない）。
 
 **reset と TLS の世代**: Recorder は初期化時に `reset()` され得る（`AudioEngine` のコンストラクタ）。
@@ -232,6 +233,16 @@ N = 8 は固定の役割（Coordinator / Timer / Drain / Release / Destructor / 
 
 **世代確認は admission（1〜2）の後に行う。** `inflight` を増やしてから閉鎖を読むので、reset はこの書き手を見落とさない（2.6 の全順序）。
 reset は `inflight` が 0 になるまで世代を進めないため、**admission が成立している間は `slotGeneration` が変わらない**。これが 3〜4 の比較を安全にする根拠である。
+
+**スレッド終了時の解放**: TLS のデストラクタでも、通常の書き込みと同じ admission を通す。世代を読んでから解放するだけでは、読み直しと解放の間に reset が世代を進める窓が残るためである。
+
+1. `inflight` を `1` 増やす（`seq_cst`）。
+2. `recordingClosed` を `seq_cst` で読む。立っていれば、スロットに触れず `inflight` を戻して終了する。
+3. `slotGeneration` を `seq_cst` で読み、TLS の世代と比較する。
+4. 一致したときだけ `slotFree[i] = true`（`release`）にする。**不一致なら触らない。**
+5. `inflight` を `1` 減らす（`release`）。
+
+closed の間に終了した TLS のスロットは解放しない。reset が成功すれば reset 側が全 `slotFree` を空に戻し、延期された場合は closed のまま次の有効化の reset に委ねる（記録が閉じている間は新しい書き手が入らないので、解放されないスロットは害にならない）。
 
 **読み手（停止後の 1 回）**: `recordingClosed` を `seq_cst` で立てる。次にリングごとに `inflight` が 0 になるまで待つ（上限 50 ms、**`seq_cst` 読み**）。
 0 になったら `totalWrites` を `acquire` で読み、直近 `min(totalWrites, 容量)` 件をコピーする。0 にならないリングは**読まずに飛ばし**、`skippedAtDump` に件数を数える。
