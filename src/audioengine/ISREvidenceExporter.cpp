@@ -78,8 +78,15 @@ std::string buildModeName() noexcept
 #endif
 }
 
-std::string proofLevelForBuildMode(const std::string& mode)
+std::string proofLevelForBuildMode(const std::string& mode, bool evidenceForced)
 {
+    // ★ B-11 A-3/A-5: 強制証跡モードでは Release でも実測 artifact を書くため、
+    //   その run は full proof として自己申告する。通常の Release は off のまま。
+    //   判定材料は呼出側が渡す（エクスポータは DebugRuntime に依存しない）。
+    if (evidenceForced) {
+        return "full";
+    }
+
     if (mode == "Release") {
         return "off";
     }
@@ -274,6 +281,7 @@ std::string buildFailureLogJson(const TelemetryRecorder::TelemetrySnapshot& snap
     std::ostringstream oss;
     oss << "{\n";
     oss << "  \"artifact\": \"publication_failure_log.json\",\n";
+    oss << "  \"status\": \"measured\",\n";
     oss << "  \"failureRecordCount\": " << snap.failureRecordCount << ",\n";
     oss << "  \"failureSnapshotCount\": " << snap.failureSnapshotCount << ",\n";
 
@@ -314,6 +322,7 @@ std::string buildProgressLogJson(const TelemetryRecorder::TelemetrySnapshot& sna
     std::ostringstream oss;
     oss << "{\n";
     oss << "  \"artifact\": \"publication_progress_log.json\",\n";
+    oss << "  \"status\": \"measured\",\n";
     oss << "  \"progressRecordCount\": " << snap.progressRecordCount << ",\n";
     oss << "  \"progressOverwriteCount\": " << snap.progressOverwriteCount << ",\n";
 
@@ -349,6 +358,7 @@ std::string buildDeferredHealthJson(const TelemetryRecorder::TelemetrySnapshot& 
     std::ostringstream oss;
     oss << "{\n";
     oss << "  \"artifact\": \"deferred_health.json\",\n";
+    oss << "  \"status\": \"measured\",\n";
     oss << "  \"deferredCount\": " << dh.deferredCount << ",\n";
     oss << "  \"oldestDeferredAgeMs\": " << dh.oldestDeferredAgeMs << ",\n";
     oss << "  \"overwriteCount\": " << dh.overwriteCount << ",\n";
@@ -443,11 +453,12 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
 {
     const auto root = artifactRoot();
     const auto buildMode = buildModeName();
-    const auto proofLevel = proofLevelForBuildMode(buildMode);
+    // ★ B-11 A-3: 強制証跡モード（CI / live 検証）では Release の最小化を解除する。
+    const bool evidenceForced = forceFullEvidence;
+    const auto proofLevel = proofLevelForBuildMode(buildMode, evidenceForced);
     const auto runId = runtimeRunId();
     const auto generatedAtNs = nowNs();
-
-    const bool isRelease = (buildMode == "Release") && ! forceFullEvidence;
+    const bool isRelease = (buildMode == "Release") && ! evidenceForced;
     const bool isDebug = (buildMode == "Debug");
 
     // ★ P1-9: monotonic violation count を Evidence に含める
@@ -457,9 +468,18 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         + "}";
 
     // ★ P1-5: テレメトリエビデンスデータ
-    const auto failureLogJson = snapshot ? buildFailureLogJson(*snapshot) : std::string{};
-    const auto progressLogJson = snapshot ? buildProgressLogJson(*snapshot) : std::string{};
-    const auto deferredHealthJson = snapshot ? buildDeferredHealthJson(*snapshot) : std::string{};
+    // ★ B-11 A-4: snapshot が無い run は「空の実測」ではなく「未測定（理由つき）」を書く。
+    const auto notMeasuredTelemetry = [](const char* name) -> std::string
+    {
+        return std::string("{\"artifact\":\"") + name
+             + "\",\"status\":\"not_measured\",\"reason\":\"no telemetry snapshot was provided to the exporter\"}";
+    };
+    const auto failureLogJson = snapshot ? buildFailureLogJson(*snapshot)
+                                         : notMeasuredTelemetry("publication_failure_log.json");
+    const auto progressLogJson = snapshot ? buildProgressLogJson(*snapshot)
+                                          : notMeasuredTelemetry("publication_progress_log.json");
+    const auto deferredHealthJson = snapshot ? buildDeferredHealthJson(*snapshot)
+                                             : notMeasuredTelemetry("deferred_health.json");
 
     const std::array<std::pair<const char*, const char*>, 11> artifacts{{
         {"closure_graph.json", "{\"artifact\":\"closure_graph.json\",\"schema\":\"closure_graph_v1\",\"status\":\"not_measured\",\"nodeCount\":0,\"edgeCount\":0,\"descriptorCoverageComplete\":false,\"externalMutableDependencies\":0,\"reason\":\"closure walker produced no report in this run\"}"},
@@ -732,6 +752,11 @@ bool writeLiveRuntimeEvidence(const LiveRuntimeObservation& observation,
     oss << "  \"schema\": \"live_runtime_evidence_v1\",\n";
     oss << "  \"generationMode\": \"runtime-live\",\n";
     oss << "  \"evidenceSource\": \"process\",\n";
+    // ★ B-11 A-1/A-2: manifest の assessed 判定と検証器が同じ語彙で読めるようにする。
+    //   このファイルは実行中プロセスの観測値そのものなので provenance=runtime。
+    oss << "  \"provenance\": \"runtime\",\n";
+    oss << "  \"status\": \"measured\",\n";
+    oss << "  \"generatedAtNs\": " << observation.emittedAtNs << ",\n";
     oss << "  \"runId\": \"" << escapeJson(observation.runId) << "\",\n";
     oss << "  \"processId\": " << observation.processId << ",\n";
     oss << "  \"startedAtNs\": " << observation.startedAtNs << ",\n";

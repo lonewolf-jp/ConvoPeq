@@ -730,7 +730,20 @@ void AudioEngine::emitEvidenceTickNonRt(bool force) noexcept
     }
 
     worldAuthority_.lifetime().emitRetireTimeline(evidenceRoot / "retire_timeline.json");
-    evidenceExporter_.exportEvidence();
+
+    // ★ B-11 A-4: テレメトリ snapshot を非 RT の証跡 tick（1 秒周期）で取り、Exporter へ渡す。
+    //   RT 経路にはロックも確保も追加しない。Snapshot が取れない構成では nullptr を渡し、
+    //   Exporter が「未測定（理由つき）」を書く。
+    convo::isr::TelemetryRecorder::TelemetrySnapshot telemetrySnapshot {};
+    const convo::isr::TelemetryRecorder::TelemetrySnapshot* telemetryPtr = nullptr;
+    if (runtimeOrchestrator_ != nullptr)
+    {
+        telemetrySnapshot = runtimeOrchestrator_->telemetryRecorder().captureSnapshot();
+        telemetryPtr = &telemetrySnapshot;
+    }
+
+    // ★ B-11 A-3: 強制証跡モードでは Release でも全 artifact を書く（live 検証の run だけ）。
+    evidenceExporter_.exportEvidence(telemetryPtr, 0, convo::isr::isForceEvidenceEmission());
     worldLifecycleAudit_.tryDumpPeriodic();
 
     // ★ T1 (D86): World retirement observation telemetry の export（window-tagged・1 秒周期）。
