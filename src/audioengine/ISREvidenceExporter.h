@@ -12,7 +12,9 @@ class EvidenceExporter {
 public:
     // exportEvidence: テレメトリデータを含むエビデンスを出力する。
     // forceFullEvidence: Release ビルドでも全 artifact を書き出す（実測証跡モード用）。
-    //   既定 false。CI の run 経路だけが true を渡す。
+    //   既定 false。commit 経路は isForceEvidenceEmission() を渡し、live 検証の終了処理は
+    //   true を渡す（B-11 A-3）。通常の Release 起動では常に false。
+    //   snapshot: nullptr のときテレメトリ系は「未測定（理由つき）」を書く（B-11 A-4）。
     void exportEvidence(const TelemetryRecorder::TelemetrySnapshot* snapshot = nullptr,
                         uint64_t monotonicViolationCount = 0,
                         bool forceFullEvidence = false);

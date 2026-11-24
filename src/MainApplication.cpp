@@ -127,6 +127,9 @@ void MainApplication::initialise(const juce::String& commandLine)
 
         liveRuntimeEvidenceRequested = true;
         liveStartedAtNs = steadyNowNs();
+        // ★ B-11 A-3: 実測証跡モード。このプロセスだけ HB 証跡・違反レポート・全 artifact を
+        //   Release でも出力する（通常の Release 起動では有効化しない）。終了時に解除する。
+        convo::isr::setForceEvidenceEmission(true);
         juce::Logger::writeToLog("[verify-runtime-evidence-live] armed: runId="
                                  + juce::String(runtimeRunIdFromEnv())
                                  + " startedAtNs="
@@ -330,6 +333,19 @@ void MainApplication::shutdown()
 #ifdef _WIN32
     timeEndPeriod(1);
 #endif
+
+    // ★ B-11 A-3: 証跡モードでは、エンジンの終了処理（shutdown_trace を含む）が終わった
+    //   この時点で manifest を書き直す。Commit 時点の評価では shutdown_trace がまだ
+    //   placeholder であり、実測値と manifest が食い違うため。
+    if (liveRuntimeEvidenceRequested)
+    {
+        convo::isr::EvidenceExporter finalExporter;
+        finalExporter.exportEvidence(nullptr, 0, /*forceFullEvidence=*/true);
+        juce::Logger::writeToLog("[verify-runtime-evidence-live] final evidence manifest written");
+    }
+
+    // ★ B-11 A-3: ここで強制モードを解除する。通常の Release 起動では一度も有効化しない。
+    convo::isr::setForceEvidenceEmission(false);
 }
 
 // ★ Live evidence: 実行中 engine の観測値を収集し、証拠として書き出す。
