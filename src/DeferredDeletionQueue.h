@@ -274,8 +274,7 @@ public:
             }
 
             auto& entry = ringBuffer[scanPos & kMask];
-            // ★ v6.6 2.1: consumer は seq の acquire 後に読み、スロット解放より前に読み終える。
-            const std::uint64_t entryPublishedTs = publishedTsNs_[scanPos & kMask];
+
             if (! sampledOnce && scanPos == deqPos)
             {
                 sampledOnce = true;
@@ -320,6 +319,11 @@ public:
                                                  std::memory_order_acquire)) { // 失敗時 acquire: 最新 dequeuePos を観測して再試行
                     if (entry.deleter && entry.ptr) {
                         const auto entryType = entry.type;   // deleter 実行後に entry がクリアされるため事前保持
+                        // ★ v6.6 2.1: 実際に取り出す時にだけ読む（走査のたびに消すと、
+                        //   回収されなかった entry の時刻を失う）。読み終えたら 0 に戻し、
+                        //   次の occupant が RT（時刻を書かない）でも古い値を拾わないようにする。
+                        const std::uint64_t entryPublishedTs = publishedTsNs_[scanPos & kMask];
+                        publishedTsNs_[scanPos & kMask] = 0;
                         convo::isr::RetireLatencyRecorder::instance().recordSafe (entry.ptr);   // ★ A(D1): epoch 安全到達
                         convo::isr::RetireLatencyRecorder::instance().recordComplete (
                             entry.ptr, convo::isr::RetireLatencyRecorder::Path::Queue,

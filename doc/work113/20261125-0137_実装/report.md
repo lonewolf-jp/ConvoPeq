@@ -52,6 +52,7 @@
 - safety sample を reclaim の呼出しごとに書いていたため、12 秒で 74,025 件が容量超過していた。同一スレッドで `(minReaderEpoch, currentEpoch)` が変わったときだけ書くようにし、15 件・欠落 0 にした（最初に真になった観測を残す目的は変えない）。
 - 未走査 entry の `destroyTs - firstScanTs` が巨大値になっていた。`scanned` を出力し、未走査は差分を出さないようにした。
 - entry の JSONL が 512 B のバッファで切れていた。1200 B に広げ、全行が JSON として読めることを確認した。
+- **`publishedTs` の読み出し位置を 2 回修正した。** 最初は走査のたびに読んで 0 に戻していたため、回収されずに残った entry の時刻を失っていた（EQ の queue 60 件のうち 3 件が欠測）。次に「読み出しと 0 クリア」を実際に取り出す CAS 成功後に移し、`t0Source` は `rtPath` を優先するようにした（RT の enqueue は時刻を書かないため、直前の世代の値が残っていても公開時刻と誤認しない）。最終実測は published 68 / requestOnly 65 で、**EQ の queue 60 件と EngineISR の queue 8 件がすべて公開時刻を持つ**。
 
 ## 2. 仕様適合表
 
@@ -134,7 +135,7 @@ MSVC では実行できない（`CMakeLists.txt` 2604 が明示的に拒否、`C
 | `ctest -C Release` | **71/71 PASS**（182.4 秒） |
 | 参照モデル `check_additivity.py`（無改変） | rc 0（既存の全項目 + 50,000 ケース） |
 | 単体テスト `RetirePerEntryRecorderTests` | 14 項目 PASS（有効化、2 書き手、8 本超過の overflow、順序不整合、dump、reset 後の再記録） |
-| 実測サンプル（12 秒・計測有効） | entry 133（EQ 123 / EngineISR 10）、tick 118、publish 17、sample 15、欠落 0、overflow 0 |
+| 実測サンプル（12 秒・計測有効） | entry 133（EQ 123 / EngineISR 10）、tick 119、publish 17、sample 15、欠落 0、overflow 0 |
 | 非干渉（12 秒・有効 / 無効） | 14.46 秒 / 13.94 秒（差は dump の書き出しを含む） |
 
 実測サンプルの内訳は次のとおり。
@@ -142,7 +143,7 @@ MSVC では実行できない（`CMakeLists.txt` 2604 が明示的に拒否、`C
 - EQ の `path=queue` は **60 件**、50 ms 超は **40 件（66.7%）**。2026-11-24 の 99 実行で得た 40/60（66.7%）と一致する。
 - EQ の `driverWait` は p50 10.8 µs、p95 797.9 ms。`ebrWait` は p99 2.6 µs、最大 2.6 µs。**待ちの主成分は EBR ではなく走査側**という既存の結論と整合する。
 - EngineISR は 10 件、50 ms 超 1 件（10%）、最大 61.6 ms。99 実行の 8.1%（3.6〜15.3%）の範囲内。
-- `publishTsMissing` 65 件は `drainAll` / quarantine 経路（`publishedTs` を渡さない経路）である。EQ の分母には入らない。
+- `t0Source` は published 68 / requestOnly 65。無い側は `drainAll` / `sync` / `drain` の経路（`publishedTs` を渡さない完了）である。`path=queue` の EQ 60 件・EngineISR 8 件はすべて published である。
 - `publishedOrderErrors` 0、`writerOverflow` 0、`resetDeferred` 0、`skippedAtDump` 0。
 
 ## 6. Phase 2 に向けた状態
