@@ -50,7 +50,8 @@
 - 50 ms と 100 ms の超過率（分母と件数を併記）。
 - ティック間隔の p95 / 最大。
 - **成分分離後**は `enqueueDelay` / `tickWait` / `queueWait` / `stallWait` / `scanDelay` / `ebrPublishWait` / `ebrReaderWait` を追加する（`doc/work113/20261124-2200_計測仕様/spec.md`）。
-  これらは加算可能で、`driverWait = tickWait + queueWait + stallWait + scanDelay + noTickResidual + residual` を満たす。`tickWait` に停止時間を重ねない（旧案の重複は撤回）。`queueWait` は tick リングの `headId` / `stopReason` が揃って初めて分離できる。`ebrWait` は観測点の間隔だけ遅い側にぶれるので、`safeObservationLag` を併記する。EBR の照合は同じドメインの中だけで行い、ドメインをまたいだ epoch の比較はしない。
+  これらは加算可能で、`driverWait = tickWait + queueWait + stallWait + scanDelay + noTickResidual + nonTimerWait + residual` を満たす。
+  非タイマー走査（Coordinator / WaitForDrain / ReleaseResources / Destructor）では tick 系をすべて 0 とし、`nonTimerWait = driverWait` とする（二重計上しない）。`tickWait` に停止時間を重ねない（旧案の重複は撤回）。`queueWait` は tick リングの `headId` / `stopReason` が揃って初めて分離できる。`ebrWait` は観測点の間隔だけ遅い側にぶれるので、`safeObservationLag` を併記する。EBR の照合は同じドメインの中だけで行い、ドメインをまたいだ epoch の比較はしない。
 
 ### 3.3 合否
 

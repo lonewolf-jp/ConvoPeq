@@ -21,7 +21,7 @@ def decompose(t0, t1, ticks, period=P, tolerance=T, states=None, heads=None,
               self_id=SELF_ID):
     """driverWait を tickWait / queueWait / stallWait / scanDelay に分ける。
 
-    ticks は t0 <= tau < t1 を満たす昇順のティック時刻。
+    ticks は t0 <= tau <= t1 を満たす昇順のティック時刻（t1 と同時も含む）。
     states は各ティックの stopReason、heads は各ティックの headId
     （None = 不明、0 = 先頭なし = HeadBlocked では不正）。
     """
@@ -159,7 +159,7 @@ def is_older(a, b):
 
 
 def ebr_split(first_scan, entry_epoch, min_reader_at_scan, current_epoch_at_scan,
-              samples, publishes, destroy_ts=None, domain=1):
+              samples, publishes, destroy_ts=None, domain=1, current_epoch_valid=True):
     """5.5 の式。samples は (ts, minReaderEpoch, domain)、
     publishes は (ts, epochBefore, epochAfter, minReaderEpochAfter, publishIndex, domain)。"""
     if is_older(entry_epoch, min_reader_at_scan):
@@ -181,7 +181,7 @@ def ebr_split(first_scan, entry_epoch, min_reader_at_scan, current_epoch_at_scan
         safe = min(safe_ts)
         kind = "observed"
 
-    if is_older(entry_epoch, current_epoch_at_scan):
+    if current_epoch_valid and is_older(entry_epoch, current_epoch_at_scan):
         t_pub, pub_index = first_scan, 0
     else:
         candidates = [(ts, idx) for ts, _b, after, _m, idx, d in publishes
@@ -192,9 +192,12 @@ def ebr_split(first_scan, entry_epoch, min_reader_at_scan, current_epoch_at_scan
         return {"kind": kind, "ebrPublishWait": t_pub - first_scan,
                 "ebrReaderWait": safe - t_pub, "safeConditionTs": safe,
                 "publishIndexAtSafe": pub_index}
-    return {"kind": kind, "ebrPublishWait": 0.0,
-            "ebrReaderWait": safe - first_scan, "safeConditionTs": safe,
-            "publishIndexAtSafe": 0, "safeWithoutPublish": True}
+    out = {"kind": kind, "ebrPublishWait": 0.0,
+           "ebrReaderWait": safe - first_scan, "safeConditionTs": safe,
+           "publishIndexAtSafe": 0, "safeWithoutPublish": True}
+    if not current_epoch_valid:
+        out["currentEpochMissing"] = True
+    return out
 
 
 def check_ebr_split():
@@ -260,7 +263,7 @@ class Ring:
         self.closed = True          # seq_cst
 
     def dumper_wait(self):
-        return self.inflight == 0   # acquire
+        return self.inflight == 0   # seq_cst（仕様 2.6）
 
     def dumper_copy(self):
         read = min(self.total, self.capacity)
@@ -341,6 +344,55 @@ def check_rt_path():
     assert parts["enqueueDelay"] == 0.0 and parts["driverWait"] == 50.0, parts
 
 
+def check_epoch_zero_valid():
+    # currentEpoch == 0 は周回後の正当な値。欠測と混同しない。
+    r = ebr_split(0, U64_MASK, min_reader_at_scan=U64_MASK,
+                  current_epoch_at_scan=0,
+                  samples=[(50, 0, 1)], publishes=[])
+    assert r["ebrPublishWait"] == 0 and r["ebrReaderWait"] == 50, r
+    assert "currentEpochMissing" not in r, r
+    # 取得できなかった場合だけ欠測として扱う
+    r = ebr_split(0, 5, min_reader_at_scan=5, current_epoch_at_scan=0,
+                  samples=[(50, 6, 1)], publishes=[], current_epoch_valid=False)
+    assert r.get("currentEpochMissing") is True, r
+
+
+class SlotPool:
+    """空きスロットの CAS 取得・返却（2.6）。"""
+
+    def __init__(self, n=8):
+        self.free = [True] * n
+
+    def acquire(self):
+        for i, is_free in enumerate(self.free):
+            if is_free:
+                self.free[i] = False
+                return i
+        return None
+
+    def release(self, i):
+        self.free[i] = True
+
+
+def check_slot_reuse():
+    pool = SlotPool(2)
+    rings = [Ring(capacity=4), Ring(capacity=4)]
+    a = pool.acquire(); b = pool.acquire()
+    assert (a, b) == (0, 1) and pool.acquire() is None   # 3 人目は overflow
+    def write(ring, value):
+        ring.writer_enter()
+        assert not ring.writer_check_closed()
+        ring.writer_payload(value, ring.total)
+        ring.writer_publish(ring.total)
+        ring.writer_exit()
+
+    write(rings[a], "x"); pool.release(a)
+    c = pool.acquire()
+    assert c == 0                                       # 返却したスロットを再利用
+    write(rings[c], "y")                                # totalWrites は引き継ぐ
+    assert rings[c].total == 2 and rings[c].payload[1] == "y", rings[c].total
+
+
 def check_random(n=50000, seed=7):
     random.seed(seed)
     for _ in range(n):
@@ -364,9 +416,12 @@ if __name__ == "__main__":
     check_ebr_split()
     check_epoch_compare()
     check_rt_path()
+    check_epoch_zero_valid()
+    check_slot_reuse()
     check_ring()
     check_random()
     print("ok: example, 5 endpoints, attribution (4 head states), latency identity,"
           " ebr split (immediate/publish-first/reader-first/no-publish/domain/destroy),"
-          " wrap-safe epoch compare, rt path fallback, admission interleavings,"
+          " wrap-safe epoch compare, epoch zero validity, rt path fallback,"
+          " slot reuse, admission interleavings,"
           " ring reuse, 50000 random cases")
