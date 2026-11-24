@@ -520,6 +520,39 @@ def check_reset_order():
     assert r.inflight == 0
 
 
+def check_per_ring_tls():
+    """TLS のスロットと世代がリング種別ごとに独立であること（2.6）。"""
+    rings = {"entry": RecorderState(2), "tick": RecorderState(1)}
+    tls = {}
+    for name, r in rings.items():
+        r.writer_enter()
+        assert r.writer_closed() is False
+        tls[name] = (r.writer_acquire(), r.writer_generation())
+        r.writer_exit()
+    assert tls == {"entry": (0, 0), "tick": (0, 0)}, tls   # 種別が違えば同じ番号でよい
+
+    # entry の inflight は tick の reset 判定に影響しない
+    rings["entry"].writer_enter()
+    assert rings["tick"].reset_wait() is True
+    rings["entry"].writer_exit()
+
+    # 種別ごとに reset し、古い TLS を種別単位で取り直す
+    for r in rings.values():
+        r.reset_close()
+        assert r.reset_wait() is True
+        r.reset_bump()
+        r.closed = False
+    for name, r in rings.items():
+        slot, gen = tls[name]
+        r.writer_enter()
+        if r.writer_generation() != gen:
+            r.writer_discard_tls()
+            assert sum(r.free) == len(r.free)
+            assert r.writer_acquire() == slot
+        r.writer_exit()
+    assert sum(rings["entry"].free) == 1 and sum(rings["tick"].free) == 0   # 取得済み
+
+
 def check_random(n=50000, seed=7):
     random.seed(seed)
     for _ in range(n):
@@ -548,13 +581,14 @@ if __name__ == "__main__":
     check_non_timer()
     check_residuals()
     check_reset_order()
+    check_per_ring_tls()
     check_slot_reuse()
     check_ring()
     check_random()
     print("ok: example, 5 endpoints, attribution (4 head states), latency identity,"
           " ebr split (immediate/publish-first/reader-first/no-publish/domain/destroy),"
           " wrap-safe epoch compare, epoch zero validity, non-timer split, residuals,"
-          " reset order,"
+          " reset order, per-ring tls,"
           " rt path fallback,"
           " slot reuse, admission interleavings,"
           " ring reuse, 50000 random cases")

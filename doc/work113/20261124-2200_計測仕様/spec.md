@@ -1,6 +1,6 @@
 # 退役遅延の per-entry 計測仕様（EQ と EngineISR を分離する）
 
-- 作業日時: 2026-11-24 22:00（改訂 2026-11-24 23:37）
+- 作業日時: 2026-11-24 22:00（改訂 2026-11-24 23:52）
 - 対象: `RetireLatencyRecorder`（`src/audioengine/ISRRetireLatency.h`）、EQ 退役ドライバ（`AudioEngine.Timer.cpp`）、Coordinator ループ（`AudioEngine.Threading.cpp`）
 - 前提: 99 実行の測定（`doc/work113/20261124-1610_ISR裾測定/report.md`）で、EQ は `queue` 経路の 66.7% / 84.6% が 50 ms を超え、EngineISR は 8/99（8.1%）だった。`driverWait` は複数成分（ティック待ち・停止・先頭詰まり）の混合で、集計値では分離できない
 - 改訂: 2026-11-24 22:40 時間成分の重複を解消（旧 `tickWait` の定義を撤回し、ギャップの 2 分割に変更）
@@ -8,6 +8,7 @@
 - 改訂: 2026-11-24 23:12 レビュー A〜F を反映（スロット再利用、容量、0 の扱い、dump 順、criteria、参照モデル）
 - 改訂: 2026-11-24 23:26 レビュー v6.1 を反映（2.4 の容量、参照モデルの非タイマー・残差、reset と TLS の世代）
 - 改訂: 2026-11-24 23:37 レビュー v6.2 を反映（reset の順序、`recordingClosed` の再開条件、時刻の整合）
+- 改訂: 2026-11-24 23:52 レビュー v6.3 を反映（TLS をリング種別ごとに保持、7 章の加算式に `nonTimerWait`）
 - 制約: 閾値・gate・シナリオは変更しない。RT スレッドに動的確保・ロック・ファイル I/O を足さない。退役の挙動（回収時期・順序）を変えない
 
 ## 1. 何を分離するか
@@ -201,12 +202,16 @@ publish と safety sample は `domain` を持ち、EBR の照合は同じ `domai
 **`fetch_add` の ticket で上限を判定しない**（返却したスロットがあっても ticket は増え続けるため、再利用と両立しない）。
 
 **reset と TLS の世代**: Recorder は初期化時に `reset()` され得る（`AudioEngine` のコンストラクタ）。
-TLS は `slot` と `slotGeneration` の組を保持する。`reset()` の手順は次の順序に固定する。
+TLS は**リング種別ごとに** `{slot, slotGeneration}` を保持する。`reset()` の手順は次の順序に固定する。
 
 1. `recordingClosed` を `seq_cst` で立てる。
 2. 全リングの `inflight` が 0 になるまで待つ（上限 50 ms）。
-3. 0 になったら `slotGeneration` を 1 進め、`slotFree` をすべて空に戻す。**この時点でも `recordingClosed` は立てたままにする。**
+3. 0 になったら**各リングの** `slotGeneration` を 1 進め、**各リングの** `slotFree` をすべて空に戻す。**この時点でも `recordingClosed` は立てたままにする。**
 4. 50 ms で 0 にならなければ、**世代を進めず**、closed のまま `resetDeferred` を数えて戻る。
+
+**リングごとに独立**: `slotFree`、`inflight`、`slotGeneration` は4種類のリング（entry / tick / publish / safety sample）で別々に持つ。
+TLS も種別ごとに別の `{slot, slotGeneration}` を持ち、同じスレッドが複数種別へ書く場合も、種別ごとに独立したスロットを取る。
+世代更新と再取得も種別単位で行う。同じ番号のスロットが別種別に現れるのは正常であり、共有ではない。
 
 **再開の条件**: `recordingClosed` を戻すのは `reset()` ではなく、**有効化の手順**である。有効化は「リングの確保 → reset の成功確認 → `recordingClosed = false`」の順に行う。
 `resetDeferred` のときは closed を維持し、次の有効化で reset からやり直す。**reset の成功を確認するまで書き込みは許可しない。**
@@ -424,7 +429,7 @@ dump は同じ `domain` の entry・publish・safety sample を時刻で並べ�
 | 種別 | 内容 |
 | --- | --- |
 | 単体（時刻を注入） | `classifyTimes` と成分計算に合成時刻を与え、合計が latency に一致することを確認する。負の残差・順序不整合は既存どおり unclassified に落とす |
-| 加算性 | `driverWait` と（`tickWait` + `queueWait` + `stallWait` + `scanDelay` + `noTickResidual` + `residual`）が一致し、全項が非負であること |
+| 加算性 | `driverWait` と（`tickWait` + `queueWait` + `stallWait` + `scanDelay` + `noTickResidual` + `nonTimerWait` + `residual`）が一致し、全項が非負であること |
 | 端点 | ティックが `t0` と同時、`t1` と同時（同時も cadence に入る）、ギャップが `P+T` ちょうど、`P+T+1` ns、ティック 0 件の 5 ケースを固定する（参照モデルに明示する） |
 | 帰属 | `HeadBlocked` の `headId` が「別 entry」「自分」「不明」「0（不正）」の 4 ケースで `queueWait` / `tickWait` / `headUnknown` / `headInvalid` が変わること。`Budget` は `queueWait` に入ること |
 | 公開時刻 | `publishedTs < requestTs` のとき `publishedOrderErrors` が増え `unclassified` に落ちること。`publishedTs` 未記録で `publishTsMissing` が増え、`driverWait` が `tr` 起点になること |
