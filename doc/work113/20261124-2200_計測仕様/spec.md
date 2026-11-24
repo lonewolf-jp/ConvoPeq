@@ -2,7 +2,7 @@
 
 - 作業日時: 2026-11-24 22:00
 - 対象: `RetireLatencyRecorder`（`src/audioengine/ISRRetireLatency.h`）、EQ 退役ドライバ（`AudioEngine.Timer.cpp`）、Coordinator ループ（`AudioEngine.Threading.cpp`）
-- 前提: 99 実行の測定（`doc/work113/20261124-1610_ISR裾測定/report.md`）で、EQ は `queue` 経路の 66.7% / 84.6% が 50 ms を超え、EngineISR は 8/99（8.1%）だった。`driverWait` は 3 成分の混合で、集計値では分離できない
+- 前提: 99 実行の測定（`doc/work113/20261124-1610_ISR裾測定/report.md`）で、EQ は `queue` 経路の 66.7% / 84.6% が 50 ms を超え、EngineISR は 8/99（8.1%）だった。`driverWait` は複数成分（ティック待ち・停止・先頭詰まり）の混合で、集計値では分離できない
 - 制約: 閾値・gate・シナリオは変更しない。RT スレッドに動的確保・ロック・ファイル I/O を足さない。退役の挙動（回収時期・順序）を変えない
 
 ## 1. 何を分離するか
