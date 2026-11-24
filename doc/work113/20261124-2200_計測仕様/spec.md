@@ -28,7 +28,7 @@
 | 追加フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `domain` | `uint8_t` | `RetireDomainId`（EngineISR / EQ） |
-| `lastTickBeforeScanNs` | `uint64_t` | `firstScanTs` 以前で最も新しいティック時刻（0 = 未観測） |
+| `lastTickBeforeScanNs` | `uint64_t` | `firstScanTs` より前（厳密に小さい）で最も新しいティック時刻（0 = 未観測） |
 | `tickIndexAtScan` | `uint32_t` | そのティックの通し番号（tick リングとの突き合わせ用） |
 | `epochAtScan` | `uint64_t` | 走査時点の epoch |
 | `publishIndexAtSafe` | `uint32_t` | `safeTs` を成立させた公開の通し番号（0 = 不明） |
@@ -123,7 +123,7 @@ epoch を前進させた箇所（`publishEpoch` / `flushPendingEpochAdvance`）�
 | 形式 | JSON Lines（1 行 1 entry、上記フィールド） |
 | 追加出力 | `retire_ticks.jsonl`、`retire_publishes.jsonl`、`retire_split_summary.json` |
 | 上限 | 容量を超えた分は落とし、`dropped` を summary に書く（黙って捨てない） |
-| 強制証跡モードとの関係 | **この dump は `--verify-runtime-evidence-live` に依存させない。** 1 秒周期の書き出しが (b) を悪化させ得るため、リング計測は通常モードでも取れるようにする |
+| 強制証跡モードとの関係 | **この dump は `--verify-runtime-evidence-live` に依存させない。** 1 秒周期の書き出しが `stallWait` を大きくし得るため、リング計測は通常モードでも取れるようにする |
 
 ## 5. 成分の計算方法（加算可能な分解）
 
@@ -237,7 +237,7 @@ driverWait = tickWait + queueWait + stallWait + scanDelay + noTickResidual + res
 1. 記録の追加（entry 拡張・tick リング・publish リング）。挙動は変えない。
 2. 停止時の dump と summary。`--verify-runtime-evidence-live` に依存させない。
 3. 単体・並行・ミューテーションのテスト。
-4. 同一バイナリで 20 秒 × 20 回を 2 条件（通常モードと強制証跡モード）で測り、(b) への寄与を切り分ける。
+4. 同一バイナリで 20 秒 × 20 回を 2 条件（通常モードと強制証跡モード）で測り、`stallWait` への寄与を切り分ける。
 5. 結果を報告し、EQ と EngineISR の基準案を作る。採用は別途承認とする。
 
 ## 10. この仕様で答えられること・答えられないこと
