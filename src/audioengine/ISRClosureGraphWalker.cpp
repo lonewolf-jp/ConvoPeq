@@ -66,6 +66,8 @@ void ClosureGraphWalker::emitClosureArtifact(const PayloadClosureDescriptor& clo
 
     file << "{\n";
     file << "  \"schema\": \"closure_graph_v1\",\n";
+    // ★ B-11 A-1: 生成主体（この walker）が実測由来を名乗る。エクスポータは付与しない。
+    file << "  \"provenance\": \"runtime\",\n";
     file << "  \"buildMode\": \"" << buildModeName() << "\",\n";
     file << "  \"timestamp_ns\": " << nowNs << ",\n";
     file << "  \"status\": \"" << (valid ? "valid" : "invalid") << "\",\n";

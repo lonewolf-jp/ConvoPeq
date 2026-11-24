@@ -260,6 +260,8 @@ void ShutdownRuntime::emitShutdownTrace(ISRHealthState healthState) const
 
     file << "{\n";
     file << "  \"schema\": \"shutdown_trace_v4\",\n";
+    // ★ B-11 A-1: 終了処理が観測値から書いた trace であることを生成主体が名乗る。
+    file << "  \"provenance\": \"runtime\",\n";
     file << "  \"phase\": " << static_cast<int>(phase) << ",\n";
     file << "  \"phaseName\": \"" << phaseName << "\",\n";
     file << "  \"healthState\": " << static_cast<int>(healthState) << ",\n";

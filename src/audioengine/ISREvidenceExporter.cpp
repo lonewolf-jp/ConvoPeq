@@ -18,6 +18,9 @@ namespace {
 // R3: escapeJson の前方宣言（定義は匿名名前空間末尾）
 std::string escapeJson(std::string_view s);
 
+// ★ B-11 A-1: assessArtifact から使う JSON フィールド抽出（定義は匿名名前空間末尾）。
+std::string jsonFieldToken(std::string_view json, std::string_view key);
+
 std::filesystem::path artifactRoot()
 {
     return std::filesystem::current_path() / "evidence";
@@ -99,7 +102,8 @@ std::string runtimeRunId()
 
 std::string withRuntimeMetadata(std::string_view rawJson,
                                 std::string_view runId,
-                                std::uint64_t generatedAtNs)
+                                std::uint64_t generatedAtNs,
+                                bool authoredByExporter)
 {
     std::string json(rawJson);
     if (json.empty()) {
@@ -120,7 +124,11 @@ std::string withRuntimeMetadata(std::string_view rawJson,
 
     std::string metadata;
     if (!hasProvenance) {
-        metadata += ",\"provenance\":\"runtime\"";
+        // ★ B-11 A-1: provenance は「誰が測ったか」の主張であり、エクスポータが
+        //   既存ファイルへ勝手に付けてはいけない。自分で書いた placeholder だけを
+        //   runtime と名乗り、他所から来たファイルは unattributed（＝未測定）にする。
+        metadata += authoredByExporter ? ",\"provenance\":\"runtime\""
+                                       : ",\"provenance\":\"unattributed\"";
     }
     if (!hasRunId) {
         metadata += ",\"runId\":\"" + escapeJson(runId) + "\"";
@@ -146,10 +154,117 @@ void ensureArtifactRuntimeMetadata(const std::filesystem::path& path,
         return;
     }
 
-    const auto enriched = withRuntimeMetadata(existing, runId, generatedAtNs);
+    // ★ B-11 A-1: 既存 artifact には runId / generatedAtNs だけを補う。provenance は
+    //   生成主体（各 emitter）が名乗るものなので、ここでは unattributed として残し、
+    //   実測判定（assessArtifact）で fail-closed に落とす。
+    const auto enriched = withRuntimeMetadata(existing, runId, generatedAtNs, /*authoredByExporter=*/false);
     if (enriched != existing) {
         writeTextFile(path, enriched);
     }
+}
+
+// ★ B-11 A-1: artifactDetail[].measured の根拠。
+//   「ファイルが存在する」と「実測由来である」を分離し、provenance / status と
+//   必須メタデータの有無から判定する。判定に迷う入力はすべて未測定へ倒す（fail-closed）。
+struct ArtifactAssessment
+{
+    bool exists = false;
+    bool measured = false;
+    std::string provenance = "missing";
+    std::string status = "missing";
+    std::string reason = "not_written_in_this_run";
+};
+
+bool looksLikeJsonObject(std::string_view text)
+{
+    std::size_t first = 0;
+    while (first < text.size() && (text[first] == ' ' || text[first] == '\t'
+                                   || text[first] == '\r' || text[first] == '\n'))
+        ++first;
+    std::size_t last = text.size();
+    while (last > first && (text[last - 1] == ' ' || text[last - 1] == '\t'
+                            || text[last - 1] == '\r' || text[last - 1] == '\n'))
+        --last;
+    if (last <= first || text[first] != '{' || text[last - 1] != '}')
+        return false;
+
+    // 括弧の対応だけを見る（文字列リテラル内の括弧は数えない）。
+    int depth = 0;
+    bool inString = false;
+    bool escaped = false;
+    for (std::size_t i = first; i < last; ++i) {
+        const char c = text[i];
+        if (inString) {
+            if (escaped) { escaped = false; }
+            else if (c == '\\') { escaped = true; }
+            else if (c == '"') { inString = false; }
+            continue;
+        }
+        if (c == '"') { inString = true; }
+        else if (c == '{') { ++depth; }
+        else if (c == '}') { if (--depth < 0) return false; }
+    }
+    return depth == 0 && !inString;
+}
+
+bool parsesAsPositiveInteger(std::string_view token)
+{
+    if (token.empty())
+        return false;
+    for (char c : token)
+        if (c < '0' || c > '9')
+            return false;
+    return token != std::string(static_cast<std::size_t>(token.size()), '0');
+}
+
+ArtifactAssessment assessArtifact(const std::filesystem::path& path, bool existedBeforeExport)
+{
+    // exists は「エクスポート前から存在したか」を表す。実測判定は、エクスポータが
+    // この run で書いた placeholder も含めて、いま置かれている内容で行う
+    // （mutation_fault_trace のように、エクスポータ自身が実測値を書く artifact がある）。
+    ArtifactAssessment result;
+    result.exists = existedBeforeExport;
+
+    const auto text = readTextFile(path);
+    if (text.empty()) {
+        result.reason = existedBeforeExport ? "empty_file" : "not_written_in_this_run";
+        return result;
+    }
+
+    if (!looksLikeJsonObject(text)) {
+        result.reason = "malformed_json";
+        return result;
+    }
+
+    result.provenance = jsonFieldToken(text, "provenance");
+    result.status = jsonFieldToken(text, "status");
+    const auto runId = jsonFieldToken(text, "runId");
+    const auto generatedAtNs = jsonFieldToken(text, "generatedAtNs");
+
+    if (result.provenance.empty()) {
+        result.provenance = "missing";
+        result.reason = "provenance_missing";
+        return result;
+    }
+
+    if (result.provenance != "runtime") {
+        result.reason = "provenance_" + result.provenance;
+        return result;
+    }
+
+    if (runId.empty() || generatedAtNs.empty() || !parsesAsPositiveInteger(generatedAtNs)) {
+        result.reason = "runtime_metadata_missing";
+        return result;
+    }
+
+    if (result.status == "not_measured") {
+        result.reason = "status_not_measured";
+        return result;
+    }
+
+    result.measured = true;
+    result.reason.clear();
+    return result;
 }
 
 // ── テレメトリJSON生成ヘルパー (P1-5) ──
@@ -416,7 +531,8 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         const auto path = root / name;
         const bool exists = fileExistsAndNonEmpty(path);
         if (!exists) {
-            const auto contentWithMetadata = withRuntimeMetadata(content, runId, generatedAtNs);
+            const auto contentWithMetadata = withRuntimeMetadata(content, runId, generatedAtNs,
+                                                                 /*authoredByExporter=*/true);
             writeTextFile(path, contentWithMetadata);
         } else {
             ensureArtifactRuntimeMetadata(path, runId, generatedAtNs);
@@ -431,13 +547,19 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         manifest += "\"";
         first = false;
 
-        // ★ B-11: 各 artifact が実測か placeholder かを明示する
+        // ★ B-11 A-1: 各 artifact が実測か placeholder かを明示する
         //   （生成が成功したことは ISR 安全性の一般保証ではない）。
+        //   measured は「ファイルが存在する」ではなく「実測由来である」を意味する。
+        const auto assessment = assessArtifact(path, exists);
         if (!firstDetail) {
             detail += ",\n";
         }
         detail += std::string("    {\"name\":\"") + name + "\",\"source\":\""
-                + artifactSource(name) + "\",\"measured\":" + (exists ? "true" : "false") + "}";
+                + artifactSource(name) + "\",\"exists\":" + (assessment.exists ? "true" : "false")
+                + ",\"measured\":" + (assessment.measured ? "true" : "false")
+                + ",\"provenance\":\"" + escapeJson(assessment.provenance) + "\""
+                + ",\"status\":\"" + escapeJson(assessment.status) + "\""
+                + ",\"reason\":\"" + escapeJson(assessment.reason) + "\"}";
         firstDetail = false;
     }
 
