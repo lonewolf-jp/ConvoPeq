@@ -559,6 +559,20 @@ def check_tls_exit():
     assert r2.writer_exit_release(s0, g0) == "closed"
     assert r2.free == before
 
+    # 終了処理が inflight を増やした直後に reset が閉鎖する順序
+    r4 = RecorderState(1)
+    r4.writer_enter(); s4 = r4.writer_acquire(); g4 = r4.writer_generation(); r4.writer_exit()
+    r4.inflight += 1                     # 終了処理の step 1
+    r4.reset_close()
+    assert r4.reset_wait() is False      # 終了処理が入っているので reset は進めない
+    before4 = list(r4.free)
+    assert r4.writer_exit_release(s4, g4) == "closed"
+    assert r4.free == before4
+    r4.inflight -= 1
+    assert r4.reset_wait() is True
+    r4.reset_bump()
+    assert r4.generation == g4 + 1
+
     # 世代が一致していれば解放する
     r3 = RecorderState(1)
     r3.writer_enter(); s1 = r3.writer_acquire(); g1 = r3.writer_generation(); r3.writer_exit()
