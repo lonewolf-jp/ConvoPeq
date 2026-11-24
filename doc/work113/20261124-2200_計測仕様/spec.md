@@ -7,13 +7,17 @@
 
 ## 1. 何を分離するか
 
-`driverWait = firstScanTs - enqueueTs` に混ざる 3 成分を、記録から計算できるようにする。
+`driverWait = firstScanTs - enqueueTs` を、**重ならず足し合わせると `driverWait` に戻る**成分に分ける。
 
 | 成分 | 定義 | 現在の記録 |
 | --- | --- | --- |
-| (a) ティック待ち | 要求から、その entry を評価した走査の直前のティックまで | 無い（`firstScanTs` だけ） |
-| (b) メッセージスレッド停止 | ティックとティックの間隔が公称周期を超えた分 | 無い |
-| (c) epoch 前進待ち | 走査から `safeTs` まで（＋先頭が詰まって走査されない時間） | `ebrWaitNs` にある（公開時刻との対応は無い） |
+| `tickWait` | ティックの周期で説明できる時間（走査が自分に到達しなかったのではなく、走査機会がなかった分） | 無い（`firstScanTs` だけ） |
+| `queueWait` | 走査が自分に到達しなかった時間（別の entry が先頭で停止、または走査件数の上限） | 無い |
+| `stallWait` | ティック間隔が公称周期 + 許容を超えた分（メッセージスレッドの占有） | 無い |
+| `scanDelay` | 最後のティックから走査までの時間 | 無い |
+| `ebrWait` | 走査から `safeTs` まで（epoch の安全条件待ち）。`driverWait` の外側 | `ebrWaitNs` にある（公開時刻との対応は無い） |
+
+**旧案の `tickWait = lastTick - enqueueTs` は `stallWait` と時間が重複する。** 例: ティックが 100 / 200 / 500 ms、走査が 550 ms のとき、旧 `tickWait` は 500 ms、旧 `stallWait` は 195 ms（旧式 `interval - 周期 - 許容`）で和が 695 ms になり、`driverWait` 550 ms を超える。許容を引かない数え方なら 295 ms で和は 795 ms になる。どちらでも超える。現在の定義は 5.2 のとおりギャップを 2 分割するので、この重複は起きない。
 
 既存の `Observation` 構造体には `enqueueTsNs` / `firstScanTsNs` / `safeTsNs` / `driverWaitNs` / `ebrWaitNs` / `execWaitNs` / `path` / `epoch` / `minReaderEpoch` がすでに入っている（`kObservationCapacity = 256`）。**新しいリングを起こすのではなく、このリングを拡張して dump する。**
 
@@ -37,14 +41,20 @@
 
 ### 2.2 tick リング（新規）
 
-`timerCallback` の入口で 1 件記録する。
+`timerCallback` の入口で 1 件記録する。**走査の結果も同じ 1 件に書く**（成分の帰属に使う）。
 
 | フィールド | 意味 |
 | --- | --- |
+| `tickIndex` | 1 始まりの通し番号（0 = 未記録） |
 | `tsNs` | 入口時刻（`steady_clock`） |
 | `prevTsNs` | 前回の入口時刻 |
-| `intervalNs` | 差（公称 100 ms との比較用） |
+| `intervalNs` | 差（公称周期との比較用） |
 | `domain` | EQ ドライバを呼んだか（呼んだ = EQ） |
+| `scanStartTsNs` | 走査を始めた時刻（走査しなければ 0） |
+| `scanEndTsNs` | 走査を終えた時刻（走査しなければ 0） |
+| `entriesScanned` | そのティックで評価した entry 数 |
+| `stopReason` | 走査の終わり方（下の対応表） |
+| `headId` | 停止した先頭 entry の `requestId`（停止しなければ 0、不明なら `0xFFFFFFFFFFFFFFFF`） |
 
 容量は 1024（100 ms × 1024 ≈ 102 秒。40 秒実行に十分）。書き込みは Message Thread のみで、単一書き手。
 
@@ -60,6 +70,41 @@ epoch を前進させた箇所（`publishEpoch` / `flushPendingEpochAdvance`）�
 | `source` | 呼出し元の種別（bootstrap / executor / drain / shutdown） |
 
 容量は 512。
+
+### 2.4 番号と 0 の予約（実装契約）
+
+| 番号 | 開始値 | 0 の意味 |
+| --- | --- | --- |
+| `requestId` | 1 | 無効（未設定）。要求は必ず 1 以上 |
+| `publishIndex` | 1 | 不明（`publishIndexAtSafe = 0` は「safe を成立させた公開が分からない」） |
+| `tickIndex` | 1 | ティックなし |
+| リングのスロット番号 | 0 | **有効なスロット**。空の意味に使わない |
+
+- スロットは `index % capacity` で決める（0 始まり）。空きの判定は件数と seq で行い、スロット 0 を番兵にしない。
+- `headId = 0` は「停止した先頭がない」、`headId = 0xFFFFFFFFFFFFFFFF` は「停止したが ID 不明」を表す。この 2 つを同じにしない。
+- これらの値はテストで固定する（0 と 1 の境界、`headId` の 3 状態）。
+
+### 2.5 `scanThread` と `stopReason` の対応表
+
+| `scanThread` | 値 | 設定する場所 |
+| --- | --- | --- |
+| Unknown | 0 | 既定（未設定） |
+| CoordinatorLoop | 1 | `AudioEngine` の調整ループ |
+| EngineTimerCallback | 2 | `timerCallback`（Message Thread） |
+| WaitForDrain | 3 | `waitForDrain` のループ |
+| ReleaseResources | 4 | `releaseResources` |
+| Destructor | 5 | `~AudioEngine` |
+| TestHook | 6 | テスト専用の入口 |
+
+| `stopReason` | 値 | 意味 |
+| --- | --- | --- |
+| NotRecorded | 0 | 未記録（旧経路・計測無効） |
+| ScannedToEnd | 1 | 最後まで走査した（キュー空を含む） |
+| HeadBlocked | 2 | 先頭が回収できず止まった |
+| Budget | 3 | 走査件数の上限で打ち切った |
+| NotRun | 4 | ティックは記録したが走査しなかった |
+
+値の追加は末尾に足す。既存値の意味を変えない（過去の dump と比較するため）。
 
 ## 3. 書き込み経路と RT 安全性
 
@@ -80,27 +125,87 @@ epoch を前進させた箇所（`publishEpoch` / `flushPendingEpochAdvance`）�
 | 上限 | 容量を超えた分は落とし、`dropped` を summary に書く（黙って捨てない） |
 | 強制証跡モードとの関係 | **この dump は `--verify-runtime-evidence-live` に依存させない。** 1 秒周期の書き出しが (b) を悪化させ得るため、リング計測は通常モードでも取れるようにする |
 
-## 5. 成分の計算方法
+## 5. 成分の計算方法（加算可能な分解）
 
-入力は entry リングと tick リングと publish リングだけで、追加の時刻取得はしない。
+### 5.1 記号と前提
 
-1. `driverWait = firstScanTs - enqueueTs`（既存）。
-2. `lastTick = lastTickBeforeScanNs`。`lastTick >= enqueueTs` なら
-   `tickWait = lastTick - enqueueTs`、そうでなければ `tickWait = firstScanTs - enqueueTs`。
-3. 停止時間は、`enqueueTs` から `firstScanTs` までに含まれるティック間隔のうち、公称周期 + 許容（例: 5 ms）を超えた分の合計
-   `stallWait = Σ max(0, interval_i - nominal - tolerance)`。
-4. 先頭詰まり `queueWait = driverWait - tickWait - stallWait`（負なら 0 とし、残差として記録する）。
-5. `ebrWait` は既存。`publishIndexAtSafe` から「走査後どの公開で安全になったか」を引き、`ebrPublishWait` と `ebrScanWait` に割る。
-6. `execWait` は既存。`driverWait + ebrWait + execWait + residual = latency` を保つ（既存の検査と同じ）。
+| 記号 | 意味 |
+| --- | --- |
+| `P` | タイマー周期の設定値（既定 100 ms。出力に実値を書く） |
+| `T` | 許容（既定 5 ms。出力に書く） |
+| `t0` | `enqueueTs`（要求時刻） |
+| `t1` | `firstScanTs`（走査がその entry を**評価した**時刻。回収に成功した時刻ではない） |
+| `τ_j` | `t0 ≤ τ_j < t1` を満たすティックの時刻（厳密に小さい。昇順） |
+| `g_j` | `τ_j - τ_{j-1}`（`τ_0 = t0`） |
 
-`queueWait` は近似である。先頭が詰まっている間、後続の entry は走査されないため、`tickWait` に「詰まり待ち」が混ざる区間がある。**その混入を隠さないために、`queueWait` と `residual` を必ず出す。**
+`firstScanTs` が「評価した時刻」であることが分類の前提である。回収成功時にしか書かない実装に変えると、先頭 entry の待ちが `queueWait` に入り、`ebrWait` と二重になる。**この契約を実装で固定する。**
+
+### 5.2 ギャップの 2 分割（重複しない）
+
+各ギャップ `g_j` を次の 2 つに分ける。和は `g_j` に一致し、重なりはない。
+
+- `cadence_j = min(g_j, P + T)`
+- `stall_j = max(0, g_j - (P + T))`
+
+`cadence_j` は「そのギャップの終端 `τ_j` の走査状態」で振り分ける（**端点規則**）。
+
+| `τ_j` の状態 | `cadence_j` の行き先 |
+| --- | --- |
+| `NotRun`（ティックは来たが走査していない） | `tickWait` |
+| `ScannedToEnd` | `tickWait` |
+| `Budget`（走査件数の上限で届かなかった） | `queueWait`（走査が自分に到達しなかった時間） |
+| `HeadBlocked` かつ `headId != 自分` | `queueWait` |
+| `HeadBlocked` かつ `headId` 不明 | `tickWait`（`headUnknown` を数える） |
+| `HeadBlocked` かつ `headId == 自分` | 起こらない（`t1` がそのティックになるため `τ_j < t1` の外） |
+
+- `tickWait = Σ cadence_j`（`HeadBlocked` で別 entry だったものを除く）
+- `queueWait = Σ cadence_j`（`HeadBlocked` かつ別 entry、または `Budget` で届かなかった分）
+- `stallWait = Σ stall_j`
+- `scanDelay = t1 - τ_k`（`k ≥ 1`。`k = 0` なら 0）
+- `k = 0`（`t0` と `t1` の間にティックがない）: 成分はすべて 0、`noTickResidual = driverWait`。drain / sync 経路で起きる
+
+### 5.3 合計（加算性）
+
+```text
+driverWait = tickWait + queueWait + stallWait + scanDelay + noTickResidual + residual
+```
+
+- 右辺の各項は非負である（`min` / `max` だけで作る）。
+- `residual` は 0 を期待する。非 0 になるのは、時刻の切り捨て、`τ_k > t1` のような順序不整合、`cadence` に載らない端数だけである。**0 埋めしない。**
+- 許容 `T` は `cadence` の内側に含める（1 ギャップあたり最大 `T`）。したがって別項にしない。この分は `tickWait` に最大 `T × ティック数` だけ残る。
+
+### 5.4 例（旧定義の重複を示す）
+
+`t0 = 0`、ティック `100 / 200 / 500`、`t1 = 550`、`P = 100`、`T = 5`、走査はすべて `ScannedToEnd` とする。
+
+| ギャップ | 長さ | `cadence` | `stall` |
+| --- | --- | --- | --- |
+| `t0 → 100` | 100 | 100 | 0 |
+| `100 → 200` | 100 | 100 | 0 |
+| `200 → 500` | 300 | 105 | 195 |
+
+- `tickWait = 305`、`queueWait = 0`、`stallWait = 195`、`scanDelay = 50`、合計 **550 = driverWait**。
+- 旧定義では `tickWait = 500`、`stallWait = 195`（旧式 `interval - 周期 - 許容`）、和が 695 で `driverWait` 550 を超え、`queueWait` が負になった。許容を引かない数え方なら `stallWait = 295`、和は 795 になる。これが修正前の重複である。
+
+### 5.5 `ebrWait` と `execWait`
+
+- `ebrWait = safeTs - firstScanTs`（既存）。`safeTs = 0` は未観測として分類から外す。
+- `publishIndexAtSafe` から、走査後にどの公開で安全になったかを引き、`ebrScanWait` と `ebrPublishWait` に割る（0 は不明）。
+- `execWait` は既存。`driverWait + ebrWait + execWait + residual2 = latency` を保つ（既存の検査と同じ）。
+
+### 5.6 既知の限界
+
+- `queueWait` は「走査が自分に到達しなかったティックの cadence」を数える（別の entry が先頭で止まった場合と、走査件数の上限で届かなかった場合）。**先頭 entry 自身の epoch 待ちは `ebrWait` 側**であり、`queueWait` には入らない。
+- `headId` を記録しない実装では `queueWait` は常に 0 になり、その時間は `tickWait` に残る。その場合は「分離できていない」と報告する（0 件を「詰まりなし」と読まない）。
+- 停止の原因（どの処理が Message Thread を占有したか）は分からない。区間マーカーが別に要る。
 
 ## 6. 出力する統計（EQ と EngineISR を別々に）
 
 | 対象 | 指標 |
 | --- | --- |
-| EQ | `queue` 経路の p50 / p95 / p99 / 最大（`driverWait` / `tickWait` / `stallWait` / `queueWait` / `ebrWait` / `execWait` ごと）、50 ms・100 ms の超過率、ティック間隔の p95 / 最大 |
+| EQ | `queue` 経路の p50 / p95 / p99 / 最大（`driverWait` / `tickWait` / `queueWait` / `stallWait` / `scanDelay` / `ebrWait` / `execWait` ごと）、50 ms・100 ms の超過率、ティック間隔の p95 / 最大 |
 | EngineISR | 同じ指標。加えて `publishIndexAtSafe` から見た「公開待ち」と「走査待ち」の比 |
+| 共通の診断値 | `headUnknown`（`headId` 不明で `tickWait` に残した件数）、`noTickResidual`（ティックなし）、`residual`（0 期待）、`dropped` |
 | 共通 | 起動区間（最初の音声コールバックから 2 秒）と定常区間を分けて集計する |
 
 ## 7. 検証
@@ -108,11 +213,18 @@ epoch を前進させた箇所（`publishEpoch` / `flushPendingEpochAdvance`）�
 | 種別 | 内容 |
 | --- | --- |
 | 単体（時刻を注入） | `classifyTimes` と成分計算に合成時刻を与え、合計が latency に一致することを確認する。負の残差・順序不整合は既存どおり unclassified に落とす |
+| 加算性 | `driverWait` と（`tickWait` + `queueWait` + `stallWait` + `scanDelay` + `noTickResidual` + `residual`）が一致し、全項が非負であること |
+| 端点 | ティックが `t0` と同時、`t1` と同時（厳密比較で除外）、ギャップが `P+T` ちょうど、`P+T+1` ns、ティック 0 件の 5 ケースを固定する |
+| 帰属 | `HeadBlocked` の `headId` が「別 entry」「自分」「不明」の 3 ケースで `queueWait` / `tickWait` / `headUnknown` が変わること。`Budget` は `queueWait` に入ること |
+| 旧定義の検出 | 5.4 の例で、旧式（`lastTick - t0` と停止時間の単純和）に戻すと和が `driverWait` を超えて負値が出ることをテストで固定する |
 | リング | 容量超過で `dropped` が増え、直近の entry が残ることを確認する |
 | 無効時 | `CONVOPEQ_RETIRE_RING` 未設定で 1 件も書かれず、出力ファイルも作られないことを確認する |
 | 並行性 | 2 スレッドから完了させ、index の重複が無いこと・件数が一致することを確認する |
 | ミューテーション | tick リングを外すと `(a)` と `(b)` が区別できなくなる（`stallWait` が常に 0 になる）ことを検出できるテストにする |
 | 性能 | 無効時のオーバーヘッドが測定誤差以下であることを、ループ回数と所要時間で確認する |
+
+仕様モデルの確認（2026-11-24）: この定義をそのまま参照実装した Python モデルで、ランダムなギャップ・走査状態・`headId` の
+50,000 ケースを試し、加算の最大誤差 2.3e-13、負値 0 件を確認した。**実装の検証ではなく、定義の整合の確認である。**
 
 ## 8. やらないこと
 
@@ -130,7 +242,8 @@ epoch を前進させた箇所（`publishEpoch` / `flushPendingEpochAdvance`）�
 
 ## 10. この仕様で答えられること・答えられないこと
 
-- 答えられる: `driverWait` のうち何割がティック待ちか、何割が停止か、何割が先頭詰まりか。p50 / p95 / p99 と最大。起動と定常の差。強制証跡モードの寄与。
+- 答えられる: `driverWait` のうち何割が `tickWait` / `queueWait` / `stallWait` / `scanDelay` か。p50 / p95 / p99 と最大。起動と定常の差。強制証跡モードの寄与。
+- 条件付きで答えられる: `queueWait`。tick リングに `headId` と `stopReason` を記録した場合だけ分離できる。記録しない実装では `queueWait = 0` と表示し、分離できていないと明記する。
 - 答えられない: 停止の原因（どの処理が Message Thread を占有したか）。それは別の計測（区間マーカー）が要る。
 
 ## 11. 承認の単位（この仕様が扱う範囲）

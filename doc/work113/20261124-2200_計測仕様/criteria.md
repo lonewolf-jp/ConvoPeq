@@ -48,7 +48,8 @@
 - `driverWait` / `ebrWait` / `execWait` / `unclassified` の p50 / p95 / p99 / 最大。
 - 50 ms と 100 ms の超過率（分母と件数を併記）。
 - ティック間隔の p95 / 最大。
-- **成分分離後**は `tickWait` / `stallWait` / `queueWait` / `ebrPublishWait` / `ebrScanWait` を追加する（`doc/work113/20261124-2200_計測仕様/spec.md`）。
+- **成分分離後**は `tickWait` / `queueWait` / `stallWait` / `scanDelay` / `ebrPublishWait` / `ebrScanWait` を追加する（`doc/work113/20261124-2200_計測仕様/spec.md`）。
+  これらは加算可能で、`driverWait = tickWait + queueWait + stallWait + scanDelay + noTickResidual + residual` を満たす。`tickWait` に停止時間を重ねない（旧案の重複は撤回）。`queueWait` は tick リングの `headId` / `stopReason` が揃って初めて分離できる。
 
 ### 3.3 合否
 
