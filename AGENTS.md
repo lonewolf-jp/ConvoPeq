@@ -1163,6 +1163,17 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   検出力: 8 consumer × 300 head で確定回数 **300**、欠陥版（load → store）は **304** で FAIL。
   ctest 72/72。**注意**: `copy2` でヘッダを戻すと mtime が古いままで Ninja が再ビルドを省略する
   （今回も 1 回それで古いバイナリを測った）。戻したら必ず `os.utime` する。
+- **Phase 1 レビュー対応 第 7 版（2026-11-25 13:27・`doc/work113/20261125-1327_レビュー対応7/report.md`）**。
+  R7 で残した 2 点（付随値の occupant 間整合・payload 読み取りとスロット再利用）は同じ原因なので、
+  **consumer claim** で解いた。`reclaim()` は先頭で `exchange(true)` を 1 回だけ試し、取れなければ
+  何もせず 0 を返す（待たない・スピンしない）。評価・dequeue・seq 解放・deleter 実行までを claim の
+  内側に置き、RAII で解放する。producer の再利用条件は `seq == pos` なので、payload 読み取り中に
+  スロットが再利用されることはない。`peekHead()` も同じ claim を取り、取れなければ false（推定しない）。
+  `drainAllUnsafe()` は shutdown 専用の前提を変えない。`atomic_ref` は
+  `is_always_lock_free` / `required_alignment=8` / `offsetof=48` / `sizeof=56` を static_assert で固定。
+  決定的試験: claim 保持中は別 consumer の reclaim が 0、deleter 0 回、`peekHead` が false。
+  claim を外す変異版では 4 件 FAIL。20,000 件 × 3 consumer の再利用試験で freed=20,000・
+  `firstScanCaptureWins`=20,000。テスト 10 回連続失敗 0、ctest 72/72（200.4 秒）。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ
