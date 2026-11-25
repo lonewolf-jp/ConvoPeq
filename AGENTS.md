@@ -1129,6 +1129,13 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   `sampleWritesTotal` / `sampleRetained` を追加し、`dropped` は `totalWrites - retained` の合計にした。
   実測 12 秒で sample 82,756 件が **ring 1 に集中**（他のリングは 0〜11 件）し、保持 81 件。
   ctest **72/72**。**未決**: sample 容量（間引きなし・値は分布を見て決定）、lag 未算出、診断 ON のフルビルド。
+- **Phase 1 レビュー対応 第 3 版（2026-11-25 09:58・`doc/work113/20261125-0958_レビュー対応3/report.md`）**。
+  50 ms / 100 ms の判定を **`>` に統一**（「超」の指標名と一致）。`safeObservationLag` は entry ごとの
+  `safeObservationLagValid` と summary の `safeObservationLagMeasuredCount` を出し、算出 0 件なら
+  p50/p95/max を **`null`** にする（0 の実測は統計に含める）。算出は 2 段階（同時刻の並び順に依存しない）。
+  sample 容量は **1 本 262,144 件 × 8 本 = 96 MiB** に変更（Owner 承認・`SPEC-DELTA-v6.7.md`）。
+  12 秒で **破棄 0**、ピーク Working Set の差 98,893,824 B（≈94.3 MiB）。実測の `safeObservationLagMeasuredCount` は 0
+  （偽→真の遷移を観測した entry が無い。`ebrWait>0` の 3 件は `drainAll` で真を観測せず `safeAtDestroyOnly`）。ctest 72/72。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ

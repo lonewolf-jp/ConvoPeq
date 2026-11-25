@@ -50,6 +50,11 @@ void enableEnv()
 #endif
 }
 
+std::string joinPath (const std::filesystem::path& dir, const char* name)
+{
+    return (dir / name).string();
+}
+
 std::size_t countLines (const std::string& path)
 {
     std::ifstream in (path.c_str(), std::ios::binary);
@@ -250,6 +255,82 @@ int main()
             check (value ("\"observationSparse\"") == 0ull, "observationSparse is false for a 50us lag");
         }
         check (found, "EBR entry found in dump");
+
+        // (6a-2) 50 ms / 100 ms の境界は「超」（>）で数える
+        {
+            check (r->enableAndReset(), "reopen before the boundary check");
+            auto addEntry = [r] (std::uint64_t id, std::uint64_t latency) {
+                PerEntryRecord e;
+                e.requestId = id;
+                e.requestTsNs = 10'000'000;
+                e.destroyTsNs = 10'000'000 + latency;
+                e.domain = static_cast<std::uint8_t> (PerEntryDomain::EQ);
+                e.path = 3;
+                r->recordEntry (e);
+            };
+            addEntry (6001, 50'000'000ull);      // ちょうど 50 ms -> 超過ではない
+            addEntry (6002, 50'000'001ull);      // 超過
+            addEntry (6003, 100'000'000ull);     // ちょうど 100 ms -> 超過ではない
+            addEntry (6004, 100'000'001ull);     // 超過
+
+            const std::string boundaryPath = (dir / "retire_entries_boundary.jsonl").string();
+            check (r->dumpAllTo (boundaryPath.c_str()), "dump for the boundary check");
+
+            std::size_t gt50 = 0;
+            std::size_t gt100 = 0;
+            std::size_t eqQueue = 0;
+            bool exact50Seen = false;
+            bool exact100Seen = false;
+
+            std::ifstream in2 (boundaryPath.c_str());
+            std::string l;
+            while (std::getline (in2, l))
+            {
+                if (l.find ("\"domain\":\"EQ\"") == std::string::npos
+                    || l.find ("\"path\":3") == std::string::npos)
+                    continue;
+                const auto latPos = l.find ("\"latencyNs\":");
+                if (latPos == std::string::npos)
+                    continue;
+                const auto colon = l.find (':', latPos);
+                const auto latency = std::strtoull (l.c_str() + colon + 1, nullptr, 10);
+                ++eqQueue;
+                if (latency > 50'000'000ull)
+                    ++gt50;
+                if (latency > 100'000'000ull)
+                    ++gt100;
+                if (latency == 50'000'000ull)
+                    exact50Seen = true;
+                if (latency == 100'000'000ull)
+                    exact100Seen = true;
+            }
+
+            check (exact50Seen && exact100Seen, "boundary entries are present in the dump");
+
+            std::ifstream sum (joinPath (dir, "retire_split_summary.json").c_str());
+            std::string sline ((std::istreambuf_iterator<char> (sum)),
+                               std::istreambuf_iterator<char>());
+
+            const auto readSummaryNumber = [&sline] (const char* key) -> unsigned long long {
+                const std::string k (key);
+                const auto pos = sline.find (k);
+                if (pos == std::string::npos)
+                    return 0;
+                const auto colon = sline.find (':', pos + k.size());
+                return std::strtoull (sline.c_str() + colon + 1, nullptr, 10);
+            };
+
+            check (readSummaryNumber ("\"queueCount\"") == eqQueue,
+                   "summary queueCount matches the JSONL");
+            check (readSummaryNumber ("\"queueOver50ms\"") == gt50,
+                   "summary queueOver50ms counts strictly greater than 50 ms");
+            check (readSummaryNumber ("\"queueOver100ms\"") == gt100,
+                   "summary queueOver100ms counts strictly greater than 100 ms");
+            check (readSummaryNumber ("\"sampleRingCapacity\"") == 262'144ull,
+                   "sample ring capacity is 262144 per ring");
+            check (readSummaryNumber ("\"safeObservationLagMeasuredCount\"") >= 1ull,
+                   "measured lag count is reported");
+        }
 
         // dump は記録を閉じるので、以降のテストのために開き直す
         check (r->enableAndReset(), "reopen after EBR dump");

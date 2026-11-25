@@ -144,6 +144,7 @@ struct EbrSplit
     bool safeAtDestroyOnly = false;
     bool safeWithoutPublish = false;
     std::uint64_t safeObservationLag = 0;
+    bool safeObservationLagValid = false;
     bool observationSparse = false;
 };
 
@@ -189,26 +190,31 @@ EbrSplit deriveEbr (const PerEntryRecord& e, const EbrViews& v)
     std::sort (obs.begin(), obs.end(),
                [] (const Observation& a, const Observation& b) { return a.ts < b.ts; });
 
+    // 2 段階で求める（同時刻の並び順に依存しないようにする）。
+    //   1) 最初に真を観測した時刻 safeTs
+    //   2) safeTs より前にある最後の偽観測
     std::uint64_t safeTs = 0;
     bool safeFound = false;
-    std::uint64_t lastFalseTs = 0;
-    bool lastFalseFound = false;
-
     for (const auto& o : obs)
     {
-        if (o.isSafe)
+        if (o.isSafe && (! safeFound || o.ts < safeTs))
         {
-            if (! safeFound)
-            {
-                safeTs = o.ts;
-                safeFound = true;
-            }
+            safeTs = o.ts;
+            safeFound = true;
         }
-        else if (! safeFound && (! lastFalseFound || o.ts > lastFalseTs))
+    }
+
+    std::uint64_t lastFalseTs = 0;
+    bool lastFalseFound = false;
+    if (safeFound)
+    {
+        for (const auto& o : obs)
         {
-            // 最初に真を観測する前の、最後の偽観測だけを候補にする。
-            lastFalseTs = o.ts;
-            lastFalseFound = true;
+            if (! o.isSafe && o.ts < safeTs && (! lastFalseFound || o.ts > lastFalseTs))
+            {
+                lastFalseTs = o.ts;
+                lastFalseFound = true;
+            }
         }
     }
 
@@ -222,6 +228,7 @@ EbrSplit deriveEbr (const PerEntryRecord& e, const EbrViews& v)
     if (safeFound && lastFalseFound && safeTs >= lastFalseTs)
     {
         s.safeObservationLag = safeTs - lastFalseTs;
+        s.safeObservationLagValid = true;
         s.observationSparse = (s.safeObservationLag > kTimerPeriodNs + kTimerToleranceNs);
     }
 
@@ -337,6 +344,7 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
     std::uint64_t safeAtDestroyOnly = 0;
     std::uint64_t safeWithoutPublish = 0;
     std::uint64_t observationSparse = 0;
+    std::uint64_t safeObservationLagMeasured = 0;
     Stats safeObservationLag;
     std::uint64_t t0Published = 0;
     std::uint64_t t0Rt = 0;
@@ -358,8 +366,11 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
             ++safeWithoutPublish;
         if (ebr.observationSparse)
             ++observationSparse;
-        if (ebr.safeObservationLag != 0u)
-            safeObservationLag.add (ebr.safeObservationLag);
+        if (ebr.safeObservationLagValid)
+        {
+            ++safeObservationLagMeasured;
+            safeObservationLag.add (ebr.safeObservationLag);   // 0 も実測値として含める
+        }
         // 未走査（firstScanTs == 0）は差分を出さない。0 を欠測の番兵にしないため、
         // ここでは「未走査」を 0 として出力し、集計では scanned と分けて扱う。
         const bool scanned = (e.firstScanTsNs != 0u);
@@ -375,16 +386,16 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
 
         DomainAggregate& agg = (e.domain == static_cast<std::uint8_t> (PerEntryDomain::EQ)) ? eqAgg : isrAgg;
         ++agg.count;
-        if (latency >= 50'000'000ull)
+        if (latency > 50'000'000ull)     // 「50 ms 超」（境界値は含めない）
             ++agg.over50ms;
-        if (latency >= 100'000'000ull)
+        if (latency > 100'000'000ull)    // 「100 ms 超」
             ++agg.over100ms;
         if (e.path == 3u)   // Path::Queue（EQ の分母）
         {
             ++agg.queueCount;
-            if (latency >= 50'000'000ull)
+            if (latency > 50'000'000ull)
                 ++agg.queueOver50ms;
-            if (latency >= 100'000'000ull)
+            if (latency > 100'000'000ull)
                 ++agg.queueOver100ms;
             agg.queueLatency.add (latency);
         }
@@ -410,7 +421,8 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
                        "\"scanned\":%s,\"scanToDestroyNs\":%llu,\"enqueueDelayMeasured\":%s,"
                        "\"ebrWaitNs\":%llu,\"ebrPublishWaitNs\":%llu,\"ebrReaderWaitNs\":%llu,"
                        "\"execWaitNs\":%llu,\"safeAtDestroyOnly\":%s,\"safeWithoutPublish\":%s,"
-                       "\"safeObservationLagNs\":%llu,\"observationSparse\":%s}\n",
+                       "\"safeObservationLagNs\":%llu,\"safeObservationLagValid\":%s,"
+                       "\"observationSparse\":%s}\n",
                        static_cast<unsigned long long> (e.requestId),
                        domainName (e.domain),
                        static_cast<unsigned> (e.domain),
@@ -439,6 +451,7 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
                        ebr.safeAtDestroyOnly ? "true" : "false",
                        ebr.safeWithoutPublish ? "true" : "false",
                        static_cast<unsigned long long> (ebr.safeObservationLag),
+                       ebr.safeObservationLagValid ? "true" : "false",
                        ebr.observationSparse ? "true" : "false");
         entriesFile << line;
     }
@@ -567,9 +580,17 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
         summary << "  \"safeAtDestroyOnly\": " << safeAtDestroyOnly << ",\n";
         summary << "  \"safeWithoutPublish\": " << safeWithoutPublish << ",\n";
         summary << "  \"observationSparse\": " << observationSparse << ",\n";
-        summary << "  \"safeObservationLag\": {\"p50\": " << safeObservationLag.percentile (0.5)
-                << ", \"p95\": " << safeObservationLag.percentile (0.95)
-                << ", \"max\": " << safeObservationLag.max() << "},\n";
+        summary << "  \"safeObservationLagMeasuredCount\": " << safeObservationLagMeasured << ",\n";
+        summary << "  \"safeObservationLag\": {";
+        if (safeObservationLagMeasured == 0)
+            summary << "\"p50\": null, \"p95\": null, \"max\": null";
+        else
+            summary << "\"p50\": " << safeObservationLag.percentile (0.5)
+                    << ", \"p95\": " << safeObservationLag.percentile (0.95)
+                    << ", \"max\": " << safeObservationLag.max();
+        summary << "},\n";
+        summary << "  \"sampleRingCapacity\": " << RetirePerEntryRecorder::kSampleCapacity << ",\n";
+        summary << "  \"sampleRingBytes\": " << RetirePerEntryRecorder::kSampleRingBytes << ",\n";
         summary << "  \"timerPeriodNs\": " << kTimerPeriodNs
                 << ", \"timerToleranceNs\": " << kTimerToleranceNs << ",\n";
 

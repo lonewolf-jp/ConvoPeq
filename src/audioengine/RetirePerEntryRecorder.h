@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <thread>
 
@@ -151,6 +152,9 @@ struct PerSampleRecord
     std::uint8_t pad[4] {};
 };
 
+static_assert (sizeof (PerSampleRecord) == 48, "PerSampleRecord size changed (capacity math)");
+static_assert (sizeof (PerEntryRecord) <= 96, "PerEntryRecord size changed");
+
 // --- Recorder ---------------------------------------------------------------
 
 class RetirePerEntryRecorder
@@ -165,10 +169,18 @@ public:
     static constexpr std::size_t kPublishRings = 4;
     static constexpr std::size_t kPublishCapacity = 128;
     static constexpr std::size_t kSampleRings = 8;
-    static constexpr std::size_t kSampleCapacity = 64;
+    // v6.7（2026-11-25 承認）: 20 秒測定を欠測なく覆う容量。1 本 2^18 件 × 8 本。
+    static constexpr std::size_t kSampleCapacity = 262'144;
+
+    // 計測有効時だけ確保する診断用メモリ（sample リング）。
+    static constexpr std::uint64_t kSampleRingBytes =
+        static_cast<std::uint64_t> (kSampleRings) * kSampleCapacity * 48ull;
 
     // 有効化されていなければ nullptr。呼出し側は必ず nullptr を許容する。
     static RetirePerEntryRecorder* instance() noexcept;
+
+    // 確保失敗の回数（プロセス全体）。
+    static std::atomic<std::uint64_t>& allocFailureCount() noexcept;
 
     [[nodiscard]] bool enabled() const noexcept
     {
@@ -623,6 +635,12 @@ private:
 
 // --- inline 定義（ヘッダのみで完結させる。dump だけ .cpp） -------------------
 
+inline std::atomic<std::uint64_t>& RetirePerEntryRecorder::allocFailureCount() noexcept
+{
+    static std::atomic<std::uint64_t> count { 0 };
+    return count;
+}
+
 inline RetirePerEntryRecorder* RetirePerEntryRecorder::instance() noexcept
 {
     // 環境変数は 1 回だけ読む。記憶領域はプロセス終了まで解放しない（spec 2.7）。
@@ -637,7 +655,18 @@ inline RetirePerEntryRecorder* RetirePerEntryRecorder::instance() noexcept
 
             recorder = new (std::nothrow) RetirePerEntryRecorder();
             if (recorder != nullptr)
+            {
                 (void) recorder->enableAndReset();
+            }
+            else
+            {
+                // 確保失敗は計測を無効にする（既存動作は維持）。1 度だけ stderr に残す。
+                allocFailureCount().fetch_add (1, std::memory_order_relaxed);
+                std::fprintf (stderr,
+                              "[per-entry] sample rings (%.1f MiB) could not be allocated; "
+                              "measurement disabled\n",
+                              static_cast<double> (kSampleRingBytes) / (1024.0 * 1024.0));
+            }
         }
     };
 
