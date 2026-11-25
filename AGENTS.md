@@ -1152,6 +1152,17 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   勝った 1 人だけが書く（`entry.firstScanTsNs` も CAS の内側）。読み手は stamp 一致のときだけ読む。
   ロックもスピンも使わない。`reclaim()` はキュー満杯時の同期 reclaim（`ISRRetireRouter.cpp:540-546`）で
   別スレッドからも入るため、単一 consumer を前提にしない。4 consumer × 500 回 × 20 連続で失敗 0。ctest 72/72。
+- **Phase 1 レビュー対応 第 6 版（2026-11-25 12:48・`doc/work113/20261125-1248_レビュー対応6/report.md`）**。
+  R6 の stamp は「記録中」に偶数値を使っていたため、**同じ値への CAS が必ず成功**し排他になっていなかった。
+  確定点を `entry.firstScanTsNs` の `compare_exchange(0 → 初回評価時刻)` へ移した（0 → 非 0 なので 2 人は勝てない）。
+  敗者は CAS が返した既存値を受け取り、書かない。stamp は `(seq << 1) | 1` の 1 種類だけで「記録中」を持たず、
+  付随値（minReader / currentEpoch / valid）を出した後に release で 1 回だけ公開する。
+  `firstScanTsNs` は**計測の有効・無効・確保失敗のすべてで `std::atomic_ref` 経由**に統一した
+  （`enqueue` は store(0)、`reclaim` は CAS、`drainAllUnsafe` / `peekHead` は load）。
+  スロットは 40 B、領域は 163,848 B。`sizeof` はベースと一致（246,080 / 診断 ON 278,848）。
+  検出力: 8 consumer × 300 head で確定回数 **300**、欠陥版（load → store）は **304** で FAIL。
+  ctest 72/72。**注意**: `copy2` でヘッダを戻すと mtime が古いままで Ninja が再ビルドを省略する
+  （今回も 1 回それで古いバイナリを測った）。戻したら必ず `os.utime` する。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ

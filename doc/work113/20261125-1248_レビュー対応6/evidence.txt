@@ -1,0 +1,33 @@
+初回評価の確定と atomic アクセスの実測（2026-11-25）
+=====================================================
+
+1. 確定回数（8 consumer × 300 head、開始バリア付き）
+   正しい CAS（compare_exchange 0 → 時刻） : wins=300 / heads=300 → PASS
+   欠陥版（load して 0 なら store）         : wins=304 / heads=300 → FAIL
+   欠陥版のヘッダは元に戻し、SHA-256 一致を確認（63e79cfd...）。
+
+   テスト: RetirePerEntryPublishEpochTests の (1d)。
+   各 round は新しい DeferredDeletionQueue を作り、epoch 1 の entry を 1 件 enqueue し、
+   minReaderEpoch=0（回収されない）で 8 スレッドが同時に reclaim する。
+   firstScanCaptureWins() が round ごとに 1 であることを合計で確認する。
+
+2. sizeof(DeferredDeletionQueue)
+   ベース 26c5b33f / Release : 246080 B
+   現在 / Release            : 246080 B
+   ベース / 診断 ON          : 278848 B
+   現在 / 診断 ON            : 278848 B
+
+   計測領域（ヒープ・計測有効時のみ）
+     PerEntryScanSlot        : 40 B
+     PerEntryScanSnapshot    : 163848 B（カウンタ 8 B + 4096 × 40 B）
+     上記は static_assert で固定。
+
+3. 確保回数（operator new 置換プローブ）
+   計測無効: prepare 0 / enqueue+reclaim 256 回 0 / storage_allocated=false
+   計測有効: prepare 1 / enqueue+reclaim 256 回 0 / storage_allocated=true
+
+4. 参考値
+   12 秒実行の経過時間 : 計測無効 13.93 s / 計測有効 14.63〜15.25 s
+   8 秒実行のピーク Working Set : 無効 445,063,168 B / 有効 546,242,560 B
+                                  （差 101,179,392 B、約 96.5 MiB）
+   ctest -C Release : 72/72 PASS（182.0 秒）
