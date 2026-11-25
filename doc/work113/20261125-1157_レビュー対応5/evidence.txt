@@ -1,0 +1,36 @@
+計測領域のサイズと確保回数の実測（2026-11-25）
+=================================================
+
+1. sizeof(DeferredDeletionQueue)
+   ベース 26c5b33f / Release                              : 246080 B
+   現在 HEAD / Release                                    : 246080 B
+   ベース 26c5b33f / CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS=1 : 278848 B
+   現在 HEAD / 同上                                        : 278848 B
+
+   計測方法: DeferredDeletionQueue.h だけを include する TU を MSVC（/std:c++20）で
+   コンパイルし、sizeof を printf する。ベースは `git archive 26c5b33f src` を取り出した
+   ツリーを -I に指定して同じソースをコンパイルした。
+
+2. 確保回数（グローバルの operator new を置換して計数）
+
+   計測無効（CONVOPEQ_RETIRE_RING 未設定）
+     preparePerEntryMeasurement() の確保 : 0
+     enqueue + reclaim 256 回の確保       : 0
+     storage_allocated                    : 0
+
+   計測有効（CONVOPEQ_RETIRE_RING=1）
+     preparePerEntryMeasurement() の確保 : 1
+     enqueue + reclaim 256 回の確保       : 0
+     storage_allocated                    : 1
+
+   ウォームアップ（enqueue 1 回 + reclaim 1 回）で記録器などの singleton を先に生成し、
+   その後にカウンタを 0 に戻して計測した。`freed` は 257（ウォームアップ 1 + 256）。
+
+3. 参考値
+   12 秒実行の経過時間   : 計測無効 13.93 s / 計測有効 14.65 s
+   8 秒実行のピーク Working Set : 計測無効 432,488,448 B / 計測有効 536,604,672 B
+                                  （差 104,116,224 B、約 99.3 MiB）
+
+4. 複数 consumer の反復試験
+   RetirePerEntryPublishEpochTests（4 consumer × 500 回の同時 tryReclaim、64 件を投入）を
+   20 回連続で実行し、失敗 0。

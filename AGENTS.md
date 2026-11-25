@@ -1143,6 +1143,15 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   この修正で **EQ の `ebrWait` は µs 級から最大 630 ms に変わった**（従来は過小評価）。実測 lag は 6 件・
   p50 45〜46 ms・max 67〜69 ms。`ebrPublishWait` は 0 のまま（publish が疎で公開を観測できず reader 側へ）。
   ctest 72/72。**未解決**: 公開待ちの分離は公開駆動シナリオで再評価、tick 詳細・`scanThread`・`source` は未達。
+- **Phase 1 レビュー対応 第 5 版（2026-11-25 11:57・`doc/work113/20261125-1157_レビュー対応5/report.md`）**。
+  初回評価値の置き場を、計測が有効なときだけ確保するヒープ領域（`PerEntryScanSnapshot`、4096 × 48 B）へ移した。
+  `sizeof(DeferredDeletionQueue)` はベース `26c5b33f` と一致（Release 246,080 B / 診断 ON 278,848 B）で、
+  計測無効時は `operator new` 置換プローブで **確保 0 回**（prepare 0 / enqueue+reclaim 256 回で 0）。
+  確保は `EpochDomain` の構築時に 1 回だけで、`reclaim` / `enqueue` は確保しない。
+  複数 consumer 対策として、スロットの全フィールドを atomic にし、`stamp = (seq << 1) | 1` の CAS に
+  勝った 1 人だけが書く（`entry.firstScanTsNs` も CAS の内側）。読み手は stamp 一致のときだけ読む。
+  ロックもスピンも使わない。`reclaim()` はキュー満杯時の同期 reclaim（`ISRRetireRouter.cpp:540-546`）で
+  別スレッドからも入るため、単一 consumer を前提にしない。4 consumer × 500 回 × 20 連続で失敗 0。ctest 72/72。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ
