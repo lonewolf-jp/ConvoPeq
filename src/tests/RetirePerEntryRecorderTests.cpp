@@ -330,6 +330,75 @@ int main()
                    "sample ring capacity is 262144 per ring");
             check (readSummaryNumber ("\"safeObservationLagMeasuredCount\"") >= 1ull,
                    "measured lag count is reported");
+
+            // (6a-3) 同時刻の偽・真は lag = 0 の有効値になる（v6.7 の同時刻規則）
+            {
+                check (r->enableAndReset(), "reopen before the zero-lag case");
+                PerEntryRecord e;
+                e.requestId = 7001;
+                e.epoch = 9;
+                e.requestTsNs = 20'000'000;
+                e.publishedTsNs = 20'000'100;
+                e.t0Source = static_cast<std::uint8_t> (PerEntryT0Source::Published);
+                e.firstScanTsNs = 21'000'000;
+                e.minReaderEpochAtScan = 9;      // 偽
+                e.destroyTsNs = 22'000'000;
+                e.domain = static_cast<std::uint8_t> (PerEntryDomain::EQ);
+                e.path = 3;
+                r->recordEntry (e);
+
+                PerSampleRecord s;
+                s.tsNs = 21'000'500;
+                s.minReaderEpoch = 9;            // 偽（真と同時刻）
+                s.domain = static_cast<std::uint8_t> (PerEntryDomain::EQ);
+                r->recordSample (s);
+
+                PerPublishRecord p;
+                p.publishIndex = 2;
+                p.tsNs = 21'000'500;             // 真（偽と同時刻）
+                p.epochBefore = 9;
+                p.epochAfter = 10;
+                p.minReaderEpochAfter = 10;
+                p.domain = static_cast<std::uint8_t> (PerEntryDomain::EQ);
+                r->recordPublish (p);
+
+                const std::string zeroPath = (dir / "retire_entries_zero_lag.jsonl").string();
+                check (r->dumpAllTo (zeroPath.c_str()), "dump for the zero-lag case");
+
+                bool zeroSeen = false;
+                std::size_t lagValidCount = 0;
+                std::ifstream zin (zeroPath.c_str());
+                std::string zl;
+                while (std::getline (zin, zl))
+                {
+                    if (zl.find ("\"safeObservationLagValid\":true") != std::string::npos)
+                        ++lagValidCount;
+                    if (zl.find ("\"requestId\":7001") == std::string::npos)
+                        continue;
+                    zeroSeen = true;
+                    const auto lagPos = zl.find ("\"safeObservationLagNs\":");
+                    const auto colon = zl.find (':', lagPos);
+                    const auto lag = std::strtoull (zl.c_str() + colon + 1, nullptr, 10);
+                    check (lag == 0ull, "same-timestamp false and true give a valid zero lag");
+                }
+                check (zeroSeen, "zero-lag entry found");
+
+                std::ifstream zsum (joinPath (dir, "retire_split_summary.json").c_str());
+                std::string zs ((std::istreambuf_iterator<char> (zsum)),
+                                std::istreambuf_iterator<char>());
+                const auto readSum = [&zs] (const char* key) -> unsigned long long {
+                    const std::string k (key);
+                    const auto pos = zs.find (k);
+                    if (pos == std::string::npos)
+                        return 0;
+                    const auto c = zs.find (':', pos + k.size());
+                    return std::strtoull (zs.c_str() + c + 1, nullptr, 10);
+                };
+                check (readSum ("\"safeObservationLagMeasuredCount\"") == lagValidCount,
+                       "measured lag count equals the valid entries in the JSONL (zero included)");
+                check (zs.find ("\"safeObservationLag\": {\"p50\": null") == std::string::npos,
+                       "lag statistics are no longer null once a zero is measured");
+            }
         }
 
         // dump は記録を閉じるので、以降のテストのために開き直す

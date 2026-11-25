@@ -1136,6 +1136,13 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   sample 容量は **1 本 262,144 件 × 8 本 = 96 MiB** に変更（Owner 承認・`SPEC-DELTA-v6.7.md`）。
   12 秒で **破棄 0**、ピーク Working Set の差 98,893,824 B（≈94.3 MiB）。実測の `safeObservationLagMeasuredCount` は 0
   （偽→真の遷移を観測した entry が無い。`ebrWait>0` の 3 件は `drainAll` で真を観測せず `safeAtDestroyOnly`）。ctest 72/72。
+- **Phase 1 レビュー対応 第 4 版（2026-11-25 10:22・`doc/work113/20261125-1022_レビュー対応4/report.md`）**。
+  lag の同時刻規則を確定（同時刻の偽・真は **lag = 0 の有効値**、探索は `ts <= safeTs`）し、合成テストで
+  JSONL の 0 / valid と summary 件数一致を固定。**同時に、`minReaderEpochAtScan` / `currentEpochAtScan` が
+  完了時の値だった不具合を修正**（`firstScanTsNs` と対で初回評価時の値を並列配列に記録）。
+  この修正で **EQ の `ebrWait` は µs 級から最大 630 ms に変わった**（従来は過小評価）。実測 lag は 6 件・
+  p50 45〜46 ms・max 67〜69 ms。`ebrPublishWait` は 0 のまま（publish が疎で公開を観測できず reader 側へ）。
+  ctest 72/72。**未解決**: 公開待ちの分離は公開駆動シナリオで再評価、tick 詳細・`scanThread`・`source` は未達。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ

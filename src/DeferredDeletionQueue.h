@@ -322,7 +322,12 @@ public:
             // ★ 段階③: この entry が最初にreclaim走査で評価された時刻を一度だけ記録する。
             //   consumer（この関数）だけが書くため CAS は不要（seq の acquire 後）。
             if (entry.firstScanTsNs == 0)
+            {
                 entry.firstScanTsNs = scanStartTsNs;   // ★ sample と同じ時刻を使い回す
+                firstScanMinReaderEpoch_[scanPos & kMask] = minReaderEpoch;
+                firstScanCurrentEpoch_[scanPos & kMask] = currentEpochAtScan;
+                firstScanCurrentEpochValid_[scanPos & kMask] = currentEpochValid;
+            }
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
             // ★ WORK113 変更1: メタは CAS 前に複写する（CAS 成功後はスロットが再利用され得る）。
             DiagRetireMetaView meta {};
@@ -351,8 +356,19 @@ public:
                             convo::isr::RetirePerEntryRecorder::instance() != nullptr;
                         const std::uint64_t entryPublishedTs =
                             perEntryOn ? publishedTsNs_[scanPos & kMask] : 0u;
+                        const std::uint64_t scanMinReader =
+                            firstScanMinReaderEpoch_[scanPos & kMask];
+                        const std::uint64_t scanCurrentEpoch =
+                            firstScanCurrentEpoch_[scanPos & kMask];
+                        const bool scanCurrentEpochValid =
+                            firstScanCurrentEpochValid_[scanPos & kMask];
                         if (perEntryOn)
+                        {
                             publishedTsNs_[scanPos & kMask] = 0;
+                            firstScanMinReaderEpoch_[scanPos & kMask] = 0;
+                            firstScanCurrentEpoch_[scanPos & kMask] = 0;
+                            firstScanCurrentEpochValid_[scanPos & kMask] = false;
+                        }
                         convo::isr::RetireLatencyRecorder::instance().recordSafe (entry.ptr);   // ★ A(D1): epoch 安全到達
                         convo::isr::RetireLatencyRecorder::instance().recordComplete (
                             entry.ptr, convo::isr::RetireLatencyRecorder::Path::Queue,
@@ -360,9 +376,9 @@ public:
                             entry.firstScanTsNs,   // ★ A(D1) + 段階③
                             false,
                             entryPublishedTs,
-                            minReaderEpoch,
-                            currentEpochAtScan,
-                            currentEpochValid,
+                            scanMinReader,      // ★ 初回評価時の値（完了時ではない）
+                            scanCurrentEpoch,
+                            scanCurrentEpochValid,
                             static_cast<std::uint8_t> (
                                 convo::isr::RetirePerEntryRecorder::scanThread()));
                         entry.deleter(entry.ptr);
@@ -614,6 +630,14 @@ private:
     //   consumer は seq の acquire 後に読む。スロット再利用は seq の release で公知されるため、
     //   読み書きが同じ世代のスロットで重なることはない。
     std::uint64_t publishedTsNs_[kQueueSize] {};
+
+    // ★ v6.7: 初回評価時の minReaderEpoch（entry の firstScanTsNs と対で書く）。
+    //   completion 時の値ではないため、走査が後から完了しても初回評価の条件を保てる。
+    std::uint64_t firstScanMinReaderEpoch_[kQueueSize] {};
+
+    // ★ v6.7: 初回評価時の currentEpoch（entry の firstScanTsNs と対）。
+    std::uint64_t firstScanCurrentEpoch_[kQueueSize] {};
+    bool firstScanCurrentEpochValid_[kQueueSize] {};
 
     alignas(64) std::array<DeletionEntry, kQueueSize> ringBuffer;
     alignas(64) std::array<std::atomic<uint32_t>, kQueueSize> sequences;
