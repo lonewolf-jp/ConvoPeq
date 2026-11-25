@@ -6,6 +6,18 @@
 - 検出: `pwsh -File .github/scripts/check-src-atomic-dotcall.ps1` → `Strict atomic dot-call violations detected: 81`（exit 1）
 - 関連: `doc/work113/20261125-1830_段階1実装/report.md`（段階 1 は `.github/scripts` のみで、この失敗はブランチ既存）
 
+## 0. 決定事項（2026-11-25 Owner 判断）
+
+| 項目 | 決定 |
+| --- | --- |
+| §7 のポリシー | **案 (1)**。11 行に `NOLINT(atomic-dot-call)` と根拠コメントを付け、検出器・allowlist は変更しない |
+| `atomic_ref` の 3 行 | **案 1**。`AtomicAccess.h` に `consumeAtomicRef` / `compareExchangeAtomicRef` を新設し、wrapper 内部に限定的な NOLINT を置く（既存呼出しと同じ memory order をそのまま渡し、意味を変えない） |
+| `DeferredDeletionQueue.h:916` | **`acquire` を維持**。`acq_rel` への変更は取り下げる（§5.4） |
+| 維持する順序 | writer 側の `inflight` 加算・`recordingClosed` 読み・`generation` 読み、waiter 側の `recordingClosed=true` と `inflight==0` 待機。ここを acquire/release へ弱めることは認めない |
+| 実施順序 | A → C1/C2 → C3 → B → 試験（§10 のまま） |
+| T5 の位置づけ | 「順序の正しさの証明ではない」という留保を維持する（TSan 不可のため） |
+| 実装着手 | **別承認**。本書は計画のまま |
+
 ## 1. 結論
 
 - 81 件は **60 行**である。21 行は `atomic-dot-call` と `forbidden-seq-cst` の 2 ルールで二重に計上されている。
@@ -49,7 +61,7 @@
 | 種別 | 方針 | 対象行数 |
 | --- | --- | --- |
 | A. そのままヘルパーへ | `.load` → `convo::consumeAtomic` / `.store` → `convo::publishAtomic` / `.exchange` → `convo::exchangeAtomic` / CAS → `convo::compareExchangeAtomic` / `.fetch_add`→`convo::fetchAddAtomic` / `.fetch_sub`→`convo::fetchSubAtomic`。**順序引数は現状のまま** | 36 |
-| B. `atomic_ref` | ヘルパー不可。案 1: `AtomicAccess.h` に `consumeAtomicRef` / `compareExchangeAtomicRef` を新設（内部の 2 行に NOLINT）。案 2: 3 行に直接 NOLINT | 3 |
+| B. `atomic_ref` | **案 1 で確定**。`AtomicAccess.h` に `consumeAtomicRef` / `compareExchangeAtomicRef` を新設し、wrapper 内部の atomic メンバー呼出しに限定的な NOLINT と根拠コメントを置く。呼出し側に NOLINT は置かない | 3 |
 | C1. テスト seam | ヘルパー＋順序を弱める（`seq_cst` → `acq_rel` / `acquire`）。`CONVOPEQ_PER_ENTRY_TEST_SEAMS` の中なので製品ビルドに存在しない | 9 |
 | C2. 製品・seq_cst だがプロトコル外 | `bumpGeneration` の 1 行のみ。`acq_rel` へ | 1 |
 | C3. 製品・seq_cst を維持 | ヘルパー＋**NOLINT**（理由をコメント）。§5.3 | 11 |
@@ -91,14 +103,15 @@ SB を禁止できるのは `seq_cst` だけである（両側の store/load を
 // slot that is being written). Do not weaken without a protocol change.
 ```
 
-### 5.4 C2 と A のうち順序を変える 2 箇所
+### 5.4 順序を変える 1 箇所（C2）
 
 | 行 | 変更 | 理由 |
 | --- | --- | --- |
-| `RetirePerEntryRecorder.h:413`（`generation.fetch_add`） | `seq_cst` → `acq_rel` | 静止確認の後にだけ実行される。SB の当事者ではない |
-| `DeferredDeletionQueue.h:916`（`flag.exchange(true, acquire)`） | `acquire` → `acq_rel` | 取得側は「他の consumer を締め出す」だけでなく、直前の観測を後続へ渡す。`acq_rel` が安全側（現在の `acquire` は解放側の `release` と対で成立しているが、対称性のために `acq_rel` に揃える） |
+| `RetirePerEntryRecorder.h:413`（`generation.fetch_add`） | `seq_cst` → `acq_rel` | 静止確認の後にだけ実行される。SB の当事者ではない。reset の idle 条件は変えない |
 
-いずれも x86-64 では命令が変わらない（RMW は `lock xadd` / `lock cmpxchg`）。他アーキテクチャでのみ差が出る。
+x86-64 では命令が変わらない（RMW は `lock xadd` / `lock cmpxchg`）。他アーキテクチャでのみ差が出る。
+
+**`DeferredDeletionQueue.h:916` は変更しない（2026-11-25 Owner 判断）。** 現在の `flag.exchange (true, std::memory_order_acquire)` は consumer claim の取得であり、解放側の `store(false, release)` と対で同期が成立している。取得側はすでに acquire で必要な観測を行っているので、release を足す理由が無い。置換は `convo::exchangeAtomic (flag, true, std::memory_order_acquire)` とし、**順序は acquire のまま**にする。以前の版にあった「対称性のため `acq_rel` に揃える」という記述は取り下げる。
 
 ## 6. 全 60 行の置換表
 
@@ -114,19 +127,19 @@ SB を禁止できるのは `seq_cst` だけである（両側の store/load を
 | 6 | `DeferredDeletionQueue.h:361` | `auto* snap = perEntryScan_.load (std::memory_order_acquire);` | convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire) | acquire 維持 | A |
 | 7 | `DeferredDeletionQueue.h:366` | `const std::uint64_t stamp = s.stamp.load (std::memory_order_acquire);` | convo::consumeAtomic (s.stamp, std::memory_order_acquire) | acquire 維持 | A |
 | 8 | `DeferredDeletionQueue.h:378` | `capturePauseHook_.store (hook, std::memory_order_release);` | convo::publishAtomic (capturePauseHook_, hook, std::memory_order_release) | release 維持 | A |
-| 9 | `DeferredDeletionQueue.h:475` | `if (firstScan.compare_exchange_strong (expectedTs, scanStartTsNs,` | 案 1: convo::compareExchangeAtomicRef (firstScan, expectedTs, scanStartTsNs, acq_rel, acquire) を新設 / 案 2: 行末に NOLINT(atomic-dot-call) | acq_rel/acquire 維持 | B |
+| 9 | `DeferredDeletionQueue.h:475` | `if (firstScan.compare_exchange_strong (expectedTs, scanStartTsNs,` | convo::compareExchangeAtomicRef (firstScan, expectedTs, scanStartTsNs, acq_rel, acquire)（wrapper 新設。§4 B 案 1 で確定） | acq_rel/acquire 維持 | B |
 | 10 | `DeferredDeletionQueue.h:482` | `if (auto* snap = perEntryScan_.load (std::memory_order_acquire))` | convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire) | acquire 維持 | A |
 | 11 | `DeferredDeletionQueue.h:488` | `slot.currentEpochValid.store (currentEpochValid ? 1u : 0u,` | convo::publishAtomic (slot.currentEpochValid, currentEpochValid ? 1u : 0u, std::memory_order_relaxed) | relaxed 維持 | A |
 | 12 | `DeferredDeletionQueue.h:490` | `slot.stamp.store (captureStampOf (seq), std::memory_order_release);` | convo::publishAtomic (slot.stamp, captureStampOf (seq), std::memory_order_release) | release 維持 | A |
 | 13 | `DeferredDeletionQueue.h:531` | `if (auto* snap = perEntryScan_.load (std::memory_order_acquire))` | convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire) | acquire 維持 | A |
 | 14 | `DeferredDeletionQueue.h:534` | `if (slot.stamp.load (std::memory_order_acquire) == captureStampOf (seq))` | convo::consumeAtomic (slot.stamp, std::memory_order_acquire) | acquire 維持 | A |
 | 15 | `DeferredDeletionQueue.h:542` | `entryPublishedTs = slot.publishedTsNs.exchange (0, std::memory_order_acq_rel);` | convo::exchangeAtomic (slot.publishedTsNs, 0, std::memory_order_acq_rel) | acq_rel 維持 | A |
-| 16 | `DeferredDeletionQueue.h:655` | `firstScanRef (entry).load (std::memory_order_acquire));   // ★ A(D1)` | 案 1: convo::consumeAtomicRef (firstScanRef (entry), std::memory_order_acquire) / 案 2: NOLINT | acquire 維持 | B |
-| 17 | `DeferredDeletionQueue.h:725` | `snapshot.firstScanTsNs = firstScanRef (src).load (std::memory_order_acquire);` | 案 1: convo::consumeAtomicRef (firstScanRef (src), std::memory_order_acquire) / 案 2: NOLINT | acquire 維持 | B |
+| 16 | `DeferredDeletionQueue.h:655` | `firstScanRef (entry).load (std::memory_order_acquire));   // ★ A(D1)` | convo::consumeAtomicRef (firstScanRef (entry), std::memory_order_acquire)（wrapper 新設） | acquire 維持 | B |
+| 17 | `DeferredDeletionQueue.h:725` | `snapshot.firstScanTsNs = firstScanRef (src).load (std::memory_order_acquire);` | convo::consumeAtomicRef (firstScanRef (src), std::memory_order_acquire)（wrapper 新設） | acquire 維持 | B |
 | 18 | `DeferredDeletionQueue.h:871` | `auto* existing = perEntryScan_.load (std::memory_order_acquire);` | convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire) | acquire 維持 | A |
 | 19 | `DeferredDeletionQueue.h:880` | `if (! perEntryScan_.compare_exchange_strong (expected, block,` | convo::compareExchangeAtomic (perEntryScan_, expected, block, std::memory_order_acq_rel, std::memory_order_acquire) | acq_rel/acquire 維持 | A |
 | 20 | `DeferredDeletionQueue.h:901` | `~ConsumerClaimGuard() { flag_.store (false, std::memory_order_release); }` | convo::publishAtomic (flag_, false, std::memory_order_release) | release 維持 | A |
-| 21 | `DeferredDeletionQueue.h:916` | `if (flag.exchange (true, std::memory_order_acquire))` | convo::exchangeAtomic (flag, true, std::memory_order_acq_rel) | acq_rel へ（§5.4） | A |
+| 21 | `DeferredDeletionQueue.h:916` | `if (flag.exchange (true, std::memory_order_acquire))` | convo::exchangeAtomic (flag, true, std::memory_order_acquire) | **acquire 維持**（§5.4。acq_rel 化は取り下げ） | A |
 | 22 | `DeferredDeletionQueue.h:938` | `if (auto* hook = capturePauseHook_.load (std::memory_order_acquire))` | convo::consumeAtomic (capturePauseHook_, std::memory_order_acquire) | acquire 維持 | A |
 | 23 | `ae/RetirePerEntryDump.cpp:295` | `if (dumpedRuns_.load (std::memory_order_acquire) != 0)` | convo::consumeAtomic (dumpedRuns_, std::memory_order_acquire) | acquire 維持 | A |
 | 24 | `ae/RetirePerEntryRecorder.h:187` | `return enabled_.load (std::memory_order_acquire);` | convo::consumeAtomic (enabled_, std::memory_order_acquire) | acquire 維持 | A |
@@ -169,7 +182,7 @@ SB を禁止できるのは `seq_cst` だけである（両側の store/load を
 
 合計: A 36、B 3、C1 9、C2 1、C3 11（= 60 行）。
 
-## 7. ポリシー上の判断が必要な点（推奨付き）
+## 7. ポリシー上の判断（案 (1) を採用済み）
 
 ポリシーは「`convo::` ヘルパーを使う」「seq_cst を使わない」の 2 つを要求する。§5.2 の理由で 11 行は seq_cst を維持する必要があるため、次のどれかを選ぶ必要がある。
 
@@ -179,16 +192,16 @@ SB を禁止できるのは `seq_cst` だけである（両側の store/load を
 | (2) | ポリシーに「admission handshake の seq_cst は許可」という allowlist を追加し、検出器を変更 | 例外が 1 箇所（ポリシー）に集約される | 検出器と 3 つの検証スクリプトの変更が要る（gate 変更の承認が要る） |
 | (3) | プロトコルを seq_cst 非依存へ再設計（per-writer フラグ＋エポック、または mpmc の静止カウンタ） | 例外が消える | 設計と検証のやり直し。RT 経路の変更になる |
 
-(1) を推奨する。理由は、例外の正当性がコードのその場に残り、検出器（＝gate）を触らずに済むため。(3) は別設計レビューの対象であり、今回の修正計画には含めない。
+(1) を採用する（2026-11-25 Owner 判断）。理由は、例外の正当性がコードのその場に残り、検出器（＝gate）を触らずに済むため。allowlist の追加や検出器の変更は行わない。(3) は別設計レビューの対象であり、今回の修正計画には含めない。
 
 ## 8. 影響
 
 | 観点 | 影響 |
 | --- | --- |
 | RT コスト | なし。RT 経路の 3 行は順序を変えない。ヘルパーは inline で同一命令 |
-| 非 RT コスト | `generation.fetch_add` と claim の exchange を弱めるが、x86-64 では同一命令 |
+| 非 RT コスト | 弱めるのは `generation.fetch_add` の 1 行だけ。claim の exchange は acquire のまま |
 | 確保・ロック | 増えない（`atomic_*_explicit` のみ） |
-| バイナリ | `AtomicAccess.h` に wrapper を足す案（B 案 1）を選ぶと、同ヘッダの利用側に再コンパイルが及ぶ |
+| バイナリ | `AtomicAccess.h` に wrapper を足す（B 案 1 を採用）。同ヘッダの利用側に再コンパイルが及ぶ |
 | 意味論 | A・B・C1・C2 は「同じ順序」または「プロトコル外の弱化」。C3 は順序を変えない。**記録の意味は変わらない** |
 
 ## 9. テスト計画
@@ -203,7 +216,7 @@ SB を禁止できるのは `seq_cst` だけである（両側の store/load を
 | T6 | 12 秒 soak × 3（`--cli-run --cli-exit-ms 12000`）で `retire_split_summary.json` の `dropped` と `consumerClaimBusy` を比較 | 変更前と同程度（破棄 0、claim busy 0） |
 | T7 | `isr-verify-list-compliance` 相当（`check-src-atomic-dotcall.ps1` を含む標準 tier） | PASS |
 
-T5 は順序の正しさを直接証明しない（MSVC では TSan が使えない）。順序の根拠は §5.2 の SB 議論であり、T5 は「延期の振る舞いが壊れていないこと」の確認である。この限界は残余リスクとして記録する。
+T5 は順序の正しさを直接証明しない（MSVC では TSan が使えない）。順序の根拠は §5.2 の SB 議論であり、T5 は「延期の振る舞いが壊れていないこと」の確認である。この限界は残余リスクとして記録する（2026-11-25 Owner 判断でこの留保を維持）。
 
 ## 10. 段取りと見積り
 
@@ -221,11 +234,10 @@ T5 は順序の正しさを直接証明しない（MSVC では TSan が使えな
 
 1. **TSan が使えない**（MSVC）。順序の弱化は SB 議論と soak でしか支えない。C3 を維持する判断がこのリスクを最小化している。
 2. **NOLINT の乱用**。11 個はすべて同じプロトコルに属するが、将来この注記が「とりあえず付ける」前例になり得る。§5.3 のコメントを必須にし、`isr-verify-*` で NOLINT の件数を監視する案もある（別途）。
-3. **`AtomicAccess.h` の変更**（B 案 1）。共有ヘッダなので、wrapper 追加は多数の TU の再コンパイルを招く。B 案 2（3 行に直接 NOLINT）なら影響は 1 ファイルに閉じる。
-4. **`DeferredDeletionQueue.h:916` の `acquire` → `acq_rel`**。x86-64 では同一命令だが、他アーキテクチャでは fence が増える。RT 経路ではない（consumer claim は非 RT）ので許容する。
+3. **`AtomicAccess.h` の変更**（B 案 1 を採用）。共有ヘッダなので、wrapper 追加は多数の TU の再コンパイルを招く。例外（NOLINT）は wrapper 内部の 2 行に閉じ込め、呼出し側へは漏らさない。
 
-## 12. 承認をお願いしたい事項
+## 12. 承認の状況
 
-1. §7 の (1)（11 行に NOLINT＋根拠コメント、検出器は変更しない）を採るか、(2)（ポリシーに allowlist を追加）を採るか。
-2. B は案 1（`AtomicAccess.h` にラッパー）か案 2（3 行に直接 NOLINT）か。
-3. 実施の順序（A → C1/C2 → C3 → B → 試験）と、`src/` 変更の着手承認。
+§7 (1)、B 案 1、`DeferredDeletionQueue.h:916` の acquire 維持、§10 の実施順序は 2026-11-25 に承認済み（§0）。
+
+残る承認は **`src/` の変更着手そのもの**である。着手時は §10 の段階 1 から 1 コミットずつ進め、各段階で §9 の T1〜T7 を実行する。

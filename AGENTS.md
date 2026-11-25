@@ -1192,8 +1192,34 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
 - 検出器は `memory_order_relaxed` と `NOLINT(atomic-dot-call)` を**行単位で全ルール免除**する。
   したがって 11 行は NOLINT＋根拠コメントで表現できる（検出器の変更は不要）。`DeferredDeletionQueue.h:275`
   と `:488` は relaxed が次行にあるための偽陽性。
-- ポリシー判断が要る: (1) NOLINT 11 個（推奨）、(2) ポリシーに allowlist 追加、(3) プロトコル再設計。
-  `atomic_ref` 3 行は `AtomicAccess.h` にラッパーを新設する案と、直接 NOLINT する案がある。
+- **方針は決定済み（2026-11-25 Owner 判断）**: §7 は案 (1)（11 行に NOLINT＋根拠コメント、監視 allowlist・検出器は
+  変更しない）、`atomic_ref` 3 行は案 1（`AtomicAccess.h` に `consumeAtomicRef` / `compareExchangeAtomicRef` を
+  新設し、例外を wrapper 内部の 2 行に閉じ込める）。
+- **`DeferredDeletionQueue.h:916` は `acquire` を維持する。** 以前の計画にあった `acq_rel` 化は取り下げ。
+  consumer claim の取得は解放側 `store(false, release)` と対で同期が成立しており、取得側に release を足す根拠が無い。
+  置換は `convo::exchangeAtomic (flag, true, std::memory_order_acquire)` までとする。
+- 実装順序は A → C1/C2 → C3 → B → 試験。**`src/` の着手は別承認**。
+
+## `isr-verify-v6.ps1` の v1 / v4 両対応の設計（2026-11-25・`doc/work113/20261125-2030_v6設計/`）
+
+- **v1 と v4 の両方を受け入れる**（Owner 判断）。v4 の `verified` はそのまま成功判定に使える。実測 emitter
+  （`ISRShutdown.cpp:250,262,299`）は `verified = (transitionViolations == 0 && sh1〜sh6 がすべて 0)` を書いており、
+  **`phase` / `verified` / `sh1`〜`sh6` のキー名は v1 と同一**（`sh1_callbackCount` 形式）。
+- v4 では `transitionViolations` を**明示的に検査**する（非負整数かつ 0）。schema で分岐し、プロパティの有無では
+  分岐しない（v4 からキーが落ちたときに黙って素通りさせないため）。**`healthState` は `verified` の代替にしない**。
+- 実装は `isr-verify-common.ps1` の `-Schema` を `[string[]]` 化（比較は `-notcontains`、メッセージは `-join '|'`）。
+  単一値の呼出しでは `-join '|'` が元の文字列と同一なので、**既存 11 本の成功ログも例外文も文字単位で不変**。
+  `-Schema` を渡す呼出し元は 13 本（リテラル 11・ハッシュテーブル 2）で影響なし。
+- **`pwsh -File x.ps1 -Schema a,b` は 1 要素（`"a,b"`）に束縛される**（`-File` は配列を分割しない）。v6 は
+  スクリプト内から dot-source するので無関係。CLI から集合を渡す必要が出たら `-Command` かスクリプト内配列を使う。
+- **placeholder は従来どおり失敗させる**。`ISREvidenceExporter.cpp:493` の v1 placeholder は `verified=false`、
+  seed 経路（`isr-seed-evidence.ps1` ほか）も v1 のまま。v4 を許すのは「実測 trace がある run」だけ。
+- **テストは一時ツリー複製で隔離する**（`<temp>/.github/scripts/{common,v6}.ps1` ＋ `<temp>/evidence/shutdown_trace.json`）。
+  `isr-verify-common.ps1` は `$PSScriptRoot\..\..\evidence` を解決するため `-EvidenceRoot` を受け取れない。
+  実測で現行 v6 の v4 不一致を再現でき、リポジトリの `evidence/` を汚さない。
+- **この変更で strict run の v6 は通る見込み**（実値 `phase=10` / `transitionViolations=0` / `sh1`〜`sh6`=0 /
+  `verified=true`）。ただし**次の `isr-verify-v7.ps1` が実測値で失敗する**ので tier 全体は依然失敗し、停止点が
+  schema 不整合から実測の閾値超過へ移るだけである。gate を緩める変更ではない。
 
 ## 退役遅延の実測 — EQ の待ちは複合、EngineISR は裾（2026-11-24・99 実行）
 
