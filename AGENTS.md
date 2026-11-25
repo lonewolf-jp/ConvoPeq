@@ -1184,6 +1184,16 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   製品ビルドでは `invokeCapturePauseHook()` が空の inline 関数になり、フック変数も存在しない。
   変異試験: claim を外すと **8 件 FAIL**（戻すと 0 件）。テスト 10 回連続失敗 0、
   ctest 72/72（196.0 秒）。`sizeof` と確保回数は前版から不変。
+- **Phase 1 レビュー対応 第 9 版（2026-11-25 14:22・`doc/work113/20261125-1422_レビュー対応9/report.md`）**。
+  `tryClaimConsumerForTest()` / `releaseConsumerClaimForTest()` を `CONVOPEQ_PER_ENTRY_TEST_SEAMS` の
+  内側へ移した（製品ビルドには存在しない。マクロ無しの TU から呼ぶと C2039 で落ちることを確認）。
+  consumer claim の進行保証を契約化: **`enqueue` は lock-free MPMC、`reclaim` は 1 回 1 consumer の
+  非待機ゲートで、consumer 側の lock-free progress を保証しない**。保持者の停止中は他の consumer は
+  進めない。理由（payload の寿命が consumer の排他に依存・回収ドライバは 1 本・ゲートは想定外の
+  同時呼出し用の安全装置）をヘッダ先頭のコメントと `SPEC-DELTA-v6.7.md` §6 に明記した。
+  ゲートは deleter 実行中も保持する（deleter は短い前提）ことも明記。`consumerClaimBusyCount()`
+  （プロセス全体・通常 0）を追加し、拒否 1 回の計上をテストで確認。ctest 72/72（204.5 秒）、
+  テスト 10 回連続失敗 0、`sizeof` はベース一致のまま。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ

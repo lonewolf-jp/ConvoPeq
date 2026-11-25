@@ -219,6 +219,7 @@ int main()
 
         check (q.tryClaimConsumerForTest(), "the evaluating consumer holds the claim");
 
+        const auto busyBefore = DeferredDeletionQueue::consumerClaimBusyCount();
         std::uint32_t freedDuringClaim = 99u;
         std::thread other ([&q, &freedDuringClaim]() {
             freedDuringClaim = q.reclaim (7, 9, true, RetireDomainId::EQ);
@@ -226,6 +227,8 @@ int main()
         other.join();
 
         check (freedDuringClaim == 0u, "no other consumer dequeues while the claim is held");
+        check (DeferredDeletionQueue::consumerClaimBusyCount() == busyBefore + 1u,
+               "the refused consumer is counted as claim-busy");
         check (q.sizeApprox() == 1u, "the head stays in the queue while the claim is held");
         check (g_freed.load() == 0, "the deleter does not run while the claim is held");
 
