@@ -1089,9 +1089,13 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   `isr-verify-evidence-consistency.ps1` を呼ぶが、このファイルはリポジトリに無い（保護ツリーの
   未追跡 WIP で、`doc/work113/20261124-0030_反映計画/mapping.tsv:58` に U2「除外」と記録）。
   `-AllowSynthesis` は `isr-run-runtime-evidence.ps1` に `param` が無いため `$args` に落ちて無効
-  （エラーにならず fallback が常に走る）。collector は `scenarioRun` を false に固定し
-  （`:262-264`）、全 artifact の `runId` を `-Force` で上書きする（`:370`）。
-  よって `retire_latency_report.json` / `payload_tier_report.json` の必須条件は**到達不能**。
+  （エラーにならず fallback が常に走る）。collector は manifest に `scenarioRun` が**無ければ
+  false を補完**し（`:262-264`、既存値は保持）、全 artifact の `runId` を `-Force` で上書きする
+  （`:370`）。**true を書く箇所がリポジトリ内に無い**ため結果は false になり、
+  `retire_latency_report.json` / `payload_tier_report.json` の必須条件は**到達不能**。
+  本質は「シナリオを実行して実行済みを宣言する主体が無いこと」である（collector の強制ではない）。
+  加えて `isr-run-tiered-verification.ps1:185` が指す `evidence/runs/<runId>/evidence` を
+  **作る処理がリポジトリ内に無い**（`git grep` で作成箇所 0）。
 - **実測を接続すると現状のビルドは gate に落ちる見込み**。`withinThreshold=false` は
   `isr-verify-safety-regression.ps1` で 2 と評価され（基準 `publicationLatencyP99Ratio: 1`、
   許容 ×1.05）、`isr-verify-v7.ps1` も落ちる。50 ms 基準は既存記録でも不成立
@@ -1099,6 +1103,31 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   「gate を通す」は別の決定**である。
 - `isr-verify-v4.ps1` は `status` に `ok` を許すが `isr-verify-v9.ps1` は `generated` のみを許す。
   実測 emitter は `status="generated"` を書く必要がある（walker の `valid` / `invalid` は v3 / v10 用）。
+
+## B-11 方針の確定と段階 1 の実装計画（2026-11-25・`doc/work113/20261125-1740_B11方針と計画/`）
+
+- **確定した 6 項目**（Owner 判断）。① `retireSlot` / `MutableAuthority` は **v4 の必須 family から外す**
+  （新しい tier を定義しない）。② 50 ms 基準は**維持し、実測結果をそのまま fail として扱う**。
+  ③ `scenarioRun` の宣言主体は**実際にシナリオを実行する runner に限る**（collector は true を書かない）。
+  ④ evidence consistency script は**新設する**（runner への接続はテスト完了後）。⑤ **Release 通常経路では
+  retire latency を測らない**（`emitCIArtifacts` 系＝Debug/CI/強制証跡のみ）。⑥ collector の `runId` は
+  **上書き禁止・欠落のみ補完・不一致は fail**。
+- **v4 の必須 family を 3 種にするときの注意**: `fadingNode` / `transitionNext` は遷移が起きた run にしか
+  現れない（`AudioEngine.Commit.cpp:288-296`）。3 種を常時必須にすると定常 publish の run が落ちる。
+  推奨は「`activeNode` は常時必須、遷移を観測したときだけ他 2 種を必須」（artifact に `transitionObserved`）。
+- **方針 ② の帰結**: `withinThreshold=false` をそのまま書くと、strict runtime evidence の run では
+  `isr-verify-v7.ps1` と `isr-verify-safety-regression.ps1`（基準 `publicationLatencyP99Ratio: 1`、許容 ×1.05）
+  が落ちる。これは測定と gate を分離した結果であり、不具合ではない。PR の通常 CI は seed 経路なので無影響。
+- **段階 1 で直す 4 点**: D1 存在しない呼出し先（`isr-verify-evidence-consistency.ps1`）／D2 無効な
+  `-AllowSynthesis`（`param` 化して既定 fail-closed）／D3 `runId` の `-Force` 上書き（不一致は fail）／
+  D4 `evidence/runs/<runId>/evidence` の不在（collector が copy で作る。`evidence/` 直下は
+  既存検証器が読むので残す）。
+- **新しい manifest フィールド `scenarioId`**: `scenarioRun=true` のとき必須。実行した runner だけが
+  書ける鍵であり、collector が true を書いても通らない。`scenarioRun=false` で scenario artifact が
+  実測でも**矛盾にしない**（段階 3 以降はアプリ自身が測るため、実行有無と実測可否は独立）。
+- `isr-verify-common.ps1` は**触らない**（パス解決がスクリプト位置基準で `-EvidenceRoot` を受け取れず、
+  200 本超の呼出し元に波及する）。新スクリプトは自己完結にし、`measured` 規則の一致は
+  フィクスチャで両スクリプトを突き合わせて担保する。
 
 ## 退役遅延の実測 — EQ の待ちは複合、EngineISR は裾（2026-11-24・99 実行）
 

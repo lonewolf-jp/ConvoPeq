@@ -4,6 +4,8 @@
 - 対象ブランチ: `impl/per-entry-20261125`。基準コミット `26c5b33f` からの差分に本稿を含む（差分ファイルは `phase2-<commit>.patch`）
 - 範囲: **設計・調査のみ**。コード変更、B-11 gate 変更、測定、Push、PR、merge は行っていない。
 - 対象 artifact: `closure_graph.json`、`retire_latency_report.json`、`payload_tier_report.json`
+- 状態: 本文書の §8 の 6 項目は **Owner 判断で確定済み**。確定内容と段階 1 の実装計画は
+  `doc/work113/20261125-1740_B11方針と計画/`（`report.md` / `stage1_plan.md`）にある。
 - 参照: `doc/work113/20261124-0200_B11一覧/report.md`、`doc/work113/20261124-1330_B11実装/report.md`、`doc/work113/20261125-1520_Phase2測定/report.md`
 
 ## 1. 結論（要約）
@@ -11,7 +13,7 @@
 1. **`closure_graph.json` は実測 emitter を既に持っている。** 足りないのは「実測が走る run」である。現在のシナリオ実行は IR を渡さないため世界の publish が起きず、placeholder のまま残る。シナリオに実 publish を 1 回入れれば、コード変更なしで実測になる可能性が高い（実 publish の発生は実装フェーズで確認する）。
 2. **`retire_latency_report.json` は判定器を既に持っている。** `HBVerifierRuntime::evaluateRetireDelay()` が 50 ms・N_req=59 の判定を実装し、その結果は既に `hb_violation_report.json` の `scenarioResults` に入っている。独立ファイルとして書く経路だけが無い。
 3. **`payload_tier_report.json` は実測の対象が未定義である。** tier 検証は descriptor 単位で存在し、closure ノードは `payloadTier` を持つが、`ClosureValidator` は tier を見ていない。検証器が要求する family `retireSlot` / tier `MutableAuthority` は**ソース上に存在しない**（placeholder 文字列だけ）。ここは「何を測るか」の決定が先に要る。
-4. **runtime evidence の実行経路そのものが現在動かない。** `isr-run-tiered-verification.ps1:186` が存在しない `isr-verify-evidence-consistency.ps1` を呼ぶ（保護ツリーで未追跡だった WIP を、統合時に意図的に除外した記録がある）。さらに `scenarioRun` を true にする箇所が無いため、`retire_latency_report.json` と `payload_tier_report.json` の必須条件は**到達不能**である。
+4. **runtime evidence の実行経路そのものが現在動かない。** `isr-run-tiered-verification.ps1:186` が存在しない `isr-verify-evidence-consistency.ps1` を呼ぶ（保護ツリーで未追跡だった WIP を、統合時に意図的に除外した記録がある）。さらに `scenarioRun` を true にする箇所がリポジトリ内に無い（collector は「無ければ false を補完」するだけで、既存値は保持する）ため、`retire_latency_report.json` と `payload_tier_report.json` の必須条件は**到達不能**である。
 5. **実測を接続すると、現状のビルドは gate に合格しない可能性が高い。** 50 ms 基準は既存の記録でも不成立（Phase 2 A の EQ queue は 60 件中 40 件が 50 ms 超、最大 891.1 ms）。`isr-verify-safety-regression.ps1` の基準値 `publicationLatencyP99Ratio: 1` に対し、`withinThreshold=false` は 2 として評価され 5% 許容を超える。**「実測を接続する」と「gate を通す」は別の決定**である。
 
 ## 2. 現行の生成経路（コードに基づく事実）
@@ -95,7 +97,7 @@ Phase 2 の Release 実行でも `retire_latency_post_teardown.json` は書か�
 - `doc/work113/20261124-0030_反映計画/mapping.tsv` の 58 行目に `untracked U2 .github/scripts/isr-verify-evidence-consistency.ps1`（B-11 の証跡分離・**除外**）と記録されている。保護ツリーの未追跡 WIP を統合しなかった結果、呼出しだけが残っている。
 - したがって `-RequireRuntimeEvidence` は 3 で即座に停止する。**B-11 の runtime gate は現在 1 度も完走していない。**
 - `-AllowSynthesis` は呼出し側だけにあり、`isr-run-runtime-evidence.ps1` に `param` ブロックが無いため `$args` に落ちる。**実質無効**（黙って無視される。エラーにならない）。fallback は常に実行される。
-- `scenarioRun` は collector が **false を強制**する（`:262-264`）。true にする箇所はリポジトリ内に無い。よって `retire_latency_report.json` / `payload_tier_report.json` の必須条件は**到達不能**。
+- `scenarioRun` は collector が **manifest に無ければ false を補完**する（`:262-264`）。既存値は保持するので「常に強制」ではない。ただし **true を書く箇所がリポジトリ内に無い**ため結果は false になり、`retire_latency_report.json` / `payload_tier_report.json` の必須条件は**到達不能**。本質は「シナリオを実行して実行済みを宣言する主体が無いこと」である。
 - collector は全 artifact の `runId` を `-Force` で上書きする（`:370`）。実測 emitter が正しい `runId` を書いていても、別 run の残骸が同じ `runId` に書き換わる穴である（今回の 3 artifact の本質ではないが、実測の同一性を主張するなら塞ぐべき）。
 - CI からの起動は `workflow_dispatch` の `requireRuntimeEvidence` のみ（`isr-verification.yml:17-21`、既定 false）。PR / schedule は seed 経路である。
 
@@ -182,7 +184,7 @@ Phase 2 の Release 実行でも `retire_latency_post_teardown.json` は書か�
 | `retire_latency_report.json` | `scenarioRun=true` のとき | **無し**（判定器 `evaluateRetireDelay` はある） | provenance、v7、safety-regression（間接） | 生成主体なし。`scenarioRun` は常に false |
 | `payload_tier_report.json` | `scenarioRun=true` のとき | **無し**（検証器 `isPublishAllowed` はある） | provenance、v4、v9、validator-tiering（存在確認）、gate-wiring（テキスト） | 生成主体なし。`retireSlot` の定義が未決 |
 
-補足: `isr-verify-validator-tiering.ps1:181-182` は `evidence/payload_tier_report.json` の存在と schema を前提にする（実測かは見ない）。`isr-verify-gate-wiring.ps1:960` は tier runner のテキストに `payload_tier_report.json` が含まれることを検査する。
+補足: `scenarioRun` の宣言主体は実測 runner に限る（確定方針 3）。`isr-verify-validator-tiering.ps1:181-182` は `evidence/payload_tier_report.json` の存在と schema を前提にする（実測かは見ない）。`isr-verify-gate-wiring.ps1:960` は tier runner のテキストに `payload_tier_report.json` が含まれることを検査する。
 
 ## 7. 実装前の変更範囲とテスト計画（承認単位で分割）
 
@@ -231,6 +233,9 @@ Phase 2 の Release 実行でも `retire_latency_post_teardown.json` は書か�
 テスト: tier 拒否を強制する経路で累積が 1 増えること、正常 publish で増えないこと、`families` が closure の観測と一致すること。v4 / v9 の両方を通す（`status="generated"`）。
 
 ## 8. 未解決の論点（Owner 判断が必要）
+
+> 2026-11-25 に 6 項目すべて判断が示され、確定した。決定内容と実装への帰結は
+> `doc/work113/20261125-1740_B11方針と計画/report.md` §1 を参照。以下は判断前の整理として残す。
 
 1. **`retireSlot` / `MutableAuthority` の扱い。** ソースに存在しない tier を「宣言」として残すか、観測対象を新設するか。v4 の要求を満たすだけなら宣言で足りるが、実測の主張は弱くなる。
 2. **50 ms 基準と実測の不一致。** 実測を接続すると `withinThreshold=false` になり、`isr-verify-safety-regression.ps1`（基準 1、許容 ×1.05）と `isr-verify-v7.ps1` が落ちる見込み。基準を変えるのか、判定を「実測したが基準未達」として記録するのか、gate の合否と測定を分離するのか。
