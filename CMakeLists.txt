@@ -3075,6 +3075,8 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     )
     target_compile_features(RetirePerEntryPublishEpochTests PRIVATE cxx_std_20)
     target_compile_options(RetirePerEntryPublishEpochTests PRIVATE /EHsc /utf-8)
+    # テスト専用の継ぎ目（製品ビルドには存在しない）。
+    target_compile_definitions(RetirePerEntryPublishEpochTests PRIVATE CONVOPEQ_PER_ENTRY_TEST_SEAMS=1)
     add_test(NAME RetirePerEntryPublishEpochTests COMMAND RetirePerEntryPublishEpochTests)
 
     # ★ RES2-07: test-only overhead measurement of the U5 instrument (env-selected mode).

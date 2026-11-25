@@ -1174,6 +1174,16 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   決定的試験: claim 保持中は別 consumer の reclaim が 0、deleter 0 回、`peekHead` が false。
   claim を外す変異版では 4 件 FAIL。20,000 件 × 3 consumer の再利用試験で freed=20,000・
   `firstScanCaptureWins`=20,000。テスト 10 回連続失敗 0、ctest 72/72（200.4 秒）。
+- **Phase 1 レビュー対応 第 8 版（2026-11-25 13:49・`doc/work113/20261125-1349_レビュー対応8/report.md`）**。
+  レビュー要求の**決定的な再利用シナリオ試験**を追加した。テスト専用の継ぎ目
+  `CONVOPEQ_PER_ENTRY_TEST_SEAMS`（`RetirePerEntryPublishEpochTests` だけに定義）で
+  `capturePauseHook_` を有効にし、初回評価を確定した直後に consumer を停止させる。その間:
+  別 consumer の `reclaim()` は 0、キュー件数は 1 のまま、deleter 0 回、`peekHead()` は false。
+  再開後は 1 件回収。続けて容量 1 周ぶんを流して同じ物理スロットに次の occupant を載せ、
+  付随値が新しい occupant の epoch（111 → 222）と seq に入れ替わることを確認した。
+  製品ビルドでは `invokeCapturePauseHook()` が空の inline 関数になり、フック変数も存在しない。
+  変異試験: claim を外すと **8 件 FAIL**（戻すと 0 件）。テスト 10 回連続失敗 0、
+  ctest 72/72（196.0 秒）。`sizeof` と確保回数は前版から不変。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ
