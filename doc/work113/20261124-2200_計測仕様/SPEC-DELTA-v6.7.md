@@ -74,6 +74,16 @@ Working Set の差が 96 MiB をわずかに下回るのは、未使用ページ
 - `peekHead()` も同じ claim を取る。取れないときは false（観測できなかった）を返し、推定値は出さない。
 - `drainAllUnsafe()` は shutdown 専用（producer join 済み・consumer 1 本）の前提を変えない。
 
+**進行保証（契約）**: consumer claim は非待機の排他ゲートであり、consumer 側の lock-free progress を保証しない。
+
+- `enqueue` は Vyukov 型の lock-free MPMC（producer は待たない）。
+- `reclaim` は 1 回の呼出しにつき 1 consumer。claim を取れない呼出しは 0 を返して即座に戻る。
+- **claim 保持者が停止している間は、他の consumer による回収が進まない。**
+- これは意図した設計判断である。`reclaim` は payload を読んでから dequeue するため、payload の寿命が consumer の排他に依存する（seq の前後比較だけではスロット再利用を排除できない）。製品の回収ドライバは 1 本であり、並列回収を要求していない。ゲートは想定外の同時呼出し（キュー満杯時の同期 reclaim など）に対する安全装置である。
+- ゲートは deleter の実行中も保持する（スロットの寿命と解放順序を 1 か所で扱うため）。deleter は DSP ノードの破棄で短い、という前提に立つ。
+- 「ロックフリー MPMC」は **enqueue 側の性質**を指し、`reclaim` の性質ではない。
+- claim を取れなかった回数は `consumerClaimBusyCount()`（プロセス全体・単調増加・通常運転は 0）で観測できる。
+
 **決定的な確認**（テストターゲットだけの継ぎ目 `CONVOPEQ_PER_ENTRY_TEST_SEAMS` を使う）:
 
 1. 初回評価を確定した直後に A を停止させる。
@@ -82,7 +92,7 @@ Working Set の差が 96 MiB をわずかに下回るのは、未使用ページ
 4. A を再開して 1 件回収できること。
 5. 同じ物理スロットを次の occupant に再利用し、付随値が新しい occupant のもの（epoch と seq）に入れ替わること。
 
-継ぎ目は製品ビルドには存在しない（`invokeCapturePauseHook()` は空の inline 関数になる）。
+継ぎ目は製品ビルドには存在しない（`invokeCapturePauseHook()` は空の inline 関数になり、フック変数・`tryClaimConsumerForTest()`・`releaseConsumerClaimForTest()`・`readFirstScanPairForTest()` も存在しない）。
 
 ## 7. 影響
 

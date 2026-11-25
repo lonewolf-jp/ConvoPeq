@@ -1,0 +1,29 @@
+テスト API の隔離と進行保証の契約（2026-11-25）
+=================================================
+
+1. ネガティブコンパイル（製品ビルドにテスト API が無いこと）
+   CONVOPEQ_PER_ENTRY_TEST_SEAMS を定義しない TU で q.tryClaimConsumerForTest() を呼ぶ:
+     neg_probe.cpp(6): error C2039: 'tryClaimConsumerForTest': 'DeferredDeletionQueue' のメンバーではありません
+   期待どおりコンパイル失敗（rc 2）。
+
+2. テスト側（RetirePerEntryPublishEpochTests、マクロ定義あり）
+   [ok] the evaluating consumer holds the claim
+   [ok] no other consumer dequeues while the claim is held
+   [ok] the refused consumer is counted as claim-busy
+   [ok] peekHead does not read the payload while the claim is held
+   [ok] the head is reclaimed after the claim is released
+   ... 全項目 PASS、10 回連続失敗 0
+
+3. 進行保証の契約（ヘッダ先頭コメントと SPEC-DELTA-v6.7 §6 に記載）
+   enqueue : Vyukov 型 lock-free MPMC（producer は待たない）
+   reclaim : 1 回 1 consumer・非待機ゲート（exchange 1 回）。取れなければ 0 を返して戻る。
+             consumer 側の lock-free progress は保証しない（保持者の停止中は他が進めない）。
+   deleter : ゲートの内側で実行する（スロット寿命と解放順序を 1 か所で扱うため。deleter は短い前提）。
+   観測    : consumerClaimBusyCount()（プロセス全体・単調増加・通常運転は 0）
+
+4. 数値
+   sizeof(DeferredDeletionQueue) : Release 246,080 B / 診断 ON 278,848 B（ベースと一致）
+   計測無効 : prepare 0 回 / 256 サイクル 0 回
+   計測有効 : prepare 1 回 / 256 サイクル 0 回
+   ctest -C Release : 72/72 PASS（204.5 秒）
+   12 秒実行 : 計測有効 14.63〜14.65 s / 計測無効 13.95 s

@@ -1,11 +1,27 @@
 //============================================================================
 // DeferredDeletionQueue.h
 //
-// ロックフリー MPMC 削除キュー
+// 削除キュー（producer はロックフリー MPMC / consumer は 1 回に 1 人）
 //
 // B23: 外部依存関係の明示と RT 保証の静的チェック
 // - 本クラスは将来的に moodycamel::ConcurrentQueue への移行を想定しています。
-// - 現状はカスタム MPMC 実装を使用していますが、エントリのトリビアルコピー可能性を維持します。
+// - 現状はカスタム実装を使用していますが、エントリのトリビアルコピー可能性を維持します。
+//
+// ★ v6.7 契約（進行保証）:
+//   enqueue は Vyukov 型の lock-free MPMC である（producer は待たない）。
+//   reclaim（consumer 側）は **1 回の呼出しにつき 1 consumer** が動く。冒頭の consumer claim は
+//   `exchange` 1 回の非待機ゲートで、取れなかった呼出しは 0 を返して即座に戻る（待たない・スピンしない）。
+//   したがって consumer 側は **lock-free progress を保証しない**: claim 保持者が停止すると、
+//   その間の他の consumer は回収を進められない。これは意図した設計判断である。
+//     - reclaim の実装は「payload を読む → epoch 判定 → dequeue → seq 解放」の順で、
+//       payload の寿命は consumer の排他に依存する（seq の前後比較だけでは再利用を排除できない）。
+//     - 製品の回収ドライバは 1 本（メッセージスレッドのタイマー / shutdown 経路）であり、
+//       並列回収は要求していない。ゲートはキュー満杯時の同期 reclaim など想定外の同時呼出しに
+//       対する安全装置であって、並列性能のための機構ではない。
+//     - ゲートは deleter の実行中も保持する（スロットの寿命と解放順序を 1 か所で扱うため）。
+//       deleter は DSP ノードの破棄であり短い、という前提に立つ。
+//   drainAllUnsafe（shutdown 専用）は producer join 済み・consumer 1 本の前提でゲートを取らない。
+//   claim を取れなかった回数は consumerClaimBusyCount() で観測できる（0 が通常運転の期待値）。
 //============================================================================
 
 #pragma once
@@ -282,17 +298,6 @@ public:
         return perEntryScan_.load (std::memory_order_acquire) != nullptr;
     }
 
-    // テスト専用: consumer claim を外から取る／返す（評価中の排他を決定的に検証するため）。
-    [[nodiscard]] bool tryClaimConsumerForTest() noexcept
-    {
-        return tryClaimConsumer (consumerClaim_);
-    }
-
-    void releaseConsumerClaimForTest() noexcept
-    {
-        consumerClaim_.store (false, std::memory_order_release);
-    }
-
     // 初回評価を確定した回数（計測が有効なときだけ意味を持つ）。
     // 同じ head を複数 consumer が同時に評価しても、この値は 1 件につき 1 しか増えない。
     [[nodiscard]] std::uint64_t firstScanCaptureWins() const noexcept
@@ -304,8 +309,28 @@ public:
     // キュー容量（テストと診断のため公開）。
     [[nodiscard]] static constexpr std::uint32_t capacity() noexcept { return kQueueSize; }
 
+    // consumer claim を取れなかった回数（プロセス全体・単調増加）。
+    // 製品の通常運転は回収ドライバが 1 本なので 0 のままである。
+    [[nodiscard]] static std::uint64_t consumerClaimBusyCount() noexcept
+    {
+        return consumerClaimBusyCount_.load (std::memory_order_relaxed);
+    }
+
 #if defined(CONVOPEQ_PER_ENTRY_TEST_SEAMS)
     // ── テスト専用の継ぎ目（製品ビルドには存在しない）──────────────────────────
+    // consumer claim を外から取る／返す（評価中の排他を決定的に検証するため）。
+    // 製品ビルドに露出させない: 取得したまま解放しないと以降の reclaim が止まり、
+    // 保持中に解放すれば排他条件そのものを壊せるため。
+    [[nodiscard]] bool tryClaimConsumerForTest() noexcept
+    {
+        return tryClaimConsumer (consumerClaim_);
+    }
+
+    void releaseConsumerClaimForTest() noexcept
+    {
+        consumerClaim_.store (false, std::memory_order_release);
+    }
+
     struct FirstScanPairView
     {
         std::uint32_t seq { 0 };
@@ -870,8 +895,16 @@ private:
     // 取れたら true。取れなければ false（他の consumer が評価中）。
     [[nodiscard]] static bool tryClaimConsumer (std::atomic<bool>& flag) noexcept
     {
-        return ! flag.exchange (true, std::memory_order_acquire);
+        if (flag.exchange (true, std::memory_order_acquire))
+        {
+            consumerClaimBusyCount_.fetch_add (1, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
     }
+
+    // claim を取れなかった回数（プロセス全体）。通常運転の期待値は 0。
+    static inline std::atomic<std::uint64_t> consumerClaimBusyCount_ { 0 };
 
 #if defined(CONVOPEQ_PER_ENTRY_TEST_SEAMS)
     static inline std::atomic<void (*)()> capturePauseHook_ { nullptr };
