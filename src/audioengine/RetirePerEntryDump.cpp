@@ -107,10 +107,14 @@ struct DomainAggregate
     std::uint64_t count = 0;
     std::uint64_t over50ms = 0;
     std::uint64_t over100ms = 0;
+    std::uint64_t queueCount = 0;
+    std::uint64_t queueOver50ms = 0;
+    std::uint64_t queueOver100ms = 0;
     Stats latency;
     Stats enqueueDelay;
     Stats driverWait;
     Stats scanToDestroy;
+    Stats queueLatency;
     Stats ebrWait;
     Stats ebrPublishWait;
     Stats ebrReaderWait;
@@ -139,7 +143,13 @@ struct EbrSplit
     std::uint64_t execWait = 0;
     bool safeAtDestroyOnly = false;
     bool safeWithoutPublish = false;
+    std::uint64_t safeObservationLag = 0;
+    bool observationSparse = false;
 };
+
+// タイマー周期の設定値と許容（spec 5.1。出力にも書く）
+constexpr std::uint64_t kTimerPeriodNs = 100'000'000ull;
+constexpr std::uint64_t kTimerToleranceNs = 5'000'000ull;
 
 // 5.5: 同じ domain の観測だけを使う。観測点は「最初に真を観測した時刻」。
 EbrSplit deriveEbr (const PerEntryRecord& e, const EbrViews& v)
@@ -158,15 +168,34 @@ EbrSplit deriveEbr (const PerEntryRecord& e, const EbrViews& v)
         safeFound = true;
     }
 
+    std::uint64_t prevFalseTs = 0;
     for (const auto& sample : v.samples)
     {
         if (sample.domain != e.domain || sample.tsNs < e.firstScanTsNs)
             continue;
         if (! isOlderThan (e.epoch, sample.minReaderEpoch))
+        {
+            if (sample.tsNs > prevFalseTs)
+                prevFalseTs = sample.tsNs;
             continue;
+        }
         if (! safeFound || sample.tsNs < safeTs)
         {
             safeTs = sample.tsNs;
+            safeFound = true;
+        }
+    }
+
+    // §5.5: publish の minReaderEpochAfter も安全条件の観測点として使う。
+    for (const auto& p : v.publishes)
+    {
+        if (p.domain != e.domain || p.tsNs < e.firstScanTsNs)
+            continue;
+        if (! isOlderThan (e.epoch, p.minReaderEpochAfter))
+            continue;
+        if (! safeFound || p.tsNs < safeTs)
+        {
+            safeTs = p.tsNs;
             safeFound = true;
         }
     }
@@ -197,6 +226,13 @@ EbrSplit deriveEbr (const PerEntryRecord& e, const EbrViews& v)
             tPub = p.tsNs;
             pubFound = true;
         }
+    }
+
+    // 直前に偽だった観測から安全成立までのずれ（観測の粗さ・spec 5.5）。
+    if (safeFound && prevFalseTs != 0u && safeTs >= prevFalseTs)
+    {
+        s.safeObservationLag = safeTs - prevFalseTs;
+        s.observationSparse = (s.safeObservationLag > kTimerPeriodNs + kTimerToleranceNs);
     }
 
     s.safeTs = safeTs;
@@ -288,6 +324,8 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
     DomainAggregate isrAgg;
     std::uint64_t safeAtDestroyOnly = 0;
     std::uint64_t safeWithoutPublish = 0;
+    std::uint64_t observationSparse = 0;
+    Stats safeObservationLag;
     std::uint64_t t0Published = 0;
     std::uint64_t t0Rt = 0;
     std::uint64_t t0Request = 0;
@@ -306,6 +344,10 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
             ++safeAtDestroyOnly;
         if (ebr.safeWithoutPublish)
             ++safeWithoutPublish;
+        if (ebr.observationSparse)
+            ++observationSparse;
+        if (ebr.safeObservationLag != 0u)
+            safeObservationLag.add (ebr.safeObservationLag);
         // 未走査（firstScanTs == 0）は差分を出さない。0 を欠測の番兵にしないため、
         // ここでは「未走査」を 0 として出力し、集計では scanned と分けて扱う。
         const bool scanned = (e.firstScanTsNs != 0u);
@@ -325,6 +367,15 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
             ++agg.over50ms;
         if (latency >= 100'000'000ull)
             ++agg.over100ms;
+        if (e.path == 3u)   // Path::Queue（EQ の分母）
+        {
+            ++agg.queueCount;
+            if (latency >= 50'000'000ull)
+                ++agg.queueOver50ms;
+            if (latency >= 100'000'000ull)
+                ++agg.queueOver100ms;
+            agg.queueLatency.add (latency);
+        }
         agg.latency.add (latency);
         if (hasPublished)
             agg.enqueueDelay.add (enqueueDelay);
@@ -346,7 +397,8 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
                        "\"latencyNs\":%llu,\"enqueueDelayNs\":%llu,\"driverWaitNs\":%llu,"
                        "\"scanned\":%s,\"scanToDestroyNs\":%llu,\"enqueueDelayMeasured\":%s,"
                        "\"ebrWaitNs\":%llu,\"ebrPublishWaitNs\":%llu,\"ebrReaderWaitNs\":%llu,"
-                       "\"execWaitNs\":%llu,\"safeAtDestroyOnly\":%s,\"safeWithoutPublish\":%s}\n",
+                       "\"execWaitNs\":%llu,\"safeAtDestroyOnly\":%s,\"safeWithoutPublish\":%s,"
+                       "\"safeObservationLagNs\":%llu,\"observationSparse\":%s}\n",
                        static_cast<unsigned long long> (e.requestId),
                        domainName (e.domain),
                        static_cast<unsigned> (e.domain),
@@ -373,7 +425,9 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
                        static_cast<unsigned long long> (ebr.ebrReaderWait),
                        static_cast<unsigned long long> (ebr.execWait),
                        ebr.safeAtDestroyOnly ? "true" : "false",
-                       ebr.safeWithoutPublish ? "true" : "false");
+                       ebr.safeWithoutPublish ? "true" : "false",
+                       static_cast<unsigned long long> (ebr.safeObservationLag),
+                       ebr.observationSparse ? "true" : "false");
         entriesFile << line;
     }
     entriesFile.close();
@@ -433,13 +487,17 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
         char l[256];
         std::snprintf (l, sizeof (l),
                        "{\"tsNs\":%llu,\"domain\":%u,\"minReaderEpoch\":%llu,\"currentEpoch\":%llu,"
-                       "\"currentEpochValid\":%u,\"scanThread\":%u}\n",
+                       "\"currentEpochValid\":%u,\"scanThread\":%u,\"headPresent\":%u,"
+                       "\"headId\":%llu,\"headEpoch\":%llu}\n",
                        static_cast<unsigned long long> (s.tsNs),
                        static_cast<unsigned> (s.domain),
                        static_cast<unsigned long long> (s.minReaderEpoch),
                        static_cast<unsigned long long> (s.currentEpoch),
                        static_cast<unsigned> (s.currentEpochValid),
-                       static_cast<unsigned> (s.scanThread));
+                       static_cast<unsigned> (s.scanThread),
+                       static_cast<unsigned> (s.headPresent),
+                       static_cast<unsigned long long> (s.headId),
+                       static_cast<unsigned long long> (s.headEpoch));
         samplesFile << l;
     });
     samplesFile.close();
@@ -476,6 +534,12 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
         summary << "  \"tickSplitAvailable\": false,\n";
         summary << "  \"safeAtDestroyOnly\": " << safeAtDestroyOnly << ",\n";
         summary << "  \"safeWithoutPublish\": " << safeWithoutPublish << ",\n";
+        summary << "  \"observationSparse\": " << observationSparse << ",\n";
+        summary << "  \"safeObservationLag\": {\"p50\": " << safeObservationLag.percentile (0.5)
+                << ", \"p95\": " << safeObservationLag.percentile (0.95)
+                << ", \"max\": " << safeObservationLag.max() << "},\n";
+        summary << "  \"timerPeriodNs\": " << kTimerPeriodNs
+                << ", \"timerToleranceNs\": " << kTimerToleranceNs << ",\n";
 
         for (const auto& pair : { std::pair<const char*, const DomainAggregate*> ("EQ", &eqAgg),
                                   std::pair<const char*, const DomainAggregate*> ("EngineISR", &isrAgg) })
@@ -484,6 +548,13 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
             summary << "  \"domain_" << pair.first << "\": {\"count\": " << a.count
                     << ", \"over50ms\": " << a.over50ms
                     << ", \"over100ms\": " << a.over100ms
+                    << ", \"queueCount\": " << a.queueCount
+                    << ", \"queueOver50ms\": " << a.queueOver50ms
+                    << ", \"queueOver100ms\": " << a.queueOver100ms
+                    << ", \"queueLatency\": {\"p50\": " << a.queueLatency.percentile (0.5)
+                    << ", \"p95\": " << a.queueLatency.percentile (0.95)
+                    << ", \"p99\": " << a.queueLatency.percentile (0.99)
+                    << ", \"max\": " << a.queueLatency.max() << "}"
                     << ", \"latency\": {\"p50\": " << a.latency.percentile (0.5)
                     << ", \"p95\": " << a.latency.percentile (0.95)
                     << ", \"p99\": " << a.latency.percentile (0.99)

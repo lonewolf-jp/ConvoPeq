@@ -348,16 +348,6 @@ bool AudioEngine::waitForDrain(int timeoutMs, int pollIntervalMs) noexcept
     convo::isr::RetirePerEntryRecorder::setScanThread (
         convo::isr::PerEntryScanThread::WaitForDrain);
 
-    // ★ v6.6 4: shutdown の drain が完了した時点で per-entry 計測を 1 回だけ書き出す。
-    //   書き出しは非 RT で行い、閉じた後は記録しない（spec 2.6 の読み手）。
-    const auto maybeDumpPerEntry = []() noexcept {
-        if (auto* perEntry = convo::isr::RetirePerEntryRecorder::instance())
-        {
-            if (perEntry->counters().dumpedRuns == 0)
-                (void) perEntry->dumpAll();
-        }
-    };
-
     const double startMs = juce::Time::getMillisecondCounterHiRes();
 
     // ★ C3-D (2026-11-13, Owner 承認): 待機ループ内で epoch を前進させてから drain する。
@@ -402,7 +392,6 @@ bool AudioEngine::waitForDrain(int timeoutMs, int pollIntervalMs) noexcept
         {
             convo::isr::RetirePerEntryRecorder::setScanThread (
                 convo::isr::PerEntryScanThread::Unknown);
-            maybeDumpPerEntry();
             return false;
         }
 
@@ -411,7 +400,6 @@ bool AudioEngine::waitForDrain(int timeoutMs, int pollIntervalMs) noexcept
 
     convo::isr::RetirePerEntryRecorder::setScanThread (
         convo::isr::PerEntryScanThread::Unknown);
-    maybeDumpPerEntry();
     return true;
 }
 

@@ -1111,7 +1111,16 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   **未達 3 点**: tick の走査詳細（`driverWait` の成分分解。`tryReclaim` が結果を返さないため）、
   `scanThread` の Coordinator/Release/Destructor、publish の `source`/`headIdAtPublish`。いずれも承認済み変更対象の外
   （`ISRRetireRouter.h` / `AudioEngine.h` / `CtorDtor.cpp` / `ReleaseResources.cpp` / `SnapshotCoordinator.h` / `EQProcessor.h`）。
-  TSan は MSVC で未実施（残余リスク未解消）。dump は `waitForDrain` の終了時に 1 回（最終 `drainAll` の前）。
+  TSan は MSVC で未実施（残余リスク未解消）。dump は当初 `waitForDrain` の終了時に書いていた（最終 `drainAll` の前）。
+- **Phase 1 レビュー対応（2026-11-25 09:19・`doc/work113/20261125-0919_レビュー対応/report.md`）**。
+  `publishEpoch()` は**加算前の値を返す従来契約に戻し**、記録は戻り値 + 1（読み直しを挟まない）。
+  reset は**全体境界**（全リングを閉じる → 全部の inflight 0 を待つ → 全部成功時だけ世代前進 → 再開）に変更。
+  `enqueueMeasured` は計測無効時に時刻取得も store もしない（`instance()` 判定）。`enqueueSized` にも capture を追加
+  （診断 ON は構文検査のみ）。sample は reclaim 呼出しごと・`headId`/`headEpoch` 付き・domain 引数化・走査 1 時刻。
+  `deriveEbr` は publish の `minReaderEpochAfter` も安全条件に使う。dump は `~AudioEngine` の最終 `drainAll` 後
+  （`AudioEngine.CtorDtor.cpp` を**追加申請**）。`RetirePerEntryPublishEpochTests` を追加。ctest **72/72**。
+  **未解決**: sample 容量 512 に対し実測 82,236 件（上書き）。`safeObservationLag` は今回未算出。
+  tick の走査詳細・`scanThread` 残り・publish の `source`/`headIdAtPublish` は従来どおり未達。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ

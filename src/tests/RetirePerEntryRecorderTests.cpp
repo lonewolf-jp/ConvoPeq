@@ -184,8 +184,24 @@ int main()
         r->recordEntry (e);
     }
 
-    // (6b) reset re-opens the recorder
+    // (6b) global reset admission: one stuck ring keeps every ring closed and bumps nothing
+    {
+        const auto gen0 = r->debugGeneration (0);
+        r->debugAddInflight (1, 1);                       // tick ring を 1 つ塞ぐ
+        const bool ok = r->enableAndReset();
+        r->debugAddInflight (1, -1);
+
+        check (! ok, "reset reports failure when a ring stays busy");
+        check (r->debugClosed (0) && r->debugClosed (1) && r->debugClosed (2) && r->debugClosed (3),
+               "all rings stay closed after a deferred reset");
+        check (r->debugGeneration (0) == gen0, "generation is not advanced on a deferred reset");
+        check (r->counters().resetDeferred >= 1, "resetDeferred counts the deferred reset");
+    }
+
+    // (6c) reset re-opens the recorder
     check (r->enableAndReset(), "second enableAndReset succeeds");
+    check (! r->debugClosed (0) && ! r->debugClosed (1) && ! r->debugClosed (2) && ! r->debugClosed (3),
+           "all rings are open after a successful reset");
     {
         PerEntryRecord e;
         e.requestId = 7777;

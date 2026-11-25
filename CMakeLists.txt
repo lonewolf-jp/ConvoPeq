@@ -3058,7 +3058,24 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     )
     target_compile_features(RetirePerEntryRecorderTests PRIVATE cxx_std_20)
     target_compile_options(RetirePerEntryRecorderTests PRIVATE /EHsc /utf-8)
+    # テスト専用の継ぎ目（製品ビルドには存在しない）。
+    target_compile_definitions(RetirePerEntryRecorderTests PRIVATE CONVOPEQ_PER_ENTRY_TEST_SEAMS=1)
     add_test(NAME RetirePerEntryRecorderTests COMMAND RetirePerEntryRecorderTests)
+
+    # ★ v6.6: publishEpoch の戻り値契約と並行 publisher の記録（EpochDomain を直接使う）。
+    add_executable(RetirePerEntryPublishEpochTests
+        src/tests/RetirePerEntryPublishEpochTests.cpp
+        src/audioengine/RetirePerEntryDump.cpp
+    )
+    target_include_directories(RetirePerEntryPublishEpochTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/audioengine
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    )
+    target_compile_features(RetirePerEntryPublishEpochTests PRIVATE cxx_std_20)
+    target_compile_options(RetirePerEntryPublishEpochTests PRIVATE /EHsc /utf-8)
+    add_test(NAME RetirePerEntryPublishEpochTests COMMAND RetirePerEntryPublishEpochTests)
 
     # ★ RES2-07: test-only overhead measurement of the U5 instrument (env-selected mode).
     add_executable(RtMeasureOverheadTests
