@@ -81,6 +81,12 @@
 ASIO Voicemeeter Virtual ASIO、**`irLoaded=true`、`irLength=51794`**、`dutyRatio=0.628`。
 IR のロードは実際に起きた（指示 §4-1 は満たされた）。
 
+`irLength` は `ConvolverProcessor::getIRLength()`（`src/ConvolverProcessor.h:492`）が返す**処理後**のサンプル数で、
+IR ファイル自体のフレーム数ではない。`sampledata/impulse.wav` は 48 kHz・32-bit float・2ch・8,253 frames
+（data 66,024 B）であり、51,794 は target IR length（既定 1.0 秒）に合わせた処理結果として報告された値である。
+collector は起動引数をログに出さないため、「`--cli-ir` が渡った」ことはコード確認と、この `irLoaded=true`
+（この run で IR をロードする経路は `--cli-ir` だけ）の両方で確認した。
+
 ## 5. `closure_graph.json` の結果（未達）
 
 root と per-run の両方が同じ内容で、**exporter の placeholder** である。
@@ -136,7 +142,7 @@ provenance の必須集合はこの run では `mutation_fault_trace` / `closure
 `publishTimestampUs=298867450229` = 開始 +0.67 秒）。`publication_failure_log.json` は失敗 0、
 `publication_progress_log.json` の `healthSnapshot` は `submitted=0 / published=0`。
 
-- IR は +0.20 秒にロードされた（`irLoaded=true`、`irLength=51794`）。
+- IR は +0.20 秒にロードされた（`irLoaded=true`、処理後の IR 長 51,794）。
 - publish は 1 回だけで、`Commit.cpp:256-257` の早期 return 条件（active / fading / transition がすべて 0）に
   当たる world だったため `validateGraph` が呼ばれず、walker の出力が無い。
 - `--cli-ir` の経路（`requestConvolverPreset` → `loadIRImpl`）は rebuild を要求しない。
@@ -206,4 +212,4 @@ X4-B の publish 経路整理で precheck の呼出しが bootstrap だけに残
 3. `closure_graph` が実測になっても `retire_latency_report` / `payload_tier_report` は producer 未実装の
    placeholder のままである（段階 3・4）。tier 全体の合格は今回の目的に含めない。
 4. 今回の collector 変更（`--cli-ir` と `-WorkingDirectory`）は目標には不足だが、live 証跡で
-   `irLoaded=true`（IR 長 51794）を実現しており、無意味ではない。段階 2 の前提として残す。
+   `irLoaded=true`（処理後の IR 長 51,794）を実現しており、無意味ではない。段階 2 の前提として残す。
