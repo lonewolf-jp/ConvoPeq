@@ -1056,11 +1056,49 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   `shutdown()` の最後（`mainWindow.reset()` の後）で解除する。manifest は終了処理の後に書き直す。
 - **TelemetrySnapshot** は `emitEvidenceTickNonRt`（非 RT・1 秒）で取り、Exporter へ渡す。snapshot が無い run は
   `status=not_measured` と理由を書く（空を実測として出さない）。
-- **既知の未解決**: `closure_graph.json` は transition publish でしか書かれない / `retire_latency_report.json` と
-  `payload_tier_report.json` に実測者がいない / `isr-verification.yml` に音声デバイスが無い。
-  このため strict runtime gate は現状合格できない（未測定を合格に読み替えない）。
+- **既知の未解決**: `retire_latency_report.json` と `payload_tier_report.json` に実測者がいない /
+  `isr-verification.yml` に音声デバイスが無い。このため strict runtime gate は現状合格できない
+  （未測定を合格に読み替えない）。
+  **訂正（2026-11-25）**: 「`closure_graph.json` は transition publish でしか書かれない」は誤り。
+  発行条件は「active または fading の runtime を持つ世界が publish されること」で、定常 publish でも
+  書かれる（`AudioEngine.Commit.cpp:252-296`。`hasFading` と `hasTransitionNext` は同じ値）。
 - 試験: `ISREvidenceExporterTests`（ctest 登録）、`pwsh -File .github\scripts\test-isr-verify-evidence-provenance.ps1`（13 ケース）。
 - 根拠: `doc/work113/20261124-1330_B11実装/report.md`
+
+## B-11 設計レビュー — 実測生成経路の実態（2026-11-25・`doc/work113/20261125-1630_B11設計/report.md`）
+
+- **`closure_graph.json` は実測 emitter を既に持つ**（`ClosureGraphWalker::emitClosureArtifact`、
+  `AudioEngine::runPublicationPrecheckNonRt` ← `RuntimePublicationBridge::validatePublicationNonRt`
+  ← `RuntimePublicationCoordinator::publishWorld`）。足りないのは実 publish を含む run だけで、
+  Phase 2 のシナリオは `--cli-ir` を渡していないため placeholder のままだった。
+  `AudioEngine.Commit.cpp:256-257` で active / fading / transition が全部 0 なら emit しない。
+  walker は `runId` / `generatedAtNs` を書かず、exporter が補う（`ISREvidenceExporter.cpp:155-171`）。
+- **`retire_latency_report.json` は判定器を持つが独立ファイルを書く主体が無い**。判定は
+  `HBVerifierRuntime::evaluateRetireDelay()`（`ISRHB.cpp:690-770`、50 ms・`kNReq=59`・runtime 段・
+  normal path = sync/drain/queue/quarantine）で、既に `hb_violation_report.json` の `scenarioResults`
+  に入っている。前例として `RetireLatencyTeardownReporter` → `evidence/retire_latency_post_teardown.json`
+  がある（Phase 2 の Release 実行でも `requests=133 / overflow=0 / pending=0` で書かれていた）。
+- **`payload_tier_report.json` は測定対象が未定義**。tier 検証は descriptor 単位
+  （`RuntimeIntentCoordinator::precheckPublish` → `PayloadTierValidator::isPublishAllowed`）だけで、
+  累積カウンタは無い（`lastRejectCode_` に最後の 1 件のみ）。closure ノードは `payloadTier` を持つが
+  `ClosureValidator::validateClosureGraph` は tier を見ない。**`MutableAuthority` はソースに存在しない**
+  （`PayloadTier` は InlineImmutable / ImmutableShared / ExternalPinned / RTLocalOnly / Forbidden / Invalid）
+  のに、`isr-verify-v4.ps1` は family `retireSlot` を必須にし、placeholder と seed が
+  `tier="MutableAuthority"` と書いている。families は現状「測定値」ではなく「宣言値」である。
+- **runtime evidence の経路は現在動かない**。`isr-run-tiered-verification.ps1:186` が
+  `isr-verify-evidence-consistency.ps1` を呼ぶが、このファイルはリポジトリに無い（保護ツリーの
+  未追跡 WIP で、`doc/work113/20261124-0030_反映計画/mapping.tsv:58` に U2「除外」と記録）。
+  `-AllowSynthesis` は `isr-run-runtime-evidence.ps1` に `param` が無いため `$args` に落ちて無効
+  （エラーにならず fallback が常に走る）。collector は `scenarioRun` を false に固定し
+  （`:262-264`）、全 artifact の `runId` を `-Force` で上書きする（`:370`）。
+  よって `retire_latency_report.json` / `payload_tier_report.json` の必須条件は**到達不能**。
+- **実測を接続すると現状のビルドは gate に落ちる見込み**。`withinThreshold=false` は
+  `isr-verify-safety-regression.ps1` で 2 と評価され（基準 `publicationLatencyP99Ratio: 1`、
+  許容 ×1.05）、`isr-verify-v7.ps1` も落ちる。50 ms 基準は既存記録でも不成立
+  （Phase 2 A の EQ queue は 60 件中 40 件が 50 ms 超、最大 891.1 ms）。**「実測を接続する」と
+  「gate を通す」は別の決定**である。
+- `isr-verify-v4.ps1` は `status` に `ok` を許すが `isr-verify-v9.ps1` は `generated` のみを許す。
+  実測 emitter は `status="generated"` を書く必要がある（walker の `valid` / `invalid` は v3 / v10 用）。
 
 ## 退役遅延の実測 — EQ の待ちは複合、EngineISR は裾（2026-11-24・99 実行）
 
