@@ -210,7 +210,9 @@ EbrSplit deriveEbr (const PerEntryRecord& e, const EbrViews& v)
     {
         for (const auto& o : obs)
         {
-            if (! o.isSafe && o.ts < safeTs && (! lastFalseFound || o.ts > lastFalseTs))
+            // 同時刻の偽・真は「差 0」として有効値にする（v6.7 の同時刻規則）。
+            // 真より後の偽は候補にしないため、上限は safeTs（同時刻を含む）。
+            if (! o.isSafe && o.ts <= safeTs && (! lastFalseFound || o.ts > lastFalseTs))
             {
                 lastFalseTs = o.ts;
                 lastFalseFound = true;
