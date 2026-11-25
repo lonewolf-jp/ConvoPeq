@@ -15,6 +15,7 @@
 #include "audioengine/RetirePerEntryRecorder.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -184,6 +185,76 @@ int main()
         r->recordEntry (e);
     }
 
+    // (6a) EBR split: sample と publish を時刻順に統合し、最初の真の直前の偽から lag を出す
+    {
+        check (r->enableAndReset(), "reopen before the EBR synthesis");
+        PerEntryRecord e;
+        e.requestId = 5001;
+        e.epoch = 5;
+        e.requestTsNs = 900'000;
+        e.publishedTsNs = 950'000;
+        e.t0Source = static_cast<std::uint8_t> (PerEntryT0Source::Published);
+        e.firstScanTsNs = 1'000'000;
+        e.minReaderEpochAtScan = 5;          // 偽
+        e.destroyTsNs = 2'000'000;
+        e.domain = static_cast<std::uint8_t> (PerEntryDomain::EngineISR);
+        e.path = 3;
+        r->recordEntry (e);
+
+        auto sample = [r] (std::uint64_t ts, std::uint64_t minReader) {
+            PerSampleRecord s;
+            s.tsNs = ts;
+            s.minReaderEpoch = minReader;
+            s.currentEpoch = 6;
+            s.currentEpochValid = 1;
+            s.domain = static_cast<std::uint8_t> (PerEntryDomain::EngineISR);
+            r->recordSample (s);
+        };
+        sample (1'100'000, 5);   // 偽
+        sample (1'300'000, 4);   // 真の後ろの偽（無視されること）
+
+        auto publish = [r] (std::uint64_t ts, std::uint64_t after, std::uint64_t minReaderAfter) {
+            PerPublishRecord p;
+            p.publishIndex = 1;
+            p.tsNs = ts;
+            p.epochBefore = after - 1;
+            p.epochAfter = after;
+            p.minReaderEpochAfter = minReaderAfter;
+            p.domain = static_cast<std::uint8_t> (PerEntryDomain::EngineISR);
+            r->recordPublish (p);
+        };
+        publish (1'150'000, 6, 6);   // 最初の真（sample より前）
+
+        const std::string path = (dir / "retire_entries_ebr.jsonl").string();
+        check (r->dumpAllTo (path.c_str()), "dump for EBR split");
+
+        std::ifstream in (path.c_str());
+        std::string line;
+        bool found = false;
+        while (std::getline (in, line))
+        {
+            if (line.find ("\"requestId\":5001") == std::string::npos)
+                continue;
+            found = true;
+            const auto value = [&line] (const char* key) -> unsigned long long {
+                const std::string k (key);
+                const auto pos = line.find (k);
+                if (pos == std::string::npos)
+                    return 0;
+                const auto colon = line.find (':', pos + k.size());
+                return std::strtoull (line.c_str() + colon + 1, nullptr, 10);
+            };
+            check (value ("\"ebrWaitNs\"") == 150'000ull, "ebrWait uses the first true observation (publish)");
+            check (value ("\"safeObservationLagNs\"") == 50'000ull, "lag uses the last false before the first true");
+            check (value ("\"ebrPublishWaitNs\"") == 150'000ull, "publish wait is measured from firstScan");
+            check (value ("\"observationSparse\"") == 0ull, "observationSparse is false for a 50us lag");
+        }
+        check (found, "EBR entry found in dump");
+
+        // dump は記録を閉じるので、以降のテストのために開き直す
+        check (r->enableAndReset(), "reopen after EBR dump");
+    }
+
     // (6b) global reset admission: one stuck ring keeps every ring closed and bumps nothing
     {
         const auto gen0 = r->debugGeneration (0);
@@ -196,6 +267,27 @@ int main()
                "all rings stay closed after a deferred reset");
         check (r->debugGeneration (0) == gen0, "generation is not advanced on a deferred reset");
         check (r->counters().resetDeferred >= 1, "resetDeferred counts the deferred reset");
+    }
+
+    // (6b-2) 全リングを塞いだときの待機は全体で 1 つの 50 ms 期限に収まる
+    {
+        for (int k = 0; k < 4; ++k)
+            r->debugAddInflight (k, 1);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = r->enableAndReset();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+
+        for (int k = 0; k < 4; ++k)
+            r->debugAddInflight (k, -1);
+
+        check (! ok, "reset fails when every ring stays busy");
+        check (elapsedMs >= 30 && elapsedMs < 150,
+               "reset waits one shared 50 ms deadline, not 50 ms per ring");
+
+        // 解放してから再開できる
+        check (r->enableAndReset(), "reset succeeds after the rings become idle");
     }
 
     // (6c) reset re-opens the recorder

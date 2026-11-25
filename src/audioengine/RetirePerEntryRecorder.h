@@ -280,9 +280,7 @@ private:
         std::atomic<bool> slotFree[Rings];
         std::atomic<std::uint64_t> generation { 0 };
         std::atomic<std::uint32_t> inflight { 0 };
-        std::atomic<bool> closed { true };
         std::atomic<std::uint64_t> totalWrites[Rings];
-        std::atomic<std::uint64_t> dropped { 0 };
         std::atomic<std::uint64_t> overflow { 0 };
         mutable std::atomic<std::uint64_t> skippedAtDump { 0 };
         Payload payload[Rings][Cap];
@@ -309,11 +307,12 @@ private:
             return kInvalidRing;
         }
 
-        void write (const Payload& p, TlsHandle& tls) noexcept
+        void write (const Payload& p, TlsHandle& tls, const std::atomic<bool>& recordingClosed) noexcept
         {
             inflight.fetch_add (1, std::memory_order_seq_cst);
 
-            if (closed.load (std::memory_order_seq_cst))
+            // 閉鎖は記録全体で 1 つのフラグ（spec 2.6 の recordingClosed）。
+            if (recordingClosed.load (std::memory_order_seq_cst))
             {
                 inflight.fetch_sub (1, std::memory_order_release);
                 return;
@@ -338,20 +337,17 @@ private:
             const std::size_t ring = static_cast<std::size_t> (tls.ring);
             const std::uint64_t index = totalWrites[ring].load (std::memory_order_relaxed);
             payload[ring][static_cast<std::size_t> (index % Cap)] = p;
-
-            if (index >= Cap)
-                dropped.fetch_add (1, std::memory_order_relaxed);
-
             totalWrites[ring].store (index + 1u, std::memory_order_release);
             inflight.fetch_sub (1, std::memory_order_release);
         }
 
         // TLS 終了時の解放（admission を通す）
-        void release (std::uint32_t ring, std::uint64_t gen) noexcept
+        void release (std::uint32_t ring, std::uint64_t gen,
+                      const std::atomic<bool>& recordingClosed) noexcept
         {
             inflight.fetch_add (1, std::memory_order_seq_cst);
 
-            if (closed.load (std::memory_order_seq_cst)
+            if (recordingClosed.load (std::memory_order_seq_cst)
                 || generation.load (std::memory_order_seq_cst) != gen
                 || ring == kInvalidRing)
             {
@@ -363,17 +359,40 @@ private:
             inflight.fetch_sub (1, std::memory_order_release);
         }
 
-        [[nodiscard]] bool waitIdle (int maxWaitUs) const noexcept
+        [[nodiscard]] bool isIdle() const noexcept
         {
-            int waited = 0;
+            return inflight.load (std::memory_order_seq_cst) == 0;
+        }
+
+        // 絶対期限まで待つ（全リングで 1 つの期限を共有する）。
+        [[nodiscard]] bool waitIdleUntil (std::uint64_t deadlineNs) const noexcept
+        {
             while (inflight.load (std::memory_order_seq_cst) != 0)
             {
-                if (waited >= maxWaitUs)
+                if (clockNowNs() >= deadlineNs)
                     return false;
                 std::this_thread::sleep_for (std::chrono::microseconds (100));
-                waited += 100;
             }
             return true;
+        }
+
+        static std::uint64_t clockNowNs() noexcept
+        {
+            using namespace std::chrono;
+            return static_cast<std::uint64_t> (
+                duration_cast<nanoseconds> (steady_clock::now().time_since_epoch()).count());
+        }
+
+        [[nodiscard]] std::uint64_t retainedCount (std::size_t ring) const noexcept
+        {
+            const std::uint64_t total = totalWrites[ring].load (std::memory_order_acquire);
+            return total < Cap ? total : Cap;
+        }
+
+        [[nodiscard]] std::uint64_t droppedCount (std::size_t ring) const noexcept
+        {
+            const std::uint64_t total = totalWrites[ring].load (std::memory_order_acquire);
+            return total > Cap ? (total - Cap) : 0u;
         }
 
         // 全リングが idle になった後にだけ呼ぶ（世代前進 + スロット初期化）。
@@ -384,9 +403,7 @@ private:
                 slotFree[i].store (true, std::memory_order_release);
         }
 
-        void open() noexcept { closed.store (false, std::memory_order_seq_cst); }
 
-        void close() noexcept { closed.store (true, std::memory_order_seq_cst); }
     };
 
     RetirePerEntryRecorder() noexcept = default;
@@ -403,6 +420,8 @@ private:
     RingSet<PerSampleRecord, kSampleRings, kSampleCapacity> samples_;
 
     std::atomic<bool> enabled_ { false };
+    // spec 2.6: recordingClosed は記録全体で 1 つ。再開もこの 1 つの境界で行う。
+    std::atomic<bool> recordingClosed_ { true };
     std::atomic<std::uint64_t> resetCount_ { 0 };
     std::atomic<std::uint64_t> resetDeferred_ { 0 };
     std::atomic<std::uint64_t> publishTsMissing_ { 0 };
@@ -418,19 +437,19 @@ public:
     // TLS デストラクタ用（public にして .cpp から呼ぶ）
     void releaseEntryRing (std::uint32_t ring, std::uint64_t gen) noexcept
     {
-        entries_.release (ring, gen);
+        entries_.release (ring, gen, recordingClosed_);
     }
     void releaseTickRing (std::uint32_t ring, std::uint64_t gen) noexcept
     {
-        ticks_.release (ring, gen);
+        ticks_.release (ring, gen, recordingClosed_);
     }
     void releasePublishRing (std::uint32_t ring, std::uint64_t gen) noexcept
     {
-        publishes_.release (ring, gen);
+        publishes_.release (ring, gen, recordingClosed_);
     }
     void releaseSampleRing (std::uint32_t ring, std::uint64_t gen) noexcept
     {
-        samples_.release (ring, gen);
+        samples_.release (ring, gen, recordingClosed_);
     }
 
     // dump 用のアクセサ（.cpp からのみ使う）
@@ -505,6 +524,29 @@ public:
         return static_cast<PerEntryPublishSource> (publishSourceTls_);
     }
 
+    struct RingStat
+    {
+        std::uint64_t totalWrites = 0;
+        std::uint64_t retained = 0;
+        std::uint64_t dropped = 0;
+    };
+
+    [[nodiscard]] RingStat sampleRingStat (std::size_t ring) const noexcept
+    {
+        RingStat s;
+        if (ring >= kSampleRings)
+            return s;
+        s.totalWrites = samples_.totalWrites[ring].load (std::memory_order_acquire);
+        s.retained = samples_.retainedCount (ring);
+        s.dropped = samples_.droppedCount (ring);
+        return s;
+    }
+
+    [[nodiscard]] static constexpr std::size_t sampleRingCount() noexcept
+    {
+        return kSampleRings;
+    }
+
     void noteAllocFailed() noexcept
     {
         allocFailed_.fetch_add (1, std::memory_order_relaxed);
@@ -525,15 +567,9 @@ public:
         }
     }
 
-    [[nodiscard]] bool debugClosed (int kind) const noexcept
+    [[nodiscard]] bool debugClosed (int /*kind*/) const noexcept
     {
-        switch (kind)
-        {
-            case 0: return entries_.closed.load (std::memory_order_seq_cst);
-            case 1: return ticks_.closed.load (std::memory_order_seq_cst);
-            case 2: return publishes_.closed.load (std::memory_order_seq_cst);
-            default: return samples_.closed.load (std::memory_order_seq_cst);
-        }
+        return recordingClosed_.load (std::memory_order_seq_cst);
     }
 
     [[nodiscard]] std::uint64_t debugGeneration (int kind) const noexcept
@@ -549,12 +585,24 @@ public:
 #endif
 
 private:
+    template <typename Payload, std::size_t Rings, std::size_t Cap>
+    using RingSetOf = RingSet<Payload, Rings, Cap>;
+
+    template <typename Payload, std::size_t Rings, std::size_t Cap>
+    static std::uint64_t droppedOf (const RingSet<Payload, Rings, Cap>& set) noexcept
+    {
+        std::uint64_t sum = 0;
+        for (std::size_t i = 0; i < Rings; ++i)
+            sum += set.droppedCount (i);
+        return sum;
+    }
+
     template <typename Payload, std::size_t Rings, std::size_t Cap, typename Fn>
     static void forEach_ (const RingSet<Payload, Rings, Cap>& set, Fn&& fn)
     {
         for (std::size_t ring = 0; ring < Rings; ++ring)
         {
-            if (! set.waitIdle (50'000))
+            if (! set.waitIdleUntil (RingSetOf<Payload, Rings, Cap>::clockNowNs() + 50'000'000ull))
             {
                 set.skippedAtDump.fetch_add (1, std::memory_order_relaxed);
                 continue;
@@ -599,27 +647,27 @@ inline RetirePerEntryRecorder* RetirePerEntryRecorder::instance() noexcept
 
 inline bool RetirePerEntryRecorder::enableAndReset() noexcept
 {
-    // 1) 全リングを先に閉じる（後続リングが書き込みを受け付けないようにする）。
-    entries_.close();
-    ticks_.close();
-    publishes_.close();
-    samples_.close();
+    // 1) 記録全体を閉じる（1 つのフラグ）。
+    recordingClosed_.store (true, std::memory_order_seq_cst);
 
-    // 2) 全リングの inflight が 0 になるのを待つ。短絡させず、必ず全部を見る。
-    const bool idle = entries_.waitIdle (50'000)
-                    & ticks_.waitIdle (50'000)
-                    & publishes_.waitIdle (50'000)
-                    & samples_.waitIdle (50'000);
+    // 2) 全リングで 1 つの期限を共有する（spec 2.6: 全体で 50 ms）。
+    const std::uint64_t deadline = RingSetOf<PerEntryRecord, kEntryRings, kEntryCapacity>::clockNowNs()
+                                   + 50'000'000ull;
+
+    const bool idle = entries_.waitIdleUntil (deadline)
+                    & ticks_.waitIdleUntil (deadline)
+                    & publishes_.waitIdleUntil (deadline)
+                    & samples_.waitIdleUntil (deadline);
 
     if (! idle)
     {
-        // 3) 失敗: 世代を進めず、全リング closed のまま維持する。
+        // 3) 失敗: 世代を進めず、closed のまま維持する。
         resetDeferred_.fetch_add (1, std::memory_order_relaxed);
         enabled_.store (false, std::memory_order_release);
         return false;
     }
 
-    // 4) 成功: 全リングの世代を進めてスロットを初期化し、その後に再開する。
+    // 4) 成功: 全リングの世代を進めてスロットを初期化する。
     entries_.bumpGeneration();
     ticks_.bumpGeneration();
     publishes_.bumpGeneration();
@@ -627,21 +675,16 @@ inline bool RetirePerEntryRecorder::enableAndReset() noexcept
 
     resetCount_.fetch_add (1, std::memory_order_relaxed);
     sampleValidTls_ = 0;   // TLS の観測状態も初期化する
-    enabled_.store (true, std::memory_order_release);
 
-    entries_.open();
-    ticks_.open();
-    publishes_.open();
-    samples_.open();
+    // 5) 再開は 1 つの境界で行う（リングごとに順番に開かない）。
+    enabled_.store (true, std::memory_order_release);
+    recordingClosed_.store (false, std::memory_order_seq_cst);
     return true;
 }
 
 inline void RetirePerEntryRecorder::closeForDump() noexcept
 {
-    entries_.close();
-    ticks_.close();
-    publishes_.close();
-    samples_.close();
+    recordingClosed_.store (true, std::memory_order_seq_cst);
 }
 
 inline void RetirePerEntryRecorder::recordEntry (const PerEntryRecord& r) noexcept
@@ -657,28 +700,28 @@ inline void RetirePerEntryRecorder::recordEntry (const PerEntryRecord& r) noexce
     if (r.publishedTsNs != 0ull && r.publishedTsNs < r.requestTsNs)
         publishedOrderErrors_.fetch_add (1, std::memory_order_relaxed);
 
-    entries_.write (r, tlsEntry_.h);
+    entries_.write (r, tlsEntry_.h, recordingClosed_);
 }
 
 inline void RetirePerEntryRecorder::recordTick (const PerTickRecord& r) noexcept
 {
     if (! enabled_.load (std::memory_order_relaxed))
         return;
-    ticks_.write (r, tlsTick_.h);
+    ticks_.write (r, tlsTick_.h, recordingClosed_);
 }
 
 inline void RetirePerEntryRecorder::recordPublish (const PerPublishRecord& r) noexcept
 {
     if (! enabled_.load (std::memory_order_relaxed))
         return;
-    publishes_.write (r, tlsPublish_.h);
+    publishes_.write (r, tlsPublish_.h, recordingClosed_);
 }
 
 inline void RetirePerEntryRecorder::recordSample (const PerSampleRecord& r) noexcept
 {
     if (! enabled_.load (std::memory_order_relaxed))
         return;
-    samples_.write (r, tlsSample_.h);
+    samples_.write (r, tlsSample_.h, recordingClosed_);
 }
 
 inline RetirePerEntryRecorder::Counters RetirePerEntryRecorder::counters() const noexcept
@@ -695,10 +738,10 @@ inline RetirePerEntryRecorder::Counters RetirePerEntryRecorder::counters() const
     c.publishedOrderErrors = publishedOrderErrors_.load (std::memory_order_relaxed);
     c.publishIndexExhausted = publishIndexExhausted_.load (std::memory_order_relaxed);
     c.allocFailed = allocFailed_.load (std::memory_order_relaxed);
-    c.droppedEntries = entries_.dropped.load (std::memory_order_relaxed);
-    c.droppedTicks = ticks_.dropped.load (std::memory_order_relaxed);
-    c.droppedPublishes = publishes_.dropped.load (std::memory_order_relaxed);
-    c.droppedSamples = samples_.dropped.load (std::memory_order_relaxed);
+    c.droppedEntries = droppedOf (entries_);
+    c.droppedTicks = droppedOf (ticks_);
+    c.droppedPublishes = droppedOf (publishes_);
+    c.droppedSamples = droppedOf (samples_);
     c.skippedAtDump = skippedAtDump_.load (std::memory_order_relaxed);
     c.dumpedRuns = dumpedRuns_.load (std::memory_order_relaxed);
     return c;

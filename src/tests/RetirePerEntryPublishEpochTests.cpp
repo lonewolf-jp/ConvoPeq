@@ -69,6 +69,22 @@ int main()
     check (ret == before, "publishEpoch returns the pre-increment epoch");
     check (domain.currentEpoch() == before + 1u, "currentEpoch advances by one");
 
+    // (1b) 空の queue でも reclaim 呼出しごとに sample が 1 件記録される
+    {
+        const auto sampleTotal = [rec]() {
+            std::uint64_t sum = 0;
+            for (std::size_t i = 0; i < isr::RetirePerEntryRecorder::sampleRingCount(); ++i)
+                sum += rec->sampleRingStat (i).totalWrites;
+            return sum;
+        };
+
+        const auto beforeSamples = sampleTotal();
+        for (int i = 0; i < 5; ++i)
+            domain.tryReclaim();
+        check (sampleTotal() == beforeSamples + 5u,
+               "an empty reclaim still records one sample per call");
+    }
+
     // (2)(3) 並行 publisher
     // publish リングは 4 本。main が 1 本持つので、並行に使えるのは 3 本である。
     // 容量は 1 本 128 件なので、全件が残る範囲で回す（超過は dump の dropped で見る）。
