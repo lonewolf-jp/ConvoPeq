@@ -141,6 +141,50 @@ int main()
                "concurrent reclaim keeps the writer state consistent");
     }
 
+    // (1d) 同じ head を 8 consumer が同時に評価しても、初回評価は 1 件につき 1 回だけ確定する
+    {
+        constexpr int kRounds = 300;
+        constexpr int kConsumers = 8;
+        std::uint64_t totalWins = 0;
+
+        for (int round = 0; round < kRounds; ++round)
+        {
+            DeferredDeletionQueue q;
+            q.preparePerEntryMeasurement();
+            static int payload;
+            (void) q.enqueueMeasured (&payload, countedFree, 1, DeletionEntryType::Generic,
+                                      RetireDomainId::EQ);
+
+            std::atomic<int> ready { 0 };
+            std::atomic<bool> go { false };
+            std::vector<std::thread> consumers;
+            for (int c = 0; c < kConsumers; ++c)
+            {
+                consumers.emplace_back ([&q, &ready, &go]() {
+                    ready.fetch_add (1, std::memory_order_acq_rel);
+                    while (! go.load (std::memory_order_acquire))
+                        std::this_thread::yield();
+                    // minReaderEpoch = 0 なので epoch 1 は回収されない（head に留まる）。
+                    (void) q.reclaim (0, 7, true, RetireDomainId::EQ);
+                });
+            }
+            while (ready.load (std::memory_order_acquire) < kConsumers)
+                std::this_thread::yield();
+            go.store (true, std::memory_order_release);
+            for (auto& th : consumers)
+                th.join();
+
+            totalWins += q.firstScanCaptureWins();
+        }
+
+        char winsMsg[192];
+        std::snprintf (winsMsg, sizeof (winsMsg),
+                       "the first-scan record is determined exactly once per head "
+                       "(wins=%llu, heads=%d, 8 consumers)",
+                       static_cast<unsigned long long> (totalWins), kRounds);
+        check (totalWins == static_cast<std::uint64_t> (kRounds), winsMsg);
+    }
+
     // (2)(3) 並行 publisher
     // publish リングは 4 本。main が 1 本持つので、並行に使えるのは 3 本である。
     // 容量は 1 本 128 件なので、全件が残る範囲で回す（超過は dump の dropped で見る）。

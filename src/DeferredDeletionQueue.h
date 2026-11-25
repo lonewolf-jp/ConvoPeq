@@ -231,7 +231,7 @@ private:
                     entry.domainId = domain;   // ★ domain tag: enqueue 時に刻印（以降不変）
                     entry.publicationSequenceId = publicationSequenceId;
                     entry.generation = generation;
-                    entry.firstScanTsNs = 0;   // ★ 段階③: スロット再利用時の残留を防ぐ
+                    firstScanRef (entry).store (0, std::memory_order_relaxed);   // ★ 段階③: スロット再利用時の残留を防ぐ（seq 公開前）
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
                     // ★ WORK113 変更1: メタは seq の publish より前に書く（読み手は seq の acquire で観測）。
                     if (meta != nullptr)
@@ -268,6 +268,14 @@ public:
     [[nodiscard]] bool perEntryMeasurementAllocated() const noexcept
     {
         return perEntryScan_.load (std::memory_order_acquire) != nullptr;
+    }
+
+    // 初回評価を確定した回数（計測が有効なときだけ意味を持つ）。
+    // 同じ head を複数 consumer が同時に評価しても、この値は 1 件につき 1 しか増えない。
+    [[nodiscard]] std::uint64_t firstScanCaptureWins() const noexcept
+    {
+        auto* snap = perEntryScan_.load (std::memory_order_acquire);
+        return (snap != nullptr) ? snap->captureWins.load (std::memory_order_relaxed) : 0u;
     }
 
     // Message Thread / Timer から呼ばれる。
@@ -337,60 +345,47 @@ public:
             }
 
             auto& entry = ringBuffer[scanPos & kMask];
-            // ★ 段階③: この entry が最初に reclaim 走査で評価された時刻を一度だけ記録する。
-            // ★ v6.7: 計測が有効なときだけ、初回評価値もスロットへ控える。複数 consumer が
-            //   同じ head を評価しても、stamp の CAS に勝った 1 人だけが書き、他は読むだけである
-            //   （全フィールド atomic・ロックなし・スピンなし）。stamp は enqueue の seq を含むため、
-            //   スロットが再利用されても前の occupant の記録とは一致しない。
-            //   計測が無効なときは従来どおり時刻だけを書く（この書き込みは本変更前から存在する）。
+            // ★ 段階③ / v6.7: この entry を最初に reclaim 走査で評価した時刻を一度だけ確定する。
+            //
+            //   アクセス規則（計測の有効・無効・領域の確保失敗のすべてで同じ）:
+            //     1. entry.firstScanTsNs は atomic_ref 経由でのみ触る（DeletionEntry は POD のまま）。
+            //     2. 0 → scanStartTsNs の compare_exchange に成功した 1 人だけが「初回評価者」である。
+            //        値が 0 から非 0 に変わるため、同じ CAS を 2 人が同時に成功させることはできない。
+            //     3. 敗者は CAS が expected に書き戻した既存値を acquire でそのまま受け取る。
+            //        独自の時刻を書かない（書けば「初回」の意味が壊れる）。
+            //     4. 初回評価者は、計測が有効なら付随値（minReader / currentEpoch）をスロットへ書き、
+            //        最後に stamp（seq 付き）を release で公開する。
+            //     5. 読み手は stamp が自分の seq と一致するときだけ付随値を読む。一致しなければ
+            //        「未確定」として扱う（currentEpochValid = false）。推定値は入れない。
             const bool perEntryOn =
                 convo::isr::RetirePerEntryRecorder::instance() != nullptr;
             std::uint64_t scanFirstScanTs = 0;
-            if (perEntryOn)
             {
-                if (auto* snap = perEntryScan_.load (std::memory_order_acquire))
+                auto firstScan = firstScanRef (entry);
+                std::uint64_t expectedTs = 0;
+                if (firstScan.compare_exchange_strong (expectedTs, scanStartTsNs,
+                                                       std::memory_order_acq_rel,
+                                                       std::memory_order_acquire))
                 {
-                    auto& slot = snap->slots[scanPos & kMask];
-                    const std::uint64_t captured = captureStampOf (seq);
-                    std::uint64_t observed = slot.stamp.load (std::memory_order_acquire);
-                    for (int attempt = 0; attempt < 4 && observed != captured; ++attempt)
+                    scanFirstScanTs = scanStartTsNs;   // 初回評価者
+                    if (perEntryOn)
                     {
-                        if (slot.stamp.compare_exchange_weak (observed, captured & ~1ull,
-                                                              std::memory_order_acq_rel,
-                                                              std::memory_order_acquire))
+                        if (auto* snap = perEntryScan_.load (std::memory_order_acquire))
                         {
-                            if (entry.firstScanTsNs == 0)
-                                entry.firstScanTsNs = scanStartTsNs;
-                            slot.firstScanTsNs.store (entry.firstScanTsNs, std::memory_order_relaxed);
+                            snap->captureWins.fetch_add (1, std::memory_order_relaxed);
+                            auto& slot = snap->slots[scanPos & kMask];
                             slot.minReaderEpoch.store (minReaderEpoch, std::memory_order_relaxed);
                             slot.currentEpoch.store (currentEpochAtScan, std::memory_order_relaxed);
                             slot.currentEpochValid.store (currentEpochValid ? 1u : 0u,
                                                           std::memory_order_relaxed);
-                            slot.stamp.store (captured, std::memory_order_release);
-                            break;
+                            slot.stamp.store (captureStampOf (seq), std::memory_order_release);
                         }
                     }
-                    if (slot.stamp.load (std::memory_order_acquire) == captured)
-                        scanFirstScanTs = slot.firstScanTsNs.load (std::memory_order_relaxed);
-                }
-                else if (entry.firstScanTsNs == 0)
-                {
-                    entry.firstScanTsNs = scanStartTsNs;   // 領域なし（確保前・失敗）: 従来どおり時刻だけ
-                    scanFirstScanTs = entry.firstScanTsNs;
                 }
                 else
                 {
-                    scanFirstScanTs = entry.firstScanTsNs;
+                    scanFirstScanTs = expectedTs;      // 先行の初回評価者が確定した値
                 }
-            }
-            else if (entry.firstScanTsNs == 0)
-            {
-                entry.firstScanTsNs = scanStartTsNs;
-                scanFirstScanTs = entry.firstScanTsNs;
-            }
-            else
-            {
-                scanFirstScanTs = entry.firstScanTsNs;
             }
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
             // ★ WORK113 変更1: メタは CAS 前に複写する（CAS 成功後はスロットが再利用され得る）。
@@ -431,7 +426,6 @@ public:
                                     scanCurrentEpoch = slot.currentEpoch.load (std::memory_order_relaxed);
                                     scanCurrentEpochValid =
                                         slot.currentEpochValid.load (std::memory_order_relaxed) != 0;
-                                    scanFirstScanTs = slot.firstScanTsNs.load (std::memory_order_relaxed);
                                 }
                                 // 公開時刻は読んだら 0 に戻す（次の occupant が RT でも古い値を拾わない）。
                                 entryPublishedTs = slot.publishedTsNs.exchange (0, std::memory_order_acq_rel);
@@ -547,7 +541,7 @@ public:
                         convo::isr::RetireLatencyRecorder::instance().recordComplete (
                             entry.ptr, convo::isr::RetireLatencyRecorder::Path::DrainAll,
                             entry.domainId,   // ★ domain tag: entry の刻印をそのまま記録
-                            entry.firstScanTsNs);   // ★ A(D1)
+                            firstScanRef (entry).load (std::memory_order_acquire));   // ★ A(D1)
                         entry.deleter(entry.ptr);
                         // ★ T1 (D86): type==World の terminal deleter 実行後 → world 破棄観測（shutdown drain 含む）。
                         if (entryType == DeletionEntryType::World)
@@ -600,7 +594,20 @@ public:
         if (static_cast<int32_t>(static_cast<uint32_t>(seqBefore - (pos + 1))) != 0)
             return false;                       // 空、または未 publish
 
-        const DeletionEntry snapshot = ringBuffer[idx];   // POD コピー（ポインタは辿らない）
+        // POD コピー（ポインタは辿らない）。firstScanTsNs だけは atomic_ref 経由で読む。
+        const DeletionEntry& src = ringBuffer[idx];
+        DeletionEntry snapshot {};
+        snapshot.ptr = src.ptr;
+        snapshot.deleter = src.deleter;
+        snapshot.epoch = src.epoch;
+        snapshot.type = src.type;
+        snapshot.domainId = src.domainId;
+        snapshot.publicationSequenceId = src.publicationSequenceId;
+        snapshot.generation = src.generation;
+        snapshot.firstScanTsNs = firstScanRef (src).load (std::memory_order_acquire);
+#if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
+        snapshot.objectBytes = src.objectBytes;
+#endif
 
         const uint32_t seqAfter = convo::consumeAtomic(sequences[idx], std::memory_order_acquire);
         const uint32_t posAfter = convo::consumeAtomic(dequeuePos, std::memory_order_acquire);
@@ -703,10 +710,12 @@ private:
     //   複数 consumer が同じ head を評価しても競合しないよう、全フィールドを atomic にし、
     //   「どの occupant の記録か」を stamp（enqueue の seq 由来）で識別する。
     //   ロックもスピンも使わない。stamp は消去しない（次の occupant は seq が変わるため一致しない）。
+    // 初回評価者が書く付随値。時刻そのものは entry.firstScanTsNs（atomic_ref）にあり、
+    // ここには「その時刻と対になる epoch の組」だけを置く。stamp は (seq << 1) | 1 で、
+    // スロットが再利用されると seq が変わるため消去は不要である。
     struct PerEntryScanSlot
     {
         std::atomic<std::uint64_t> stamp { 0 };          // (seq << 1) | captured
-        std::atomic<std::uint64_t> firstScanTsNs { 0 };
         std::atomic<std::uint64_t> minReaderEpoch { 0 };
         std::atomic<std::uint64_t> currentEpoch { 0 };
         std::atomic<std::uint8_t>  currentEpochValid { 0 };
@@ -715,12 +724,23 @@ private:
 
     struct PerEntryScanSnapshot
     {
+        std::atomic<std::uint64_t> captureWins { 0 };    // 初回評価を確定した回数（診断）
         std::array<PerEntryScanSlot, kQueueSize> slots;
     };
 
     // 計測領域のサイズ契約（summary と報告書の数値の根拠）。
-    static_assert (sizeof (PerEntryScanSlot) == 48, "per-entry scan slot must stay 48 B");
-    static_assert (sizeof (PerEntryScanSnapshot) == 196608, "per-entry scan block must stay 196608 B");
+    static_assert (sizeof (PerEntryScanSlot) == 40, "per-entry scan slot must stay 40 B");
+    static_assert (sizeof (PerEntryScanSnapshot) == 163848, "per-entry scan block must stay 163848 B");
+
+    // ★ v6.7: firstScanTsNs の唯一のアクセス規則。
+    //   全モード（計測の有効・無効・領域の確保失敗）で atomic_ref 経由にする。
+    //   DeletionEntry 自体はトリビアルコピー可能のまま（atomic を埋め込まない）。
+    static std::atomic_ref<std::uint64_t> firstScanRef (const DeletionEntry& entry) noexcept
+    {
+        // atomic_ref は非 const 参照を要求するが、ここでの const は「呼出し側の読み取り専用」の意味で
+        // あり、実体は ringBuffer の可変要素である。
+        return std::atomic_ref<std::uint64_t> (const_cast<DeletionEntry&> (entry).firstScanTsNs);
+    }
 
     static constexpr std::uint64_t captureStampOf (std::uint32_t seq) noexcept
     {
