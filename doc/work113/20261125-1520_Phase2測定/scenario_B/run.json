@@ -1,6 +1,6 @@
 {
   "scenario": "B_publish_harness",
-  "note": "公開駆動（ハーネス・20 秒・publish 170ms / driver 5ms / producer 140ms。1 publish 窓に 1 entry 以下にして、初回評価が publish より先になる状況を作る）",
+  "note": "公開駆動（ハーネス・20 秒・publish 170ms / driver 5ms / producer 140ms）。1 publish 窓あたりの entry 数を抑える条件として producer 140ms を採用した（1 窓 1 件以下を保証するものではない）。1 窓 1 件以下を保証する条件の追加測定は scenario_B2。",
   "command": [
     "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\publish_harness.exe",
     "20000",

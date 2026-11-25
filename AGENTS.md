@@ -1207,6 +1207,12 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   EngineTimerCallback / WaitForDrain のみ、`source` と `headIdAtPublish` は未取得、TSan 未実施。
   ctest 72/72（182.9 秒）、`sizeof` と確保回数は不変。summary に `consumerClaimBusy` と内訳
   （Reclaim / Peek）を追加。クラス説明の「ロックフリー MPMC 削除キュー」も producer 側の性質と分かる表現に統一。
+  **追記（同日 16:13・B2 追加測定）**: B の producer 140 ms は publish 170 ms より短いため
+  「1 publish 窓 1 件以下」を保証しない（20 s で publish 118 回・enqueue 143 件）。条件を厳密にした
+  B2（producer 200 ms > publish 170 ms）では 100 件中 **98 件（98%）が `ebrPublishWait > 0`**、
+  p50 87.2 ms・最大 171.5 ms、readerWait 0、破棄 0、claim busy 0。待ち 0 の 2 件は
+  `currentEpochAtScan == epoch + 1`（初回走査前に publish 済み）。A の `t0Source` は
+  published 68 / requestOnly 65 で、後者は `publishedTs` を取れていない経路である。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ
