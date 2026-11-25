@@ -1,0 +1,10 @@
+{
+  "app_exe": "C:\\VSC_Project\\integ\\ConvoPeq\\build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+  "app_sha256": "a3745a4400be5fd3263fefae59eafd2794df892e95922dff4cb72726c7935c4e",
+  "app_bytes": 48062976,
+  "harness_sha256": "85eb23ce95485053c1b54d453ef135ca2687cebb6af8fec4c909d07ebdcabcf4",
+  "harness_bytes": 393728,
+  "os": "Windows-11-10.0.26300-SP0",
+  "machine": "AMD64",
+  "node": "PcTerminal"
+}

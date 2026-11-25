@@ -8,6 +8,7 @@
 */
 
 #include "RetirePerEntryRecorder.h"
+#include "../DeferredDeletionQueue.h"   // consumer claim の取得失敗回数（診断のみ）
 
 #include <algorithm>
 #include <cstdio>
@@ -559,6 +560,13 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
                 << ", \"samples\": " << c.droppedSamples << "},\n";
         summary << "  \"skippedAtDump\": " << c.skippedAtDump << ",\n";
         summary << "  \"tickSplitAvailable\": false,\n";
+        // consumer claim を取れなかった回数（reclaim と peekHead の合計・プロセス全体）。
+        summary << "  \"consumerClaimBusy\": "
+                << DeferredDeletionQueue::consumerClaimBusyCount() << ",\n";
+        summary << "  \"consumerClaimBusyReclaim\": "
+                << DeferredDeletionQueue::consumerClaimBusyReclaim() << ",\n";
+        summary << "  \"consumerClaimBusyPeek\": "
+                << DeferredDeletionQueue::consumerClaimBusyPeek() << ",\n";
 
         // sample リングごとの書き込み・保持・破棄（容量判断の材料）。
         summary << "  \"sampleRings\": [";

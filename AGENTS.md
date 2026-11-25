@@ -1194,6 +1194,19 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   ゲートは deleter 実行中も保持する（deleter は短い前提）ことも明記。`consumerClaimBusyCount()`
   （プロセス全体・通常 0）を追加し、拒否 1 回の計上をテストで確認。ctest 72/72（204.5 秒）、
   テスト 10 回連続失敗 0、`sizeof` はベース一致のまま。
+- **Phase 2 測定（2026-11-25 15:22・`doc/work113/20261125-1520_Phase2測定/report.md`）**。Owner 承認済みの
+  2 シナリオを独立実行した。A（app 20 s 通常）: entry 133、EQ queue 60 / 50 ms 超 40 / 100 ms 超 40、
+  queue 最大 891.1 ms、`ebrWait` 最大 605.7 ms、**`ebrPublishWait` 0**、claim busy 0、lag 6。
+  B（ハーネス 20 s・publish 170 ms / driver 5 ms / producer 140 ms）: 143 件、publish 122、
+  **`ebrPublishWait` 117/143（82%）が 0 超・p50 84.1 ms・最大 170.2 ms**、readerWait 0、drops 0、claim busy 0。
+  **app で bypass burst 100 ms を 20 s 流しても publish 95 回で `ebrPublishWait` は 0**
+  （ドライバが publish→reclaim を同一呼出しで行うため初回評価時に epoch が既に進んでいる。加えて
+  entry リングが 3,210 件中 2,051 件を破棄）。公開待ちは「初回評価が publish より先」の entry にしか
+  現れず、1 publish 窓に entry が複数あると先頭以外は publish 後の初回評価になって 0 になる
+  （producer 20 ms では 12〜13% だけ）。`tickSplitAvailable=false`、`scanThread` は Unknown /
+  EngineTimerCallback / WaitForDrain のみ、`source` と `headIdAtPublish` は未取得、TSan 未実施。
+  ctest 72/72（182.9 秒）、`sizeof` と確保回数は不変。summary に `consumerClaimBusy` と内訳
+  （Reclaim / Peek）を追加。クラス説明の「ロックフリー MPMC 削除キュー」も producer 側の性質と分かる表現に統一。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ

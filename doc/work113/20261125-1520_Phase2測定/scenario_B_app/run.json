@@ -1,0 +1,23 @@
+{
+  "scenario": "B_publish_app_bypass",
+  "note": "公開駆動（app・20 秒・bypass burst 100ms 交互）",
+  "command": [
+    "C:\\VSC_Project\\integ\\ConvoPeq\\build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+    "--cli-run",
+    "--cli-exit-ms",
+    "20000",
+    "--cli-bypass-burst-count",
+    "190",
+    "--cli-bypass-burst-interval-ms",
+    "100",
+    "--cli-bypass-burst-alternate",
+    "1"
+  ],
+  "cwd": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\phase2_B_app",
+  "start": "2026-11-25T15:17:12",
+  "end": "2026-11-25T15:17:35",
+  "elapsed_s": 22.8,
+  "rc": 0,
+  "stdout": "",
+  "stderr": ""
+}
