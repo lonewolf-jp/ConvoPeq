@@ -1213,6 +1213,9 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   p50 87.2 ms・最大 171.5 ms、readerWait 0、破棄 0、claim busy 0。待ち 0 の 2 件は
   `currentEpochAtScan == epoch + 1`（初回走査前に publish 済み）。A の `t0Source` は
   published 68 / requestOnly 65 で、後者は `publishedTs` を取れていない経路である。
+  **表現の留保**: `sleep_for` は publisher の間隔上限を保証しないため「1 窓 1 件以下を保証」ではなく
+  「意図した周期条件」と書く。raw timestamp で確認した実測は、B が 121 窓で最大 2 件（0:4 / 1:91 / 2:26）、
+  B2 が 121 窓で最大 1 件（0:21 / 1:100）。保証ではなく、その実行で観測された事実である。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ

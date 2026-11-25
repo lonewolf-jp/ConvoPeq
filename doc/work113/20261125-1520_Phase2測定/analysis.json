@@ -349,6 +349,15 @@
         "p95": 0,
         "max": 0
       }
+    },
+    "publishWindowEnqueue": {
+      "windows": 121,
+      "maxEnqueuesPerWindow": 2,
+      "distribution": {
+        "0": 4,
+        "1": 91,
+        "2": 26
+      }
     }
   },
   "B2": {
@@ -466,6 +475,14 @@
         "p50": 0,
         "p95": 0,
         "max": 0
+      }
+    },
+    "publishWindowEnqueue": {
+      "windows": 121,
+      "maxEnqueuesPerWindow": 1,
+      "distribution": {
+        "0": 21,
+        "1": 100
       }
     }
   }

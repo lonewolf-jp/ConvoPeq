@@ -12,7 +12,7 @@
 | A（通常） | `ConvoPeq.exe` | 20 s | 追加の駆動なし |
 | B（公開駆動） | 測定ハーネス | 20 s | publish 170 ms / driver 5 ms / producer 140 ms |
 | B 参考（app で駆動を試した記録） | `ConvoPeq.exe` | 20 s | bypass burst 100 ms 交互 ×190 |
-| B2（追加・1 窓 1 件以下を保証） | 測定ハーネス | 20 s | publish 170 ms / driver 5 ms / producer 200 ms |
+| B2（追加・1 窓 1 件以下を意図した周期条件） | 測定ハーネス | 20 s | publish 170 ms / driver 5 ms / producer 200 ms |
 
 A と B は**独立した実行・独立した記録**である（実行ディレクトリ・出力ファイル・開始終了時刻を分けている）。B の本体にハーネスを使った理由は §4 に書く。
 
@@ -81,9 +81,11 @@ A と B は**独立した実行・独立した記録**である（実行ディ�
 
 **この性質自体が測定上の知見である**: publish 待ちは「初回評価が publish より先」の entry にしか現れない。バックログがあると、後続の entry は publish 後の初回評価になる。
 
-### 3.2 追加測定: 1 publish 窓 1 件以下を保証した条件（B2）
+### 3.2 追加測定: 1 publish 窓 1 件以下を意図した周期条件（B2）
 
-producer の周期を publish の周期より長くすると（producer 200 ms > publish 170 ms）、隣り合う publish の間の enqueue は高々 1 件になる。この条件で 20 秒の追加測定を行った。B の再測定ではなく、条件を厳密にした補足である。
+producer の周期を publish の周期より長くすると（producer 200 ms > publish 170 ms）、隣り合う publish の間の enqueue は通常 1 件以下になる。この条件で 20 秒の追加測定を行った。B の再測定ではなく、条件を厳密にした補足である。
+
+**留保**: ハーネスは producer と publisher を `sleep_for` で周期実行する。`sleep_for` は指定時間以上の待機を保証するもので、publish の間隔の上限は保証しない。したがって「1 窓 1 件以下」は周期条件からの期待であって、任意の実行での保証ではない。実測した全窓の最大値は raw timestamp で確認した（下の表）。
 
 開始 2026-11-25T16:13:33、終了 16:13:54、経過 21.53 s、終了コード 0。enqueue 100 件・回収 100 件・publish 118 回・driver 呼出し 3,400 回。
 
@@ -101,6 +103,17 @@ producer の周期を publish の周期より長くすると（producer 200 ms >
 | EQ queue 50 ms 超 / 100 ms 超 / 最大 | 74 / 45 / 174.7 ms |
 
 98% で正の `ebrPublishWait` を観測し、p50 が publish 間隔 170 ms の約半分（87.2 ms）になった。待ち 0 の 2 件は、`currentEpochAtScan` が `epoch + 1` であり、enqueue の後・初回走査の前に publish が起きて既に安全だった entry である。
+
+**publish 窓ごとの enqueue 数（raw timestamp での確認）**: entry の `requestTsNs` と publish の `tsNs` を突き合わせた。
+
+| 条件 | 窓数 | 1 窓の enqueue 最大 | 内訳（0 件 / 1 件 / 2 件…） |
+| --- | ---: | ---: | --- |
+| B（producer 140 ms） | 121 | **2** | 4 / 91 / 26 |
+| B2（producer 200 ms） | 121 | **1** | 21 / 100 / 0 |
+
+B では 26 窓で 2 件入っており、「1 件以下を保証」とは言えないことが確認できる。B2 は実測した 121 窓すべてで 1 件以下だった。ただしこれは**この実行で観測された事実**であり、スケジューリングによる将来の保証ではない。
+
+この確認は raw JSONL の timestamp だけで行った。再測定はしていない。
 
 ## 4. app で公開駆動を試した記録（参考）
 
@@ -130,14 +143,14 @@ publish は 95 回起きているのに `ebrPublishWait` は 0 のままであ�
 | --- | --- | --- |
 | 1 | A と B は独立した実行・独立した記録 | 独立（`scenario_A/`、`scenario_B/`、開始終了時刻・引数・出力を分離） |
 | 2 | 各シナリオの開始・終了時刻と計測条件を残す | `run.json` と `environment.json` に保存 |
-| 3 | `ebrPublishWait` を実際に測定できたか（0 だけで判断しない） | B で 117/143 件が 0 超、p50 84.1 ms・最大 170.2 ms。B2（1 窓 1 件以下を保証）では 98/100 件が 0 超、p50 87.2 ms・最大 171.5 ms。A と B 参考（app）は 0 で、その理由も記載 |
+| 3 | `ebrPublishWait` を実際に測定できたか（0 だけで判断しない） | B で 117/143 件が 0 超、p50 84.1 ms・最大 170.2 ms。B2（1 窓 1 件以下を意図した条件。実測した 121 窓の最大は 1 件）では 98/100 件が 0 超、p50 87.2 ms・最大 171.5 ms。A と B 参考（app）は 0 で、その理由も記載 |
 | 4 | 未達の正確な報告 | `tickSplitAvailable=false`。`scanThread` は A で Unknown 91 / EngineTimerCallback 20 / WaitForDrain 22 で、CoordinatorLoop・ReleaseResources・Destructor は 0 件（未観測）。`source` は全件 Unknown、`headIdAtPublish` は全件未取得、TSan 未実施 |
 | 5 | claim busy を両シナリオで記録 | A 0（reclaim 0 / peekHead 0）、B 0（0 / 0）。B 参考（app）も 0 |
 | 6 | v6.6 承認条件と v6.7 差分を変更しない | 変更なし（仕様ファイルは無改変） |
 
 ## 6. 測定で分かったこと
 
-1. **公開待ちは測れる**。切り分けの条件は「entry の初回評価が publish より先」であること。B では 82%、1 窓 1 件以下を保証した B2 では 98% の entry が該当し、`ebrPublishWait` が `ebrWait` と一致した（reader が居ないため）。
+1. **公開待ちは測れる**。切り分けの条件は「entry の初回評価が publish より先」であること。B では 82%、1 窓 1 件以下を意図した B2（実測 121 窓の最大 1 件）では 98% の entry が該当し、`ebrPublishWait` が `ebrWait` と一致した（reader が居ないため）。
 2. **アプリの通常運転では公開待ちが出ない**。ドライバが publish と reclaim を同じ呼び出しで行うため、初回評価時には epoch が進んでいる。A の `ebrPublishWait=0` は「待ちが無い」ではなく「この構造では発生しない」である。
 3. **entry リングの取りこぼし**。app の 20 秒（B 参考）では 3,210 件中 2,051 件が破棄された。1 書き手あたり 1,024 件の容量に対し、bypass バーストが entry を大量に作るためである。破棄は summary の `dropped.entries` に出る。
 4. **reclaim の呼出し頻度**。A と B 参考で sample は 88,614 / 105,561 件、うち 99.7% が 10 µs 未満の間隔で、平均 4〜5 千回/秒で呼ばれている。`scanThread` が Unknown のままの呼出しが大半で、呼出し元を特定できていない（既存の性質で、今回の変更によるものではない）。sample リングの容量 262,144 に対しては 20 秒で余裕がある。
