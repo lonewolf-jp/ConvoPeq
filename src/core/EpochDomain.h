@@ -845,9 +845,10 @@ public:
         //   ShutdownRuntimeIdentity::epochGeneration の実供給源（T10 / Permit ABA 防止）。
         (void)convo::fetchAddAtomic(epochGeneration_, static_cast<uint64_t>(1),
                                     std::memory_order_acq_rel);
-        const uint64_t epochBefore = currentEpoch();
-        // fetch_add は「加算前」の値を返すため、前進後の値は +1 で求める。
-        (void) convo::fetchAddAtomic(globalEpoch, static_cast<uint64_t>(1),
+        // fetch_add の戻り値は「加算前」の値であり、これが従来の publishEpoch() の戻り値である。
+        // 戻り値の契約を変えないため、加算前の値をそのまま返し、記録には +1 を使う。
+        const uint64_t epochBefore = convo::fetchAddAtomic(globalEpoch,
+                                     static_cast<uint64_t>(1),
                                      std::memory_order_acq_rel);
         const uint64_t epochAfter = epochBefore + 1u;
 
@@ -885,7 +886,7 @@ public:
             }
         }
 
-        return epochAfter;
+        return epochBefore;   // 従来契約（加算前の値）
     }
 
     uint64_t current() const noexcept
@@ -1104,7 +1105,7 @@ public:
             reclaimAttemptCount_.fetch_add(kCounterAggregationInterval, std::memory_order_relaxed);
         }
         auto q = borrow();
-        const auto n = (q != nullptr) ? q->reclaim(getMinReaderEpoch(), currentEpoch(), true)
+        const auto n = (q != nullptr) ? q->reclaim(getMinReaderEpoch(), currentEpoch(), true, domainId_)
                                       : static_cast<decltype(q->reclaim(getMinReaderEpoch()))>(0);
         reclaimSuccessCount_.fetch_add(n, std::memory_order_relaxed);
     }
@@ -1222,7 +1223,9 @@ public:
         auto q = borrow();
         if (! q)
             return false;
-        return q->enqueueSized(ptr, deleter, epoch, type, 0, 0, domainId_, meta);
+        // ★ v6.6: 非 RT 経路なので、計測が有効なときだけ公開時刻を記録する。
+        return q->enqueueSized(ptr, deleter, epoch, type, 0, 0, domainId_, meta,
+                               convo::isr::RetirePerEntryRecorder::instance() != nullptr);
     }
 
     [[nodiscard]] bool supportsRetireMeta() const noexcept override { return true; }

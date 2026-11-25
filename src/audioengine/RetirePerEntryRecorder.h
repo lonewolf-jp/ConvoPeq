@@ -142,10 +142,13 @@ struct PerSampleRecord
     std::uint64_t tsNs = 0;
     std::uint64_t minReaderEpoch = 0;
     std::uint64_t currentEpoch = 0;
+    std::uint64_t headId = 0;       // キュー先頭の requestId（不明は 0xFFFFFFFFFFFFFFFF、空は 0）
+    std::uint64_t headEpoch = 0;    // キュー先頭の epoch（空は 0）
     std::uint8_t domain = 0;
     std::uint8_t currentEpochValid = 0;
     std::uint8_t scanThread = 0;
-    std::uint8_t pad[5] {};
+    std::uint8_t headPresent = 0;   // 1 = 先頭を観測した
+    std::uint8_t pad[4] {};
 };
 
 // --- Recorder ---------------------------------------------------------------
@@ -373,18 +376,12 @@ private:
             return true;
         }
 
-        bool reset() noexcept
+        // 全リングが idle になった後にだけ呼ぶ（世代前進 + スロット初期化）。
+        void bumpGeneration() noexcept
         {
-            closed.store (true, std::memory_order_seq_cst);
-
-            if (! waitIdle (50'000))
-                return false;
-
             generation.fetch_add (1, std::memory_order_seq_cst);
             for (std::size_t i = 0; i < Rings; ++i)
                 slotFree[i].store (true, std::memory_order_release);
-
-            return true;
         }
 
         void open() noexcept { closed.store (false, std::memory_order_seq_cst); }
@@ -508,24 +505,48 @@ public:
         return static_cast<PerEntryPublishSource> (publishSourceTls_);
     }
 
-    // 同一スレッドで同じ (minReaderEpoch, currentEpoch) を繰り返し観測しても
-    // 新しい情報は無いため、値が変わったときだけ sample を書く（最初に真になった観測を残す）。
-    static bool sampleChanged (std::uint64_t minReader, std::uint64_t currentEpoch) noexcept
-    {
-        if (sampleValidTls_ != 0 && sampleMinReaderTls_ == minReader
-            && sampleCurrentEpochTls_ == currentEpoch)
-            return false;
-
-        sampleValidTls_ = 1;
-        sampleMinReaderTls_ = minReader;
-        sampleCurrentEpochTls_ = currentEpoch;
-        return true;
-    }
-
     void noteAllocFailed() noexcept
     {
         allocFailed_.fetch_add (1, std::memory_order_relaxed);
     }
+
+public:
+#if defined(CONVOPEQ_PER_ENTRY_TEST_SEAMS)
+    // テスト専用: リング種別ごとの inflight / closed / generation を触る（製品ビルドでは存在しない）。
+    //   kind: 0 = entry, 1 = tick, 2 = publish, 3 = sample
+    void debugAddInflight (int kind, int delta) noexcept
+    {
+        switch (kind)
+        {
+            case 0: entries_.inflight.fetch_add (delta, std::memory_order_seq_cst); break;
+            case 1: ticks_.inflight.fetch_add (delta, std::memory_order_seq_cst); break;
+            case 2: publishes_.inflight.fetch_add (delta, std::memory_order_seq_cst); break;
+            default: samples_.inflight.fetch_add (delta, std::memory_order_seq_cst); break;
+        }
+    }
+
+    [[nodiscard]] bool debugClosed (int kind) const noexcept
+    {
+        switch (kind)
+        {
+            case 0: return entries_.closed.load (std::memory_order_seq_cst);
+            case 1: return ticks_.closed.load (std::memory_order_seq_cst);
+            case 2: return publishes_.closed.load (std::memory_order_seq_cst);
+            default: return samples_.closed.load (std::memory_order_seq_cst);
+        }
+    }
+
+    [[nodiscard]] std::uint64_t debugGeneration (int kind) const noexcept
+    {
+        switch (kind)
+        {
+            case 0: return entries_.generation.load (std::memory_order_seq_cst);
+            case 1: return ticks_.generation.load (std::memory_order_seq_cst);
+            case 2: return publishes_.generation.load (std::memory_order_seq_cst);
+            default: return samples_.generation.load (std::memory_order_seq_cst);
+        }
+    }
+#endif
 
 private:
     template <typename Payload, std::size_t Rings, std::size_t Cap, typename Fn>
@@ -578,20 +599,41 @@ inline RetirePerEntryRecorder* RetirePerEntryRecorder::instance() noexcept
 
 inline bool RetirePerEntryRecorder::enableAndReset() noexcept
 {
-    if (entries_.reset() && ticks_.reset() && publishes_.reset() && samples_.reset())
+    // 1) 全リングを先に閉じる（後続リングが書き込みを受け付けないようにする）。
+    entries_.close();
+    ticks_.close();
+    publishes_.close();
+    samples_.close();
+
+    // 2) 全リングの inflight が 0 になるのを待つ。短絡させず、必ず全部を見る。
+    const bool idle = entries_.waitIdle (50'000)
+                    & ticks_.waitIdle (50'000)
+                    & publishes_.waitIdle (50'000)
+                    & samples_.waitIdle (50'000);
+
+    if (! idle)
     {
-        entries_.open();
-        ticks_.open();
-        publishes_.open();
-        samples_.open();
-        resetCount_.fetch_add (1, std::memory_order_relaxed);
-        enabled_.store (true, std::memory_order_release);
-        return true;
+        // 3) 失敗: 世代を進めず、全リング closed のまま維持する。
+        resetDeferred_.fetch_add (1, std::memory_order_relaxed);
+        enabled_.store (false, std::memory_order_release);
+        return false;
     }
 
-    resetDeferred_.fetch_add (1, std::memory_order_relaxed);
-    enabled_.store (false, std::memory_order_release);
-    return false;
+    // 4) 成功: 全リングの世代を進めてスロットを初期化し、その後に再開する。
+    entries_.bumpGeneration();
+    ticks_.bumpGeneration();
+    publishes_.bumpGeneration();
+    samples_.bumpGeneration();
+
+    resetCount_.fetch_add (1, std::memory_order_relaxed);
+    sampleValidTls_ = 0;   // TLS の観測状態も初期化する
+    enabled_.store (true, std::memory_order_release);
+
+    entries_.open();
+    ticks_.open();
+    publishes_.open();
+    samples_.open();
+    return true;
 }
 
 inline void RetirePerEntryRecorder::closeForDump() noexcept

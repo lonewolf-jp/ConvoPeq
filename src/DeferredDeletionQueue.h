@@ -157,8 +157,10 @@ public:
     // ★ WORK113 変更1: メタ付き enqueue（NonRT 専用・DIAG ON のみ）。
     bool enqueueSized(void* ptr, void (*deleter)(void*), uint64_t epoch, DeletionEntryType type,
                       uint64_t publicationSequenceId, uint64_t generation,
-                      convo::RetireDomainId domain, const RetireMeta& meta) noexcept {
-        return enqueueImpl(ptr, deleter, epoch, type, publicationSequenceId, generation, domain, &meta);
+                      convo::RetireDomainId domain, const RetireMeta& meta,
+                      bool capturePublishTs = false) noexcept {
+        return enqueueImpl(ptr, deleter, epoch, type, publicationSequenceId, generation, domain, &meta,
+                           capturePublishTs);
     }
 
     // ★ WORK113 変更1: スロットのメタを読む（reclaim / head 共用・seq 照合つき）。
@@ -253,7 +255,8 @@ public:
     // Message Thread / Timer から呼ばれる。
     uint32_t reclaim(uint64_t minReaderEpoch,
                      uint64_t currentEpochAtScan = 0,
-                     bool currentEpochValid = false) {
+                     bool currentEpochValid = false,
+                     convo::RetireDomainId domain = convo::RetireDomainId::Unknown) {
         // ★ kMaxScan / scanned は現在の実装ではループの上限として機能していない
         //   （先頭が reclaim 不可の場合は即 break するため）。
         //   将来 FIFO 逆転への先読みスキャンを再実装する場合に再利用可能。
@@ -262,7 +265,10 @@ public:
         uint32_t scanPos = deqPos;
         int scanned = 0;
         uint32_t reclaimed = 0;  // ★ A-1: 解放件数カウンタ
-        bool sampledOnce = false;  // ★ v6.6: 1 回の走査につき safety sample は 1 件
+        // ★ v6.6 3: 走査 1 回につき時刻取得は 1 回。firstScanTs と safety sample で同じ値を使う。
+        (void) domain;
+        const uint64_t scanStartTsNs = steadyNowNs();
+        bool sampledOnce = false;  // ★ v6.6 5.5: reclaim の呼出しごとに 1 件
 
         while (scanned < kMaxScan) {
             auto& seq_atom = sequences[scanPos & kMask];
@@ -278,26 +284,26 @@ public:
             if (! sampledOnce && scanPos == deqPos)
             {
                 sampledOnce = true;
-                if (auto* perEntry = convo::isr::RetirePerEntryRecorder::instance();
-                    perEntry != nullptr
-                    && convo::isr::RetirePerEntryRecorder::sampleChanged (minReaderEpoch,
-                                                                          currentEpochAtScan))
+                if (auto* perEntry = convo::isr::RetirePerEntryRecorder::instance())
                 {
                     convo::isr::PerSampleRecord sample;
-                    sample.tsNs = steadyNowNs();
+                    sample.tsNs = scanStartTsNs;            // 走査 1 回につき 1 回の時刻取得
                     sample.minReaderEpoch = minReaderEpoch;
                     sample.currentEpoch = currentEpochAtScan;
                     sample.currentEpochValid = currentEpochValid ? 1u : 0u;
                     sample.domain = static_cast<std::uint8_t> (entry.domainId);
                     sample.scanThread = static_cast<std::uint8_t> (
                         convo::isr::RetirePerEntryRecorder::scanThread());
+                    sample.headPresent = 1u;
+                    sample.headId = 0xFFFFFFFFFFFFFFFFull;  // キューは requestId を持たない
+                    sample.headEpoch = entry.epoch;
                     perEntry->recordSample (sample);
                 }
             }
             // ★ 段階③: この entry が最初にreclaim走査で評価された時刻を一度だけ記録する。
             //   consumer（この関数）だけが書くため CAS は不要（seq の acquire 後）。
             if (entry.firstScanTsNs == 0)
-                entry.firstScanTsNs = steadyNowNs();
+                entry.firstScanTsNs = scanStartTsNs;   // ★ sample と同じ時刻を使い回す
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
             // ★ WORK113 変更1: メタは CAS 前に複写する（CAS 成功後はスロットが再利用され得る）。
             DiagRetireMetaView meta {};
@@ -322,8 +328,12 @@ public:
                         // ★ v6.6 2.1: 実際に取り出す時にだけ読む（走査のたびに消すと、
                         //   回収されなかった entry の時刻を失う）。読み終えたら 0 に戻し、
                         //   次の occupant が RT（時刻を書かない）でも古い値を拾わないようにする。
-                        const std::uint64_t entryPublishedTs = publishedTsNs_[scanPos & kMask];
-                        publishedTsNs_[scanPos & kMask] = 0;
+                        const bool perEntryOn =
+                            convo::isr::RetirePerEntryRecorder::instance() != nullptr;
+                        const std::uint64_t entryPublishedTs =
+                            perEntryOn ? publishedTsNs_[scanPos & kMask] : 0u;
+                        if (perEntryOn)
+                            publishedTsNs_[scanPos & kMask] = 0;
                         convo::isr::RetireLatencyRecorder::instance().recordSafe (entry.ptr);   // ★ A(D1): epoch 安全到達
                         convo::isr::RetireLatencyRecorder::instance().recordComplete (
                             entry.ptr, convo::isr::RetireLatencyRecorder::Path::Queue,
@@ -409,7 +419,9 @@ public:
     //   RT 経路（enqueueRetireRt）はこの API を使わない（時刻取得も store もしない）。
     bool enqueueMeasured(void* ptr, void (*deleter)(void*), uint64_t epoch,
                          DeletionEntryType type, convo::RetireDomainId domain) noexcept {
-        return enqueueImpl(ptr, deleter, epoch, type, 0, 0, domain, nullptr, true);
+        // 計測が無効なら時刻取得も store もしない（従来の enqueue と同じ経路）。
+        const bool capture = convo::isr::RetirePerEntryRecorder::instance() != nullptr;
+        return enqueueImpl(ptr, deleter, epoch, type, 0, 0, domain, nullptr, capture);
     }
 
     // Shutdown 専用: epoch 判定を無視して全エントリを回収する。

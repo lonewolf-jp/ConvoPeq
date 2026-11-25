@@ -1,5 +1,7 @@
 # 退役遅延 per-entry 計測の実装（Phase 1）
 
+> **SUPERSEDED**: レビュー指摘への対応版は `doc/work113/20261125-0919_レビュー対応/report.md`。数値はそちらを正とする。
+
 - 作業日時: 2026-11-25 01:37
 - 仕様基準: v6.6 承認版（`spec.md` 50,220 B / `73847cc6…`、`criteria.md` `c47b0fc1…`、`check_additivity.py` `51d28465…`）
 - ブランチ: `impl/per-entry-20261125`

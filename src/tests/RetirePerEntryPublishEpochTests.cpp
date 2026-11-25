@@ -1,0 +1,167 @@
+/*
+    RetirePerEntryPublishEpochTests.cpp
+    ---------------------------------------------------------------------------
+    publishEpoch() の戻り値契約と、並行 publisher の記録の整合を検証する。
+
+    検証する内容:
+      1. 単一スレッド: 戻り値は加算前の値で、呼出し後の currentEpoch() は +1。
+      2. 並行: N スレッド × M 回の publishEpoch で戻り値が重複しない。
+      3. 記録: publish リングの (epochBefore, epochAfter) が必ず +1 の対で、
+         epochBefore が重複しない（Owner レビュー #1 の再発防止）。
+*/
+
+#include "core/EpochDomain.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+int g_failures = 0;
+
+void check (bool cond, const char* what)
+{
+    if (! cond)
+    {
+        std::printf ("[FAIL] %s\n", what);
+        ++g_failures;
+    }
+    else
+    {
+        std::printf ("[ok]   %s\n", what);
+    }
+}
+
+void enableEnv()
+{
+#if defined(_WIN32)
+    _putenv_s ("CONVOPEQ_RETIRE_RING", "1");
+#else
+    setenv ("CONVOPEQ_RETIRE_RING", "1", 1);
+#endif
+}
+} // namespace
+
+int main()
+{
+    using namespace convo;
+
+    enableEnv();
+    auto* rec = isr::RetirePerEntryRecorder::instance();
+    check (rec != nullptr, "recorder enabled");
+    if (rec == nullptr)
+        return 1;
+
+    check (rec->enableAndReset(), "enableAndReset succeeds");
+
+    EpochDomain domain (RetireDomainId::EngineISR);
+
+    // (1) 単一スレッド
+    const std::uint64_t before = domain.currentEpoch();
+    const std::uint64_t ret = domain.publishEpoch();
+    check (ret == before, "publishEpoch returns the pre-increment epoch");
+    check (domain.currentEpoch() == before + 1u, "currentEpoch advances by one");
+
+    // (2)(3) 並行 publisher
+    // publish リングは 4 本。main が 1 本持つので、並行に使えるのは 3 本である。
+    // 容量は 1 本 128 件なので、全件が残る範囲で回す（超過は dump の dropped で見る）。
+    constexpr int kThreads = 3;
+    constexpr int kPerThread = 60;
+    std::vector<std::vector<std::uint64_t>> returned (kThreads);
+    std::vector<std::thread> threads;
+
+    const std::uint64_t start = domain.currentEpoch();
+
+    // 全スレッドが同時に publish を始めるようにする（先に終わったスレッドのリングを
+    // 後のスレッドが再利用すると、1 本に集まって容量で切り捨てられる）。
+    std::atomic<int> ready { 0 };
+    std::atomic<bool> go { false };
+    for (int t = 0; t < kThreads; ++t)
+    {
+        threads.emplace_back ([&domain, &returned, &ready, &go, t]() {
+            returned[static_cast<std::size_t> (t)].reserve (kPerThread);
+            ready.fetch_add (1);
+            while (! go.load())
+                std::this_thread::yield();
+            for (int i = 0; i < kPerThread; ++i)
+                returned[static_cast<std::size_t> (t)].push_back (domain.publishEpoch());
+        });
+    }
+    while (ready.load() < kThreads)
+        std::this_thread::yield();
+    go.store (true);
+    for (auto& th : threads)
+        th.join();
+
+    std::vector<std::uint64_t> all;
+    for (const auto& v : returned)
+        all.insert (all.end(), v.begin(), v.end());
+
+    const std::uint64_t total = static_cast<std::uint64_t> (kThreads * kPerThread);
+    check (domain.currentEpoch() == start + total, "every publish advanced the epoch exactly once");
+
+    std::sort (all.begin(), all.end());
+    check (std::adjacent_find (all.begin(), all.end()) == all.end(),
+           "publishEpoch returned distinct values under concurrency");
+    check (! all.empty() && all.front() >= start
+               && all.back() < start + total + 1u,
+           "returned values stay inside the published range");
+
+    // 記録の検証
+    const auto dir = std::filesystem::temp_directory_path() / "convopeq_publish_epoch_tests";
+    std::error_code ec;
+    std::filesystem::create_directories (dir, ec);
+    const std::string path = (dir / "retire_entries.jsonl").string();
+
+    check (rec->counters().writerOverflow == 0, "no writer overflow with 4 publish rings");
+    check (rec->dumpAllTo (path.c_str()), "dump succeeds");
+
+    const std::string publishPath = (dir / "retire_publishes.jsonl").string();
+    std::ifstream in (publishPath.c_str());
+    std::vector<std::uint64_t> befores;
+    std::string line;
+    std::uint64_t records = 0;
+    bool pairOk = true;
+
+    while (std::getline (in, line))
+    {
+        if (line.empty())
+            continue;
+
+        const auto readKey = [&line] (const char* key) -> std::uint64_t {
+            const std::string k (key);
+            const auto pos = line.find (k);
+            if (pos == std::string::npos)
+                return 0;
+            const auto colon = line.find (':', pos + k.size());
+            if (colon == std::string::npos)
+                return 0;
+            return std::strtoull (line.c_str() + colon + 1, nullptr, 10);
+        };
+
+        const std::uint64_t b = readKey ("\"epochBefore\"");
+        const std::uint64_t a = readKey ("\"epochAfter\"");
+        ++records;
+        befores.push_back (b);
+        if (a != b + 1u)
+            pairOk = false;
+    }
+
+    check (records == total + 1u, "one publish record per publishEpoch call");
+    check (rec->counters().skippedAtDump == 0, "no ring was skipped at dump");
+    check (pairOk, "every publish record satisfies epochAfter == epochBefore + 1");
+
+    std::sort (befores.begin(), befores.end());
+    check (std::adjacent_find (befores.begin(), befores.end()) == befores.end(),
+           "recorded epochBefore values are unique");
+
+    std::printf ("%s (%d failure(s))\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

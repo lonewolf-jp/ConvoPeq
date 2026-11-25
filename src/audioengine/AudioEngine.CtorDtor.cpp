@@ -651,6 +651,11 @@ AudioEngine::~AudioEngine()
                                      std::memory_order_acq_rel, std::memory_order_acquire);
     }
 
+    // ★ v6.6 4: per-entry 計測の書き出しは shutdown の最後（最終 drainAll の後）に 1 回だけ。
+    //   非 RT。計測が無効なら instance() が nullptr を返すため何もしない。
+    if (auto* perEntry = convo::isr::RetirePerEntryRecorder::instance())
+        (void) perEntry->dumpAll();
+
     diagLog("[DIAG] ~AudioEngine: shutdown sequence complete exit");
 
     // ★ 2026-10-30 (診断): コンストラクタのインクリメントと対称に、デストラクタの最後で減算する。
