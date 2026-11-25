@@ -1,0 +1,38 @@
+consumer claim と atomic_ref の実測（2026-11-25）
+================================================
+
+1. atomic_ref の実装要件（Release / MSVC）
+   atomic_ref<uint64_t>::is_always_lock_free : 1
+   atomic_ref<uint64_t>::required_alignment   : 8
+   alignof(DeletionEntry)                     : 8
+   sizeof(DeletionEntry)                      : 56
+   offsetof(DeletionEntry, firstScanTsNs)     : 48
+   48 % 8 == 0、56 % 8 == 0 なので、リングの全要素が要件を満たす。
+   DeferredDeletionQueue.h に 4 つの static_assert を置いて固定した。
+
+2. claim の決定的試験（RetirePerEntryPublishEpochTests の (1e)）
+   claim 保持中の別 consumer の reclaim : 0（dequeue しない）
+   claim 保持中のキュー件数             : 1（解放されない）
+   claim 保持中の deleter               : 0 回
+   claim 保持中の peekHead              : false（payload を読まない）
+   claim 解放後の reclaim               : 1（解放される）
+   claim 解放後の deleter               : 1 回
+
+   変異試験: reclaim から claim の取得・解放を削除すると 4 件 FAIL、戻すと全件 PASS。
+
+3. スロット再利用を挟む試験（(1f)）
+   1 producer が 20,000 件 enqueue、3 consumer が回収（キュー容量 4096 で再利用が起きる）。
+   deleter 実行 20,000（ちょうど 1 回ずつ）
+   終了時のキュー件数 0
+   firstScanCaptureWins 20,000（occupant ごとに 1 回）
+
+4. サイズと確保
+   sizeof(DeferredDeletionQueue) : Release 246,080 B / 診断 ON 278,848 B（ベースと一致）
+   計測領域 : 163,848 B（計測有効時のみ）
+   計測無効 : prepare 0 回 / enqueue+reclaim 256 回 0 回
+   計測有効 : prepare 1 回 / enqueue+reclaim 256 回 0 回
+
+5. その他
+   RetirePerEntryPublishEpochTests の 10 回連続実行 : 失敗 0
+   ctest -C Release : 72/72 PASS（200.4 秒）
+   12 秒実行 : 計測有効 14.64〜14.65 s / 計測無効 13.93 s

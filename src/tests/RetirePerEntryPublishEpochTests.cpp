@@ -47,6 +47,12 @@ void countedFree (void* p) noexcept
     g_freed.fetch_add (1, std::memory_order_relaxed);
 }
 
+// new していない payload（静的変数・配列要素）用。解放はせず件数だけ数える。
+void countOnlyFree (void*) noexcept
+{
+    g_freed.fetch_add (1, std::memory_order_relaxed);
+}
+
 void enableEnv()
 {
 #if defined(_WIN32)
@@ -183,6 +189,77 @@ int main()
                        "(wins=%llu, heads=%d, 8 consumers)",
                        static_cast<unsigned long long> (totalWins), kRounds);
         check (totalWins == static_cast<std::uint64_t> (kRounds), winsMsg);
+    }
+
+    // (1e) consumer が評価中のとき、他の consumer は dequeue できず peek も観測しない
+    {
+        DeferredDeletionQueue q;
+        q.preparePerEntryMeasurement();
+        static int p1;
+        g_freed.store (0, std::memory_order_relaxed);
+        check (q.enqueueMeasured (&p1, countOnlyFree, 0, DeletionEntryType::Generic, RetireDomainId::EQ),
+               "claim test enqueues the head");
+
+        check (q.tryClaimConsumerForTest(), "the evaluating consumer holds the claim");
+
+        std::uint32_t freedDuringClaim = 99u;
+        std::thread other ([&q, &freedDuringClaim]() {
+            freedDuringClaim = q.reclaim (7, 9, true, RetireDomainId::EQ);
+        });
+        other.join();
+
+        check (freedDuringClaim == 0u, "no other consumer dequeues while the claim is held");
+        check (q.sizeApprox() == 1u, "the head stays in the queue while the claim is held");
+        check (g_freed.load() == 0, "the deleter does not run while the claim is held");
+
+        DeletionEntry h {};
+        std::uint32_t slot = 0, seq = 0;
+        check (! q.peekHead (h, slot, seq), "peekHead does not read the payload while the claim is held");
+
+        q.releaseConsumerClaimForTest();
+        check (q.reclaim (7, 9, true, RetireDomainId::EQ) == 1u,
+               "the head is reclaimed after the claim is released");
+        check (g_freed.load() == 1, "the deleter runs exactly once after the claim is released");
+    }
+
+    // (1f) スロット再利用を挟んでも、初回評価は occupant ごとに 1 回だけ確定する
+    {
+        constexpr int kEntries = 20000;
+        DeferredDeletionQueue q;
+        q.preparePerEntryMeasurement();
+        static std::vector<int> payloads;
+        payloads.assign (static_cast<std::size_t> (kEntries), 0);
+        g_freed.store (0, std::memory_order_relaxed);
+
+        std::thread producer ([&q]() {
+            for (int i = 0; i < kEntries; ++i)
+            {
+                while (! q.enqueueMeasured (&payloads[static_cast<std::size_t> (i)], countOnlyFree, 0,
+                                            DeletionEntryType::Generic, RetireDomainId::EQ))
+                    std::this_thread::yield();
+            }
+        });
+
+        std::vector<std::thread> consumers;
+        for (int c = 0; c < 3; ++c)
+        {
+            consumers.emplace_back ([&q]() {
+                while (g_freed.load (std::memory_order_acquire) < kEntries)
+                {
+                    (void) q.reclaim (7, 9, true, RetireDomainId::EQ);
+                    std::this_thread::yield();
+                }
+            });
+        }
+
+        producer.join();
+        for (auto& th : consumers)
+            th.join();
+
+        check (g_freed.load() == kEntries, "every entry is freed exactly once under reuse pressure");
+        check (q.sizeApprox() == 0u, "the queue is empty after the reuse pressure");
+        check (q.firstScanCaptureWins() == static_cast<std::uint64_t> (kEntries),
+               "one first-scan record per occupant across slot reuse");
     }
 
     // (2)(3) 並行 publisher

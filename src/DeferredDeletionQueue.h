@@ -17,6 +17,7 @@
 #include <atomic>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -102,6 +103,17 @@ static_assert(std::is_trivially_destructible_v<DeletionEntry>,
 //   変更前の実測（2026-11-11）: 診断 OFF = 56 / 8、診断 ON = 64 / 8。
 //   domainId（1 バイト）は type の後ろのパディングに吸収され、サイズは変わらない。
 static_assert(sizeof(convo::RetireDomainId) == 1, "convo::RetireDomainId must be 1 byte");
+// ★ v6.7: DeletionEntry::firstScanTsNs は std::atomic_ref 経由でしか触らない。
+//   そのため atomic_ref の実装要件（lock-free と required_alignment）を対象ビルドで固定する。
+//   配列要素は sizeof 間隔で並ぶので、sizeof が required_alignment の倍数であることも確かめる。
+static_assert(std::atomic_ref<std::uint64_t>::is_always_lock_free,
+              "atomic_ref<uint64_t> must be lock-free on the target build");
+static_assert(std::atomic_ref<std::uint64_t>::required_alignment <= alignof(DeletionEntry),
+              "DeletionEntry alignment must satisfy atomic_ref::required_alignment");
+static_assert(offsetof(DeletionEntry, firstScanTsNs) % std::atomic_ref<std::uint64_t>::required_alignment == 0,
+              "DeletionEntry::firstScanTsNs must satisfy atomic_ref::required_alignment");
+static_assert(sizeof(DeletionEntry) % std::atomic_ref<std::uint64_t>::required_alignment == 0,
+              "every DeletionEntry in the ring must satisfy atomic_ref::required_alignment");
 static_assert(alignof(DeletionEntry) == 8, "DeletionEntry alignment changed");
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
 static_assert(sizeof(DeletionEntry) == 64, "DeletionEntry size changed (diagnostics ON)");
@@ -270,6 +282,17 @@ public:
         return perEntryScan_.load (std::memory_order_acquire) != nullptr;
     }
 
+    // テスト専用: consumer claim を外から取る／返す（評価中の排他を決定的に検証するため）。
+    [[nodiscard]] bool tryClaimConsumerForTest() noexcept
+    {
+        return tryClaimConsumer (consumerClaim_);
+    }
+
+    void releaseConsumerClaimForTest() noexcept
+    {
+        consumerClaim_.store (false, std::memory_order_release);
+    }
+
     // 初回評価を確定した回数（計測が有効なときだけ意味を持つ）。
     // 同じ head を複数 consumer が同時に評価しても、この値は 1 件につき 1 しか増えない。
     [[nodiscard]] std::uint64_t firstScanCaptureWins() const noexcept
@@ -283,6 +306,14 @@ public:
                      uint64_t currentEpochAtScan = 0,
                      bool currentEpochValid = false,
                      convo::RetireDomainId domain = convo::RetireDomainId::Unknown) {
+        // ★ v6.7: 評価から seq 解放までを 1 つの claim で覆う。取れなければ何もしない
+        //   （別 consumer が同じ head を評価中）。これにより payload の読み取り中に
+        //   他の consumer が dequeue してスロットを再利用することがない。
+        if (! tryClaimConsumer (consumerClaim_))
+            return 0;
+
+        ConsumerClaimGuard claim (consumerClaim_);
+
         // ★ kMaxScan / scanned は現在の実装ではループの上限として機能していない
         //   （先頭が reclaim 不可の場合は即 break するため）。
         //   将来 FIFO 逆転への先読みスキャンを再実装する場合に再利用可能。
@@ -588,6 +619,13 @@ public:
                                 uint32_t& slotIndex,
                                 uint32_t& sequence) const noexcept
     {
+        // ★ v6.7: 診断でも payload を読むため、consumer と同じ claim を取る。
+        //   取れなければ「観測できなかった」として false を返す（推定値は出さない）。
+        auto& claimFlag = const_cast<std::atomic<bool>&> (consumerClaim_);
+        if (! tryClaimConsumer (claimFlag))
+            return false;
+        ConsumerClaimGuard claim (claimFlag);
+
         const uint32_t pos = convo::consumeAtomic(dequeuePos, std::memory_order_acquire);
         const uint32_t idx = pos & kMask;
         const uint32_t seqBefore = convo::consumeAtomic(sequences[idx], std::memory_order_acquire);
@@ -769,6 +807,31 @@ private:
             return expected;
         }
         return block;
+    }
+
+    // ★ v6.7: consumer の排他。実測（R7）で、payload を読む前に dequeue の排他を取っていないため、
+    //   別 consumer が先に dequeue してスロットが再利用されると、残った consumer の payload 読み取りが
+    //   新 occupant の書き込みと競合し得ることが分かった。スロットの寿命は「consumer が
+    //   seq を解放するまで」なので、評価から解放までを 1 つの claim で覆う。
+    //   待たない（取れなければその呼出しは何もしない）。ロックでもスピンでもない。
+    std::atomic<bool> consumerClaim_ { false };
+
+    class ConsumerClaimGuard
+    {
+    public:
+        explicit ConsumerClaimGuard (std::atomic<bool>& flag) noexcept : flag_ (flag) {}
+        ~ConsumerClaimGuard() { flag_.store (false, std::memory_order_release); }
+        ConsumerClaimGuard (const ConsumerClaimGuard&) = delete;
+        ConsumerClaimGuard& operator= (const ConsumerClaimGuard&) = delete;
+
+    private:
+        std::atomic<bool>& flag_;
+    };
+
+    // 取れたら true。取れなければ false（他の consumer が評価中）。
+    [[nodiscard]] static bool tryClaimConsumer (std::atomic<bool>& flag) noexcept
+    {
+        return ! flag.exchange (true, std::memory_order_acquire);
     }
 
     alignas(64) std::array<DeletionEntry, kQueueSize> ringBuffer;

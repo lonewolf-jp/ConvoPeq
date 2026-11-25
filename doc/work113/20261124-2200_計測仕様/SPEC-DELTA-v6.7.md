@@ -63,7 +63,16 @@ Working Set の差が 96 MiB をわずかに下回るのは、未使用ページ
 - 確定した 1 人が付随値を書き、`stamp = (enqueue の seq << 1) | 1` を release で 1 回だけ公開する。stamp に「記録中」の状態は無い（期待値と書き込み値が一致する CAS を作らないため）。
 - 読み手は stamp を acquire で読み、一致したときだけ付随値を読む。一致しなければ未確定（`currentEpochValid = false`）とし、推定値は入れない。
 - `entry.firstScanTsNs` は計測の有効・無効・領域確保失敗のすべてで `std::atomic_ref` 経由にする（`DeletionEntry` はトリビアルコピー可能のまま）。
+- `atomic_ref` の実装要件（`is_always_lock_free`、`required_alignment` と `offsetof` / `sizeof` の整合）を `static_assert` で固定する。
 - ロックとスピンは使わない。
+
+**consumer の所有権**: `reclaim()` は payload を読む前に dequeue の排他を取っていないため、別 consumer が先に dequeue してスロットが再利用され得る（R7 レビューで確認）。そこで評価から seq 解放までを 1 つの claim で覆う。
+
+- `reclaim()` は先頭で claim を 1 回だけ取る（`exchange`）。取れない呼出しは何もせず 0 を返す（待たない・スピンしない）。
+- claim は評価・dequeue・seq の解放・deleter の実行まで保持し、RAII で解放する。
+- producer のスロット再利用条件は `seq == pos` なので、claim 保持中は payload の読み取りと再利用が重ならない。
+- `peekHead()` も同じ claim を取る。取れないときは false（観測できなかった）を返し、推定値は出さない。
+- `drainAllUnsafe()` は shutdown 専用（producer join 済み・consumer 1 本）の前提を変えない。
 
 ## 7. 影響
 
@@ -71,3 +80,5 @@ Working Set の差が 96 MiB をわずかに下回るのは、未使用ページ
 - 通常運転（環境変数なし）のメモリと性能は変わらない。ここは変更前と同じである。
 - 同時刻規則により、`safeObservationLag` の 0 は「ずれが無かった実測値」を意味する。未算出（`null`）とは別である。
 - 計測領域は計測が有効なときだけ確保する（1 キューあたり 163,848 B）。通常運転では追加の確保も追加のメモリも発生せず、時刻アクセスの種類だけが atomic になる。
+- consumer claim は `reclaim()` 1 回につき `exchange` 1 回と `store` 1 回を加える。評価ループの内側には追加しない。
+
