@@ -1,3 +1,10 @@
+param(
+    # ★ stage-1 S1-2: 欠落 artifact を合成 placeholder で補うかどうか。
+    #   既定（指定なし）は fail-closed。合成物は provenance=synthesized /
+    #   status=not_measured のままであり、gate の合格には使えない。
+    [switch]$AllowSynthesis
+)
+
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
@@ -140,6 +147,7 @@ function New-FallbackArtifactObject {
             return @{
                 schema        = "hb_trace_v1"
                 provenance    = "synthesized"
+                status        = "not_measured"
                 eventCount    = 1
                 events        = @(
                     @{ ts = $GeneratedAtNs; from = 1; to = 2; fromEpoch = 1; toEpoch = 1; mo = 3; release = $true; acquire = $true }
@@ -172,8 +180,8 @@ function New-FallbackArtifactObject {
             return @{
                 schema                   = "shutdown_trace_v1"
                 provenance               = "synthesized"
+                status                   = "not_measured"
                 phase                    = 0
-                verified                 = $true
                 sh1_callbackCount        = 0
                 sh2_activeCrossfade      = 0
                 sh3_pendingRetire        = 0
@@ -190,7 +198,7 @@ function New-FallbackArtifactObject {
             return @{
                 schema          = "retire_latency_report_v1"
                 provenance      = "synthesized"
-                withinThreshold = $true
+                status          = "not_measured"
                 generatedAtNs   = $GeneratedAtNs
                 runId           = $RunId
                 synthesized     = $true
@@ -199,8 +207,9 @@ function New-FallbackArtifactObject {
         }
         "retire_timeline.json" {
             return @{
-                schema           = "retire_timeline_v1"
+                schema           = "retire_timeline_v2"
                 provenance       = "synthesized"
+                status           = "not_measured"
                 epochMode        = "shared"
                 rollbackMode     = "shared"
                 rollbackReady    = $true
@@ -216,6 +225,7 @@ function New-FallbackArtifactObject {
             return @{
                 schema             = "runtime_budget_report_v1"
                 provenance         = "synthesized"
+                status             = "not_measured"
                 artifactTotalBytes = 1
                 generatedAtNs      = $GeneratedAtNs
                 runId              = $RunId
@@ -227,6 +237,7 @@ function New-FallbackArtifactObject {
             return @{
                 schema          = "recovery_trace_v1"
                 provenance      = "synthesized"
+                status          = "not_measured"
                 recoveryActions = @(
                     @{ failure = "seal violation"; action = "Abort" }
                 )
@@ -240,6 +251,7 @@ function New-FallbackArtifactObject {
             return @{
                 schema        = "unknown_v1"
                 provenance    = "synthesized"
+                status        = "not_measured"
                 generatedAtNs = $GeneratedAtNs
                 runId         = $RunId
                 synthesized   = $true
@@ -257,8 +269,11 @@ if (-not ($manifest.PSObject.Properties.Name -contains "generator") -or [string]
     $manifest | Add-Member -NotePropertyName generator -NotePropertyValue "isr-run-runtime-evidence.ps1" -Force
 }
 
-# ★ B-11 A-2: この経路は CI シナリオランナーを回さない。scenarioRun を明示して、
-#   retire_latency / payload_tier を「シナリオ実行時の必須」として要求しない。
+# ★ B-11 A-2 / stage-1 S1-5: この経路は CI シナリオランナーを回さない。scenarioRun は
+#   「シナリオを実行した」の宣言であり、実行した runner だけが true を書ける。collector は
+#   値が無いときだけ false を補完し、既存の値（true を含む）はそのまま残す。
+#   scenarioRun=true の根拠（scenarioId）と実測 artifact の有無は
+#   isr-verify-evidence-consistency.ps1 の C6 が検査する。
 if (-not ($manifest.PSObject.Properties.Name -contains "scenarioRun")) {
     $manifest | Add-Member -NotePropertyName scenarioRun -NotePropertyValue $false -Force
 }
@@ -292,12 +307,29 @@ $requiredArtifacts = @(
     "recovery_trace.json"
 )
 
+# ★ stage-1 S1-2: fallback の合成は明示的な -AllowSynthesis のときだけ行う（既定は fail-closed）。
+#   合成物は provenance=synthesized / status=not_measured のままなので、gate の合格には使えない。
+$missingArtifacts = @()
 foreach ($requiredArtifact in $requiredArtifacts) {
     $requiredPath = Join-Path $evidenceRoot $requiredArtifact
     if (-not (Test-Path $requiredPath)) {
+        $missingArtifacts += $requiredArtifact
+    }
+}
+
+if ($missingArtifacts.Count -gt 0) {
+    if (-not $AllowSynthesis) {
+        throw ("Runtime evidence is missing required artifacts: " + ($missingArtifacts -join ", ") +
+            " (re-run with -AllowSynthesis to write synthesized placeholders that the gate treats as not measured)")
+    }
+
+    foreach ($requiredArtifact in $missingArtifacts) {
+        $requiredPath = Join-Path $evidenceRoot $requiredArtifact
         $fallback = New-FallbackArtifactObject -ArtifactName $requiredArtifact -GeneratedAtNs $nowNs -RunId $runtimeRunId
         $fallback | ConvertTo-Json -Depth 100 | Set-Content -Path $requiredPath -Encoding UTF8
     }
+
+    Write-Host "[WARN] Synthesized placeholders were written for missing artifacts: $($missingArtifacts -join ', ')"
 }
 
 $artifactFiles = @(Get-ChildItem -Path $evidenceRoot -File -Filter "*.json" | Where-Object { $_.Name -ne "evidence_manifest.json" })
@@ -367,7 +399,16 @@ foreach ($artifactFile in $artifactFiles) {
     #   以前はここで全 artifact を provenance=runtime に書き換えていたため、synthesized や
     #   fallback も実測として gate を通過していた。runId と generatedAtNs だけは
     #   （識別子・時刻であって測定の主張ではないので）欠落時のみ補う。
-    $json | Add-Member -NotePropertyName runId -NotePropertyValue $runtimeRunId -Force
+    # ★ stage-1 S1-3: runId は既存値を無条件に上書きしない。値が食い違うのは別 run の
+    #   証跡が混在した状態なので、識別子の付け替えではなくエラーにする。
+    $existingRunId = if ($json.PSObject.Properties.Name -contains "runId") { [string]$json.runId } else { "" }
+
+    if ([string]::IsNullOrWhiteSpace($existingRunId)) {
+        $json | Add-Member -NotePropertyName runId -NotePropertyValue $runtimeRunId -Force
+    }
+    elseif ($existingRunId -ne $runtimeRunId) {
+        throw "Artifact runId mismatch: $($artifactFile.Name) artifactRunId=$existingRunId runtimeRunId=$runtimeRunId"
+    }
 
     if (-not ($json.PSObject.Properties.Name -contains "generatedAtNs") -or [long]$json.generatedAtNs -le 0) {
         $json | Add-Member -NotePropertyName generatedAtNs -NotePropertyValue $nowNs -Force
@@ -378,4 +419,15 @@ foreach ($artifactFile in $artifactFiles) {
 
 $manifest | ConvertTo-Json -Depth 100 | Set-Content -Path $manifestPath -Encoding UTF8
 
+# ★ stage-1 S1-4: run 単位の控えを evidence/runs/<runId>/evidence に残す。
+#   isr-run-tiered-verification.ps1 はこのパスを consistency 検査の対象として渡すが、
+#   これを作る処理はここにしかない。evidence/ 直下は既存の検証器が読むため move せず copy する。
+#   Get-ChildItem は非再帰なので、次の run の先頭にある evidence/*.json の削除で
+#   evidence/runs/ が消えることはない。
+$runEvidenceRoot = Join-Path (Join-Path (Join-Path $evidenceRoot "runs") $runtimeRunId) "evidence"
+New-Item -ItemType Directory -Path $runEvidenceRoot -Force | Out-Null
+Get-ChildItem -Path $evidenceRoot -File -Filter "*.json" -ErrorAction SilentlyContinue |
+    Copy-Item -Destination $runEvidenceRoot -Force
+
 Write-Host "[PASS] Runtime evidence collection completed (runId=$runtimeRunId)"
+Write-Host "[INFO] Per-run evidence copy: $runEvidenceRoot"

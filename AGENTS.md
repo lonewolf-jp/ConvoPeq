@@ -1062,7 +1062,7 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   **訂正（2026-11-25）**: 「`closure_graph.json` は transition publish でしか書かれない」は誤り。
   発行条件は「active または fading の runtime を持つ世界が publish されること」で、定常 publish でも
   書かれる（`AudioEngine.Commit.cpp:252-296`。`hasFading` と `hasTransitionNext` は同じ値）。
-- 試験: `ISREvidenceExporterTests`（ctest 登録）、`pwsh -File .github\scripts\test-isr-verify-evidence-provenance.ps1`（13 ケース）。
+- 試験: `ISREvidenceExporterTests`（ctest 登録）、`pwsh -File .github\scripts\test-isr-verify-evidence-provenance.ps1`（**12 ケース**。2026-11-25 に実測して訂正。従来の「13」は誤記）。
 - 根拠: `doc/work113/20261124-1330_B11実装/report.md`
 
 ## B-11 設計レビュー — 実測生成経路の実態（2026-11-25・`doc/work113/20261125-1630_B11設計/report.md`）
@@ -1128,6 +1128,35 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
 - `isr-verify-common.ps1` は**触らない**（パス解決がスクリプト位置基準で `-EvidenceRoot` を受け取れず、
   200 本超の呼出し元に波及する）。新スクリプトは自己完結にし、`measured` 規則の一致は
   フィクスチャで両スクリプトを突き合わせて担保する。
+
+## 段階 1 実装 — runtime evidence 経路の修復（2026-11-25・`doc/work113/20261125-1830_段階1実装/report.md`）
+
+- **実装したもの**（`.github/scripts` のみ。`src/` は不変）。
+  - 新規 `isr-verify-evidence-consistency.ps1`（`-EvidenceRoot`、C1〜C7、`evidence_consistency_report.json`）。
+    既存の呼出し `isr-run-tiered-verification.ps1:186` がそのまま有効になる。
+  - 新規 `test-isr-verify-evidence-consistency.ps1`（15 ケース。T11 で provenance 検証器との判定一致を検査）。
+  - `isr-run-runtime-evidence.ps1`: `param([switch]$AllowSynthesis)`（既定 fail-closed）、`runId` は欠落補完・
+    不一致は throw（`-Force` 廃止）、manifest 書出し後に `evidence/runs/<runId>/evidence/` へ copy。
+- **合成 fallback が「合格」を名乗っていた**（重要）。`shutdown_trace` は `verified=true`、`retire_latency_report` は
+  `withinThreshold=true` を持ち、status も無かった。このため合成物でも `isr-verify-v6.ps1` / `isr-verify-v7.ps1` が
+  **通っていた**（フィクスチャで実測）。全 fallback に `status=not_measured` を付け、`verified` / `withinThreshold` を
+  削除した。変更後は合成物で v6 / v7 が「必須フィールド欠落」で落ち、実測物では通る。`retire_timeline` の
+  fallback schema も v1 → v2 に直した。
+- **`scenarioRun` は collector が true を書かない**（値が無ければ false を補完）。`scenarioRun=true` の根拠として
+  `scenarioId`（任意フィールド）を要求し、根拠と実測 artifact の両方が無ければ C6 が落とす。
+  `scenarioRun=false` で scenario artifact が実測でも**矛盾にしない**（実行の有無と実測の可否は独立）。
+- **検証結果**: 新規 15/15 PASS、provenance 12/12 PASS、verifier selftest PASS、`-Tier smoke` PASS（8.8 秒）、
+  標準 tier の個別 16 本 PASS（`evidence-hierarchy` は `pr-sla` 先行が条件）。collector はフィクスチャ
+  （.NET Framework `csc.exe` で作った 5 KB のスタブ exe。**アプリは起動しない**）で 4 ケースを実測。
+- **ブランチ既存の失敗**: `check-src-atomic-dotcall.ps1` が **81 件**で FAIL（`RetirePerEntryRecorder.h` /
+  `RetirePerEntryDump.cpp` / `DeferredDeletionQueue.h` の直接 dot-call）。`src/` のみを走査するスクリプトなので
+  段階 1 とは無関係で、Push すると `list-compliance` が落ちる。修正は `src/` の変更＝別承認。
+  計画書の「258 件の現状維持」は誤りだった（258 は PR #207 時点の別状態）。
+- **PowerShell 7 の落とし穴（実測）**:
+  1. 行頭 `+` での文字列連結は式の継続にならない（`throw ("..." + x` の次行を `+ "..."` で始めると
+     `Missing closing ')'`）。演算子は前行末に置く。
+  2. `@($list)`（`List[object]`）は `Argument types do not match` になる。`$list.ToArray()` を使う。
+  3. `param` ブロックが無いスクリプトへ `-Foo` を渡しても**エラーにならず `$args` に入る**（黙って無視される）。
 
 ## 退役遅延の実測 — EQ の待ちは複合、EngineISR は裾（2026-11-24・99 実行）
 
