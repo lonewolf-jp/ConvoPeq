@@ -1121,6 +1121,14 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   （`AudioEngine.CtorDtor.cpp` を**追加申請**）。`RetirePerEntryPublishEpochTests` を追加。ctest **72/72**。
   **未解決**: sample 容量 512 に対し実測 82,236 件（上書き）。`safeObservationLag` は今回未算出。
   tick の走査詳細・`scanThread` 残り・publish の `source`/`headIdAtPublish` は従来どおり未達。
+- **Phase 1 レビュー対応 第 2 版（2026-11-25 09:38・`doc/work113/20261125-0938_レビュー対応2/report.md`）**。
+  `recordingClosed` を記録全体で 1 つの atomic にし、reset の待機は**全リング共有の 1 つの 50 ms 期限**、
+  再開も 1 回の store にした（リングごとの open をやめた）。sample は `reclaim` の入口で
+  **空 queue でも呼出しごとに 1 件**、domain は引数を写像。`safeObservationLag` は sample と publish を
+  時刻順に統合し「最初の真の直前の偽」から算出（真の後の偽は無視）。summary に `sampleRings` と
+  `sampleWritesTotal` / `sampleRetained` を追加し、`dropped` は `totalWrites - retained` の合計にした。
+  実測 12 秒で sample 82,756 件が **ring 1 に集中**（他のリングは 0〜11 件）し、保持 81 件。
+  ctest **72/72**。**未決**: sample 容量（間引きなし・値は分布を見て決定）、lag 未算出、診断 ON のフルビルド。
 - **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
 - 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
   `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ

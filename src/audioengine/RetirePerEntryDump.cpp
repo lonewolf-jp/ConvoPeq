@@ -151,7 +151,8 @@ struct EbrSplit
 constexpr std::uint64_t kTimerPeriodNs = 100'000'000ull;
 constexpr std::uint64_t kTimerToleranceNs = 5'000'000ull;
 
-// 5.5: 同じ domain の観測だけを使う。観測点は「最初に真を観測した時刻」。
+// 5.5: 同じ domain の観測だけを使う。sample と publish を時刻順に統合し、
+// 「最初に真を観測した時刻」と「その直前の偽観測」から lag を求める。
 EbrSplit deriveEbr (const PerEntryRecord& e, const EbrViews& v)
 {
     EbrSplit s;
@@ -159,44 +160,55 @@ EbrSplit deriveEbr (const PerEntryRecord& e, const EbrViews& v)
     if (e.firstScanTsNs == 0u)
         return s;   // 未走査は分解しない
 
-    // 初回評価そのものが候補（firstScan 時点で条件が真なら待ち 0）
-    std::uint64_t safeTs = 0;
-    bool safeFound = false;
-    if (isOlderThan (e.epoch, e.minReaderEpochAtScan))
+    struct Observation
     {
-        safeTs = e.firstScanTsNs;
-        safeFound = true;
-    }
+        std::uint64_t ts;
+        bool isSafe;
+    };
 
-    std::uint64_t prevFalseTs = 0;
+    std::vector<Observation> obs;
+    obs.reserve (v.samples.size() + v.publishes.size() + 1);
+
+    // 初回評価そのものも観測点
+    obs.push_back ({ e.firstScanTsNs, isOlderThan (e.epoch, e.minReaderEpochAtScan) });
+
     for (const auto& sample : v.samples)
     {
         if (sample.domain != e.domain || sample.tsNs < e.firstScanTsNs)
             continue;
-        if (! isOlderThan (e.epoch, sample.minReaderEpoch))
-        {
-            if (sample.tsNs > prevFalseTs)
-                prevFalseTs = sample.tsNs;
-            continue;
-        }
-        if (! safeFound || sample.tsNs < safeTs)
-        {
-            safeTs = sample.tsNs;
-            safeFound = true;
-        }
+        obs.push_back ({ sample.tsNs, isOlderThan (e.epoch, sample.minReaderEpoch) });
     }
 
-    // §5.5: publish の minReaderEpochAfter も安全条件の観測点として使う。
     for (const auto& p : v.publishes)
     {
         if (p.domain != e.domain || p.tsNs < e.firstScanTsNs)
             continue;
-        if (! isOlderThan (e.epoch, p.minReaderEpochAfter))
-            continue;
-        if (! safeFound || p.tsNs < safeTs)
+        obs.push_back ({ p.tsNs, isOlderThan (e.epoch, p.minReaderEpochAfter) });
+    }
+
+    std::sort (obs.begin(), obs.end(),
+               [] (const Observation& a, const Observation& b) { return a.ts < b.ts; });
+
+    std::uint64_t safeTs = 0;
+    bool safeFound = false;
+    std::uint64_t lastFalseTs = 0;
+    bool lastFalseFound = false;
+
+    for (const auto& o : obs)
+    {
+        if (o.isSafe)
         {
-            safeTs = p.tsNs;
-            safeFound = true;
+            if (! safeFound)
+            {
+                safeTs = o.ts;
+                safeFound = true;
+            }
+        }
+        else if (! safeFound && (! lastFalseFound || o.ts > lastFalseTs))
+        {
+            // 最初に真を観測する前の、最後の偽観測だけを候補にする。
+            lastFalseTs = o.ts;
+            lastFalseFound = true;
         }
     }
 
@@ -204,6 +216,13 @@ EbrSplit deriveEbr (const PerEntryRecord& e, const EbrViews& v)
     {
         safeTs = e.destroyTsNs;   // 破棄時点では条件が真（過大評価）
         s.safeAtDestroyOnly = true;
+    }
+
+    // 直前に偽だった観測から安全成立までのずれ（観測の粗さ・spec 5.5）。
+    if (safeFound && lastFalseFound && safeTs >= lastFalseTs)
+    {
+        s.safeObservationLag = safeTs - lastFalseTs;
+        s.observationSparse = (s.safeObservationLag > kTimerPeriodNs + kTimerToleranceNs);
     }
 
     // 公開が必要だった場合の tPub
@@ -226,13 +245,6 @@ EbrSplit deriveEbr (const PerEntryRecord& e, const EbrViews& v)
             tPub = p.tsNs;
             pubFound = true;
         }
-    }
-
-    // 直前に偽だった観測から安全成立までのずれ（観測の粗さ・spec 5.5）。
-    if (safeFound && prevFalseTs != 0u && safeTs >= prevFalseTs)
-    {
-        s.safeObservationLag = safeTs - prevFalseTs;
-        s.observationSparse = (s.safeObservationLag > kTimerPeriodNs + kTimerToleranceNs);
     }
 
     s.safeTs = safeTs;
@@ -532,6 +544,26 @@ bool RetirePerEntryRecorder::dumpAllTo (const char* entriesPath) noexcept
                 << ", \"samples\": " << c.droppedSamples << "},\n";
         summary << "  \"skippedAtDump\": " << c.skippedAtDump << ",\n";
         summary << "  \"tickSplitAvailable\": false,\n";
+
+        // sample リングごとの書き込み・保持・破棄（容量判断の材料）。
+        summary << "  \"sampleRings\": [";
+        std::uint64_t sampleWritesTotal = 0;
+        std::uint64_t sampleRetained = 0;
+        for (std::size_t i = 0; i < RetirePerEntryRecorder::sampleRingCount(); ++i)
+        {
+            const auto st = sampleRingStat (i);
+            sampleWritesTotal += st.totalWrites;
+            sampleRetained += st.retained;
+            if (i != 0)
+                summary << ", ";
+            summary << "{\"ring\": " << i
+                    << ", \"totalWrites\": " << st.totalWrites
+                    << ", \"retained\": " << st.retained
+                    << ", \"dropped\": " << st.dropped << "}";
+        }
+        summary << "],\n";
+        summary << "  \"sampleWritesTotal\": " << sampleWritesTotal << ",\n";
+        summary << "  \"sampleRetained\": " << sampleRetained << ",\n";
         summary << "  \"safeAtDestroyOnly\": " << safeAtDestroyOnly << ",\n";
         summary << "  \"safeWithoutPublish\": " << safeWithoutPublish << ",\n";
         summary << "  \"observationSparse\": " << observationSparse << ",\n";

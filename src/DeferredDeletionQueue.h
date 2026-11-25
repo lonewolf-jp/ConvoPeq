@@ -266,9 +266,48 @@ public:
         int scanned = 0;
         uint32_t reclaimed = 0;  // ★ A-1: 解放件数カウンタ
         // ★ v6.6 3: 走査 1 回につき時刻取得は 1 回。firstScanTs と safety sample で同じ値を使う。
-        (void) domain;
         const uint64_t scanStartTsNs = steadyNowNs();
-        bool sampledOnce = false;  // ★ v6.6 5.5: reclaim の呼出しごとに 1 件
+
+        // ★ v6.6 5.5: reclaim の呼出しごとに 1 件。queue が空でも記録する。
+        //   domain は呼出し元（EpochDomain）が渡す値をそのまま使う。
+        if (auto* perEntry = convo::isr::RetirePerEntryRecorder::instance())
+        {
+            convo::isr::PerSampleRecord sample;
+            sample.tsNs = scanStartTsNs;
+            sample.minReaderEpoch = minReaderEpoch;
+            sample.currentEpoch = currentEpochAtScan;
+            sample.currentEpochValid = currentEpochValid ? 1u : 0u;
+            switch (domain)
+            {
+                case convo::RetireDomainId::EngineISR:
+                    sample.domain = static_cast<std::uint8_t> (
+                        convo::isr::PerEntryDomain::EngineISR); break;
+                case convo::RetireDomainId::EQ:
+                    sample.domain = static_cast<std::uint8_t> (
+                        convo::isr::PerEntryDomain::EQ); break;
+                case convo::RetireDomainId::Unknown:
+                    sample.domain = static_cast<std::uint8_t> (
+                        convo::isr::PerEntryDomain::Unknown); break;
+                default:
+                    sample.domain = static_cast<std::uint8_t> (
+                        convo::isr::PerEntryDomain::Unstamped); break;
+            }
+            sample.scanThread = static_cast<std::uint8_t> (
+                convo::isr::RetirePerEntryRecorder::scanThread());
+
+            // 先頭の有無と epoch（キューは requestId を持たないため headId は不明）。
+            const uint32_t headPos = convo::consumeAtomic(dequeuePos, std::memory_order_acquire);
+            const uint32_t headSeq = convo::consumeAtomic(sequences[headPos & kMask],
+                                                          std::memory_order_acquire);
+            if (static_cast<int32_t>(static_cast<uint32_t>(headSeq - (headPos + 1))) == 0)
+            {
+                sample.headPresent = 1u;
+                sample.headId = 0xFFFFFFFFFFFFFFFFull;
+                sample.headEpoch = ringBuffer[headPos & kMask].epoch;
+            }
+
+            perEntry->recordSample (sample);
+        }
 
         while (scanned < kMaxScan) {
             auto& seq_atom = sequences[scanPos & kMask];
@@ -280,26 +319,6 @@ public:
             }
 
             auto& entry = ringBuffer[scanPos & kMask];
-
-            if (! sampledOnce && scanPos == deqPos)
-            {
-                sampledOnce = true;
-                if (auto* perEntry = convo::isr::RetirePerEntryRecorder::instance())
-                {
-                    convo::isr::PerSampleRecord sample;
-                    sample.tsNs = scanStartTsNs;            // 走査 1 回につき 1 回の時刻取得
-                    sample.minReaderEpoch = minReaderEpoch;
-                    sample.currentEpoch = currentEpochAtScan;
-                    sample.currentEpochValid = currentEpochValid ? 1u : 0u;
-                    sample.domain = static_cast<std::uint8_t> (entry.domainId);
-                    sample.scanThread = static_cast<std::uint8_t> (
-                        convo::isr::RetirePerEntryRecorder::scanThread());
-                    sample.headPresent = 1u;
-                    sample.headId = 0xFFFFFFFFFFFFFFFFull;  // キューは requestId を持たない
-                    sample.headEpoch = entry.epoch;
-                    perEntry->recordSample (sample);
-                }
-            }
             // ★ 段階③: この entry が最初にreclaim走査で評価された時刻を一度だけ記録する。
             //   consumer（この関数）だけが書くため CAS は不要（seq の acquire 後）。
             if (entry.firstScanTsNs == 0)

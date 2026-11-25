@@ -1,5 +1,7 @@
 # Phase 1 レビュー対応（v6.6 計測器の修正）
 
+> **SUPERSEDED**: 第 2 版は `doc/work113/20261125-0938_レビュー対応2/report.md`。数値と sample 設計はそちらを正とする。
+
 - 作業日時: 2026-11-25 09:19
 - 仕様基準: v6.6 承認版（`spec.md` `73847cc6…`、`criteria.md` `c47b0fc1…`、`check_additivity.py` `51d28465…`）
 - ブランチ: `impl/per-entry-20261125`
