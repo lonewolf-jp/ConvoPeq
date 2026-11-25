@@ -21,6 +21,7 @@
       T6  scenarioRun=true while a scenario artifact is not measured
       T8  a file that the manifest does not list
       T9  an empty directory
+      T13 an artifact whose runId property is present but empty
 
     T11 runs the provenance verifier on the same fixtures and requires both scripts to agree on
     the measured outcome, so the shared rule cannot drift between them.
@@ -269,6 +270,18 @@ Assert-Case -Name 'T9-empty-directory' -ExpectPass $false -Build {
     param($dir)
     # 意図的に何も書かない。
     $null = $dir
+}
+
+Assert-Case -Name 'T13-empty-run-id' -ExpectPass $false -Build {
+    param($dir)
+    $m = New-Manifest
+    $m = Add-BaseArtifacts -Dir $dir -Manifest $m
+    # runId プロパティは持つが値が空。measured=false にして C3 ではなく C4 だけが
+    # 反応する形にする。
+    Set-Json -Path (Join-Path $dir 'mutation_fault_trace.json') -Body (New-Artifact -Schema 'mutation_fault_trace_v1' -ArtifactRunId '')
+    $m.artifactDetail = @($m.artifactDetail | Where-Object { $_.name -ne 'mutation_fault_trace.json' })
+    $m.artifactDetail += (New-Detail -Name 'mutation_fault_trace.json' -Measured $false -Status 'not_measured')
+    Set-Json -Path (Join-Path $dir 'evidence_manifest.json') -Body $m
 }
 
 # ---- T11: the measured rule must agree with the provenance verifier -------

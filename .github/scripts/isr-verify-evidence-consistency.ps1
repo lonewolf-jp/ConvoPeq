@@ -264,7 +264,13 @@ else {
         if (-not (Test-HasProperty -Object $data -Name 'runId')) { continue }
 
         $artifactRunId = [string]$data.runId
-        if ([string]::IsNullOrWhiteSpace($artifactRunId)) { continue }
+        if ([string]::IsNullOrWhiteSpace($artifactRunId)) {
+            # runId プロパティを持つなら値が入っていなければならない。空は
+            # 「別 run の証跡が混在」ではなく「識別子が欠けた証跡」であり、どちらも
+            # run の同一性を主張できないので違反にする。
+            $c4Failures.Add("$($file.Name) runId=(empty)") | Out-Null
+            continue
+        }
 
         if ($artifactRunId -ne $runtimeRunId) {
             $c4Failures.Add("$($file.Name) runId=$artifactRunId") | Out-Null
@@ -272,7 +278,7 @@ else {
     }
 
     foreach ($failure in $c4Failures) {
-        Add-Violation 'C4' "Artifact runId does not match runtimeRunId=$runtimeRunId : $failure"
+        Add-Violation 'C4' "Artifact runId is empty or does not match runtimeRunId=$runtimeRunId : $failure"
     }
 
     if ($c4Failures.Count -eq 0) {
