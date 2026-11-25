@@ -144,10 +144,13 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free,
 #pragma warning(push) // C4324 suppression scope begin: Intentional alignas padding for cache-line isolation / alignas による意図的なパディングを許容
 #pragma warning(disable : 4324) // Intentional alignas padding for cache-line isolation / alignas による意図的なパディングを許容
 /**
- * DeferredDeletionQueue: ロックフリー MPMC 削除キュー (B9 修正版)
+ * DeferredDeletionQueue: 削除キュー（producer はロックフリー MPMC / consumer は 1 回に 1 人）(B9 修正版)
  *
  * Dmitry Vyukov の bounded MPMC queue アルゴリズムを採用。
  * シーケンス番号をエントリ外に配置することで、エントリ自体のトリビアルコピー可能性を確保しています。
+ * enqueue（producer 側）がロックフリー MPMC であり、reclaim（consumer 側）は非待機ゲートで
+ * 1 回に 1 人だけが動く（consumer 側の lock-free progress は保証しない）。
+ * 進行保証の契約はファイル先頭のコメントを参照。
  */
 class DeferredDeletionQueue {
 public:
@@ -316,6 +319,17 @@ public:
         return consumerClaimBusyCount_.load (std::memory_order_relaxed);
     }
 
+    // 内訳（reclaim / peekHead）。
+    [[nodiscard]] static std::uint64_t consumerClaimBusyReclaim() noexcept
+    {
+        return consumerClaimBusyReclaim_.load (std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] static std::uint64_t consumerClaimBusyPeek() noexcept
+    {
+        return consumerClaimBusyPeek_.load (std::memory_order_relaxed);
+    }
+
 #if defined(CONVOPEQ_PER_ENTRY_TEST_SEAMS)
     // ── テスト専用の継ぎ目（製品ビルドには存在しない）──────────────────────────
     // consumer claim を外から取る／返す（評価中の排他を決定的に検証するため）。
@@ -323,7 +337,7 @@ public:
     // 保持中に解放すれば排他条件そのものを壊せるため。
     [[nodiscard]] bool tryClaimConsumerForTest() noexcept
     {
-        return tryClaimConsumer (consumerClaim_);
+        return tryClaimConsumer (consumerClaim_, ClaimUser::Reclaim);
     }
 
     void releaseConsumerClaimForTest() noexcept
@@ -373,7 +387,7 @@ public:
         // ★ v6.7: 評価から seq 解放までを 1 つの claim で覆う。取れなければ何もしない
         //   （別 consumer が同じ head を評価中）。これにより payload の読み取り中に
         //   他の consumer が dequeue してスロットを再利用することがない。
-        if (! tryClaimConsumer (consumerClaim_))
+        if (! tryClaimConsumer (consumerClaim_, ClaimUser::Reclaim))
             return 0;
 
         ConsumerClaimGuard claim (consumerClaim_);
@@ -688,7 +702,7 @@ public:
         // ★ v6.7: 診断でも payload を読むため、consumer と同じ claim を取る。
         //   取れなければ「観測できなかった」として false を返す（推定値は出さない）。
         auto& claimFlag = const_cast<std::atomic<bool>&> (consumerClaim_);
-        if (! tryClaimConsumer (claimFlag))
+        if (! tryClaimConsumer (claimFlag, ClaimUser::Peek))
             return false;
         ConsumerClaimGuard claim (claimFlag);
 
@@ -892,19 +906,29 @@ private:
         std::atomic<bool>& flag_;
     };
 
+    // claim を使う経路（失敗回数の内訳を残すため）。
+    enum class ClaimUser : std::uint8_t { Reclaim = 0, Peek = 1 };
+
     // 取れたら true。取れなければ false（他の consumer が評価中）。
-    [[nodiscard]] static bool tryClaimConsumer (std::atomic<bool>& flag) noexcept
+    [[nodiscard]] static bool tryClaimConsumer (std::atomic<bool>& flag,
+                                                ClaimUser user) noexcept
     {
         if (flag.exchange (true, std::memory_order_acquire))
         {
             consumerClaimBusyCount_.fetch_add (1, std::memory_order_relaxed);
+            if (user == ClaimUser::Reclaim)
+                consumerClaimBusyReclaim_.fetch_add (1, std::memory_order_relaxed);
+            else
+                consumerClaimBusyPeek_.fetch_add (1, std::memory_order_relaxed);
             return false;
         }
         return true;
     }
 
-    // claim を取れなかった回数（プロセス全体）。通常運転の期待値は 0。
+    // claim を取れなかった回数（プロセス全体・reclaim と peekHead の合計）。通常運転の期待値は 0。
     static inline std::atomic<std::uint64_t> consumerClaimBusyCount_ { 0 };
+    static inline std::atomic<std::uint64_t> consumerClaimBusyReclaim_ { 0 };
+    static inline std::atomic<std::uint64_t> consumerClaimBusyPeek_ { 0 };
 
 #if defined(CONVOPEQ_PER_ENTRY_TEST_SEAMS)
     static inline std::atomic<void (*)()> capturePauseHook_ { nullptr };
