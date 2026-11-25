@@ -1,0 +1,27 @@
+{
+  "runId": "stage2-closure-20261125-a1",
+  "buildMode": "CI",
+  "proofLevel": "full",
+  "scenarioRun": false,
+  "artifactCount": 26,
+  "measured": [
+    "mutation_fault_trace.json",
+    "hb_graph_trace.json",
+    "hb_violation_report.json",
+    "retire_timeline.json",
+    "shutdown_trace.json",
+    "publication_failure_log.json",
+    "publication_progress_log.json",
+    "deferred_health.json",
+    "live_runtime_evidence.json"
+  ],
+  "closure": {
+    "name": "closure_graph.json",
+    "source": "runtime",
+    "exists": true,
+    "measured": false,
+    "provenance": "runtime",
+    "status": "not_measured",
+    "reason": "status_not_measured"
+  }
+}
