@@ -155,7 +155,7 @@ consistency report の内容:
 
 | ファイル | 内容 |
 | --- | --- |
-| `strict_run.log` | strict 実行の全出力（標準出力 + 標準エラー） |
+| `strict_run.log` | strict 実行の全出力（標準出力 + 標準エラー）。`.gitignore:38` の `*.log` により**未追跡**（Dropbox 配布物に含む） |
 | `manifest_classification.json` | 26 artifact の実測 / placeholder / 出所不明の分類 |
 | `verifier_results.json` | 8 本の verifier の終了コードと理由 |
 

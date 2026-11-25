@@ -218,6 +218,10 @@ strict 実行は `evidence/`（`.gitignore:133`）だけを書き換え、ソー
 | **実装** | **`90522793`** | `.github/scripts` の 3 ファイル（+243 −5） |
 | 文書 | 本書のコミット | 本報告書・設計書 §8.1 の訂正・AGENTS.md |
 
+実行ログ `strict_run2.log` は `.gitignore:38` の `*.log` により**リポジトリには入らない**（ローカルと
+Dropbox 配布物には含めた）。リポジトリ側の証跡は `manifest_classification.json`（artifact の分類）と
+`verifier_results.json`（8 本の単体結果）である。stage 1 の `strict_run.log` も同じ扱い。
+
 変更ファイル:
 
 | ファイル | 変更 |
