@@ -1277,6 +1277,13 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   そこでの allocation failure が terminate になるのは**既存仕様**（今回の変更で改善したことにしない）。
 - v2 の T7 対応: `emitClosureArtifact` は開けない場合に黙って return するため、engine 側で **tmp に書いて rename** し、
   失敗カウンタ（`closureEvidenceWriteFailureCount_`）で検出する。旧 artifact が stale で残る件は残余リスク。
+  **walker は `std::ofstream(path, trunc)` で対象を直接切り詰める**（`ISRClosureGraphWalker.cpp:41-47`）ので、
+  tmp を経由しないと出力失敗で旧 artifact が壊れる。
+- **v2 r2（2026-11-25 22:05）**: 抽出範囲は `Commit.cpp:259-306` のみ（308-314 の `TieredPayloadDescriptor` は
+  precheck に残す）。`hasTransitionNext` は `fadingRuntimeUuid != 0` 由来（226）という既存の導出をそのまま保つ
+  （直すと node 数と edges が変わる）。**`releaseResources` は 57（reconfigure）／67／75／81 で早期 return する**ため
+  238 の flush は通常経路のみで、最終保証は `~AudioEngine` の 199 直後（189 の `stopTimer()` 後・198 の join 後）。
+  T5 を T5a（238 通常経路）／T5b（早期 return → dtor 199）に分割した。
 - **artifact の主張範囲**: descriptor の node 属性は固定値（`Commit.cpp:269-281`）であり、
   「published World の topology projection」であって実オブジェクト ownership graph ではない。
 
