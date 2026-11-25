@@ -1,0 +1,231 @@
+# atomic dot-call 81 件の修正計画（別課題）
+
+- 作成: 2026-11-25 19:40
+- 対象: `impl/per-entry-20261125`（HEAD `6d8b1e3a`）
+- 位置づけ: **計画のみ**。`src/` は変更していない。実施は別承認。
+- 検出: `pwsh -File .github/scripts/check-src-atomic-dotcall.ps1` → `Strict atomic dot-call violations detected: 81`（exit 1）
+- 関連: `doc/work113/20261125-1830_段階1実装/report.md`（段階 1 は `.github/scripts` のみで、この失敗はブランチ既存）
+
+## 1. 結論
+
+- 81 件は **60 行**である。21 行は `atomic-dot-call` と `forbidden-seq-cst` の 2 ルールで二重に計上されている。
+- 内訳は 3 ファイル。`RetirePerEntryRecorder.h` 37 行、`DeferredDeletionQueue.h` 22 行、`RetirePerEntryDump.cpp` 1 行。
+- **57 行は `convo::` ヘルパーへ置換できる**（36 行は順序そのまま、21 行は seq_cst。うち 9 行はテスト seam、1 行は reset 経路で順序を弱め、**11 行は seq_cst を維持する**）。**3 行は `std::atomic_ref` のためヘルパーが使えない**（`std::atomic_ref` に free function 版が無い）。
+- したがって「全部を機械置換して 0 件」にはならない。**11 行に明示的な例外注記（`NOLINT(atomic-dot-call)`）を付け、3 行は `atomic_ref` 用のラッパーを新設する**のが最小で正直な解である。
+- ただしこれは**ポリシー判断**を含む。ポリシーは「seq_cst 禁止」であり、11 行はそれを維持する必要がある。§7 に選択肢を示す。
+
+## 2. 検出器の仕様（実装を読んだ結果）
+
+`check-src-atomic-dotcall.ps1`（178 行）は `src/` を再帰走査し、`tests/` を除いた全ファイルを対象にする。
+
+| 仕組み | 内容 |
+| --- | --- |
+| 対象パターン | `\.(load\|store\|exchange\|compare_exchange(_weak\|_strong)?\|fetch_(add\|sub\|or\|and)\|test_and_set)\s*\(` |
+| relaxed 免除 | 行内に `memory_order_relaxed` があれば**その行の全ルールを免除** |
+| NOLINT 免除 | 行内に `NOLINT(atomic-dot-call)` があれば**その行の全ルールを免除**（seq_cst も免除される） |
+| その他の免除 | `rtLocalState_.` / `rtAuxMutable_.` / `entry.sequence` / `e.sequence` |
+| 別ルール | 禁止シンボル（`globalEpochDomain`、`std::atomic_flag`、`ObservedSnapshot` と `std::thread` の併用）、`memory_order_seq_cst` |
+
+注意点が 2 つある。
+
+1. **relaxed 免除は同一行しか見ない。** 複数行に分かれた呼出しで順序が次行にある `DeferredDeletionQueue.h:275` と `:488` は relaxed だが違反として計上されている（偽陽性）。ヘルパーへ置換すれば解消する。
+2. **NOLINT は seq_cst ルールも免除する。** 11 行の例外はこの仕組みで表現できる（検出器の変更は不要）。
+
+## 3. 現在の実装の構造
+
+`RetirePerEntryRecorder` は 4 つのリング（entry / tick / publish / sample）を持ち、各リングは次を持つ。
+
+| メンバ | 型 | 役割 |
+| --- | --- | --- |
+| `slotFree[Rings]` | `std::atomic<bool>` | リングの占有（TLS が CAS で取る） |
+| `generation` | `std::atomic<uint64_t>` | 世代。reset で進める |
+| `inflight` | `std::atomic<uint32_t>` | 書き込み中の数。reset は 0 を待つ |
+| `totalWrites[Rings]` | `std::atomic<uint64_t>` | リングごとの書き込み数 |
+
+`recordingClosed_`（記録全体で 1 つ）と `enabled_` が全体の開閉を持つ。`DeferredDeletionQueue` 側は `perEntryScan_`（計測ブロックのポインタ）、`consumerClaim_`、`capturePauseHook_`、および計測ブロック内のスロット（`stamp` / `currentEpochValid` / `publishedTsNs`）が原子オブジェクトである。
+
+## 4. 置換方式
+
+| 種別 | 方針 | 対象行数 |
+| --- | --- | --- |
+| A. そのままヘルパーへ | `.load` → `convo::consumeAtomic` / `.store` → `convo::publishAtomic` / `.exchange` → `convo::exchangeAtomic` / CAS → `convo::compareExchangeAtomic` / `.fetch_add`→`convo::fetchAddAtomic` / `.fetch_sub`→`convo::fetchSubAtomic`。**順序引数は現状のまま** | 36 |
+| B. `atomic_ref` | ヘルパー不可。案 1: `AtomicAccess.h` に `consumeAtomicRef` / `compareExchangeAtomicRef` を新設（内部の 2 行に NOLINT）。案 2: 3 行に直接 NOLINT | 3 |
+| C1. テスト seam | ヘルパー＋順序を弱める（`seq_cst` → `acq_rel` / `acquire`）。`CONVOPEQ_PER_ENTRY_TEST_SEAMS` の中なので製品ビルドに存在しない | 9 |
+| C2. 製品・seq_cst だがプロトコル外 | `bumpGeneration` の 1 行のみ。`acq_rel` へ | 1 |
+| C3. 製品・seq_cst を維持 | ヘルパー＋**NOLINT**（理由をコメント）。§5.3 | 11 |
+
+`perEntryScan_` と `capturePauseHook_` はポインタなので `convo::consumeAtomicPtr` / `convo::publishAtomicPtr` を使う（関数ポインタは `consumeAtomic` でも可）。
+
+## 5. メモリ順序の分析
+
+### 5.1 置換そのものは意味を変えない
+
+`convo::` の各ヘルパーは `std::atomic_*_explicit` の薄い inline ラッパーであり、同じ順序引数を渡せば**同一の命令**になる。確保・ロック・syscall は増えない。したがって A と B は ISR 安全性に影響しない。
+
+### 5.2 C3 の 11 行が seq_cst を必要とする理由（store-buffer）
+
+記録の静止判定は次の 2 つのスレッドで構成される。
+
+```
+writer（recordEntry など）            waiter（enableAndReset / waitIdleUntil）
+W1: inflight.fetch_add(1)             R1: recordingClosed = true
+W2: closed を読む（true なら撤退）     R2: inflight を 0 になるまで読む
+W3: generation を読む                 R3: generation を進めてスロットを初期化
+W4: スロットへ書く
+W5: inflight.fetch_sub(1)
+```
+
+この形は **store-buffer（SB）リトマス**そのものである。`acquire` / `release` / `acq_rel` だけでは「W2 が false を読み、R2 が 0 を読む」結果が許される（W1 の加算が R2 に見えず、R1 の store が W2 に見えない）。その結果 R3 が W4 と並行してスロットを初期化し、**書き込み中のスロットを reset が破壊する**。実害は記録の取りこぼしではなく、スロットの二重使用と世代不整合である。
+
+SB を禁止できるのは `seq_cst` だけである（両側の store/load を seq_cst にするか、両側に seq_cst フェンスを置く）。したがって 11 行は順序を弱めてはいけない。
+
+- RT 経路に載るのは `324`（inflight 加算）/ `327`（closed 読み）/ `333`（generation 読み）で、いずれも**現状の seq_cst を維持**する。順序を変えないので RT のコストは変わらない（x86-64 では seq_cst の RMW も acq_rel の RMW も `lock xadd`）。
+- `680` / `710` / `716` は reset / dump の store で非 RT。x86-64 では seq_cst の store が `xchg`、release の store が `mov` になる差があるが、非 RT 経路なので問題にしない。
+
+### 5.3 C3 の根拠コメント（案）
+
+```
+// NOLINT(atomic-dot-call): the writer/waiter handshake below is a store-buffer
+// pattern; only seq_cst forbids the outcome where the writer misses
+// recordingClosed while the resetter sees inflight == 0 (which would reset a
+// slot that is being written). Do not weaken without a protocol change.
+```
+
+### 5.4 C2 と A のうち順序を変える 2 箇所
+
+| 行 | 変更 | 理由 |
+| --- | --- | --- |
+| `RetirePerEntryRecorder.h:413`（`generation.fetch_add`） | `seq_cst` → `acq_rel` | 静止確認の後にだけ実行される。SB の当事者ではない |
+| `DeferredDeletionQueue.h:916`（`flag.exchange(true, acquire)`） | `acquire` → `acq_rel` | 取得側は「他の consumer を締め出す」だけでなく、直前の観測を後続へ渡す。`acq_rel` が安全側（現在の `acquire` は解放側の `release` と対で成立しているが、対称性のために `acq_rel` に揃える） |
+
+いずれも x86-64 では命令が変わらない（RMW は `lock xadd` / `lock cmpxchg`）。他アーキテクチャでのみ差が出る。
+
+## 6. 全 60 行の置換表
+
+区分の意味は §4。`ae/` は `src/audioengine/` の略。
+
+| # | 位置 | 現在の呼出し | 置換候補 | 順序 | 区分 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `DeferredDeletionQueue.h:274` | `if (auto* snap = perEntryScan_.load (std::memory_order_acquire))` | convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire) | acquire 維持 | A |
+| 2 | `DeferredDeletionQueue.h:275` | `snap->slots[pos & kMask].publishedTsNs.store (` | convo::publishAtomic (snap->slots[pos & kMask].publishedTsNs, steadyNowNs(), std::memory_order_relaxed) | relaxed 維持 | A |
+| 3 | `DeferredDeletionQueue.h:301` | `return perEntryScan_.load (std::memory_order_acquire) != nullptr;` | convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire) != nullptr | acquire 維持 | A |
+| 4 | `DeferredDeletionQueue.h:308` | `auto* snap = perEntryScan_.load (std::memory_order_acquire);` | convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire) | acquire 維持 | A |
+| 5 | `DeferredDeletionQueue.h:345` | `consumerClaim_.store (false, std::memory_order_release);` | convo::publishAtomic (consumerClaim_, false, std::memory_order_release) | release 維持 | A |
+| 6 | `DeferredDeletionQueue.h:361` | `auto* snap = perEntryScan_.load (std::memory_order_acquire);` | convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire) | acquire 維持 | A |
+| 7 | `DeferredDeletionQueue.h:366` | `const std::uint64_t stamp = s.stamp.load (std::memory_order_acquire);` | convo::consumeAtomic (s.stamp, std::memory_order_acquire) | acquire 維持 | A |
+| 8 | `DeferredDeletionQueue.h:378` | `capturePauseHook_.store (hook, std::memory_order_release);` | convo::publishAtomic (capturePauseHook_, hook, std::memory_order_release) | release 維持 | A |
+| 9 | `DeferredDeletionQueue.h:475` | `if (firstScan.compare_exchange_strong (expectedTs, scanStartTsNs,` | 案 1: convo::compareExchangeAtomicRef (firstScan, expectedTs, scanStartTsNs, acq_rel, acquire) を新設 / 案 2: 行末に NOLINT(atomic-dot-call) | acq_rel/acquire 維持 | B |
+| 10 | `DeferredDeletionQueue.h:482` | `if (auto* snap = perEntryScan_.load (std::memory_order_acquire))` | convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire) | acquire 維持 | A |
+| 11 | `DeferredDeletionQueue.h:488` | `slot.currentEpochValid.store (currentEpochValid ? 1u : 0u,` | convo::publishAtomic (slot.currentEpochValid, currentEpochValid ? 1u : 0u, std::memory_order_relaxed) | relaxed 維持 | A |
+| 12 | `DeferredDeletionQueue.h:490` | `slot.stamp.store (captureStampOf (seq), std::memory_order_release);` | convo::publishAtomic (slot.stamp, captureStampOf (seq), std::memory_order_release) | release 維持 | A |
+| 13 | `DeferredDeletionQueue.h:531` | `if (auto* snap = perEntryScan_.load (std::memory_order_acquire))` | convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire) | acquire 維持 | A |
+| 14 | `DeferredDeletionQueue.h:534` | `if (slot.stamp.load (std::memory_order_acquire) == captureStampOf (seq))` | convo::consumeAtomic (slot.stamp, std::memory_order_acquire) | acquire 維持 | A |
+| 15 | `DeferredDeletionQueue.h:542` | `entryPublishedTs = slot.publishedTsNs.exchange (0, std::memory_order_acq_rel);` | convo::exchangeAtomic (slot.publishedTsNs, 0, std::memory_order_acq_rel) | acq_rel 維持 | A |
+| 16 | `DeferredDeletionQueue.h:655` | `firstScanRef (entry).load (std::memory_order_acquire));   // ★ A(D1)` | 案 1: convo::consumeAtomicRef (firstScanRef (entry), std::memory_order_acquire) / 案 2: NOLINT | acquire 維持 | B |
+| 17 | `DeferredDeletionQueue.h:725` | `snapshot.firstScanTsNs = firstScanRef (src).load (std::memory_order_acquire);` | 案 1: convo::consumeAtomicRef (firstScanRef (src), std::memory_order_acquire) / 案 2: NOLINT | acquire 維持 | B |
+| 18 | `DeferredDeletionQueue.h:871` | `auto* existing = perEntryScan_.load (std::memory_order_acquire);` | convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire) | acquire 維持 | A |
+| 19 | `DeferredDeletionQueue.h:880` | `if (! perEntryScan_.compare_exchange_strong (expected, block,` | convo::compareExchangeAtomic (perEntryScan_, expected, block, std::memory_order_acq_rel, std::memory_order_acquire) | acq_rel/acquire 維持 | A |
+| 20 | `DeferredDeletionQueue.h:901` | `~ConsumerClaimGuard() { flag_.store (false, std::memory_order_release); }` | convo::publishAtomic (flag_, false, std::memory_order_release) | release 維持 | A |
+| 21 | `DeferredDeletionQueue.h:916` | `if (flag.exchange (true, std::memory_order_acquire))` | convo::exchangeAtomic (flag, true, std::memory_order_acq_rel) | acq_rel へ（§5.4） | A |
+| 22 | `DeferredDeletionQueue.h:938` | `if (auto* hook = capturePauseHook_.load (std::memory_order_acquire))` | convo::consumeAtomic (capturePauseHook_, std::memory_order_acquire) | acquire 維持 | A |
+| 23 | `ae/RetirePerEntryDump.cpp:295` | `if (dumpedRuns_.load (std::memory_order_acquire) != 0)` | convo::consumeAtomic (dumpedRuns_, std::memory_order_acquire) | acquire 維持 | A |
+| 24 | `ae/RetirePerEntryRecorder.h:187` | `return enabled_.load (std::memory_order_acquire);` | convo::consumeAtomic (enabled_, std::memory_order_acquire) | acquire 維持 | A |
+| 25 | `ae/RetirePerEntryRecorder.h:314` | `if (slotFree[i].compare_exchange_strong (expected, false,` | convo::compareExchangeAtomic (slotFree[i], expected, false, std::memory_order_acq_rel, std::memory_order_acquire) | acq_rel/acquire 維持 | A |
+| 26 | `ae/RetirePerEntryRecorder.h:324` | `inflight.fetch_add (1, std::memory_order_seq_cst);` | convo::fetchAddAtomic (inflight, 1, std::memory_order_seq_cst) + NOLINT（§5.3） | seq_cst 維持 | C3 |
+| 27 | `ae/RetirePerEntryRecorder.h:327` | `if (recordingClosed.load (std::memory_order_seq_cst))` | convo::consumeAtomic (recordingClosed, std::memory_order_seq_cst) + NOLINT | seq_cst 維持 | C3 |
+| 28 | `ae/RetirePerEntryRecorder.h:329` | `inflight.fetch_sub (1, std::memory_order_release);` | convo::fetchSubAtomic (inflight, 1, std::memory_order_release) | release 維持 | A |
+| 29 | `ae/RetirePerEntryRecorder.h:333` | `const std::uint64_t genNow = generation.load (std::memory_order_seq_cst);` | convo::consumeAtomic (generation, std::memory_order_seq_cst) + NOLINT | seq_cst 維持 | C3 |
+| 30 | `ae/RetirePerEntryRecorder.h:345` | `inflight.fetch_sub (1, std::memory_order_release);` | convo::fetchSubAtomic (inflight, 1, std::memory_order_release) | release 維持 | A |
+| 31 | `ae/RetirePerEntryRecorder.h:352` | `totalWrites[ring].store (index + 1u, std::memory_order_release);` | convo::publishAtomic (totalWrites[ring], index + 1u, std::memory_order_release) | release 維持 | A |
+| 32 | `ae/RetirePerEntryRecorder.h:353` | `inflight.fetch_sub (1, std::memory_order_release);` | convo::fetchSubAtomic (inflight, 1, std::memory_order_release) | release 維持 | A |
+| 33 | `ae/RetirePerEntryRecorder.h:360` | `inflight.fetch_add (1, std::memory_order_seq_cst);` | convo::fetchAddAtomic (inflight, 1, std::memory_order_seq_cst) + NOLINT | seq_cst 維持 | C3 |
+| 34 | `ae/RetirePerEntryRecorder.h:362` | `if (recordingClosed.load (std::memory_order_seq_cst)` | convo::consumeAtomic (recordingClosed, std::memory_order_seq_cst) + NOLINT | seq_cst 維持 | C3 |
+| 35 | `ae/RetirePerEntryRecorder.h:363` | `\|\| generation.load (std::memory_order_seq_cst) != gen` | convo::consumeAtomic (generation, std::memory_order_seq_cst) + NOLINT | seq_cst 維持 | C3 |
+| 36 | `ae/RetirePerEntryRecorder.h:366` | `inflight.fetch_sub (1, std::memory_order_release);` | convo::fetchSubAtomic (inflight, 1, std::memory_order_release) | release 維持 | A |
+| 37 | `ae/RetirePerEntryRecorder.h:370` | `slotFree[ring].store (true, std::memory_order_release);` | convo::publishAtomic (slotFree[ring], true, std::memory_order_release) | release 維持 | A |
+| 38 | `ae/RetirePerEntryRecorder.h:371` | `inflight.fetch_sub (1, std::memory_order_release);` | convo::fetchSubAtomic (inflight, 1, std::memory_order_release) | release 維持 | A |
+| 39 | `ae/RetirePerEntryRecorder.h:376` | `return inflight.load (std::memory_order_seq_cst) == 0;` | convo::consumeAtomic (inflight, std::memory_order_seq_cst) + NOLINT | seq_cst 維持 | C3 |
+| 40 | `ae/RetirePerEntryRecorder.h:382` | `while (inflight.load (std::memory_order_seq_cst) != 0)` | convo::consumeAtomic (inflight, std::memory_order_seq_cst) + NOLINT | seq_cst 維持 | C3 |
+| 41 | `ae/RetirePerEntryRecorder.h:400` | `const std::uint64_t total = totalWrites[ring].load (std::memory_order_acquire);` | convo::consumeAtomic (totalWrites[ring], std::memory_order_acquire) | acquire 維持 | A |
+| 42 | `ae/RetirePerEntryRecorder.h:406` | `const std::uint64_t total = totalWrites[ring].load (std::memory_order_acquire);` | convo::consumeAtomic (totalWrites[ring], std::memory_order_acquire) | acquire 維持 | A |
+| 43 | `ae/RetirePerEntryRecorder.h:413` | `generation.fetch_add (1, std::memory_order_seq_cst);` | convo::fetchAddAtomic (generation, 1, std::memory_order_acq_rel) | acq_rel へ（§5.4） | C2 |
+| 44 | `ae/RetirePerEntryRecorder.h:415` | `slotFree[i].store (true, std::memory_order_release);` | convo::publishAtomic (slotFree[i], true, std::memory_order_release) | release 維持 | A |
+| 45 | `ae/RetirePerEntryRecorder.h:551` | `s.totalWrites = samples_.totalWrites[ring].load (std::memory_order_acquire);` | convo::consumeAtomic (samples_.totalWrites[ring], std::memory_order_acquire) | acquire 維持 | A |
+| 46 | `ae/RetirePerEntryRecorder.h:575` | `case 0: entries_.inflight.fetch_add (delta, std::memory_order_seq_cst); break;` | convo::fetchAddAtomic (entries_.inflight, delta, std::memory_order_acq_rel) | acq_rel へ | C1 |
+| 47 | `ae/RetirePerEntryRecorder.h:576` | `case 1: ticks_.inflight.fetch_add (delta, std::memory_order_seq_cst); break;` | convo::fetchAddAtomic (ticks_.inflight, delta, std::memory_order_acq_rel) | acq_rel へ | C1 |
+| 48 | `ae/RetirePerEntryRecorder.h:577` | `case 2: publishes_.inflight.fetch_add (delta, std::memory_order_seq_cst); break;` | convo::fetchAddAtomic (publishes_.inflight, delta, std::memory_order_acq_rel) | acq_rel へ | C1 |
+| 49 | `ae/RetirePerEntryRecorder.h:578` | `default: samples_.inflight.fetch_add (delta, std::memory_order_seq_cst); break;` | convo::fetchAddAtomic (samples_.inflight, delta, std::memory_order_acq_rel) | acq_rel へ | C1 |
+| 50 | `ae/RetirePerEntryRecorder.h:584` | `return recordingClosed_.load (std::memory_order_seq_cst);` | convo::consumeAtomic (recordingClosed_, std::memory_order_acquire) | acquire へ | C1 |
+| 51 | `ae/RetirePerEntryRecorder.h:591` | `case 0: return entries_.generation.load (std::memory_order_seq_cst);` | convo::consumeAtomic (entries_.generation, std::memory_order_acquire) | acquire へ | C1 |
+| 52 | `ae/RetirePerEntryRecorder.h:592` | `case 1: return ticks_.generation.load (std::memory_order_seq_cst);` | convo::consumeAtomic (ticks_.generation, std::memory_order_acquire) | acquire へ | C1 |
+| 53 | `ae/RetirePerEntryRecorder.h:593` | `case 2: return publishes_.generation.load (std::memory_order_seq_cst);` | convo::consumeAtomic (publishes_.generation, std::memory_order_acquire) | acquire へ | C1 |
+| 54 | `ae/RetirePerEntryRecorder.h:594` | `default: return samples_.generation.load (std::memory_order_seq_cst);` | convo::consumeAtomic (samples_.generation, std::memory_order_acquire) | acquire へ | C1 |
+| 55 | `ae/RetirePerEntryRecorder.h:623` | `const std::uint64_t total = set.totalWrites[ring].load (std::memory_order_acquire);` | convo::consumeAtomic (set.totalWrites[ring], std::memory_order_acquire) | acquire 維持 | A |
+| 56 | `ae/RetirePerEntryRecorder.h:680` | `recordingClosed_.store (true, std::memory_order_seq_cst);` | convo::publishAtomic (recordingClosed_, true, std::memory_order_seq_cst) + NOLINT | seq_cst 維持 | C3 |
+| 57 | `ae/RetirePerEntryRecorder.h:695` | `enabled_.store (false, std::memory_order_release);` | convo::publishAtomic (enabled_, false, std::memory_order_release) | release 維持 | A |
+| 58 | `ae/RetirePerEntryRecorder.h:709` | `enabled_.store (true, std::memory_order_release);` | convo::publishAtomic (enabled_, true, std::memory_order_release) | release 維持 | A |
+| 59 | `ae/RetirePerEntryRecorder.h:710` | `recordingClosed_.store (false, std::memory_order_seq_cst);` | convo::publishAtomic (recordingClosed_, false, std::memory_order_seq_cst) + NOLINT | seq_cst 維持 | C3 |
+| 60 | `ae/RetirePerEntryRecorder.h:716` | `recordingClosed_.store (true, std::memory_order_seq_cst);` | convo::publishAtomic (recordingClosed_, true, std::memory_order_seq_cst) + NOLINT | seq_cst 維持 | C3 |
+
+合計: A 36、B 3、C1 9、C2 1、C3 11（= 60 行）。
+
+## 7. ポリシー上の判断が必要な点（推奨付き）
+
+ポリシーは「`convo::` ヘルパーを使う」「seq_cst を使わない」の 2 つを要求する。§5.2 の理由で 11 行は seq_cst を維持する必要があるため、次のどれかを選ぶ必要がある。
+
+| 案 | 内容 | 長所 | 短所 |
+| --- | --- | --- | --- |
+| **(1) 推奨** | 11 行に `NOLINT(atomic-dot-call)` と §5.3 のコメントを付け、検出器は変更しない | 検出器の変更不要。例外がコード上に理由付きで残る | NOLINT が 11 個増える（うち 9 個は同じプロトコル） |
+| (2) | ポリシーに「admission handshake の seq_cst は許可」という allowlist を追加し、検出器を変更 | 例外が 1 箇所（ポリシー）に集約される | 検出器と 3 つの検証スクリプトの変更が要る（gate 変更の承認が要る） |
+| (3) | プロトコルを seq_cst 非依存へ再設計（per-writer フラグ＋エポック、または mpmc の静止カウンタ） | 例外が消える | 設計と検証のやり直し。RT 経路の変更になる |
+
+(1) を推奨する。理由は、例外の正当性がコードのその場に残り、検出器（＝gate）を触らずに済むため。(3) は別設計レビューの対象であり、今回の修正計画には含めない。
+
+## 8. 影響
+
+| 観点 | 影響 |
+| --- | --- |
+| RT コスト | なし。RT 経路の 3 行は順序を変えない。ヘルパーは inline で同一命令 |
+| 非 RT コスト | `generation.fetch_add` と claim の exchange を弱めるが、x86-64 では同一命令 |
+| 確保・ロック | 増えない（`atomic_*_explicit` のみ） |
+| バイナリ | `AtomicAccess.h` に wrapper を足す案（B 案 1）を選ぶと、同ヘッダの利用側に再コンパイルが及ぶ |
+| 意味論 | A・B・C1・C2 は「同じ順序」または「プロトコル外の弱化」。C3 は順序を変えない。**記録の意味は変わらない** |
+
+## 9. テスト計画
+
+| # | 内容 | 合格条件 |
+| --- | --- | --- |
+| T1 | `check-src-atomic-dotcall.ps1` | 0 件（exit 0） |
+| T2 | `ctest -C Release` 全件（現在 72） | 全 PASS |
+| T3 | `RetirePerEntryRecorderTests` / `RetirePerEntryPublishEpochTests` を 10 回連続 | 失敗 0 |
+| T4 | 確保回数プローブ（計測無効時に確保 0、`sizeof` 不変） | 変更前と一致 |
+| T5 | reset 中の writer を再現する決定的試験（`debugAddInflight` で in-flight を作り、`enableAndReset` が延期を返すこと） | 新規に追加。延期（false）を返し、スロットが二重使用されない |
+| T6 | 12 秒 soak × 3（`--cli-run --cli-exit-ms 12000`）で `retire_split_summary.json` の `dropped` と `consumerClaimBusy` を比較 | 変更前と同程度（破棄 0、claim busy 0） |
+| T7 | `isr-verify-list-compliance` 相当（`check-src-atomic-dotcall.ps1` を含む標準 tier） | PASS |
+
+T5 は順序の正しさを直接証明しない（MSVC では TSan が使えない）。順序の根拠は §5.2 の SB 議論であり、T5 は「延期の振る舞いが壊れていないこと」の確認である。この限界は残余リスクとして記録する。
+
+## 10. 段取りと見積り
+
+| 段階 | 内容 | 見積り |
+| --- | --- | --- |
+| 1 | A 36 行の置換（順序そのまま） | 36 行の機械置換。差分は 1 ファイル 1 コミットずつ |
+| 2 | C1 9 行＋C2 1 行（順序を弱める） | 10 行。順序の根拠コメントを付ける |
+| 3 | C3 11 行（ヘルパー＋NOLINT＋根拠コメント） | 11 行＋コメント |
+| 4 | B 3 行（`atomic_ref` ラッパー新設） | `AtomicAccess.h` に 2 関数＋3 行の置換 |
+| 5 | T5 の試験追加、T1〜T7 の実行 | 試験 1 本＋実行 |
+
+合計: 60 行の置換、2 関数の追加、11 の NOLINT、1 本の試験。`src/` の 4 ファイル（3 ファイル＋`AtomicAccess.h`）。
+
+## 11. 残余リスク
+
+1. **TSan が使えない**（MSVC）。順序の弱化は SB 議論と soak でしか支えない。C3 を維持する判断がこのリスクを最小化している。
+2. **NOLINT の乱用**。11 個はすべて同じプロトコルに属するが、将来この注記が「とりあえず付ける」前例になり得る。§5.3 のコメントを必須にし、`isr-verify-*` で NOLINT の件数を監視する案もある（別途）。
+3. **`AtomicAccess.h` の変更**（B 案 1）。共有ヘッダなので、wrapper 追加は多数の TU の再コンパイルを招く。B 案 2（3 行に直接 NOLINT）なら影響は 1 ファイルに閉じる。
+4. **`DeferredDeletionQueue.h:916` の `acquire` → `acq_rel`**。x86-64 では同一命令だが、他アーキテクチャでは fence が増える。RT 経路ではない（consumer claim は非 RT）ので許容する。
+
+## 12. 承認をお願いしたい事項
+
+1. §7 の (1)（11 行に NOLINT＋根拠コメント、検出器は変更しない）を採るか、(2)（ポリシーに allowlist を追加）を採るか。
+2. B は案 1（`AtomicAccess.h` にラッパー）か案 2（3 行に直接 NOLINT）か。
+3. 実施の順序（A → C1/C2 → C3 → B → 試験）と、`src/` 変更の着手承認。

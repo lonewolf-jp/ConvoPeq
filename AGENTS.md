@@ -1158,6 +1158,43 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   2. `@($list)`（`List[object]`）は `Argument types do not match` になる。`$list.ToArray()` を使う。
   3. `param` ブロックが無いスクリプトへ `-Foo` を渡しても**エラーにならず `$args` に入る**（黙って無視される）。
 
+## 段階 1 の追試 — C4 と strict 通し確認（2026-11-25・`doc/work113/20261125-1940_段階1追試/`）
+
+- **C4 の空 `runId`**: プロパティは在るが値が空の artifact を違反にした（従来は検査を飛ばしていた）。
+  テスト `T13-empty-run-id` を追加し、`runId=(empty)` として C4 だけが落ちることを確認。新規 16/16 PASS、
+  provenance 12/12 PASS、verifier selftest PASS。
+- **strict 経路は成立した**（アプリ起動 1 回、Debug exe `aa10ebd940f1ec30…`、13.0 秒、rc 1）。
+  collector → `evidence/runs/<runId>/evidence/`（28 ファイル）→ **consistency C1〜C7 PASS** まで通った。
+  合成 fallback は **0 件**（`[WARN] Synthesized placeholders` が出ていない）。
+- **実測の内訳**: measured 9 / アプリの placeholder 3（`closure_graph` / `retire_latency_report` /
+  `payload_tier_report`）/ `provenance` を持たない emitter 出力 14（監査・teardown 系）。
+- **`irLoaded=false` を実測**（`live_runtime_evidence.json`、192 kHz・ASIO Voicemeeter・598 callback）。
+  publish が起きないので `closure_graph` が placeholder になる。段階 2 で `--cli-ir` を渡す根拠。
+- **`retire_delay` は実測で fail**: `latency_exceeds_threshold`、観測 70（必要 59）、最大 **924.45 ms**、
+  `queue` 68 件中 42 件が 50 ms 超（`drain` は 13.91 ms）。段階 3 の `withinThreshold=false` はこれで裏づけられた。
+- **新規発見（gate 側の不整合）**: `isr-verify-v6.ps1` は `shutdown_trace_v1` を単一 schema として要求するが、
+  実測 emitter は **v4** を書く。provenance 検証器は B-11 A-2 で v1|v4 を許すよう直したが v6 は未対応。
+  strict 経路が通るようになって初めて表面化した。修正は gate 変更なので別承認。
+- その他の verifier は実測どおり失敗（v3/v4/v9/v10 は `status=not_measured`、v7 は `withinThreshold=false`、
+  safety-regression は `current=2 threshold=1.05`）。**閾値・検証条件は変更していない**。
+- 実行前後で Git は不変（`6d8b1e3a`、clean、`git diff --check` clean）。証跡は `evidence/`（gitignore）のみ。
+
+## atomic dot-call 81 件の修正計画（2026-11-25・`doc/work113/20261125-1940_dotcall修正/`）
+
+- 81 件は **60 行**（21 行は `atomic-dot-call` と `forbidden-seq-cst` で二重計上）。3 ファイル
+  （`RetirePerEntryRecorder.h` 37 / `DeferredDeletionQueue.h` 22 / `RetirePerEntryDump.cpp` 1）。
+- 内訳: A 36（ヘルパー置換・順序そのまま）、B 3（`std::atomic_ref` でヘルパー不可）、C1 9（テスト seam を弱化）、
+  C2 1（`bumpGeneration` を acq_rel へ）、**C3 11（seq_cst を維持）**。
+- **C3 は store-buffer 問題**。writer が `inflight++` して `recordingClosed` を読み、waiter が
+  `recordingClosed=true` して `inflight==0` を待つ形は SB リトマスそのもので、acquire/release では
+  「writer が closed を見落とし、waiter が inflight==0 を見る」結果が許される（reset が書き込み中の
+  スロットを初期化する）。seq_cst だけがこれを禁止する。**弱めてはいけない**。
+- 検出器は `memory_order_relaxed` と `NOLINT(atomic-dot-call)` を**行単位で全ルール免除**する。
+  したがって 11 行は NOLINT＋根拠コメントで表現できる（検出器の変更は不要）。`DeferredDeletionQueue.h:275`
+  と `:488` は relaxed が次行にあるための偽陽性。
+- ポリシー判断が要る: (1) NOLINT 11 個（推奨）、(2) ポリシーに allowlist 追加、(3) プロトコル再設計。
+  `atomic_ref` 3 行は `AtomicAccess.h` にラッパーを新設する案と、直接 NOLINT する案がある。
+
 ## 退役遅延の実測 — EQ の待ちは複合、EngineISR は裾（2026-11-24・99 実行）
 
 - **EQ の率は `queue` 経路を分母にする。** domain の `count`（123 / 533）は shutdown の `drainAll` で除外した

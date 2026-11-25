@@ -1,0 +1,42 @@
+[
+  {
+    "verifier": "isr-verify-v3.ps1",
+    "exitCode": 1,
+    "reason": "Invalid value for 'status'. actual='not_measured' allowed='generated,valid,invalid'"
+  },
+  {
+    "verifier": "isr-verify-v4.ps1",
+    "exitCode": 1,
+    "reason": "Invalid value for 'status'. actual='not_measured' allowed='generated,ok'"
+  },
+  {
+    "verifier": "isr-verify-v6.ps1",
+    "exitCode": 1,
+    "reason": "Schema mismatch for shutdown_trace.json. expected=shutdown_trace_v1 actual=shutdown_trace_v4"
+  },
+  {
+    "verifier": "isr-verify-v7.ps1",
+    "exitCode": 1,
+    "reason": "Retire latency threshold exceeded"
+  },
+  {
+    "verifier": "isr-verify-v9.ps1",
+    "exitCode": 1,
+    "reason": "Invalid value for 'status'. actual='not_measured' allowed='generated'"
+  },
+  {
+    "verifier": "isr-verify-v10-ownership-cycle.ps1",
+    "exitCode": 1,
+    "reason": "Invalid value for 'status'. actual='not_measured' allowed='generated,valid,invalid'"
+  },
+  {
+    "verifier": "isr-verify-safety-regression.ps1",
+    "exitCode": 1,
+    "reason": "Safety regression verification failed. violations=1"
+  },
+  {
+    "verifier": "isr-verify-evidence-provenance.ps1",
+    "exitCode": 1,
+    "reason": "Artifact is a placeholder (status=not_measured) and cannot satisfy the runtime evidence gate: closure_graph.json"
+  }
+]
