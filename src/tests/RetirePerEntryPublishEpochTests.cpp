@@ -39,6 +39,14 @@ void check (bool cond, const char* what)
     }
 }
 
+std::atomic<int> g_freed { 0 };
+
+void countedFree (void* p) noexcept
+{
+    delete static_cast<int*> (p);
+    g_freed.fetch_add (1, std::memory_order_relaxed);
+}
+
 void enableEnv()
 {
 #if defined(_WIN32)
@@ -83,6 +91,54 @@ int main()
             domain.tryReclaim();
         check (sampleTotal() == beforeSamples + 5u,
                "an empty reclaim still records one sample per call");
+    }
+
+    // (1a) 計測領域は構築では確保されず、prepare で初めて確保される（通常運転は 0 B）
+    {
+        DeferredDeletionQueue q;
+        check (! q.perEntryMeasurementAllocated(),
+               "per-entry storage is not allocated at construction");
+        q.preparePerEntryMeasurement();
+        check (q.perEntryMeasurementAllocated(),
+               "prepare allocates the per-entry storage when measurement is enabled");
+    }
+
+    // (1c) 複数 consumer が同じ queue を同時に reclaim しても初回評価値が壊れない
+    {
+        constexpr int kItems = 64;
+        g_freed.store (0, std::memory_order_relaxed);
+
+        // epoch 0 は minReader（= currentEpoch）より古いので、publish なしで回収できる。
+        for (int i = 0; i < kItems; ++i)
+        {
+            auto* p = new int (i);
+            if (! domain.enqueueRetire (p, countedFree, 0))
+            {
+                delete p;
+                check (false, "concurrent reclaim setup enqueues every entry");
+            }
+        }
+
+        std::vector<std::thread> consumers;
+        for (int c = 0; c < 4; ++c)
+        {
+            consumers.emplace_back ([&domain]() {
+                for (int i = 0; i < 500; ++i)
+                {
+                    domain.tryReclaim();
+                    std::this_thread::yield();
+                }
+            });
+        }
+        for (auto& th : consumers)
+            th.join();
+
+        check (domain.pendingRetireCount() == 0u,
+               "concurrent reclaim leaves no pending entry");
+        check (g_freed.load() == kItems,
+               "concurrent reclaim frees every entry exactly once");
+        check (rec->counters().writerOverflow == 0,
+               "concurrent reclaim keeps the writer state consistent");
     }
 
     // (2)(3) 並行 publisher

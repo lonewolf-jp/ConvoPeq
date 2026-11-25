@@ -420,6 +420,9 @@ public:
         try
         {
             auto queue = std::make_shared<DeferredDeletionQueue>();
+            // ★ v6.7: per-entry 計測が有効なときだけ、初回評価値の置き場をここで確保する
+            //   （非 RT・公開前）。無効なら 0 B で、reclaim / enqueue は何も追加で触らない。
+            queue->preparePerEntryMeasurement();
             convo::publishAtomic(queueRt_, queue.get(), std::memory_order_release);
             queueRef_ = std::move(queue);
             convo::publishAtomic(queueAvailable_, true, std::memory_order_release);
