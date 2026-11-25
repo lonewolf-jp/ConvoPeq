@@ -1,0 +1,52 @@
+決定的な再利用シナリオ試験（2026-11-25）
+==========================================
+
+1. 継ぎ目
+   テストターゲット RetirePerEntryPublishEpochTests にだけ
+   CONVOPEQ_PER_ENTRY_TEST_SEAMS=1 を定義する。
+   初回評価の確定直後に capturePauseHook_ が呼ばれ、テストが consumer を停止できる。
+   製品ビルドでは invokeCapturePauseHook() は空の inline 関数で、フック変数も存在しない。
+
+2. シナリオと結果（RetirePerEntryPublishEpochTests の (1g)）
+   [ok] reuse test enqueues the first occupant
+   [ok] the first evaluator stops right after it publishes the capture
+   [ok] a second consumer cannot dequeue while the first evaluator is stopped
+   [ok] the slot is not released while the first evaluator is stopped
+   [ok] the deleter does not run while the first evaluator is stopped
+   [ok] peekHead does not observe the payload while the first evaluator is stopped
+   [ok] the stopped consumer reclaims after it resumes
+   [ok] the first occupant is freed exactly once
+   [ok] the first occupant's pair is published in slot 0
+   [ok] the first occupant's pair carries the first evaluation epoch
+   [ok] the queue is empty after the filler round
+   [ok] the second occupant is enqueued
+   [ok] the second occupant becomes the head
+   [ok] the second occupant reuses the first physical slot
+   [ok] the second occupant is reclaimed
+   [ok] the second occupant's pair is published in the same slot
+   [ok] the reused slot carries the second occupant's pair, not the first one
+   [ok] the published pair is keyed by the current occupant's sequence
+   [ok] the occupant identity changed
+   [ok] the second occupant is captured exactly once
+
+3. 変異試験（reclaim から claim の取得・解放を削除）
+   FAIL 8 件:
+     no other consumer dequeues while the claim is held
+     the head stays in the queue while the claim is held
+     the deleter does not run while the claim is held
+     the head is reclaimed after the claim is released
+     a second consumer cannot dequeue while the first evaluator is stopped
+     the slot is not released while the first evaluator is stopped
+     the deleter does not run while the first evaluator is stopped
+     the stopped consumer reclaims after it resumes
+   戻すと 0 件。変異版のファイルは元に戻し SHA-256 一致を確認。
+
+4. その他
+   RetirePerEntryPublishEpochTests の 10 回連続実行 : 失敗 0
+   ctest -C Release : 72/72 PASS（196.0 秒）
+   sizeof(DeferredDeletionQueue) : Release 246,080 B / 診断 ON 278,848 B（ベースと一致）
+   計測無効 : prepare 0 回 / 256 サイクル 0 回
+   計測有効 : prepare 1 回 / 256 サイクル 0 回
+
+5. atomic_ref の実測（前版から不変）
+   is_always_lock_free=1 / required_alignment=8 / alignof=8 / sizeof=56 / offsetof=48

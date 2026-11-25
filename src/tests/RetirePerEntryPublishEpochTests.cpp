@@ -41,6 +41,23 @@ void check (bool cond, const char* what)
 
 std::atomic<int> g_freed { 0 };
 
+#if defined(CONVOPEQ_PER_ENTRY_TEST_SEAMS)
+std::atomic<bool> g_pauseArmed { false };
+std::atomic<bool> g_paused { false };
+std::atomic<bool> g_resume { false };
+
+// 初回評価を確定した直後に consumer を停止させる（テスト専用の継ぎ目）。
+void pauseAfterCapture()
+{
+    if (! g_pauseArmed.load (std::memory_order_acquire))
+        return;
+
+    g_paused.store (true, std::memory_order_release);
+    while (! g_resume.load (std::memory_order_acquire))
+        std::this_thread::yield();
+}
+#endif
+
 void countedFree (void* p) noexcept
 {
     delete static_cast<int*> (p);
@@ -261,6 +278,92 @@ int main()
         check (q.firstScanCaptureWins() == static_cast<std::uint64_t> (kEntries),
                "one first-scan record per occupant across slot reuse");
     }
+
+#if defined(CONVOPEQ_PER_ENTRY_TEST_SEAMS)
+    // (1g) 初回評価を確定した直後に A を停止させ、その間に B が dequeue できないことを確かめる
+    {
+        DeferredDeletionQueue q;
+        q.preparePerEntryMeasurement();
+        static int e1, e2;
+        g_freed.store (0, std::memory_order_relaxed);
+
+        check (q.enqueueMeasured (&e1, countOnlyFree, 0, DeletionEntryType::Generic, RetireDomainId::EQ),
+               "reuse test enqueues the first occupant");
+
+        DeferredDeletionQueue::setCapturePauseHookForTest (&pauseAfterCapture);
+        g_pauseArmed.store (true, std::memory_order_release);
+        g_paused.store (false, std::memory_order_relaxed);
+        g_resume.store (false, std::memory_order_relaxed);
+
+        std::uint32_t aReclaimed = 99u;
+        std::thread a ([&q, &aReclaimed]() {
+            aReclaimed = q.reclaim (7, 111, true, RetireDomainId::EQ);
+        });
+
+        for (int i = 0; i < 2'000'000 && ! g_paused.load (std::memory_order_acquire); ++i)
+            std::this_thread::yield();
+        check (g_paused.load (std::memory_order_acquire),
+               "the first evaluator stops right after it publishes the capture");
+
+        const auto bReclaimed = q.reclaim (7, 222, true, RetireDomainId::EQ);
+        check (bReclaimed == 0u, "a second consumer cannot dequeue while the first evaluator is stopped");
+        check (q.sizeApprox() == 1u, "the slot is not released while the first evaluator is stopped");
+        check (g_freed.load() == 0, "the deleter does not run while the first evaluator is stopped");
+
+        DeletionEntry head {};
+        std::uint32_t slot = 0, seq = 0;
+        check (! q.peekHead (head, slot, seq),
+               "peekHead does not observe the payload while the first evaluator is stopped");
+
+        g_resume.store (true, std::memory_order_release);
+        a.join();
+        check (aReclaimed == 1u, "the stopped consumer reclaims after it resumes");
+        check (g_freed.load() == 1, "the first occupant is freed exactly once");
+
+        g_pauseArmed.store (false, std::memory_order_release);
+        DeferredDeletionQueue::setCapturePauseHookForTest (nullptr);
+
+        DeferredDeletionQueue::FirstScanPairView firstPair {};
+        check (q.readFirstScanPairForTest (0u, firstPair) && firstPair.confirmed,
+               "the first occupant's pair is published in slot 0");
+        check (firstPair.currentEpoch == 111u,
+               "the first occupant's pair carries the first evaluation epoch");
+
+        // 容量 1 周ぶんを流して、次の occupant を同じ slot 0 に載せる。
+        static std::vector<int> filler;
+        filler.assign (DeferredDeletionQueue::capacity(), 0);
+        for (std::uint32_t i = 0; i + 1u < DeferredDeletionQueue::capacity(); ++i)
+        {
+            while (! q.enqueueMeasured (&filler[i], countOnlyFree, 0, DeletionEntryType::Generic,
+                                        RetireDomainId::EQ))
+                std::this_thread::yield();
+            while (q.reclaim (7, 1, true, RetireDomainId::EQ) == 0u)
+                std::this_thread::yield();
+        }
+        check (q.sizeApprox() == 0u, "the queue is empty after the filler round");
+
+        const std::uint64_t winsBefore = q.firstScanCaptureWins();
+        check (q.enqueueMeasured (&e2, countOnlyFree, 0, DeletionEntryType::Generic, RetireDomainId::EQ),
+               "the second occupant is enqueued");
+        DeletionEntry head2 {};
+        std::uint32_t slot2 = 0, seq2 = 0;
+        check (q.peekHead (head2, slot2, seq2), "the second occupant becomes the head");
+        check (slot2 == 0u, "the second occupant reuses the first physical slot");
+
+        check (q.reclaim (7, 222, true, RetireDomainId::EQ) == 1u, "the second occupant is reclaimed");
+
+        DeferredDeletionQueue::FirstScanPairView secondPair {};
+        check (q.readFirstScanPairForTest (0u, secondPair) && secondPair.confirmed,
+               "the second occupant's pair is published in the same slot");
+        check (secondPair.currentEpoch == 222u,
+               "the reused slot carries the second occupant's pair, not the first one");
+        check (secondPair.seq == seq2,
+               "the published pair is keyed by the current occupant's sequence");
+        check (secondPair.seq != firstPair.seq, "the occupant identity changed");
+        check (q.firstScanCaptureWins() == winsBefore + 1u,
+               "the second occupant is captured exactly once");
+    }
+#endif
 
     // (2)(3) 並行 publisher
     // publish リングは 4 本。main が 1 本持つので、並行に使えるのは 3 本である。

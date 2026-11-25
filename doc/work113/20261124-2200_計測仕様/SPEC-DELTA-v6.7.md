@@ -74,6 +74,16 @@ Working Set の差が 96 MiB をわずかに下回るのは、未使用ページ
 - `peekHead()` も同じ claim を取る。取れないときは false（観測できなかった）を返し、推定値は出さない。
 - `drainAllUnsafe()` は shutdown 専用（producer join 済み・consumer 1 本）の前提を変えない。
 
+**決定的な確認**（テストターゲットだけの継ぎ目 `CONVOPEQ_PER_ENTRY_TEST_SEAMS` を使う）:
+
+1. 初回評価を確定した直後に A を停止させる。
+2. その間に B の `reclaim()` が 0 を返し、キュー件数が変わらず、deleter も走らないこと。
+3. その間の `peekHead()` が false を返すこと。
+4. A を再開して 1 件回収できること。
+5. 同じ物理スロットを次の occupant に再利用し、付随値が新しい occupant のもの（epoch と seq）に入れ替わること。
+
+継ぎ目は製品ビルドには存在しない（`invokeCapturePauseHook()` は空の inline 関数になる）。
+
 ## 7. 影響
 
 - 計測を有効にしたプロセスは約 96 MiB を追加で保持する。プロセス終了まで解放しない（v6.6 §2.7 の寿命契約は変えない）。

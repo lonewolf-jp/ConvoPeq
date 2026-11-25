@@ -301,6 +301,45 @@ public:
         return (snap != nullptr) ? snap->captureWins.load (std::memory_order_relaxed) : 0u;
     }
 
+    // キュー容量（テストと診断のため公開）。
+    [[nodiscard]] static constexpr std::uint32_t capacity() noexcept { return kQueueSize; }
+
+#if defined(CONVOPEQ_PER_ENTRY_TEST_SEAMS)
+    // ── テスト専用の継ぎ目（製品ビルドには存在しない）──────────────────────────
+    struct FirstScanPairView
+    {
+        std::uint32_t seq { 0 };
+        bool confirmed { false };
+        std::uint64_t minReaderEpoch { 0 };
+        std::uint64_t currentEpoch { 0 };
+        bool valid { false };
+    };
+
+    // スロットに載っている付随値をそのまま読む（判定はしない）。
+    [[nodiscard]] bool readFirstScanPairForTest (std::uint32_t slotIndex,
+                                                 FirstScanPairView& out) const noexcept
+    {
+        auto* snap = perEntryScan_.load (std::memory_order_acquire);
+        if (snap == nullptr)
+            return false;
+
+        auto& s = snap->slots[slotIndex & kMask];
+        const std::uint64_t stamp = s.stamp.load (std::memory_order_acquire);
+        out.seq = static_cast<std::uint32_t> (stamp >> 1);
+        out.confirmed = ((stamp & 1ull) != 0ull);
+        out.minReaderEpoch = s.minReaderEpoch.load (std::memory_order_relaxed);
+        out.currentEpoch = s.currentEpoch.load (std::memory_order_relaxed);
+        out.valid = s.currentEpochValid.load (std::memory_order_relaxed) != 0;
+        return true;
+    }
+
+    // 初回評価を確定した直後に呼ばれるフック（テストが consumer を決定的に停止させる）。
+    static void setCapturePauseHookForTest (void (*hook)()) noexcept
+    {
+        capturePauseHook_.store (hook, std::memory_order_release);
+    }
+#endif
+
     // Message Thread / Timer から呼ばれる。
     uint32_t reclaim(uint64_t minReaderEpoch,
                      uint64_t currentEpochAtScan = 0,
@@ -412,6 +451,8 @@ public:
                             slot.stamp.store (captureStampOf (seq), std::memory_order_release);
                         }
                     }
+
+                    invokeCapturePauseHook();   // テスト専用（製品では空）
                 }
                 else
                 {
@@ -744,13 +785,11 @@ private:
     //   読み書きが同じ世代のスロットで重なることはない。
 
 
-    // ★ v6.7: 初回評価時の値。計測が有効なときだけヒープに確保する（通常運転では 0 B）。
-    //   複数 consumer が同じ head を評価しても競合しないよう、全フィールドを atomic にし、
-    //   「どの occupant の記録か」を stamp（enqueue の seq 由来）で識別する。
-    //   ロックもスピンも使わない。stamp は消去しない（次の occupant は seq が変わるため一致しない）。
-    // 初回評価者が書く付随値。時刻そのものは entry.firstScanTsNs（atomic_ref）にあり、
-    // ここには「その時刻と対になる epoch の組」だけを置く。stamp は (seq << 1) | 1 で、
-    // スロットが再利用されると seq が変わるため消去は不要である。
+    // ★ v6.7: 初回評価の付随値。計測が有効なときだけヒープに確保する（通常運転では 0 B）。
+    //   時刻そのものは entry.firstScanTsNs（atomic_ref）にあり、ここには「その時刻と対になる
+    //   epoch の組」だけを置く。stamp は (seq << 1) | 1 で、スロットが再利用されると seq が
+    //   変わるため消去は不要である。consumer は claim で 1 人に絞られるが、読み手が前の
+    //   occupant の組を拾わないよう stamp の照合は残す。
     struct PerEntryScanSlot
     {
         std::atomic<std::uint64_t> stamp { 0 };          // (seq << 1) | captured
@@ -833,6 +872,19 @@ private:
     {
         return ! flag.exchange (true, std::memory_order_acquire);
     }
+
+#if defined(CONVOPEQ_PER_ENTRY_TEST_SEAMS)
+    static inline std::atomic<void (*)()> capturePauseHook_ { nullptr };
+
+    static void invokeCapturePauseHook() noexcept
+    {
+        if (auto* hook = capturePauseHook_.load (std::memory_order_acquire))
+            hook();
+    }
+#else
+    // 製品ビルドでは何もしない（空の inline 関数に最適化される）。
+    static void invokeCapturePauseHook() noexcept {}
+#endif
 
     alignas(64) std::array<DeletionEntry, kQueueSize> ringBuffer;
     alignas(64) std::array<std::atomic<uint32_t>, kQueueSize> sequences;
