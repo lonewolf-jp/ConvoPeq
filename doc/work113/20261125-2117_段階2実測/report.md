@@ -5,8 +5,11 @@
 - 承認範囲: `.github/scripts/isr-run-runtime-evidence.ps1` に `--cli-ir sampledata/impulse.wav` を追加し、
   runtime evidence collector を 1 回実行して `closure_graph.json` の実測化を確認する
 - 結果: **実装は完了。実測は 1 回実施したが `closure_graph.json` は未測定のまま（目標未達）**。
-  原因は「`--cli-ir` 単独では IR ロード後に runtime publish が起きない」ことで、実測とコードで確認した。
-  次に必要な変更（`--cli-rebuild` の追加）と追加 1 回の実測は**未承認**のため、ここで停止して判断を仰ぐ。
+- 原因は 2 段階である。①IR ロードは起きたが production の publish が発生しなかった。②さらに深く追うと、
+  **`ClosureGraphWalker` を呼ぶ `runPublicationPrecheckNonRt` は production の publish 経路から呼ばれておらず**、
+  現行ツリーでは `closure_graph.json` を書ける経路が**到達不能**である（§7）。
+- したがって collector 側の追加フラグでは達成できない。`src/` の変更（publish 経路で closure を検証・emit する）
+  が必要で、これは指示 §3 の対象外。**ここで停止し、判断を仰ぐ。**
 
 ## 1. 作業開始前の状態
 
@@ -57,8 +60,8 @@
 | # | 確認項目 | 結果 |
 | --- | --- | --- |
 | 1 | IR ロードが `requestConvolverPreset()` に到達するか | **到達する**。`src/MainWindow.cpp:985-1011` が `--cli-ir` を CWD 基準で解決し、200 ms 遅延後に `audioEngine.requestConvolverPreset(irFile)`（1004 行）を呼ぶ。`cliAutomationCallbacksEnabled` は自動化フラグ検出時に true（633 行）、`--cli-ir` 自体も自動化フラグ（450 行） |
-| 2 | IR ロードによって publish が発生する経路 | **発生しない（今回の実測で確定）**。`AudioEngine::requestConvolverPreset` → `uiConvolverProcessor.loadIR`（`AudioEngine.Parameters.cpp:212-215`）→ `ConvolverProcessor::loadIRImpl`（`LoadPipeline.cpp:245`）は convolver の状態を直接差し替えるだけで、`submitRebuildIntent` を呼ばない。rebuild を起こすのは `--cli-rebuild`（`MainWindow.cpp:1657-1680`、IR ロード後に 500 ms で `requestStructuredRebuildIntent`）だけ |
-| 3 | publish → `runPublicationPrecheckNonRt` → walker の条件 | 経路は存在する。`AudioEngine.Commit.cpp:141` の precheck 内で `closureGraphWalker_.validateGraph(closure)`（316 行）が呼ばれ、`ISRClosureGraphWalker.cpp:24` が `emitClosureArtifact` を実行する。ただし `Commit.cpp:256-257` で `active / fading / transition` がすべて 0 なら早期 return し、emit しない |
+| 2 | IR ロードによって publish が発生する経路 | **発生しない（今回の実測で確定）**。`AudioEngine::requestConvolverPreset` → `uiConvolverProcessor.loadIR`（`AudioEngine.Parameters.cpp:212-215`）→ `ConvolverProcessor::loadIRImpl`（`LoadPipeline.cpp:245`）は convolver の状態を直接差し替えるだけで、`submitRebuildIntent` を呼ばない。rebuild を起こす既存フラグは `--cli-rebuild`（`MainWindow.cpp:1657-1680`、IR ロード後に 500 ms で `requestStructuredRebuildIntent`） |
+| 3 | publish → `runPublicationPrecheckNonRt` → walker の条件 | **production の publish 経路からは到達しない（§7.2）**。`closureGraphWalker_.validateGraph` の呼出しは `AudioEngine.Commit.cpp:316` の 1 箇所だけで、その関数 `runPublicationPrecheckNonRt` は `RuntimePublicationBridge::validatePublicationNonRt`（`AudioEngine.h:4066`）からのみ呼ばれる。production の publish は `PublishExecutor` → `authority.publish` の後に `didPublish / willRetire / retire` を呼ぶが、**validate は呼ばない**（`RuntimePublishExecutor.h:60-77`） |
 | 4 | walker の出力先と collector の evidence | 一致させた（`-WorkingDirectory $repoRoot`）。walker は `current_path()/evidence/closure_graph.json`（`ISRClosureGraphWalker.cpp:35-37`）、collector は `<repo>/evidence` |
 | 5 | exporter の `runId` / `generatedAtNs` 補完 | 維持されている。既存ファイルは上書きせず、欠けている `runId` / `generatedAtNs` だけを挿入する（`ISREvidenceExporter.cpp:552-559`、`withRuntimeMetadata` 120-152、`ensureArtifactRuntimeMetadata` 155-171）。実測でも placeholder に両方が入った |
 
@@ -125,18 +128,40 @@ provenance の必須集合はこの run では `mutation_fault_trace` / `closure
 
 **closure_graph が実測になったことと tier 全体が PASS することは別**であり、今回は前者も未達である。
 
-## 7. 原因
+## 7. 原因（2 段階）
+
+### 7.1 実測で分かったこと
 
 `world_lifecycle_audit.json` は `publishedCount=1`、`recentRecords` は 1 件（`worldId=1`、`publishEpoch=1`、
-`publishTimestampUs=298867450229` = 開始 +0.67 秒）。`publication_failure_log.json` の失敗 0、
+`publishTimestampUs=298867450229` = 開始 +0.67 秒）。`publication_failure_log.json` は失敗 0、
 `publication_progress_log.json` の `healthSnapshot` は `submitted=0 / published=0`。
 
-- IR は +0.20 秒にロードされた（`irLoaded=true`）。
-- しかし publish は 1 回だけで、`Commit.cpp:256-257` の早期 return 条件（active / fading / transition が
-  すべて 0）に当たる world だったため `validateGraph` が呼ばれず、walker の出力が無い。
-- `--cli-ir` の経路（`requestConvolverPreset` → `loadIRImpl`）は **rebuild を要求しない**。
-  rebuild を起こす既存の仕組みは `--cli-rebuild`（`MainWindow.cpp:1657-1680`: IR ロード後の 500 ms で
-  `requestStructuredRebuildIntent`）であり、IR を含む world を作り直して publish を発生させる。
+- IR は +0.20 秒にロードされた（`irLoaded=true`、`irLength=51794`）。
+- publish は 1 回だけで、`Commit.cpp:256-257` の早期 return 条件（active / fading / transition がすべて 0）に
+  当たる world だったため `validateGraph` が呼ばれず、walker の出力が無い。
+- `--cli-ir` の経路（`requestConvolverPreset` → `loadIRImpl`）は rebuild を要求しない。
+
+### 7.2 コードを追った結果（より本質的）
+
+`ClosureGraphWalker` の emit に到達する条件を全数確認した。
+
+| 要素 | 実測した呼出し関係 |
+| --- | --- |
+| `ClosureGraphWalker::validateGraph` | `src/audioengine/AudioEngine.Commit.cpp:316` のみ |
+| `emitClosureArtifact` | `validateGraph`（`ISRClosureGraphWalker.cpp:24`）のみ |
+| `runPublicationPrecheckNonRt` | `RuntimePublicationBridge::validatePublicationNonRt`（`AudioEngine.h:4066`）のみ |
+| `validatePublicationNonRt` の呼出し元 | `AudioEngine.Init.cpp:69`（bootstrap）と、`core/RuntimePublicationCoordinator.h:118-120` が持つ `RuntimePublishAuthority<World,Handle,Bridge>::publishWorld` |
+| `RuntimePublishAuthority<...>` の実体 | **tests のみ**（`PartialPublicationRejectTests.cpp` / `RuntimePublicationCoordinatorTests.cpp`）。production の instantiation は無い |
+| production の publish | `RuntimePublishExecutor.h:60-77` が `authority.publish` → `didPublish / willRetire / retire` を呼ぶ。**validate は呼ばない** |
+| `ISRRuntimePublicationCoordinator`（production） | `validatePublication` を呼ばない（grep で 0 件） |
+
+- **bootstrap** の world は `RuntimeBuilder::createBootstrapWorld`（`RuntimeBuilder.cpp:87-90`）で
+  `runtimeUuid = 0` / `fadingRuntimeUuid = 0` / `transitionId = 0` であり、`Commit.cpp:256-257` で必ず早期 return する。
+- **production の publish**（rebuild・transition）は `runPublicationPrecheckNonRt` を通らない。
+
+したがって現行ツリーでは、**IR をロードして rebuild を起こしても `closure_graph.json` は書かれない**。
+X4-B の publish 経路整理で precheck の呼出しが bootstrap だけに残った状態であり、
+`--cli-rebuild` を足しても解決しない（§10 の当初案は取り下げる）。
 
 ## 8. 既存 evidence への非干渉
 
@@ -156,27 +181,29 @@ provenance の必須集合はこの run では `mutation_fault_trace` / `closure
 
 ## 10. 次に必要なこと（承認待ち）
 
-目標（`closure_graph` の実測化）には、live 起動に **`--cli-rebuild` を 1 つ追加**し、collector を
-**もう 1 回**実行する必要がある。追加後の引数は次の形になる。
+**collector の引数追加では達成できない。** 目標には production の publish 経路で closure を検証・emit する
+`src/` の変更が必要で、これは指示 §3（`src/` 変更禁止）の対象外である。選択肢は次の 3 つ。
 
-```
---verify-runtime-evidence-live --cli-run --cli-exit-ms 3000 --cli-ir sampledata/impulse.wav --cli-rebuild
-```
+| 案 | 内容 | 影響 |
+| --- | --- | --- |
+| (a) | `RuntimePublishExecutor::executePublish` の `authority.publish` 前に `bridge.validatePublicationNonRt(*newWorld)` を呼ぶ（bootstrap と同じ順序に戻す） | RT ではなく NonRT の実行経路。publish ごとに closure 検証 + artifact 書き込みが走る。失敗時は publish を拒否する挙動になるため、意味論の確認が必要 |
+| (b) | `bridge.didPublishRuntimeNonRt`（`onRuntimePublishedNonRt`）の中で closure を組み立てて `validateGraph` を呼ぶ（publish は止めず、証跡だけ残す） | publish の成否に影響しない。証跡専用として最小 |
+| (c) | exporter 側で公開済み world から closure を再構成して書く | 実測の主体が exporter になり、`provenance=runtime` の主張が変わる。B-11 の「生成主体が名乗る」方針と衝突する |
 
-- `--cli-rebuild` は「IR ロード後に構造 rebuild を強制する」既存フラグ（`MainWindow.cpp:1657`）で、
-  IR reload storm でも追加シナリオでもない。
-- 3000 ms の exit は IR + rebuild の最小値（`MainWindow.cpp:1692-1700` が 3000 を下限に設定）と一致する。
-- 併せて `--cli-log-file <path>` を渡すと `[CLI] Deferred IR load` / `[CLI_IR] isIRLoaded` /
-  `[CLI_REBUILD]` が残り、publish の発生を実行後に確定できる（今回はログを取っていないため、
-  「どの publish が early return したか」は artifact からの推定に留まる）。
-- 追加の実測は 1 回だけ行い、runId は新しいもの（例 `stage2-closure-20261125-b1`）を使う。
+いずれも `src/` の変更と設計判断が必要で、同時に「closure 検証を publish の必須条件に戻すか、
+証跡専用にするか」という仕様判断を含む。**独断では決めない。**
+
+参考: `--cli-rebuild` を collector に足す案は、§7.2 のとおり precheck が呼ばれないため**無効**である
+（当初の想定を本節で取り下げた）。追加の実測は、`src/` の変更が承認された後に新しい runId で 1 回行う。
 
 ## 11. 残存リスク
 
-1. `--cli-rebuild` を足しても publish が `validateGraph` に到達しない可能性がある（経路は
-   `RuntimePublicationCoordinator` → bridge → precheck だが、rebuild の publish が coordinator を経由するかは
-   実行ログでしか確定できない）。その場合はログで `[CLI_REBUILD]` と publish 段階を確認する。
+1. §7.2 の結論（precheck が production publish から呼ばれない）はコードの全数確認に基づくが、
+   実行ログは取っていない。`--cli-log-file` を付けた 1 回の実測で `[CLI_IR]` / `[CLI_REBUILD]` と
+   publish 段階を突き合わせれば、実行時の裏づけになる（`src/` 変更の承認後に実施）。
 2. 現行 Debug exe は 2026-11-24 13:24 のビルドで、per-entry 計測以降の `src/` 変更を含まない。
    `--cli-ir` / closure walker / live 証跡には影響しないが、他 artifact の内容は現行 src と一致しない。
-3. `closure_graph` が実測になっても、`retire_latency_report` / `payload_tier_report` は producer 未実装の
+3. `closure_graph` が実測になっても `retire_latency_report` / `payload_tier_report` は producer 未実装の
    placeholder のままである（段階 3・4）。tier 全体の合格は今回の目的に含めない。
+4. 今回の collector 変更（`--cli-ir` と `-WorkingDirectory`）は目標には不足だが、live 証跡で
+   `irLoaded=true`（IR 長 51794）を実現しており、無意味ではない。段階 2 の前提として残す。
