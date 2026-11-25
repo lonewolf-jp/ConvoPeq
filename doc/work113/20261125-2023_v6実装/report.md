@@ -28,7 +28,7 @@
 
 ## 2. 実装
 
-### 2.1 `isr-verify-common.ps1`（4 行）
+### 2.1 `isr-verify-common.ps1`（4 箇所・+4 −4）
 
 ```diff
 -    [Parameter(Mandatory = $true)][string]$Schema,
@@ -110,13 +110,31 @@ pwsh -NoProfile -File .github/scripts/test-isr-verify-v6.ps1
 
 ### 3.3 単一 schema 呼出しの回帰（byte 一致）
 
-`-Schema` を 1 値で渡す 10 本（v2 / v3 / v4 / v5 / v7 / v9 / v10 / v10-ownership-cycle /
-v5-retire-authority-lane / evidence-provenance）について、**HEAD の common と新 common で
+`-Schema` を渡す箇所は実装の前後とも **13** である（`git grep -n "isr-verify-common.ps1" -- .github/scripts`
+で 18 行、うち `-Schema` 付きが 13 行）。実装後は **1 値が 12 箇所（9 スクリプト）／配列が v6 の 1 箇所**。
+
+| スクリプト | `-Schema` の箇所 | 渡し方 |
+| --- | ---: | --- |
+| `isr-verify-v2.ps1` | 1 | リテラル |
+| `isr-verify-v3.ps1` | 1 | リテラル |
+| `isr-verify-v4.ps1` | 1 | リテラル |
+| `isr-verify-v5.ps1` | 2 | リテラル（`hb_trace_v1` / `hb_violation_report_v1`） |
+| `isr-verify-v7.ps1` | 1 | リテラル |
+| `isr-verify-v9.ps1` | 1 | リテラル |
+| `isr-verify-v10.ps1` | 1 | リテラル |
+| `isr-verify-v10-ownership-cycle.ps1` | 1 | リテラル |
+| `isr-verify-evidence-provenance.ps1` | 3 | リテラル 1 ＋ ハッシュテーブル 2 |
+| `isr-verify-v6.ps1` | 1 | **配列（v1 / v4）** |
+| 合計 | **13** | |
+
+このうち 1 値の 12 箇所を持つ 9 スクリプトについて、**`00d3d76e` の common と現在の common で
 rc・stdout・stderr を比較**した。
 
-- 結果: **10/10 が完全一致**（`ALL BYTE-IDENTICAL: True`）。
+- 結果: **9/9 が完全一致**（rc・stdout・stderr の 3 つとも。`ALL 9 SCRIPTS IDENTICAL: True`）。
 - 最初の実装ではコメントを独立行にしたため例外の行番号が 57 → 59 にずれ、stderr が一致しなかった。
   行末コメントに変えて行数を保ち、ずれを解消した。
+- 収集スクリプト（`isr-run-runtime-evidence.ps1`）と `isr-verify-evidence-consistency.ps1` の
+  consistency 判定は common を呼ばないため、`-Schema` の変更の影響を受けない。
 
 ### 3.4 既存スイート
 
@@ -204,9 +222,9 @@ strict 実行は `evidence/`（`.gitignore:133`）だけを書き換え、ソー
 
 | ファイル | 変更 |
 | --- | --- |
-| `.github/scripts/isr-verify-common.ps1` | `-Schema` の複数値対応（4 行） |
-| `.github/scripts/isr-verify-v6.ps1` | 2 schema の指定、v4 の `transitionViolations` 検査（+18 行） |
-| `.github/scripts/test-isr-verify-v6.ps1` | 新規（11 ケース） |
+| `.github/scripts/isr-verify-common.ps1` | `-Schema` の複数値対応（+4 −4） |
+| `.github/scripts/isr-verify-v6.ps1` | 2 schema の指定、v4 の `transitionViolations` 検査（+19 −1） |
+| `.github/scripts/test-isr-verify-v6.ps1` | 新規（+220、11 ケース） |
 
 ## 6. 設計書の予測の訂正
 
@@ -222,3 +240,45 @@ strict 実行は `evidence/`（`.gitignore:133`）だけを書き換え、ソー
 3. **段階 4**: `payload_tier_report.json` の実測化と v4 の family 見直し。
 4. **別課題**: atomic dot-call 60 行（A 36 行から着手。`src/` の承認が別途必要）。
 5. **別課題**: `isr-verify-validator-tiering.ps1` の `generatedAtNs` 解釈（steady clock と epoch の不一致）。
+
+## 8. 実装指示（2026-11-25 20:40）による再検証
+
+実装は `90522793` で完了済みであり、本節は指示された検証項目を**現物に対して再実行した記録**である
+（新たなコード変更はしていない。文書の数値訂正のみ §9）。
+
+| 検証 | コマンド／方法 | 結果 |
+| --- | --- | --- |
+| 専用テスト | `pwsh -NoProfile -File .github/scripts/test-isr-verify-v6.ps1` | rc 0、**11/11 PASS**、`ALL CASES PASSED`（7.2 秒） |
+| verifier selftest | `isr-verify-verifier-selftest.ps1` | rc 0、PASS |
+| consistency | `test-isr-verify-evidence-consistency.ps1` | rc 0、**16 PASS**（15.1 秒） |
+| provenance | `test-isr-verify-evidence-provenance.ps1` | rc 0、**12 PASS**（8.9 秒） |
+| 構文検査 | `[Parser]::ParseFile` を 3 ファイルに適用 | 3/3 PASS（common 698 / v6 230 / test 1171 tokens） |
+| 単一 schema 互換 | `00d3d76e` の common と現物で 9 スクリプトを A/B | **9/9 が rc・stdout・stderr 完全一致** |
+| evidence 非汚染 | `evidence/` 直下 63 ファイルの mtime・サイズを前後比較 | 変化 0、新規 0 |
+| 一時ファイル | `%TEMP%` の `isr-verify-v6-selftest-*` | 残留 0 |
+| Git | `git status --porcelain` / `git diff --check` | clean / clean |
+| 状態 | `git rev-parse HEAD` / `--abbrev-ref HEAD` | `e5b1c732` / `impl/per-entry-20261125` |
+| 実装の差分 | `git show --numstat 90522793` | common +4 −4、v6 +19 −1、test +220 −0（3 ファイル +243 −5） |
+| `src/` の変化 | `git diff --name-only 00d3d76e..HEAD -- src` | なし |
+
+`-Schema` の 13 箇所は §3.3 の表で全数を確認した。実装後は 1 値 12 箇所（9 スクリプト）＋配列 1 箇所（v6）。
+
+## 9. 設計書と現物の照合（不一致の有無）
+
+設計書 `20261125-2030_v6設計/report.md` の記述を現物と突き合わせた。
+
+| 設計書の記述 | 現物 | 判定 |
+| --- | --- | --- |
+| `ISRShutdown.cpp:250` の `boundedComplete`（sh1〜sh6 全 0） | 一致 | OK |
+| `ISRShutdown.cpp:262` が `shutdown_trace_v4` を書く | 一致 | OK |
+| `ISRShutdown.cpp:271` が `transitionViolations` を書く | 一致 | OK |
+| `ISRShutdown.cpp:299` の `verified = (violations == 0 && boundedComplete)` | 一致 | OK |
+| `ISRShutdown.cpp:264` の `provenance: runtime` | 一致 | OK |
+| `ISREvidenceExporter.cpp:493` の placeholder は v1 / `status=not_measured` / `verified=false` | 一致 | OK |
+| seed 経路（`isr-seed-evidence.ps1:90`、`isr-generate-runtime-evidence.ps1:74`、`isr-run-runtime-evidence.ps1:181`）は v1 | 一致 | OK |
+| `phase` / `verified` / `sh1`〜`sh6` のキー名は v1 と同一 | 一致 | OK |
+| `-Schema` を渡す呼出し元は 13 本（設計時: リテラル 11・ハッシュテーブル 2） | 13 箇所で一致。実装後は v6 が配列になったため **1 値 12 ＋ 配列 1** | 設計時点の記述として正しく、仕様変更ではない |
+
+**仕様の変更を要する不整合は見つからなかった。** 設計書 §8 の「次は v7 で停止する」という予測だけが実測と
+外れており、これは §8.1（訂正済み）で扱っている。予測は仕様ではないため実装の変更は不要である。
+

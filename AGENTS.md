@@ -1218,8 +1218,8 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
 - v4 では `transitionViolations` を**明示的に検査**する（非負整数かつ 0）。schema で分岐し、プロパティの有無では
   分岐しない（v4 からキーが落ちたときに黙って素通りさせないため）。**`healthState` は `verified` の代替にしない**。
 - 実装は `isr-verify-common.ps1` の `-Schema` を `[string[]]` 化（比較は `-notcontains`、メッセージは `-join '|'`）。
-  単一値の呼出しでは `-join '|'` が元の文字列と同一なので、**既存 11 本の成功ログも例外文も文字単位で不変**。
-  `-Schema` を渡す呼出し元は 13 本（リテラル 11・ハッシュテーブル 2）で影響なし。
+  単一値の呼出しでは `-join '|'` が元の文字列と同一なので、**既存の成功ログも例外文も文字単位で不変**（実測）。
+  `-Schema` を渡す箇所は **13**（実装後は 1 値が 12 箇所・9 スクリプト、配列が v6 の 1 箇所）。
 - **`pwsh -File x.ps1 -Schema a,b` は 1 要素（`"a,b"`）に束縛される**（`-File` は配列を分割しない）。v6 は
   スクリプト内から dot-source するので無関係。CLI から集合を渡す必要が出たら `-Command` かスクリプト内配列を使う。
 - **placeholder は従来どおり失敗させる**。`ISREvidenceExporter.cpp:493` の v1 placeholder は `verified=false`、
@@ -1227,10 +1227,10 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
 - **テストは一時ツリー複製で隔離する**（`<temp>/.github/scripts/{common,v6}.ps1` ＋ `<temp>/evidence/shutdown_trace.json`）。
   `isr-verify-common.ps1` は `$PSScriptRoot\..\..\evidence` を解決するため `-EvidenceRoot` を受け取れない。
   実測で現行 v6 の v4 不一致を再現でき、リポジトリの `evidence/` を汚さない。
-- **実装済み（`90522793`、2026-11-25 20:23）**。`.github/scripts` の 3 ファイル（common 4 行 / v6 +18 行 /
-  新規 `test-isr-verify-v6.ps1` 11 ケース）。詳細は `doc/work113/20261125-2023_v6実装/report.md`。
+- **実装済み（`90522793`、2026-11-25 20:23）**。`.github/scripts` の 3 ファイル（common +4 −4 / v6 +19 −1 /
+  新規 `test-isr-verify-v6.ps1` +220・11 ケース）。詳細は `doc/work113/20261125-2023_v6実装/report.md`。
 - **common のコメントは `$Schema` の行末に置く**。独立行にすると例外が指す行番号（57 → 59）が動き、
-  失敗時の stderr が既存 10 本で byte 一致しなくなる（実測）。行数を変えなければ stderr まで完全一致する。
+  失敗時の stderr が既存 12 箇所で byte 一致しなくなる（実測）。行数を変えなければ stderr まで完全一致する。
 - **strict 再実行（`stage1-v6-20261125`、13.6 秒、rc 1）**: v6 は 18 番目で PASS
   （`schema=shutdown_trace_v1|shutdown_trace_v4`）。**停止点は 42 番目の `isr-verify-v3.ps1`**
   （`closure_graph` が `status=not_measured`、IR 未ロードで publish 0 回）で、**v7 には到達しない**。
@@ -1241,7 +1241,7 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   v7 を単体で実行すると実測どおり `Retire latency threshold exceeded`（`queue` 68 件中 40 件が 50 ms 超、
   最大 967.55 ms）。tier 順で v7 を確認することは v3 が通るまで構造的に不可能。
 - **検出力**: 変異試験 M1（`-gt 1`）で T4、M2（単一値比較へ戻す）で 7 件、M3（プロパティ有無で分岐）で T6 が
-  FAIL することを確認。単一 schema の 10 本は rc・stdout・stderr が HEAD と完全一致。
+  FAIL することを確認。単一 schema の 9 スクリプト（12 箇所）は rc・stdout・stderr が `00d3d76e` と完全一致。
 - **既存の不整合（未修正・別課題）**: `isr-verify-validator-tiering.ps1` は `generatedAtNs` を epoch とみなすが、
   実測 artifact は steady clock（`295609715020300` ≈ 3.4 日）を書くため 1970-01-04 となり
   `SLA breach` 2 件（`hbViolation` / `payloadMismatch`）で失敗する。**HEAD のスクリプトでも同じ**で、
