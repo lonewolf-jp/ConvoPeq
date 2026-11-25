@@ -1262,10 +1262,21 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   bootstrap world は `runtimeUuid=0`（`RuntimeBuilder.cpp:87-90`）で `Commit.cpp:256-257` により早期 return。
   したがって **collector の引数追加だけでは `closure_graph` は実測にならない**（`--cli-rebuild` も無効）。
 - **採用方式（Owner 判断 2026-11-25）: 案 (b) 修正版**。publish 成功後の immutable World から descriptor を
-  構築し、1 秒 tick（`emitEvidenceTickNonRt`）で artifact を書く。precheck は呼ばない（`semanticTransactionState`
-  を Building にし reject カウンタも動かすため、証跡目的の再利用は不可）。
-- 設計書: `doc/work113/20261125-2140_b案設計/report.md`（抽出関数・pending・tick・teardown flush・
-  条件 1〜10 対応・テスト T1〜T9・遅延測定まで）。**実装は未承認**。
+  構築し、**専用 flush**（下記の 3 箇所）で artifact を書く。汎用の `emitEvidenceTickNonRt` には入れない。
+  precheck は呼ばない（`semanticTransactionState` を Building にし reject カウンタも動かすため、証跡目的の再利用は不可）。
+- **設計 v2 が最終**（`doc/work113/20261125-2146_b案設計v2/report.md`）。v1 はレビューで 2 点差し戻され、
+  v2 で修正した。**実装は未承認**。
+- **v2 の修正点 1: closure の flush を `emitEvidenceTickNonRt` に入れない。** 同関数は publish callback
+  （`Commit.cpp:459`）と precheck 拒否（`Commit.cpp:171`）からも呼ばれるため、入れると publish 経路に I/O が載る。
+  専用の `flushClosureEvidenceNonRt(bool force)` を作り、呼出しは「`Timer.cpp:706` の直後（false）」
+  「`ReleaseResources.cpp:237` の join → `238` の直後（true）」「`CtorDtor.cpp:198` の join → `199` の直後（true）」
+  の 3 箇所だけにする。`git grep -n flushClosureEvidenceNonRt -- src` で到達不能性を確認できる形にする。
+- **v2 の修正点 2: `buildClosureDescriptorFromWorld` に `noexcept` を付けない。** `push_back` の例外が
+  `std::terminate` になり外側の `try/catch` が効かなくなるため。捕捉は `noteClosureEvidence…`（`noexcept`）の
+  `try/catch(...)` で行う。`runPublicationPrecheckNonRt` の `noexcept` は既存契約のまま維持し、
+  そこでの allocation failure が terminate になるのは**既存仕様**（今回の変更で改善したことにしない）。
+- v2 の T7 対応: `emitClosureArtifact` は開けない場合に黙って return するため、engine 側で **tmp に書いて rename** し、
+  失敗カウンタ（`closureEvidenceWriteFailureCount_`）で検出する。旧 artifact が stale で残る件は残余リスク。
 - **artifact の主張範囲**: descriptor の node 属性は固定値（`Commit.cpp:269-281`）であり、
   「published World の topology projection」であって実オブジェクト ownership graph ではない。
 
