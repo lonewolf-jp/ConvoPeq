@@ -75,7 +75,7 @@
 | 起動したアプリ | Debug exe 1 プロセス（PID 7492）。collector 全体で **7.9 秒**、アプリの実測区間は 4.80 秒（`startedAtNs` → `emittedAtNs`） |
 | IR 引数 | live 起動に `--cli-ir sampledata/impulse.wav` が渡った（collector ログ 1 行目で起動引数を確認、`irLoaded=true` で実効を確認） |
 | collector 結果 | rc 0、`[PASS] Runtime evidence collection completed`、fallback（exporter-only）は**未使用**、合成 placeholder の生成も **0 件**（`-AllowSynthesis` は渡したが必要なし） |
-| 保存先 | `evidence/`（root）と `evidence/runs/stage2-closure-20261125-a1/evidence/`（28 ファイル） |
+| 保存先 | `evidence/`（root）と `evidence/runs/stage2-closure-20261125-a1/evidence/`（27 ファイル = artifact 26 ＋ manifest） |
 
 `live_runtime_evidence.json` の実測値: `engineInitialized=true`、`audioCallbackCount=566`、192 kHz / 1024 samples、
 ASIO Voicemeeter Virtual ASIO、**`irLoaded=true`、`irLength=51794`**、`dutyRatio=0.628`。
