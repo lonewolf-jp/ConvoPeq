@@ -1247,6 +1247,28 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   `SLA breach` 2 件（`hbViolation` / `payloadMismatch`）で失敗する。**HEAD のスクリプトでも同じ**で、
   standard tier にも `isr-verification.yml` にも入っていない。
 
+## 段階2 — `closure_graph` の証跡生成は production publish から到達不能（2026-11-25 実測・設計のみ）
+
+- **collector に `--cli-ir` を追加済み**（`90522793` の次、`9ed4b441`）。live 起動の引数は
+  `--verify-runtime-evidence-live --cli-run --cli-exit-ms 3000 --cli-ir sampledata/impulse.wav` で、
+  `-WorkingDirectory $repoRoot` を live と exporter-only の両方に付けた（`--cli-ir` はアプリ CWD 基準、
+  walker の出力も `current_path()/evidence` のため。`MainWindow.cpp:988-991`／`ISRClosureGraphWalker.cpp:35-37`）。
+- **`--cli-ir` 単独では publish が起きない**（実測 `stage2-closure-20261125-a1`: `irLoaded=true` だが
+  `publishedCount=1` のみ、`closure_graph` は placeholder）。IR ロード経路 `loadIRImpl` は rebuild を要求しない。
+- **本質的な原因**: `ClosureGraphWalker::validateGraph` の呼出しは `AudioEngine.Commit.cpp:316` の 1 箇所で、
+  その `runPublicationPrecheckNonRt` は `RuntimePublicationBridge::validatePublicationNonRt`
+  （`AudioEngine.h:4066`）からのみ呼ばれる。production の publish は `PublishExecutor` → `authority.publish`
+  → `didPublish / willRetire / retire` で **validate を呼ばない**。`RuntimePublishAuthority<>` は **tests のみ**、
+  bootstrap world は `runtimeUuid=0`（`RuntimeBuilder.cpp:87-90`）で `Commit.cpp:256-257` により早期 return。
+  したがって **collector の引数追加だけでは `closure_graph` は実測にならない**（`--cli-rebuild` も無効）。
+- **採用方式（Owner 判断 2026-11-25）: 案 (b) 修正版**。publish 成功後の immutable World から descriptor を
+  構築し、1 秒 tick（`emitEvidenceTickNonRt`）で artifact を書く。precheck は呼ばない（`semanticTransactionState`
+  を Building にし reject カウンタも動かすため、証跡目的の再利用は不可）。
+- 設計書: `doc/work113/20261125-2140_b案設計/report.md`（抽出関数・pending・tick・teardown flush・
+  条件 1〜10 対応・テスト T1〜T9・遅延測定まで）。**実装は未承認**。
+- **artifact の主張範囲**: descriptor の node 属性は固定値（`Commit.cpp:269-281`）であり、
+  「published World の topology projection」であって実オブジェクト ownership graph ではない。
+
 ## 退役遅延の実測 — EQ の待ちは複合、EngineISR は裾（2026-11-24・99 実行）
 
 - **EQ の率は `queue` 経路を分母にする。** domain の `count`（123 / 533）は shutdown の `drainAll` で除外した
