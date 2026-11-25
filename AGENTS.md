@@ -1217,9 +1217,23 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
 - **テストは一時ツリー複製で隔離する**（`<temp>/.github/scripts/{common,v6}.ps1` ＋ `<temp>/evidence/shutdown_trace.json`）。
   `isr-verify-common.ps1` は `$PSScriptRoot\..\..\evidence` を解決するため `-EvidenceRoot` を受け取れない。
   実測で現行 v6 の v4 不一致を再現でき、リポジトリの `evidence/` を汚さない。
-- **この変更で strict run の v6 は通る見込み**（実値 `phase=10` / `transitionViolations=0` / `sh1`〜`sh6`=0 /
-  `verified=true`）。ただし**次の `isr-verify-v7.ps1` が実測値で失敗する**ので tier 全体は依然失敗し、停止点が
-  schema 不整合から実測の閾値超過へ移るだけである。gate を緩める変更ではない。
+- **実装済み（`90522793`、2026-11-25 20:23）**。`.github/scripts` の 3 ファイル（common 4 行 / v6 +18 行 /
+  新規 `test-isr-verify-v6.ps1` 11 ケース）。詳細は `doc/work113/20261125-2023_v6実装/report.md`。
+- **common のコメントは `$Schema` の行末に置く**。独立行にすると例外が指す行番号（57 → 59）が動き、
+  失敗時の stderr が既存 10 本で byte 一致しなくなる（実測）。行数を変えなければ stderr まで完全一致する。
+- **strict 再実行（`stage1-v6-20261125`、13.6 秒、rc 1）**: v6 は 18 番目で PASS
+  （`schema=shutdown_trace_v1|shutdown_trace_v4`）。**停止点は 42 番目の `isr-verify-v3.ps1`**
+  （`closure_graph` が `status=not_measured`、IR 未ロードで publish 0 回）で、**v7 には到達しない**。
+  42 本実行・`[PASS]` 38 行・合成 fallback 0 件・consistency `ready=true`・per-run 28 ファイル。
+- **予測の訂正**: 「v6 の次は v7 で停止」は誤り。tier 配列では v3 が v7 より後ろにあり、前回は v6 で止まって
+  v3 まで届いていなかった。**次の関門は段階 2（`closure_graph`）**。v7 を単体で実行すると実測どおり
+  `Retire latency threshold exceeded`（`queue` 68 件中 40 件が 50 ms 超、最大 967.55 ms）。
+- **検出力**: 変異試験 M1（`-gt 1`）で T4、M2（単一値比較へ戻す）で 7 件、M3（プロパティ有無で分岐）で T6 が
+  FAIL することを確認。単一 schema の 10 本は rc・stdout・stderr が HEAD と完全一致。
+- **既存の不整合（未修正・別課題）**: `isr-verify-validator-tiering.ps1` は `generatedAtNs` を epoch とみなすが、
+  実測 artifact は steady clock（`295609715020300` ≈ 3.4 日）を書くため 1970-01-04 となり
+  `SLA breach` 2 件（`hbViolation` / `payloadMismatch`）で失敗する。**HEAD のスクリプトでも同じ**で、
+  standard tier にも `isr-verification.yml` にも入っていない。
 
 ## 退役遅延の実測 — EQ の待ちは複合、EngineISR は裾（2026-11-24・99 実行）
 

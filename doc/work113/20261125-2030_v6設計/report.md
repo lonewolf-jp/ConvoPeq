@@ -16,8 +16,9 @@
 - **`healthState` は `verified` の代替条件にしない**（別の観測情報であり、片方が他方を含意しない）。
 - 実装は `isr-verify-common.ps1` の `-Schema` を**複数値対応**にし、v6 から 2 値を渡す。単一 schema の
   呼出し 11 本は挙動もメッセージも変わらない（§5.3 で実測）。
-- この変更で strict run の v6 は通る見込みだが、**tier 全体は依然として失敗する**（次の停止は v7 の
-  retire latency）。§8 に予測を書く。gate を緩める変更ではない。
+- この変更で strict run の v6 は通る（実装後に確認）。**tier 全体は依然として失敗する**。当初は次の停止を
+  v7 と予測したが、実測では v3（`closure_graph` の placeholder）だった。§8.1 に訂正を書く。
+  gate を緩める変更ではない。
 
 ## 2. 現状の実装（実測で確認した事実）
 
@@ -221,9 +222,22 @@ T5 は「sh カウンタが非 0 なら `verified` も false になる」とい�
 | sh1〜sh6 | すべて 0 | OK |
 | verified | true | OK |
 
-→ **v6 は PASS する見込み**。その次に走る `isr-verify-v7.ps1` は実測 `withinThreshold=false`
-（`queue` 68 件中 42 件が 50 ms 超、最大 924.45 ms）で**失敗する**。つまり tier 全体は依然として失敗し、
-停止点が「schema の不整合」から「実測の閾値超過」へ移るだけである。**これは gate を緩める変更ではない。**
+→ **v6 は PASS する見込み**（実装後に確認済み。`doc/work113/20261125-2023_v6実装/report.md`）。
+
+### 8.1 実測による訂正（2026-11-25 20:23）
+
+上の予測は「v6 の次に v7 が走る」と仮定していたが、**実測では v6 の次に走ったのは v3 だった**。
+
+- strict 再実行（`stage1-v6-20261125`）は 42 本を実行し、v6（18 番目）は
+  `[PASS] shutdown_trace.json schema=shutdown_trace_v1|shutdown_trace_v4` で通過した。
+- 停止点は 42 番目の `isr-verify-v3.ps1` で、理由は `closure_graph.json` が `status=not_measured`
+  （IR 未ロードで publish が 0 回）。**v7 には到達していない。**
+- v7 を単独で実行すると実測どおり `Retire latency threshold exceeded`
+  （`queue` 68 件中 40 件が 50 ms 超、最大 967.55 ms）。
+
+したがって「停止点が schema の不整合から実測側へ移る」という結論自体は正しいが、**次の関門は
+`closure_graph`（段階 2）であって v7（段階 3）ではない**。tier 配列上で v3 が v7 より後ろにあるためで、
+前回は v6 で止まって v3 まで到達していなかった。
 
 ## 9. 範囲外・別途の検討事項
 
