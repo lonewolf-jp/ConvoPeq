@@ -163,9 +163,16 @@ ASIO Voicemeeter Virtual ASIO、**`irLoaded=false`**、`dutyRatio=0.654`。IR �
 
 ## 4. 新しく分かったこと
 
-1. **v6 を通すと次の停止点は v3 であり、v7 ではない。** tier の配列では v3 が 42 番目にあり、v7 より後ろ。
-   前回は v6（18 番目）で止まったため v3 まで到達していなかった。`closure_graph` の placeholder が
-   最初に当たる関門であり、**段階 2（`--cli-ir` で publish を起こす）の優先度が上がる**。
+1. **v6 を通すと次の停止点は v3 であり、v7 ではない。** 実行順は smoke ブロック 41 本（v6 は 18 番目）→
+   standard ブロックの先頭が `isr-verify-v3.ps1`（42 番目）である。v7 は standard ブロックの 4 番目
+   （全体 45 番目）なので、**v3 が通るまで v7 は実行されない**。前回は smoke の 18 番目（v6）で止まり、
+   standard ブロックにすら到達していなかった。`closure_graph` の placeholder が最初に当たる関門であり、
+   **段階 2（`--cli-ir` で publish を起こす）の優先度が上がる**。
+   「v6 PASS の次に v7 の閾値超過を tier 順で確認する」ことは、v3 が通るまで構造的に不可能である。
+   代替として v7 を同一証跡に対して単体実行し、実測の閾値超過を確認した（§3.6）。
+   実行順の根拠: `isr-run-tiered-verification.ps1:194-215` が smoke の base 20 本、`:436` で work11 の 16 本を
+   追加して smoke は 41 本、`:217-225` が standard の先頭で `v3, v4, v5, v7, v8, v9, v10, v10-ownership, ...` の順。
+   実行ログの 42 番目が v3 であることと一致する。
 2. **`isr-verify-validator-tiering.ps1` の SLA 判定が `generatedAtNs` を epoch とみなしている。**
    実測 artifact の `generatedAtNs` は steady clock（`295609715020300` ≈ 3.4 日）で、スクリプトは
    1970-01-04 と解釈し `ageHours=498697.25` として 2 件（`hbViolation` / `payloadMismatch`）を違反にする。
@@ -204,8 +211,9 @@ strict 実行は `evidence/`（`.gitignore:133`）だけを書き換え、ソー
 ## 6. 設計書の予測の訂正
 
 設計書 §8 は「v6 が PASS すると次は `isr-verify-v7.ps1` で停止する」と書いたが、**実測では
-`isr-verify-v3.ps1` で停止した**。v6 より後ろに v3 が控えており、`closure_graph` の placeholder が先に当たる。
-予測の根拠にした「v6 の次に v7 が走る」という前提が誤っていた。設計書 §8 に訂正を追記した。
+`isr-verify-v3.ps1` で停止した**。v3 は standard ブロックの先頭（全体 42 番目）にあり、v7（同 4 番目）より
+前に実行される。`closure_graph` の placeholder が先に当たるため、v7 には到達しない。
+予測の根拠にした「v6 の次に v7 が走る」という前提が誤っていた。設計書 §8.1 に訂正を追記した。
 
 ## 7. 残る作業
 

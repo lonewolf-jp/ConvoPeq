@@ -113,6 +113,69 @@ x86-64 では命令が変わらない（RMW は `lock xadd` / `lock cmpxchg`）�
 
 **`DeferredDeletionQueue.h:916` は変更しない（2026-11-25 Owner 判断）。** 現在の `flag.exchange (true, std::memory_order_acquire)` は consumer claim の取得であり、解放側の `store(false, release)` と対で同期が成立している。取得側はすでに acquire で必要な観測を行っているので、release を足す理由が無い。置換は `convo::exchangeAtomic (flag, true, std::memory_order_acquire)` とし、**順序は acquire のまま**にする。以前の版にあった「対称性のため `acq_rel` に揃える」という記述は取り下げる。
 
+### 5.5 C2 の前提の再確認（実装前監査・2026-11-25 20:30）
+
+Owner 指示「C2 の `generation.fetch_add` の順序を弱める根拠を、実際の reset 呼出し経路と idle 判定まで追って
+再確認する」に従い、`src/` を読み直した（コードは変更していない。対象 HEAD `ad8ae3a7`）。
+
+#### 5.5.1 呼出し経路の全数
+
+`bumpGeneration()`（`RetirePerEntryRecorder.h:411`）の呼出し元は `src/` 全体で **`enableAndReset()` の
+4 行（700〜703）だけ**である（`git grep -n bumpGeneration -- src` で確認。`GenerationManager::bumpGeneration`
+は別クラス）。`enableAndReset()` の呼出し元は 3 系統。
+
+| 系統 | 位置 | 文脈 |
+| --- | --- | --- |
+| 初回生成 | `RetirePerEntryRecorder.h:659`（`instance()` の `Holder`） | 計測ブロックを作った直後。writer はまだ存在しない |
+| エンジン生成時 | `AudioEngine.CtorDtor.cpp:74` → `ISRRetireLatency.h:899` | `AudioEngine` のコンストラクタ。音声開始前 |
+| テスト | `RetirePerEntryRecorderTests.cpp` / `RetirePerEntryPublishEpochTests.cpp` | 明示的に idle を作ってから、または塞いで deferred を確認 |
+
+`RetireLatencyRecorder::instance().reset()` の呼出しは `AudioEngine.CtorDtor.cpp:74` の 1 箇所だけである
+（`git grep -n "RetireLatencyRecorder::instance" -- src` で確認）。製品経路では RT writer と競合しない。
+
+#### 5.5.2 idle 判定は規約ではなくコードで強制されている
+
+`enableAndReset()`（677〜712）の順序:
+
+1. `recordingClosed_.store(true, seq_cst)`（680）
+2. 4 リング共有の 1 つの期限（`now + 50 ms`）を作る（683〜684）
+3. `entries_ / ticks_ / publishes_ / samples_` の `waitIdleUntil(deadline)` を `&`（非短絡）で全部評価（686〜689）
+4. 失敗時は **`bumpGeneration()` を呼ばずに** `resetDeferred_++` して `false`（691〜697）
+5. 成功時だけ 4 リングの `bumpGeneration()`（700〜703）→ `enabled_=true` → `recordingClosed_=false`（709〜710）
+
+つまり「静止確認後にのみ実行される」は**呼出し元が 1 つで、その中で idle でなければ到達しない**構造になっており、
+コメントの約束事ではない。既存テスト (6b) が「1 リングを塞ぐと世代が進まない・全リング閉のまま」
+（`RetirePerEntryRecorderTests.cpp:408〜420`、`debugGeneration` の一致と `resetDeferred >= 1` を検査）、
+(6b-2) が「4 リングを塞いでも待機は共有 50 ms に収まる」（同 422〜441）を固定している。
+
+#### 5.5.3 C2 が安全であるために残さなければならない seq_cst の辺
+
+C2 で弱めるのは `generation.fetch_add`（413）の 1 行だけだが、その安全性は次の辺に依存する。
+
+| 位置 | 現在 | 役割 |
+| --- | --- | --- |
+| 680 | `recordingClosed_.store(true, seq_cst)` | 新規 writer を締め出す |
+| 710 | `recordingClosed_.store(false, seq_cst)` | 再開の境界 |
+| 327 / 362 | `recordingClosed.load(seq_cst)` | writer の入口判定 |
+| 333 / 363 | `generation.load(seq_cst)` | 世代の照合（reset をまたいだ TLS の検出） |
+
+理由: 閉鎖判定を通過した writer は 710 が書いた値を読んでいるので、710 と同期する。413 は 710 より前に
+sequenced されているため、その writer の 333 の読みは**必ず新しい世代を観測する**（coherence）。
+もし 710 や 327 / 362 / 333 / 363 を弱めると、世代を見落とした writer が古いリングを使い続け、
+reset で `slotFree` が全 true に戻っているため別の writer が同じリングを取る（**スロットの二重使用**）。
+これは §5.2 の store-buffer 議論と表裏であり、C3 を維持する理由でもある。
+
+補足として、`RingSet::release`（357〜372）は `generation.load(seq_cst) != gen` を確認してから
+`slotFree` を戻すので、**古い TLS のデストラクタが他人のリングを解放することはない**。ここも seq_cst の読みに依存する。
+
+#### 5.5.4 実装時に守る条件（チェックリスト）
+
+1. `bumpGeneration()` の呼出し元を増やさない（`enableAndReset()` の 1 系統のみ）。
+2. `enableAndReset()` の失敗経路（691〜697）を残す。ここを通ると世代は進まない。
+3. 680 / 710 / 327 / 362 / 333 / 363 の seq_cst を変えない（C3 の 11 行に含まれる）。
+4. `generation.fetch_add` を `convo::fetchAddAtomic (generation, 1, std::memory_order_acq_rel)` に置換するだけにする。
+5. 既存 (6b) / (6b-2) を回帰として実行する（世代が進まないこと・共有 50 ms 期限）。
+
 ## 6. 全 60 行の置換表
 
 区分の意味は §4。`ae/` は `src/audioengine/` の略。
@@ -212,7 +275,7 @@ x86-64 では命令が変わらない（RMW は `lock xadd` / `lock cmpxchg`）�
 | T2 | `ctest -C Release` 全件（現在 72） | 全 PASS |
 | T3 | `RetirePerEntryRecorderTests` / `RetirePerEntryPublishEpochTests` を 10 回連続 | 失敗 0 |
 | T4 | 確保回数プローブ（計測無効時に確保 0、`sizeof` 不変） | 変更前と一致 |
-| T5 | reset 中の writer を再現する決定的試験（`debugAddInflight` で in-flight を作り、`enableAndReset` が延期を返すこと） | 新規に追加。延期（false）を返し、スロットが二重使用されない |
+| T5 | reset 中の writer を再現する決定的試験 | **新規追加は不要**。既存 (6b) `RetirePerEntryRecorderTests.cpp:408〜420` が「1 リングを塞ぐと世代が進まない・全リング閉・`resetDeferred>=1`」を、(6b-2) 同 422〜441 が「共有 50 ms 期限」を固定している（§5.5.2）。回帰として実行する |
 | T6 | 12 秒 soak × 3（`--cli-run --cli-exit-ms 12000`）で `retire_split_summary.json` の `dropped` と `consumerClaimBusy` を比較 | 変更前と同程度（破棄 0、claim busy 0） |
 | T7 | `isr-verify-list-compliance` 相当（`check-src-atomic-dotcall.ps1` を含む標準 tier） | PASS |
 
@@ -226,9 +289,10 @@ T5 は順序の正しさを直接証明しない（MSVC では TSan が使えな
 | 2 | C1 9 行＋C2 1 行（順序を弱める） | 10 行。順序の根拠コメントを付ける |
 | 3 | C3 11 行（ヘルパー＋NOLINT＋根拠コメント） | 11 行＋コメント |
 | 4 | B 3 行（`atomic_ref` ラッパー新設） | `AtomicAccess.h` に 2 関数＋3 行の置換 |
-| 5 | T5 の試験追加、T1〜T7 の実行 | 試験 1 本＋実行 |
+| 5 | T1〜T7 の実行（T5 は既存 (6b)/(6b-2) で代替。§5.5.2） | 実行のみ |
 
-合計: 60 行の置換、2 関数の追加、11 の NOLINT、1 本の試験。`src/` の 4 ファイル（3 ファイル＋`AtomicAccess.h`）。
+合計: 60 行の置換、2 関数の追加、11 の NOLINT。`src/` の 4 ファイル（3 ファイル＋`AtomicAccess.h`）。
+新規試験は不要（T5 は既存 (6b)/(6b-2) が同等の内容を固定している。§5.5.2）。
 
 ## 11. 残余リスク
 

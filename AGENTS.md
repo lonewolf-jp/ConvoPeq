@@ -1199,6 +1199,16 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   consumer claim の取得は解放側 `store(false, release)` と対で同期が成立しており、取得側に release を足す根拠が無い。
   置換は `convo::exchangeAtomic (flag, true, std::memory_order_acquire)` までとする。
 - 実装順序は A → C1/C2 → C3 → B → 試験。**`src/` の着手は別承認**。
+- **C2 の前提は監査済み（2026-11-25、`doc/work113/20261125-1940_dotcall修正/report.md` §5.5）**:
+  `bumpGeneration()` の呼出し元は `enableAndReset()` の 4 行（700〜703）だけで、その中で
+  「closed=true（680）→ 共有 50 ms 期限 → 4 リングの `waitIdleUntil` → 失敗なら bump せず false」が
+  コードで強制されている。`enableAndReset()` の呼出しは `instance()` 初回（659）、
+  `AudioEngine` コンストラクタ経由（`CtorDtor.cpp:74` → `ISRRetireLatency.h:899`）、テストの 3 系統のみ。
+- **C2 は 680 / 710 / 327 / 362 / 333 / 363 の seq_cst に依存する**。閉鎖判定を通った writer は 710 と同期し、
+  413 は 710 より前にあるため、その writer の世代読みは必ず新しい世代を観測する。ここを弱めるとスロットを
+  二重使用する。`RingSet::release`（357〜372）も世代を検証してから `slotFree` を戻す（seq_cst の読みに依存）。
+- **T5 の新規試験は不要**。既存 (6b) `RetirePerEntryRecorderTests.cpp:408〜420` が「1 リングを塞ぐと世代が
+  進まない・全リング閉・`resetDeferred>=1`」、(6b-2) 同 422〜441 が「共有 50 ms 期限」を固定している。
 
 ## `isr-verify-v6.ps1` の v1 / v4 両対応の設計（2026-11-25・`doc/work113/20261125-2030_v6設計/`）
 
@@ -1225,9 +1235,11 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
   （`schema=shutdown_trace_v1|shutdown_trace_v4`）。**停止点は 42 番目の `isr-verify-v3.ps1`**
   （`closure_graph` が `status=not_measured`、IR 未ロードで publish 0 回）で、**v7 には到達しない**。
   42 本実行・`[PASS]` 38 行・合成 fallback 0 件・consistency `ready=true`・per-run 28 ファイル。
-- **予測の訂正**: 「v6 の次は v7 で停止」は誤り。tier 配列では v3 が v7 より後ろにあり、前回は v6 で止まって
-  v3 まで届いていなかった。**次の関門は段階 2（`closure_graph`）**。v7 を単体で実行すると実測どおり
-  `Retire latency threshold exceeded`（`queue` 68 件中 40 件が 50 ms 超、最大 967.55 ms）。
+- **予測の訂正**: 「v6 の次は v7 で停止」は誤り。**実行順は smoke 41 本 → standard ブロックで、その先頭が v3
+  （全体 42 番目）**、v7 は同ブロック 4 番目（全体 45 番目）であり、**v3 が通るまで v7 は走らない**。
+  前回は smoke 18 番目（v6）で止まり standard に到達していなかった。**次の関門は段階 2（`closure_graph`）**。
+  v7 を単体で実行すると実測どおり `Retire latency threshold exceeded`（`queue` 68 件中 40 件が 50 ms 超、
+  最大 967.55 ms）。tier 順で v7 を確認することは v3 が通るまで構造的に不可能。
 - **検出力**: 変異試験 M1（`-gt 1`）で T4、M2（単一値比較へ戻す）で 7 件、M3（プロパティ有無で分岐）で T6 が
   FAIL することを確認。単一 schema の 10 本は rc・stdout・stderr が HEAD と完全一致。
 - **既存の不整合（未修正・別課題）**: `isr-verify-validator-tiering.ps1` は `generatedAtNs` を epoch とみなすが、
