@@ -5,9 +5,10 @@
 
 namespace convo::isr {
 
-void WorldLifecycleAudit::emitSnapshot() const noexcept
+void WorldLifecycleAudit::emitSnapshot(const std::filesystem::path& root) const noexcept
 {
-    const auto outputPath = std::filesystem::current_path() / "evidence" / "world_lifecycle_audit.json";
+    // ★ 段階2: root は呼出し側（Engine の evidenceRoot_）が渡す。固定の作業ディレクトリ基準は使わない。
+    const auto outputPath = root / "world_lifecycle_audit.json";
     std::error_code ec;
     std::filesystem::create_directories(outputPath.parent_path(), ec);
 
@@ -60,14 +61,14 @@ void WorldLifecycleAudit::emitSnapshot() const noexcept
     file << "}\n";
 }
 
-void WorldLifecycleAudit::tryDumpPeriodic() noexcept
+void WorldLifecycleAudit::tryDumpPeriodic(const std::filesystem::path& root) noexcept
 {
     const uint64_t nowUs = convo::getCurrentTimeUs();
     const uint64_t lastDump = convo::consumeAtomic(lastDumpTimeUs_, std::memory_order_acquire);
     if (nowUs - lastDump < kDumpIntervalUs)
         return;
     convo::publishAtomic(lastDumpTimeUs_, nowUs, std::memory_order_release);
-    emitSnapshot();
+    emitSnapshot(root);
 }
 
 // [work37 Phase 4.2] FallbackQueue overflow → HealthEvent 発火

@@ -77,6 +77,12 @@ AudioEngine::AudioEngine()
     // ★ engineInstanceId 初期化 (全局一意)
     engineInstanceId_ = s_nextEngineInstanceId_.fetch_add(1, std::memory_order_relaxed) + 1; // NOLINT(atomic-dot-call): relaxed counter
 
+    // ★ 段階2: この Engine の evidence root と closure の出力先・slot を確定する。
+    //   以後の書き換えは setEvidenceRootForTest の swap だけ（root の所有者は Engine 1 つ）。
+    evidenceRoot_ = convo::isr::artifactRoot();
+    closureEvidenceOutputPath_ = evidenceRoot_ / "closure_graph.json";
+    closureEvidenceSlot_ = convo::isr::ClosureArtifactStore::instance().registerPath (closureEvidenceOutputPath_);
+
     // [work21] ISRRetireRouter初期化
     // ★ T1 (D100.4): reference observer に telemetry を配線（onRelease → releaseObserved 転送・
     //   sampler の outstanding 推定 acquireObserved - releaseObserved を正しくする）。
@@ -197,6 +203,9 @@ AudioEngine::~AudioEngine()
     // releaseResources が未実行の異常系でも worker 終了を保証する。
     shutdownCoordinatorLoop();  // ★ FUTURE-9: join Coordinator Worker (defensive)
     stopRebuildThread();
+
+    // ★ 段階2: publish は 198 で止まっているため、ここで pending を取り切れる。
+    flushClosureEvidenceNonRt(true);
 
     // まず rebuild thread 側へ終了を通知し、pending task を破棄して
     // 終了時に重い再構築へ入る経路を閉じる。

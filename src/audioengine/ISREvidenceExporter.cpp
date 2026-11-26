@@ -1,4 +1,5 @@
 #include "ISREvidenceExporter.h"
+#include "ISRClosureArtifactStore.h"
 #include "ISRSealedObject.h"
 
 #include <array>
@@ -13,6 +14,12 @@
 #include <utility>
 
 namespace convo::isr {
+
+std::filesystem::path artifactRoot()
+{
+    return std::filesystem::current_path() / "evidence";
+}
+
 namespace {
 
 // R3: escapeJson の前方宣言（定義は匿名名前空間末尾）
@@ -20,11 +27,6 @@ std::string escapeJson(std::string_view s);
 
 // ★ B-11 A-1: assessArtifact から使う JSON フィールド抽出（定義は匿名名前空間末尾）。
 std::string jsonFieldToken(std::string_view json, std::string_view key);
-
-std::filesystem::path artifactRoot()
-{
-    return std::filesystem::current_path() / "evidence";
-}
 
 bool writeTextFile(const std::filesystem::path& path, std::string_view content)
 {
@@ -449,9 +451,9 @@ std::string jsonFieldToken(std::string_view json, std::string_view key)
 
 void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot* snapshot,
                                       uint64_t monotonicViolationCount,
-                                      bool forceFullEvidence)
+                                      bool forceFullEvidence,
+                                      const std::filesystem::path& root)
 {
-    const auto root = artifactRoot();
     const auto buildMode = buildModeName();
     // ★ B-11 A-3: 強制証跡モード（CI / live 検証）では Release の最小化を解除する。
     const bool evidenceForced = forceFullEvidence;
@@ -549,6 +551,38 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         }
 
         const auto path = root / name;
+
+        // ★ 段階2: closure_graph.json は ClosureArtifactStore が単独で所有する。
+        //   実測 artifact を placeholder に戻さず、metadata も補完しない（§11.4）。
+        if (std::string_view (name) == "closure_graph.json")
+        {
+            const auto placeholder = withRuntimeMetadata (content, runId, generatedAtNs,
+                                                          /*authoredByExporter=*/true);
+            const auto snapshot = ClosureArtifactStore::instance()
+                                      .inspectAndEnsurePlaceholder (path, placeholder);
+
+            if (!first)
+                manifest += ",\n";
+
+            manifest += "    \"";
+            manifest += name;
+            manifest += "\"";
+            first = false;
+
+            if (!firstDetail)
+                detail += ",\n";
+
+            detail += std::string ("    {\"name\":\"") + name + "\",\"source\":\""
+                    + artifactSource (name) + "\",\"exists\":"
+                    + (snapshot.exists ? "true" : "false")
+                    + ",\"measured\":" + (snapshot.measured ? "true" : "false")
+                    + ",\"provenance\":\"" + escapeJson (snapshot.provenance) + "\""
+                    + ",\"status\":\"" + escapeJson (snapshot.status) + "\""
+                    + ",\"reason\":\"" + escapeJson (snapshot.reason) + "\"}";
+            firstDetail = false;
+            continue;
+        }
+
         const bool exists = fileExistsAndNonEmpty(path);
         if (!exists) {
             const auto contentWithMetadata = withRuntimeMetadata(content, runId, generatedAtNs,
@@ -712,7 +746,8 @@ void reapplyRuntimeMetadata(const std::filesystem::path& path,
 
 // ★ Live Runtime 証拠: 実行中のプロセスが観測した値を書く（値の生成はしない）。
 bool writeLiveRuntimeEvidence(const LiveRuntimeObservation& observation,
-                              std::string* errorOut)
+                              std::string* errorOut,
+                              const std::filesystem::path& root)
 {
     const auto fail = [errorOut](const std::string& reason) noexcept
     {
@@ -727,7 +762,6 @@ bool writeLiveRuntimeEvidence(const LiveRuntimeObservation& observation,
     if (observation.startedAtNs == 0 || observation.emittedAtNs < observation.startedAtNs)
         return fail("invalid steady-clock timestamps (startedAtNs/emittedAtNs)");
 
-    const auto root = artifactRoot();
     std::error_code ec;
     std::filesystem::create_directories(root, ec);
     if (ec)

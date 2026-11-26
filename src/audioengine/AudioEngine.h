@@ -97,6 +97,9 @@ struct CoeffSet {
 #include "ISRDSPHandle.h"
 #include "DSPHandleTable.h"   // ★ FUTURE-6 (work88): DSPCore* → DSPHandle O(1) 前方ハッシュテーブル
 #include "ISRClosure.h"
+#include "ISRClosureArtifactStore.h"
+#include "ISREvidenceRunIdentity.h"
+#include <filesystem>
 #include "ISRAuthorityClass.h"
 // RuntimePublicationOrchestrator は前方宣言 + unique_ptr で管理 (循環依存回避)
 namespace convo::isr { class RuntimePublicationOrchestrator; }
@@ -4018,6 +4021,313 @@ public:
     void onRuntimePublishedNonRt(const RuntimePublishWorld& world) noexcept;
     void onRuntimeRetiredNonRt(const RuntimePublishWorld* world) noexcept;
     void emitEvidenceTickNonRt(bool force) noexcept;
+
+    //=== 段階2: closure evidence（実測化） ===//
+    //   publish 成功 → 登録（emit より前）→ emit → descriptor 構築（関数の末尾）。
+    //   flush は MessageThread（timer）と shutdown（releaseResources / dtor）だけが呼ぶ。
+    //   書き込みは convo::isr::ClosureArtifactStore が単独で所有する（walker は書かない）。
+
+    struct ClosurePublishRegistration
+    {
+        std::uint64_t ticket = 0;      // 0 = 登録なし
+        std::uint64_t scopeId = 0;     // scope は uint64
+        bool counted = false;          // enterPublish で noteInFlight を +1 した
+    };
+
+    struct PendingClosureEvidence
+    {
+        bool present = false;
+        std::uint64_t sequenceId = 0;      // Engine 内の publication.sequenceId（Engine 内比較専用）
+        std::uint64_t generation = 0;
+        std::uint32_t closureId = 0;
+        std::uint64_t ticket = 0;          // プロセス全体の書き込み順序（唯一の Engine 横断キー）
+        std::uint64_t scopeId = 0;         // 記録時の evidence scope
+        convo::isr::PayloadClosureDescriptor descriptor {};
+    };
+
+    // evidence root の排他。emit の実行と publish 証跡の登録を数え、切り替えは 0 になるまで待つ。
+    // 待ちはすべて timeout 付き（無限待ちの経路を作らない）。
+    class EvidenceRootGate
+    {
+    public:
+        // begin 用。active_ と noteInFlight_ を同じ区間で立てる。
+        [[nodiscard]] bool enterPublish() noexcept
+        {
+            try
+            {
+                std::lock_guard<std::mutex> lock (mutex_);
+                if (closing_)
+                    return false;
+
+                ++active_;
+                ++noteInFlight_;
+                return true;
+            }
+            catch (...)
+            {
+                bumpGateFailure();
+                return false;
+            }
+        }
+
+        // begin の終端。noteInFlight_ は descriptor まで残す。
+        void leavePublish() noexcept
+        {
+            try
+            {
+                {
+                    std::lock_guard<std::mutex> lock (mutex_);
+                    if (active_ > 0) --active_;
+                    else bumpGateFailure();
+                }
+                condition_.notify_all();
+            }
+            catch (...) { bumpGateFailure(); }
+        }
+
+        // emit 用。
+        [[nodiscard]] bool enter() noexcept
+        {
+            try
+            {
+                std::lock_guard<std::mutex> lock (mutex_);
+                if (closing_)
+                    return false;
+
+                ++active_;
+                return true;
+            }
+            catch (...)
+            {
+                bumpGateFailure();
+                return false;
+            }
+        }
+
+        void leave() noexcept
+        {
+            try
+            {
+                {
+                    std::lock_guard<std::mutex> lock (mutex_);
+                    if (active_ > 0) --active_;
+                    else bumpGateFailure();
+                }
+                condition_.notify_all();
+            }
+            catch (...) { bumpGateFailure(); }
+        }
+
+        void noteEnd() noexcept
+        {
+            try
+            {
+                {
+                    std::lock_guard<std::mutex> lock (mutex_);
+                    if (noteInFlight_ > 0) --noteInFlight_;
+                    else bumpGateFailure();
+                }
+                condition_.notify_all();
+            }
+            catch (...) { bumpGateFailure(); }
+        }
+
+        [[nodiscard]] bool closeAndDrain (std::chrono::milliseconds timeout) noexcept
+        {
+            try
+            {
+                std::unique_lock<std::mutex> lock (mutex_);
+                closing_ = true;
+                return condition_.wait_for (lock, timeout, [this]
+                {
+                    return active_ == 0 && noteInFlight_ == 0;
+                });
+            }
+            catch (...)
+            {
+                bumpGateFailure();
+                try
+                {
+                    std::lock_guard<std::mutex> lock (mutex_);
+                    closing_ = false;
+                }
+                catch (...) { /* 閉じたまま。以後の切り替えは timeout で失敗する */ }
+                return false;
+            }
+        }
+
+        // 失敗の計上は呼出し側が 1 回だけ行う（open 自身は数えない）。
+        [[nodiscard]] bool open() noexcept
+        {
+            if (consumeFailNextOpenForTest())
+                return false;                        // closing_ は変えない
+
+            try
+            {
+                {
+                    std::lock_guard<std::mutex> lock (mutex_);
+                    closing_ = false;
+                }
+                condition_.notify_all();
+                return true;
+            }
+            catch (...)
+            {
+                return false;                        // 閉じたまま（fail-closed）。計上しない
+            }
+        }
+
+        [[nodiscard]] int activeCountForTest() const noexcept
+        {
+            try
+            {
+                std::lock_guard<std::mutex> lock (mutex_);
+                return active_;
+            }
+            catch (...) { return -1; }
+        }
+
+        [[nodiscard]] int noteInFlightCountForTest() const noexcept
+        {
+            try
+            {
+                std::lock_guard<std::mutex> lock (mutex_);
+                return noteInFlight_;
+            }
+            catch (...) { return -1; }
+        }
+
+        [[nodiscard]] bool isClosedForTest() const noexcept
+        {
+            try
+            {
+                std::lock_guard<std::mutex> lock (mutex_);
+                return closing_;
+            }
+            catch (...) { return true; }
+        }
+
+        [[nodiscard]] std::uint64_t gateFailureCount() const noexcept
+        {
+            return convo::consumeAtomic (gateFailure_, std::memory_order_relaxed);
+        }
+
+        // open() の失敗を呼出し側が 1 回だけ計上する（open 自身は数えない）。
+        void noteGateFailure() noexcept
+        {
+            bumpGateFailure();
+        }
+
+    private:
+        void bumpGateFailure() noexcept
+        {
+            convo::fetchAddAtomic (gateFailure_, std::uint64_t { 1 }, std::memory_order_relaxed);
+        }
+
+        [[nodiscard]] bool consumeFailNextOpenForTest() noexcept
+        {
+#if defined(CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS)
+            return convo::exchangeAtomic (failNextOpenForTest_, false, std::memory_order_acq_rel);
+#else
+            return false;
+#endif
+        }
+
+        mutable std::mutex mutex_;
+        std::condition_variable condition_;          // テスト用の切り替えでだけ待つ
+        std::atomic<std::uint64_t> gateFailure_ { 0 };
+        bool closing_ = false;
+        int active_ = 0;                             // emit と begin の実行中
+        int noteInFlight_ = 0;                       // begin 済みで descriptor 未完の publish 証跡
+
+#if defined(CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS)
+    public:
+        void failNextOpenForTest() noexcept
+        {
+            convo::publishAtomic (failNextOpenForTest_, true, std::memory_order_release);
+        }
+    private:
+        std::atomic<bool> failNextOpenForTest_ { false };
+#endif
+    };
+
+    class GateLeave
+    {
+    public:
+        explicit GateLeave (EvidenceRootGate& gate) noexcept : gate_(gate) {}
+        ~GateLeave() noexcept { gate_.leave(); }
+        GateLeave (const GateLeave&) = delete;
+        GateLeave& operator= (const GateLeave&) = delete;
+
+    private:
+        EvidenceRootGate& gate_;
+    };
+
+    class PublishGateLeave
+    {
+    public:
+        explicit PublishGateLeave (EvidenceRootGate& gate) noexcept : gate_(gate) {}
+        ~PublishGateLeave() noexcept { gate_.leavePublish(); }
+        PublishGateLeave (const PublishGateLeave&) = delete;
+        PublishGateLeave& operator= (const PublishGateLeave&) = delete;
+
+    private:
+        EvidenceRootGate& gate_;
+    };
+
+    class FlushGuardRelease
+    {
+    public:
+        explicit FlushGuardRelease (AudioEngine& engine) noexcept : engine_(engine) {}
+        ~FlushGuardRelease() noexcept
+        {
+            convo::publishAtomic (engine_.closureEvidenceFlushGuard_, false, std::memory_order_release);
+        }
+        FlushGuardRelease (const FlushGuardRelease&) = delete;
+        FlushGuardRelease& operator= (const FlushGuardRelease&) = delete;
+
+    private:
+        AudioEngine& engine_;
+    };
+
+    class NoteEnd
+    {
+    public:
+        NoteEnd (AudioEngine& engine, bool counted) noexcept : engine_(engine), counted_(counted) {}
+        ~NoteEnd() noexcept
+        {
+            if (counted_)
+                engine_.evidenceRootGate_.noteEnd();
+        }
+        NoteEnd (const NoteEnd&) = delete;
+        NoteEnd& operator= (const NoteEnd&) = delete;
+
+    private:
+        AudioEngine& engine_;
+        bool counted_ = false;
+    };
+
+    [[nodiscard]] ClosurePublishRegistration
+        noteClosurePublishBeginNonRt (const RuntimePublishWorld& world) noexcept;
+    void noteClosureEvidenceDescriptorNonRt (const RuntimePublishWorld& world,
+                                             ClosurePublishRegistration reg) noexcept;
+    void flushClosureEvidenceNonRt (bool force) noexcept;
+    void flushClosureEvidenceLocked (bool force) noexcept;
+    [[nodiscard]] bool tryAcquireClosureFlushGuard (std::chrono::milliseconds timeout) noexcept;
+    [[nodiscard]] bool lockClosureEvidence() noexcept;
+    [[nodiscard]] convo::isr::ClosureWriteOutcome
+        writeClosureEvidence (const PendingClosureEvidence& pending,
+                              const convo::isr::ClosureValidationResult& validation,
+                              const std::filesystem::path& outputPath) noexcept;
+    [[nodiscard]] convo::isr::PayloadClosureDescriptor
+        buildClosureDescriptorFromWorld (const RuntimePublishWorld& world) const;
+    void bumpRootSwitchFailure() noexcept;
+    void bumpSlotExhausted() noexcept;
+    void bumpReopenFailure() noexcept;
+    void bumpGateFailure() noexcept;
+    void waitAtPublishPausePoint (int stage) noexcept;
+    void waitAtEmitPausePoint() noexcept;
+
     void onHealthEvent(const convo::HealthEvent& event) noexcept;  // ★ P1-8: HealthMonitor コールバック
     // [work37 Phase 4.1] PolicyEngine RecoveryAction コールバック
     void executeRecoveryAction(convo::RecoveryAction action) noexcept;
@@ -6077,6 +6387,42 @@ public:
 
     convo::isr::DSPQuarantineManager dspQuarantineManager_;
     convo::isr::ClosureGraphWalker closureGraphWalker_;
+
+    //=== 段階2: closure evidence の状態 ===//
+    //   pending / inFlight は closureEvidenceMutex_ が守る。inFlight は flush guard 保持中だけ触る。
+    //   evidenceRoot_ は evidenceRootGate_ が排他し、切り替えは flush guard 保持中に行う。
+    mutable std::mutex closureEvidenceMutex_;
+    std::atomic<bool> closureEvidenceFlushGuard_ { false };
+    PendingClosureEvidence closureEvidencePending_ {};
+    PendingClosureEvidence closureEvidenceInFlight_ {};
+    bool closureEvidenceInFlightActive_ = false;
+    std::int64_t closureEvidenceLastFlushTicks_ = 0;
+    std::filesystem::path closureEvidenceOutputPath_ {};
+    std::uint32_t closureEvidenceSlot_ = convo::isr::kNoClosureSlot;
+    std::filesystem::path evidenceRoot_ {};
+    EvidenceRootGate evidenceRootGate_;
+    std::atomic<bool> closureEvidenceEnabled_ { true };
+    std::atomic<std::uint64_t> closureEvidenceRootSwitchFailureCount_ { 0 };
+    std::atomic<std::uint64_t> closureEvidenceSlotExhaustedCount_ { 0 };
+    std::atomic<std::uint64_t> closureEvidenceReopenFailureCount_ { 0 };
+    std::atomic<std::uint64_t> closureEvidenceLockFailureCount_ { 0 };
+    std::atomic<std::uint64_t> closureEvidenceBuildFailureCount_ { 0 };
+    std::atomic<std::uint64_t> closureEvidenceEmptyDescriptorCount_ { 0 };
+    std::atomic<std::uint64_t> closureEvidenceEmptyTopologyPublishCount_ { 0 };
+    std::atomic<std::uint64_t> closureEvidenceValidationUnsupportedCount_ { 0 };
+    std::atomic<std::uint64_t> closureEvidenceRestoreCount_ { 0 };
+    std::atomic<std::uint64_t> closureEvidenceRestoreSkippedCount_ { 0 };
+#if defined(CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS)
+    // テスト専用の停止点（T21e / T21f / T21g / T21j）。Production ビルドには存在しない。
+    std::atomic<bool> pauseEmitRequested_ { false };
+    std::atomic<bool> pauseEmitReached_ { false };
+    std::atomic<bool> pauseEmitRelease_ { false };
+    std::atomic<bool> pausePublishRequested_ { false };
+    std::atomic<bool> pausePublishReached_ { false };
+    std::atomic<bool> pausePublishRelease_ { false };
+    std::atomic<int> pausePublishStage_ { 0 };
+#endif
+
     convo::isr::DebugRuntime debugRuntime_;
     // ★ A2: retireRuntime_ / retireRuntimeEx_ moved into RuntimeWorldAuthority::lifetime_
     //   (sole owner). AudioEngine reaches them only via worldAuthority_.lifetime().
@@ -6280,6 +6626,78 @@ public:
             m_retireRouter->publishEpoch();
             tryReclaimResources();
         }
+
+
+public:
+    //=== 段階2: closure evidence テスト専用 seam（production からは呼ばない） ===//
+    [[nodiscard]] bool setEvidenceRootForTest (const std::filesystem::path& root,
+                                               std::chrono::milliseconds timeout);
+    [[nodiscard]] std::filesystem::path closureEvidenceOutputPathForTest();
+    [[nodiscard]] std::filesystem::path evidenceRootSnapshotForTest();
+    void resetEvidenceEmitThrottleForTest() noexcept;
+    void flushNowForTest (bool force) noexcept { flushClosureEvidenceNonRt (force); }
+    void timerCallbackForTest();
+    void noteWorldForTest (const RuntimePublishWorld& world) noexcept;
+    // 登録（begin）と構築（descriptor）を分けて呼ぶ（T19: 登録が emit より前であること）。
+    [[nodiscard]] ClosurePublishRegistration
+        notePublishBeginForTest (const RuntimePublishWorld& world) noexcept;
+    void notePublishDescriptorForTest (const RuntimePublishWorld& world,
+                                       ClosurePublishRegistration reg) noexcept;
+    void dumpWorldLifecycleAuditForTest() noexcept;
+    // M8: gate の 1 サイクル（enterPublish + noteEnd + leavePublish）を回す。
+    void gateCycleForTest() noexcept;
+    // 注入した pending の ticket を返す（M5 の期待値照合に使う）。
+    [[nodiscard]] std::uint64_t injectPendingForTest (const convo::isr::PayloadClosureDescriptor& descriptor,
+                                                      std::uint64_t generation,
+                                                      std::uint64_t sequenceId) noexcept;
+    [[nodiscard]] bool hasPendingForTest() const noexcept;
+    void setEnabledForTest (bool enabled) noexcept;
+    void throttleTimerFlushForTest() noexcept;
+    void resetTimerFlushThrottleForTest() noexcept;
+    [[nodiscard]] convo::isr::PayloadClosureDescriptor
+        buildDescriptorForTest (const RuntimePublishWorld& world) const;
+    [[nodiscard]] bool runPrecheckForTest (const RuntimePublishWorld& world) noexcept;
+    void emitEvidenceNowForTest (bool force) noexcept { emitEvidenceTickNonRt (force); }
+    void holdFlushGuardForTest() noexcept;
+    void releaseFlushGuardForTest() noexcept;
+    [[nodiscard]] std::uint32_t closureEvidenceSlotForTest() const noexcept { return closureEvidenceSlot_; }
+    [[nodiscard]] std::uint64_t rootSwitchFailureCountForTest() const noexcept;
+    [[nodiscard]] std::uint64_t slotExhaustedCountForTest() const noexcept;
+    [[nodiscard]] std::uint64_t reopenFailureCountForTest() const noexcept;
+    [[nodiscard]] std::uint64_t gateFailureCountForTest() const noexcept;
+    [[nodiscard]] bool isGateClosedForTest() const noexcept { return evidenceRootGate_.isClosedForTest(); }
+    [[nodiscard]] int gateActiveCountForTest() const noexcept { return evidenceRootGate_.activeCountForTest(); }
+    [[nodiscard]] int gateNoteInFlightForTest() const noexcept { return evidenceRootGate_.noteInFlightCountForTest(); }
+
+    struct ClosureEvidenceCountersForTest
+    {
+        std::uint64_t rootSwitchFailure = 0;
+        std::uint64_t slotExhausted = 0;
+        std::uint64_t reopenFailure = 0;
+        std::uint64_t gateFailure = 0;
+        std::uint64_t lockFailure = 0;
+        std::uint64_t buildFailure = 0;
+        std::uint64_t emptyDescriptor = 0;
+        std::uint64_t emptyTopologyPublish = 0;
+        std::uint64_t validationUnsupported = 0;
+        std::uint64_t restore = 0;
+        std::uint64_t restoreSkipped = 0;
+        convo::isr::ClosureEvidenceCounters store {};
+    };
+
+    [[nodiscard]] ClosureEvidenceCountersForTest countersForTest() const noexcept;
+
+#if defined(CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS)
+    [[nodiscard]] std::uint64_t latestIssuedTicketForTest() const noexcept;
+    void failNextGateOpenForTest() noexcept { evidenceRootGate_.failNextOpenForTest(); }
+    void pauseEmitInsideIoForTest() noexcept;
+    void resumeEmitInsideIoForTest() noexcept;
+    [[nodiscard]] bool pauseEmitReachedForTest() const noexcept;
+    void pausePublishBetweenBeginAndDescriptorForTest() noexcept;
+    void pausePublishAfterTicketRegistrationForTest() noexcept;
+    void resumePublishEvidenceForTest() noexcept;
+    [[nodiscard]] bool pausePublishReachedForTest() const noexcept;
+#endif
 
 };
 

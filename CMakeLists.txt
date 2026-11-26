@@ -1521,6 +1521,8 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     target_sources(ISREvidenceExporterTests PRIVATE
         src/tests/ISREvidenceExporterTests.cpp
         src/audioengine/ISREvidenceExporter.cpp
+        src/audioengine/ISRClosureArtifactStore.cpp
+        src/audioengine/ISREvidenceRunIdentity.cpp
     )
     target_include_directories(ISREvidenceExporterTests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1535,6 +1537,8 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1
         JUCE_USE_SIMD=1
         _UNICODE UNICODE NOMINMAX _CRT_SECURE_NO_WARNINGS
+        # ★ 段階2: Store のテスト専用 seam（slotForPathForTest / failNextRegisterPathForTest）
+        CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS=1
     )
     target_compile_options(ISREvidenceExporterTests PRIVATE /utf-8 /EHsc)
     add_test(NAME ISREvidenceExporterTests COMMAND ISREvidenceExporterTests)
@@ -1993,6 +1997,8 @@ set(CONVOPEQ_ALL_SOURCES
         src/audioengine/ISRRTExecution.cpp
             src/audioengine/ISRDSPHandle.cpp
                 src/audioengine/ISRClosure.cpp
+                src/audioengine/ISRClosureArtifactStore.cpp
+                src/audioengine/ISREvidenceRunIdentity.cpp
                 src/audioengine/ISRPayloadTier.cpp
                 src/audioengine/ISRHB.cpp
                 src/audioengine/ISRRetire.cpp
@@ -2790,6 +2796,8 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         src/tests/AudioEngineHarness/N1BypassAudioAnalysis.cpp
         src/tests/AudioEngineHarness/STG8RecoveryObligationTests.cpp
         src/tests/AudioEngineHarness/EngineInstanceCountTests.cpp
+        # ★ 段階2: closure evidence の実測化（T1〜T21。--closure-evidence で実行）
+        src/tests/AudioEngineHarness/ClosureEvidenceTests.cpp
     src/tests/AudioEngineHarness/B2DiagSinkTests.cpp
     src/tests/AudioEngineHarness/A2A3aQuarantineTests.cpp
         src/tests/AudioEngineHarness/RtMeasureRingTests.cpp
@@ -2838,6 +2846,8 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     target_compile_definitions(AudioEngineHarness PRIVATE
         CONVOPEQ_STANDALONE_ONLY=1
         CONVOPEQ_UNIT_TESTS=1
+        # ★ 段階2: closure evidence のテスト専用 seam（pause hook / open 失敗注入）
+        CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS=1
         # ★ WORK113 (2026-11-19): exitReader の interleaving 検証 seam（DQ-W1）を使う。
         #   このマクロは本ターゲット（テスト）だけに定義する。製品ビルドには入らない。
         CONVOPEQ_ENABLE_DRAIN_TEST_FACTORY=1
