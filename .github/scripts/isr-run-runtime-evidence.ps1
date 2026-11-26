@@ -120,20 +120,47 @@ function New-FallbackArtifactObject {
         }
         "payload_tier_report.json" {
             return @{
-                schema        = "payload_tier_report_v1"
-                provenance    = "synthesized"
-                status        = "not_measured"
-                violations    = 0
-                families      = @(
-                    @{ name = "activeNode"; tier = "InlineImmutable" },
-                    @{ name = "fadingNode"; tier = "ImmutableShared" },
-                    @{ name = "transitionNext"; tier = "ImmutableShared" },
-                    @{ name = "retireSlot"; tier = "MutableAuthority" }
-                )
-                generatedAtNs = $GeneratedAtNs
-                runId         = $RunId
-                synthesized   = $true
-                reason        = "the runtime did not produce this artifact in this run"
+                schema               = "payload_tier_report_v1"
+                provenance           = "synthesized"
+                status               = "not_measured"
+                transitionObserved   = $false
+                topologyPublishCount = 0
+                measurementComplete  = $false
+                families             = @()
+                familyObservations   = @{
+                    activeNode     = 0
+                    fadingNode     = 0
+                    transitionNext = 0
+                    fadingAndTransitionNextShareRuntimeUuid = $false
+                }
+                aggregateValidation  = @{
+                    descriptorCount       = 0
+                    evaluated             = 0
+                    notEvaluated          = 0
+                    accepted              = 0
+                    rejected              = 0
+                    skippedEmptyTopology  = 0
+                    rejectedInvalidTier   = 0
+                    rejectedForbiddenTier = 0
+                    rejectedRtLocalLeak   = 0
+                    rejectedExternalPinnedWithoutLifetime = 0
+                    rejectedInlineImmutableWithExternalResource = 0
+                }
+                nodeTierScan         = @{
+                    nodeCount           = 0
+                    rtLocalOnlyCount    = 0
+                    forbiddenCount      = 0
+                    invalidCount        = 0
+                    externalPinnedCount = 0
+                }
+                historyOverflowCount = 0
+                historyRetained      = 0
+                violations           = 0
+                rtLocalLeaks         = 0
+                generatedAtNs        = $GeneratedAtNs
+                runId                = $RunId
+                synthesized          = $true
+                reason               = "the runtime did not produce this artifact in this run"
             }
         }
         "hb_graph_trace.json" {

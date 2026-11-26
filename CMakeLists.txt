@@ -2018,6 +2018,7 @@ set(CONVOPEQ_ALL_SOURCES
                 src/audioengine/ISRClosureGraphWalker.cpp
                 src/audioengine/ISRDebugRuntime.cpp
                 src/audioengine/ISRRetireLatencyReport.cpp   # ★ 段階3: retire latency レポート producer
+                src/audioengine/ISRPayloadTierEvidence.cpp   # ★ 段階4: payload tier レポート producer
                 src/audioengine/ISRRetireRuntimeEx.cpp
                 src/audioengine/FrozenRuntimeWorld.cpp          # ★ Phase4
                 src/audioengine/ISREvidenceExporter.cpp
@@ -2801,6 +2802,8 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         src/tests/AudioEngineHarness/ClosureEvidenceTests.cpp
         # ★ 段階3: retire_latency_report の実測 producer（R3-01〜R3-12。--retire-latency-report で実行）
         src/tests/AudioEngineHarness/RetireLatencyReportTests.cpp
+        # ★ 段階4: payload_tier_report の実測 producer（P1〜P10。--payload-tier-evidence で実行）
+        src/tests/AudioEngineHarness/PayloadTierEvidenceTests.cpp
     src/tests/AudioEngineHarness/B2DiagSinkTests.cpp
     src/tests/AudioEngineHarness/A2A3aQuarantineTests.cpp
         src/tests/AudioEngineHarness/RtMeasureRingTests.cpp
@@ -2941,6 +2944,9 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     #   エンジンを起動しない軽量テスト。recorder は専用プロセスなので singleton を占有できる。
     add_test(NAME RetireLatencyReport COMMAND AudioEngineHarness --retire-latency-report)
     set_tests_properties(RetireLatencyReport PROPERTIES TIMEOUT 180)
+    # ★ 段階4: payload_tier_report の実測 producer（P1〜P10。engine を起動しない軽量テスト）。
+    add_test(NAME PayloadTierEvidence COMMAND AudioEngineHarness --payload-tier-evidence)
+    set_tests_properties(PayloadTierEvidence PROPERTIES TIMEOUT 180)
     # V-08: structural checks must inspect THIS worktree, explicitly.
     set_tests_properties(AudioEngineHarness PROPERTIES ENVIRONMENT "CONVOPEQ_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}")
 

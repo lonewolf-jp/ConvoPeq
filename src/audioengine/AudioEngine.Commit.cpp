@@ -255,7 +255,14 @@ inline void forceSemanticTransactionState(std::atomic<std::uint8_t>& state,
     const bool hasFading = (world.topology.fadingRuntimeUuid != 0);
 
     if (!hasActive && !hasFading && !hasTransitionNext)
+    {
+        // ★ 段階4: トポロジが無い publish は tier 評価の対象外。descriptor を作らず、
+        //   評価成功として数えない（skippedEmptyTopology だけを増やす）。
+        convo::isr::PayloadTierAggregateObservation emptyObservation;
+        emptyObservation.emptyTopology = true;
+        payloadTierRecorder_.recordAggregate (emptyObservation);
         return true;
+    }
 
     // ★ 段階2: descriptor の構築は makeClosureDescriptorFromWorld に集約する
     //   （precheck と publish 後の証跡が同じ関数を使う。内容は従来と同一）。
@@ -270,7 +277,26 @@ inline void forceSemanticTransactionState(std::atomic<std::uint8_t>& state,
     descriptor.pinnedLifetime = true;
 
     const bool closureValid = closureGraphWalker_.validateGraph(closure);
-    const bool precheckValid = precheckRuntimePublication(closure, descriptor);
+
+    // ★ 段階4: aggregate precheck の内訳を受け取る（判定は 1 回だけ）。
+    convo::isr::RuntimeIntentCoordinator::PrecheckResult precheckResult;
+    const bool precheckValid = precheckRuntimePublicationDetailed (closure, descriptor, precheckResult);
+
+    // ★ 段階4: aggregate validator の実測を記録する。family 別の判定ではない。
+    convo::isr::PayloadTierAggregateObservation aggregateObservation;
+    aggregateObservation.descriptorBuilt = true;
+    aggregateObservation.closureValidated = precheckResult.closureValidated;
+    aggregateObservation.closureValid = precheckResult.closureValid;
+    aggregateObservation.tierEvaluated = precheckResult.tierEvaluated;
+    aggregateObservation.tierRejectReason = precheckResult.tierRejectReason;
+    aggregateObservation.allowed = precheckValid;
+    payloadTierRecorder_.recordAggregate (aggregateObservation);
+
+    // walker と precheck 内 ClosureValidator は同じ closure を同じ判定器に通す。
+    // 食い違ったら観測の前提が壊れているので、観測失敗として数える（設計 §4.2）。
+    if (closureValid != precheckResult.closureValid)
+        payloadTierRecorder_.recordObservationFailure();
+
     if (!closureValid || !precheckValid) {
         return rejectWithEvidence("closure_or_precheck_invalid");
     }
@@ -779,7 +805,14 @@ void AudioEngine::noteClosureEvidenceDescriptorNonRt (const RuntimePublishWorld&
     NoteEnd noteEnd { *this, reg.counted };
 
     if (reg.ticket == 0)
+    {
+        // ★ 段階4: closure evidence の登録が無かったトポロジ付き publish は、
+        //   payload tier の観測機会を失ったものとして数える（測定失敗にはしない）。
+        if (world.topology.runtimeUuid != 0u || world.topology.fadingRuntimeUuid != 0u)
+            payloadTierRecorder_.recordObservationSkipped();
+
         return;
+    }
 
     waitAtPublishPausePoint (2);                   // テスト専用（マクロの内側）
 
@@ -790,8 +823,14 @@ void AudioEngine::noteClosureEvidenceDescriptorNonRt (const RuntimePublishWorld&
         {
             convo::fetchAddAtomic (closureEvidenceEmptyDescriptorCount_, std::uint64_t { 1 },
                                    std::memory_order_relaxed);
+            payloadTierRecorder_.recordObservationFailure();
             return;
         }
+
+        // ★ 段階4: family role と node tier は descriptor 構築直後に 1 回だけ記録する。
+        //   pending slot は単一で後続 publish に上書きされるため、flush 時に集計しない。
+        payloadTierRecorder_.recordPublishedClosure (
+            makePayloadTierPublishedObservation (world, descriptor));
 
         const std::uint32_t closureId = descriptor.closureId;
 
@@ -824,7 +863,63 @@ void AudioEngine::noteClosureEvidenceDescriptorNonRt (const RuntimePublishWorld&
     {
         convo::fetchAddAtomic (closureEvidenceBuildFailureCount_, std::uint64_t { 1 },
                                std::memory_order_relaxed);
+        payloadTierRecorder_.recordObservationFailure();
     }
+}
+
+convo::isr::PayloadTierPublishedObservation
+AudioEngine::makePayloadTierPublishedObservation (const RuntimePublishWorld& world,
+                                                  const convo::isr::PayloadClosureDescriptor& descriptor) const noexcept
+{
+    convo::isr::PayloadTierPublishedObservation observation;
+
+    observation.hasActive = (world.topology.runtimeUuid != 0u);
+    observation.hasFading = (world.topology.fadingRuntimeUuid != 0u
+                             && world.topology.fadingRuntimeUuid != world.topology.runtimeUuid);
+    observation.hasTransitionNext = (world.topology.fadingRuntimeUuid != 0u);
+    observation.fadingAndTransitionNextShareRuntimeUuid =
+        observation.hasFading && observation.hasTransitionNext;
+
+    const std::size_t expectedNodes = (observation.hasActive ? 1u : 0u)
+                                      + (observation.hasFading ? 1u : 0u)
+                                      + (observation.hasTransitionNext ? 1u : 0u);
+    observation.rolesResolved = (descriptor.nodes.size() == expectedNodes);
+
+    for (const auto& node : descriptor.nodes)
+    {
+        ++observation.nodeCount;
+
+        switch (convo::isr::payloadTierFromValue (node.payloadTier))
+        {
+            case convo::isr::PayloadTier::ExternalPinned: ++observation.externalPinnedCount; break;
+            case convo::isr::PayloadTier::RTLocalOnly:    ++observation.rtLocalOnlyCount;    break;
+            case convo::isr::PayloadTier::Forbidden:      ++observation.forbiddenCount;      break;
+            case convo::isr::PayloadTier::Invalid:        ++observation.invalidCount;        break;
+            case convo::isr::PayloadTier::InlineImmutable:
+            case convo::isr::PayloadTier::ImmutableShared:
+                break;
+        }
+    }
+
+    if (! observation.rolesResolved)
+        return observation;   // role が確定できない。tier を推測して割り当てない。
+
+    // builder の append 順（active → fading → transitionNext）に対応させる。
+    std::size_t nodeIndex = 0;
+
+    if (observation.hasActive)
+        observation.activeTier =
+            convo::isr::payloadTierFromValue (descriptor.nodes[nodeIndex++].payloadTier);
+
+    if (observation.hasFading)
+        observation.fadingTier =
+            convo::isr::payloadTierFromValue (descriptor.nodes[nodeIndex++].payloadTier);
+
+    if (observation.hasTransitionNext)
+        observation.transitionNextTier =
+            convo::isr::payloadTierFromValue (descriptor.nodes[nodeIndex++].payloadTier);
+
+    return observation;
 }
 
 bool AudioEngine::lockClosureEvidence() noexcept
@@ -1525,9 +1620,15 @@ void AudioEngine::emitDebugEvidenceArtifactsNonRt() noexcept
     // 既存挙動の維持: atomic dot-call scan は証跡モードに関係なく毎秒 1 ファイル書く。
     // 証跡モードでは emitCIArtifacts が同じ処理を含むため、二重に書かない。
     if (convo::isr::isEvidenceEmissionEnabledNow())
+    {
         debugRuntime_.emitCIArtifacts();
+        // ★ 段階4: payload tier report の定期出力（証跡モードのときだけ）。
+        writePayloadTierEvidenceNonRt();
+    }
     else
+    {
         debugRuntime_.runAtomicDotCallScan();
+    }
 }
 
 // ★ 段階3修正2 (3-1): Shadow Compare の累積カウンタを publish ごとに書く。
@@ -1553,6 +1654,45 @@ void AudioEngine::emitFinalRetireEvidenceNonRt() noexcept
 
     GateLeave gateLeave { evidenceRootGate_ };
     debugRuntime_.emitFinalViolationReport();
+}
+
+// ★ 段階4: payload tier report の実測出力。gate 保持中に、累積カウンタから report を
+//   組み立てて atomic write する。通常 Release では述語で早期 return する。
+void AudioEngine::writePayloadTierEvidenceNonRt() noexcept
+{
+    if (! convo::isr::isEvidenceEmissionEnabledNow())
+        return;
+
+    try
+    {
+        convo::isr::PayloadTierReportInput input;
+        input.snapshot = payloadTierRecorder_.snapshot();
+        input.runId = convo::isr::runtimeEvidenceRunId();
+        input.processToken = convo::isr::evidenceProcessToken();
+        input.generatedAtNs = convo::isr::evidenceNowNs();
+
+        const auto json = convo::isr::buildPayloadTierReportJson (input);
+        (void) convo::isr::writePayloadTierReportAtomic (
+            evidenceRoot_ / "payload_tier_report.json", json);
+    }
+    catch (...)
+    {
+        // 生成・書込みに失敗した report は残さない（manifest 側で measured=false になる）。
+    }
+}
+
+// ★ 段階4: 最終 payload tier report を engine の root に書き、最終 manifest より前に
+//   確定させる（retire report と同じ形。gate はこの関数が取る）。
+void AudioEngine::emitFinalPayloadTierEvidenceNonRt() noexcept
+{
+    if (! convo::isr::isEvidenceEmissionEnabledNow())
+        return;
+
+    if (! evidenceRootGate_.enter())
+        return;
+
+    GateLeave gateLeave { evidenceRootGate_ };
+    writePayloadTierEvidenceNonRt();
 }
 
 // ★ 段階3修正 (Major 2C): reject 経路の ownership closure も evidenceRoot_ に書く。

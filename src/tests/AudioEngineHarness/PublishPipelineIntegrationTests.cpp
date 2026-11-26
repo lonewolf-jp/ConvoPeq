@@ -1506,6 +1506,8 @@ int runClosureEvidenceTests();
 int runClosureEvidencePureTests();
 // RetireLatencyReportTests.cpp (段階3: retire_latency_report.json の実測 producer)
 int runRetireLatencyReportTests();
+// PayloadTierEvidenceTests.cpp (段階4: payload_tier_report.json の実測 producer)
+int runPayloadTierEvidenceTests();
 
 int main(int argc, char* argv[])
 {
@@ -1525,6 +1527,10 @@ int main(int argc, char* argv[])
     //   エンジンを起動しない軽量テスト。既定スイートには入れない。
     if (argc >= 2 && std::string(argv[1]) == "--retire-latency-report")
         return runRetireLatencyReportTests();
+    // ★ 段階4: payload_tier_report の実測 producer 契約（P1〜P10）。
+    //   エンジンを起動しない軽量テスト。既定スイートには入れない。
+    if (argc >= 2 && std::string(argv[1]) == "--payload-tier-evidence")
+        return runPayloadTierEvidenceTests();
 
     // R-106 metric v2: 測定ドライバ（CONVOPEQ_RT_MEASURE_RUN 指定時のみ）。
     if (const char* runBlocks = std::getenv("CONVOPEQ_RT_MEASURE_RUN"))

@@ -517,6 +517,77 @@ int main()
               "A-6e same run and same process token is measured");
     }
 
+    // ★ 段階4: payload tier report も producer 所有。processToken / runId を独立に照合する。
+    {
+        const auto payloadDir = root / "a6p";
+        std::error_code mkEc;
+        std::filesystem::create_directories(payloadDir, mkEc);
+
+        const auto payloadBody = [](const std::string& runId, const std::string& token) {
+            return std::string("{\"artifact\":\"payload_tier_report.json\","
+                               "\"schema\":\"payload_tier_report_v1\",\"provenance\":\"runtime\","
+                               "\"status\":\"generated\",\"violations\":0,\"rtLocalLeaks\":0,"
+                               "\"measurementComplete\":true,\"transitionObserved\":false,"
+                               "\"topologyPublishCount\":1,\"families\":[],"
+                               "\"runId\":\"" + runId + "\","
+                               "\"processToken\":\"" + token + "\","
+                               "\"generatedAtNs\":987654321}");
+        };
+
+        writeFile(payloadDir / "payload_tier_report.json",
+                  payloadBody(convo::isr::runtimeEvidenceRunId(), convo::isr::evidenceProcessToken()));
+
+        convo::isr::EvidenceExporter payloadExporter;
+        payloadExporter.exportEvidence(nullptr, 0, /*forceFullEvidence=*/true, payloadDir);
+        const auto payloadManifest = readFile(payloadDir / "evidence_manifest.json");
+        const auto sameRunPayload = detailFor(payloadManifest, "payload_tier_report.json");
+        check(fieldOf(sameRunPayload, "measured") == "true",
+              "A-6f payload report of this run is measured", fieldOf(sameRunPayload, "reason"));
+        check(fieldOf(sameRunPayload, "source") == "runtime",
+              "A-6g payload report source is runtime", fieldOf(sameRunPayload, "source"));
+
+        // (a) 別プロセスの token は stale。
+        writeFile(payloadDir / "payload_tier_report.json",
+                  payloadBody(convo::isr::runtimeEvidenceRunId(), "1-deadbeefdeadbeef"));
+        payloadExporter.exportEvidence(nullptr, 0, /*forceFullEvidence=*/true, payloadDir);
+        const auto stalePayload = detailFor(readFile(payloadDir / "evidence_manifest.json"),
+                                            "payload_tier_report.json");
+        check(fieldOf(stalePayload, "measured") == "false",
+              "A-6h stale payload process token is not measured");
+        check(fieldOf(stalePayload, "reason") == "stale_process_token",
+              "A-6i stale payload reason", fieldOf(stalePayload, "reason"));
+
+        // (b) 別 run の runId は実測にしない。metadata も書き換えない。
+        writeFile(payloadDir / "payload_tier_report.json",
+                  payloadBody("run-other", convo::isr::evidenceProcessToken()));
+        payloadExporter.exportEvidence(nullptr, 0, /*forceFullEvidence=*/true, payloadDir);
+        const auto otherRunPayload = detailFor(readFile(payloadDir / "evidence_manifest.json"),
+                                               "payload_tier_report.json");
+        check(fieldOf(otherRunPayload, "measured") == "false",
+              "A-6j payload report of another run is not measured");
+        check(fieldOf(otherRunPayload, "reason") == "run_id_mismatch",
+              "A-6k payload run id mismatch reason", fieldOf(otherRunPayload, "reason"));
+        const auto otherRunFile = readFile(payloadDir / "payload_tier_report.json");
+        check(otherRunFile.find("\"runId\":\"run-other\"") != std::string::npos,
+              "A-6l payload runId is not overwritten");
+
+        // (c) producer 所有: runId / generatedAtNs の無い既存ファイルに metadata を足さない。
+        writeFile(payloadDir / "payload_tier_report.json",
+                  "{\"artifact\":\"payload_tier_report.json\","
+                  "\"schema\":\"payload_tier_report_v1\",\"provenance\":\"runtime\","
+                  "\"status\":\"generated\",\"violations\":0}");
+        payloadExporter.exportEvidence(nullptr, 0, /*forceFullEvidence=*/true, payloadDir);
+        const auto barePayload = detailFor(readFile(payloadDir / "evidence_manifest.json"),
+                                           "payload_tier_report.json");
+        check(fieldOf(barePayload, "measured") == "false",
+              "A-6m payload without run identity is not measured");
+        const auto bareFile = readFile(payloadDir / "payload_tier_report.json");
+        check(bareFile.find("runId") == std::string::npos,
+              "A-6n exporter does not attach runId to the producer-owned payload report");
+        check(bareFile.find("generatedAtNs") == std::string::npos,
+              "A-6o exporter does not attach generatedAtNs to the payload report");
+    }
+
     const auto mutation = detailFor(manifest, "mutation_fault_trace.json");
     check(fieldOf(mutation, "measured") == "true", "A-7 exporter-authored trace is measured");
 

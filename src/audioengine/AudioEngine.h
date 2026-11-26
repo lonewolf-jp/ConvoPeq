@@ -113,6 +113,7 @@ class RetryScheduler; // ★ D101-24 Step 1: forward-declared (unique_ptr owners
 #include "SequenceArithmetic.h"  // ★ dash2 §1.6.1 (Phase H): modular sequence arithmetic（PublishReceiptWaiter）
 #include "ISRRuntimeIdentityGenerators.h"
 #include "ISRPayloadTier.h"
+#include "ISRPayloadTierEvidence.h"
 #include "ISRRetire.h"
 #include "ISRShutdown.h"
 #include "ISRRuntimePublicationCoordinator.h"
@@ -4029,6 +4030,10 @@ public:
     void emitDebugEvidenceArtifactsNonRt() noexcept;
     void flushShadowCompareCadenceNonRt() noexcept;
     void emitFinalRetireEvidenceNonRt() noexcept;
+    // ★ 段階4: payload tier report の最終出力（retire report と同じ形。gate を自分で取る）。
+    void emitFinalPayloadTierEvidenceNonRt() noexcept;
+    // gate 保持中に payload tier report を書く（呼出し側が gate を持つ）。
+    void writePayloadTierEvidenceNonRt() noexcept;
     void emitOwnershipClosureEvidenceNonRt() noexcept;
     void exportFinalEvidenceManifestNonRt() noexcept;
 
@@ -4363,6 +4368,10 @@ public:
         noteClosurePublishBeginNonRt (const RuntimePublishWorld& world) noexcept;
     void noteClosureEvidenceDescriptorNonRt (const RuntimePublishWorld& world,
                                              ClosurePublishRegistration reg) noexcept;
+    // ★ 段階4: publish 成功後の closure descriptor から family role と node tier を読む。
+    [[nodiscard]] convo::isr::PayloadTierPublishedObservation
+        makePayloadTierPublishedObservation (const RuntimePublishWorld& world,
+                                             const convo::isr::PayloadClosureDescriptor& descriptor) const noexcept;
     void flushClosureEvidenceNonRt (bool force) noexcept;
     void flushClosureEvidenceLocked (bool force) noexcept;
     [[nodiscard]] bool tryAcquireClosureFlushGuard (std::chrono::milliseconds timeout) noexcept;
@@ -4683,6 +4692,16 @@ public:
     {
         auto& runtimePublicationCoordinator = runtimePublicationBridge_;
         return runtimePublicationCoordinator.precheckPublish(closure, descriptor);
+    }
+
+    // ★ 段階4: 同じ判定を 1 回だけ実行し、closure / tier の内訳を受け取る。
+    [[nodiscard]] inline bool precheckRuntimePublicationDetailed(
+        const convo::isr::PayloadClosureDescriptor& closure,
+        const convo::isr::TieredPayloadDescriptor& descriptor,
+        convo::isr::RuntimeIntentCoordinator::PrecheckResult& result) noexcept
+    {
+        auto& runtimePublicationCoordinator = runtimePublicationBridge_;
+        return runtimePublicationCoordinator.precheckPublishDetailed(closure, descriptor, result);
     }
 
     inline void logUnexpectedRuntimeTransition(const char* origin,
@@ -6478,6 +6497,8 @@ public:
 #endif
 
     convo::isr::DebugRuntime debugRuntime_;
+    // ★ 段階4: payload tier の観測記録（engine 単位・累積カウンタ + 固定長履歴）。
+    convo::isr::PayloadTierEvidenceRecorder payloadTierRecorder_;
     // ★ A2: retireRuntime_ / retireRuntimeEx_ moved into RuntimeWorldAuthority::lifetime_
     //   (sole owner). AudioEngine reaches them only via worldAuthority_.lifetime().
     convo::isr::ShutdownRuntime shutdownRuntime_;
@@ -6712,6 +6733,12 @@ public:
         makeDescriptorForTest (const RuntimePublishWorld& world) const;
     [[nodiscard]] bool runPrecheckForTest (const RuntimePublishWorld& world) noexcept;
     void emitEvidenceNowForTest (bool force) noexcept { emitEvidenceTickNonRt (force); }
+    // ★ 段階4: payload tier recorder の snapshot / 初期化（テスト専用）。
+    [[nodiscard]] convo::isr::PayloadTierEvidenceSnapshot payloadTierEvidenceSnapshotForTest() const noexcept
+    {
+        return payloadTierRecorder_.snapshot();
+    }
+    void resetPayloadTierEvidenceForTest() noexcept { payloadTierRecorder_.resetForTest(); }
     void holdFlushGuardForTest() noexcept;
     void releaseFlushGuardForTest() noexcept;
     [[nodiscard]] std::uint32_t closureEvidenceSlotForTest() const noexcept { return closureEvidenceSlot_; }

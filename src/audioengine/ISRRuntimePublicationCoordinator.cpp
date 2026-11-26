@@ -31,19 +31,33 @@ RuntimeIntentCoordinator::RuntimeIntentCoordinator()
 
 bool RuntimeIntentCoordinator::precheckPublish(const PayloadClosureDescriptor& closure,
                                                     const TieredPayloadDescriptor& descriptor) noexcept {
+    PrecheckResult result;
+    return precheckPublishDetailed(closure, descriptor, result);
+}
+
+bool RuntimeIntentCoordinator::precheckPublishDetailed(const PayloadClosureDescriptor& closure,
+                                                            const TieredPayloadDescriptor& descriptor,
+                                                            PrecheckResult& result) noexcept {
+    result = PrecheckResult {};
+
     ClosureValidator closureValidator;
-    if (!closureValidator.validateClosureGraph(closure)) {
+    result.closureValidated = true;
+    result.closureValid = closureValidator.validateClosureGraph(closure);
+    if (! result.closureValid) {
         convo::publishAtomic(lastRejectCode_, RejectCode::InvalidClosure, std::memory_order_release);
         return false;
     }
 
     PayloadTierValidator tierValidator;
-    if (!tierValidator.isPublishAllowed(descriptor)) {
+    result.tierEvaluated = true;
+    result.tierRejectReason = tierValidator.explainPublishReject(descriptor);
+    if (result.tierRejectReason != TierRejectReason::None) {
         convo::publishAtomic(lastRejectCode_, RejectCode::InvalidPayloadTier, std::memory_order_release);
         return false;
     }
 
     convo::publishAtomic(lastRejectCode_, RejectCode::None, std::memory_order_release);
+    result.allowed = true;
     return true;
 }
 

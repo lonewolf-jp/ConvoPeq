@@ -337,7 +337,8 @@ ArtifactAssessment assessArtifact(const std::filesystem::path& path, bool existe
 //   processToken を持たない旧 artifact は runId の一致で判定し、runId も無いものは
 //   fail-closed（未測定）にする。runId が既定値 runtime-local 同士の旧 artifact だけは
 //   判別材料が無いため許容する（限界として報告に明記する）。
-ArtifactAssessment assessRetireLatencyArtifact (const std::filesystem::path& path,
+// ★ 段階4: payload_tier_report.json も同じ producer 所有契約なので、この判定を共有する。
+ArtifactAssessment assessProducerOwnedArtifact (const std::filesystem::path& path,
                                                 bool existedBeforeExport,
                                                 std::string_view expectedRunId,
                                                 std::string_view expectedProcessToken)
@@ -511,7 +512,7 @@ const char* artifactSource(const char* name) noexcept
         {"publication_failure_log.json", "runtime"},
         {"publication_progress_log.json", "runtime"},
         {"deferred_health.json", "runtime"},
-        {"payload_tier_report.json", "ci"},
+        {"payload_tier_report.json", "runtime"},
         {"retire_latency_report.json", "runtime"},
     };
 
@@ -558,6 +559,8 @@ bool debugEvidenceArtifactListed (const char* name) noexcept
         "shutdown_trace.json",
         "retire_timeline.json",
         "retire_latency_report.json",
+        // ★ 段階4: payload tier report も engine producer が測る artifact。
+        "payload_tier_report.json",
         "publication_failure_log.json",
         "publication_progress_log.json",
         "deferred_health.json"
@@ -618,7 +621,9 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         {"retire_timeline.json", "{\"artifact\":\"retire_timeline.json\",\"schema\":\"retire_timeline_v2\",\"status\":\"not_measured\",\"epochMode\":\"shared\",\"rollbackMode\":\"shared\",\"rollbackReady\":false,\"rollbackFlags\":{\"global\":true,\"publicationOnly\":false,\"crossfadeOnly\":false,\"retirePathOnly\":true},\"totalTransitions\":0,\"laneCounters\":{\"rtIntent\":0,\"coordination\":0,\"epoch\":0,\"reclaim\":0,\"quarantine\":0},\"lifecycleCounters\":{\"visible\":0,\"compareEligible\":0,\"telemetryRetained\":0,\"replayRetainedOptional\":0,\"reclaimEligible\":0,\"reclaimed\":0},\"lifecycleSample\":[],\"reason\":\"retire timeline was not emitted in this run\"}"},
         {"shutdown_trace.json", "{\"artifact\":\"shutdown_trace.json\",\"schema\":\"shutdown_trace_v1\",\"status\":\"not_measured\",\"phase\":0,\"verified\":false,\"sh1_callbackCount\":0,\"sh2_activeCrossfade\":0,\"sh3_pendingRetire\":0,\"sh4_observerCount\":0,\"sh5_lateCallbackCount\":0,\"sh6_postStopEnqueueCount\":0,\"reason\":\"shutdown FSM produced no trace in this run\"}"},
         {"retire_latency_report.json", "{\"artifact\":\"retire_latency_report.json\",\"schema\":\"retire_latency_report_v1\",\"status\":\"not_measured\",\"thresholdNs\":50000000,\"requiredObservations\":59,\"observations\":0,\"maxLatencyNs\":0,\"withinThreshold\":false,\"passed\":false,\"paths\":[],\"completeness\":{\"stage\":{\"valid\":false,\"source\":\"unavailable\"}},\"reason\":\"the runtime produced no retire latency report in this run\"}"},
-        {"payload_tier_report.json", "{\"artifact\":\"payload_tier_report.json\",\"schema\":\"payload_tier_report_v1\",\"status\":\"not_measured\",\"violations\":0,\"reason\":\"payload-tier violations are measured by the CI scenario runner, not by the app\",\"families\":[{\"name\":\"activeNode\",\"tier\":\"InlineImmutable\"},{\"name\":\"fadingNode\",\"tier\":\"ImmutableShared\"},{\"name\":\"transitionNext\",\"tier\":\"ImmutableShared\"},{\"name\":\"retireSlot\",\"tier\":\"MutableAuthority\"}]}"},
+        // ★ 段階4: payload tier report は engine の producer が所有する。exporter は
+        //   実測値を生成せず、未測定の placeholder（新 schema）だけを置く。
+        {"payload_tier_report.json", "{\"artifact\":\"payload_tier_report.json\",\"schema\":\"payload_tier_report_v1\",\"status\":\"not_measured\",\"provenance\":\"runtime\",\"transitionObserved\":false,\"topologyPublishCount\":0,\"measurementComplete\":false,\"reason\":\"the engine producer wrote no payload tier report in this run\",\"families\":[],\"familyObservations\":{\"activeNode\":0,\"fadingNode\":0,\"transitionNext\":0,\"fadingAndTransitionNextShareRuntimeUuid\":false},\"aggregateValidation\":{\"descriptorCount\":0,\"evaluated\":0,\"notEvaluated\":0,\"accepted\":0,\"rejected\":0,\"skippedEmptyTopology\":0,\"rejectedInvalidTier\":0,\"rejectedForbiddenTier\":0,\"rejectedRtLocalLeak\":0,\"rejectedExternalPinnedWithoutLifetime\":0,\"rejectedInlineImmutableWithExternalResource\":0},\"nodeTierScan\":{\"nodeCount\":0,\"rtLocalOnlyCount\":0,\"forbiddenCount\":0,\"invalidCount\":0,\"externalPinnedCount\":0},\"historyOverflowCount\":0,\"historyRetained\":0,\"violations\":0,\"rtLocalLeaks\":0}"},
         {"publication_failure_log.json", failureLogJson.c_str()},
         {"publication_progress_log.json", progressLogJson.c_str()},
         {"deferred_health.json", deferredHealthJson.c_str()}
@@ -688,18 +693,20 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         }
 
         const bool exists = fileExistsAndNonEmpty(path);
-        const bool isRetireLatency = (std::string_view (name) == "retire_latency_report.json");
+        // ★ 段階4: producer 所有 artifact。exporter は既存ファイルの metadata を補わない。
+        const bool isProducerOwned = (std::string_view (name) == "retire_latency_report.json"
+                                      || std::string_view (name) == "payload_tier_report.json");
 
         if (!exists) {
             const auto contentWithMetadata = withRuntimeMetadata(content, runId, generatedAtNs,
                                                                  /*authoredByExporter=*/true);
             writeTextFile(path, contentWithMetadata);
-        } else if (!isRetireLatency) {
+        } else if (!isProducerOwned) {
             ensureArtifactRuntimeMetadata(path, runId, generatedAtNs);
         }
-        // ★ 段階3修正 (Minor 1): retire report は producer が所有する。exporter が
-        //   runId / generatedAtNs / provenance を補うと、前回 run の stale artifact を
-        //   今回 run のものに見せてしまうため、既存ファイルには一切触れない。
+        // ★ 段階3修正 (Minor 1) / 段階4: retire report と payload tier report は producer が
+        //   所有する。exporter が runId / generatedAtNs / provenance を補うと、前回 run の
+        //   stale artifact を今回 run のものに見せてしまうため、既存ファイルには触れない。
 
         if (!first) {
             manifest += ",\n";
@@ -713,9 +720,10 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         // ★ B-11 A-1: 各 artifact が実測か placeholder かを明示する
         //   （生成が成功したことは ISR 安全性の一般保証ではない）。
         //   measured は「ファイルが存在する」ではなく「実測由来である」を意味する。
-        // ★ 段階3修正 (Minor 1): retire report だけは processToken / runId の一致も要求する。
-        const auto assessment = isRetireLatency
-            ? assessRetireLatencyArtifact (path, exists, runId, convo::isr::evidenceProcessToken())
+        // ★ 段階3修正 (Minor 1) / 段階4: producer 所有 artifact は processToken / runId の
+        //   一致も要求する（別プロセス・別 run の証跡を今回の実測として見せない）。
+        const auto assessment = isProducerOwned
+            ? assessProducerOwnedArtifact (path, exists, runId, convo::isr::evidenceProcessToken())
             : assessArtifact(path, exists);
         if (!firstDetail) {
             detail += ",\n";
