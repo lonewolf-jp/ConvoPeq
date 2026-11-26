@@ -4022,6 +4022,27 @@ public:
     void onRuntimeRetiredNonRt(const RuntimePublishWorld* world) noexcept;
     void emitEvidenceTickNonRt(bool force) noexcept;
 
+    //=== 段階3修正 (Major 2B/2C): 証跡 root の一元化 ===//
+    //   DebugRuntime の書込みは evidenceRoot_ を gate 保持中に行う（root は DebugRuntime が
+    //   インスタンスとして保持し、Engine が setEvidenceRoot で設定する）。
+    //   最終 retire report の更新と manifest の再生成も同じ root で行う。
+    void emitDebugEvidenceArtifactsNonRt() noexcept;
+    void flushShadowCompareCadenceNonRt() noexcept;
+    void emitFinalRetireEvidenceNonRt() noexcept;
+    void emitOwnershipClosureEvidenceNonRt() noexcept;
+    void exportFinalEvidenceManifestNonRt() noexcept;
+
+    // ★ 段階3修正3 (Major 1): このエンジンの最終 manifest 出力が成功したか。
+    //   プロセス全体のラッチではなく、エンジン（run）単位の状態である。
+    [[nodiscard]] bool finalEvidenceManifestWritten() const noexcept
+    {
+        return convo::consumeAtomic (finalEvidenceManifestWritten_, std::memory_order_acquire);
+    }
+
+    // ★ 段階3修正3 (Major 1): エンジン識別子。MainApplication が「終了させたエンジン」の
+    //   manifest 結果を引くために使う（run の識別。診断用 ID と同一の採番）。
+    [[nodiscard]] std::uint64_t evidenceEngineInstanceId() const noexcept { return engineInstanceId_; }
+
     //=== 段階2: closure evidence（実測化） ===//
     //   publish 成功 → 登録（emit より前）→ emit → descriptor 構築（関数の末尾）。
     //   flush は MessageThread（timer）と shutdown（releaseResources / dtor）だけが呼ぶ。
@@ -4088,6 +4109,11 @@ public:
         // emit 用。
         [[nodiscard]] bool enter() noexcept
         {
+#if defined(CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS)
+            // テスト用: gate 取得失敗の実経路（enter が false を返す）を通す。
+            if (consumeFailNextEnterForTest())
+                return false;
+#endif
             try
             {
                 std::lock_guard<std::mutex> lock (mutex_);
@@ -4246,8 +4272,34 @@ public:
         {
             convo::publishAtomic (failNextOpenForTest_, true, std::memory_order_release);
         }
+        // ★ 段階3修正3 (Major 2): 次の count 回の enter() を失敗させる
+        //   （gate 取得失敗の実経路を通す）。終了処理は retire report と manifest で
+        //   enter() を 2 回呼ぶため、回数指定にする。
+        void failEnterForTest (int count) noexcept
+        {
+            convo::publishAtomic (failNextEnterCount_, count, std::memory_order_release);
+        }
     private:
-        std::atomic<bool> failNextOpenForTest_ { false };
+        [[nodiscard]] bool consumeFailNextEnterForTest() noexcept
+        {
+            auto remaining = convo::consumeAtomic (failNextEnterCount_, std::memory_order_acquire);
+
+            while (remaining > 0)
+            {
+                if (convo::compareExchangeAtomic (failNextEnterCount_, remaining, remaining - 1,
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_acquire))
+                    return true;
+
+                remaining = convo::consumeAtomic (failNextEnterCount_, std::memory_order_acquire);
+            }
+
+            return false;
+        }
+
+    private:
+        std::atomic<bool> failNextOpenForTest_ { false };   // failNextOpenForTest() 用
+        std::atomic<int> failNextEnterCount_ { 0 };
 #endif
     };
 
@@ -4320,7 +4372,7 @@ public:
                               const convo::isr::ClosureValidationResult& validation,
                               const std::filesystem::path& outputPath) noexcept;
     [[nodiscard]] convo::isr::PayloadClosureDescriptor
-        buildClosureDescriptorFromWorld (const RuntimePublishWorld& world) const;
+        makeClosureDescriptorFromWorld (const RuntimePublishWorld& world) const;
     void bumpRootSwitchFailure() noexcept;
     void bumpSlotExhausted() noexcept;
     void bumpReopenFailure() noexcept;
@@ -6401,6 +6453,8 @@ public:
     std::uint32_t closureEvidenceSlot_ = convo::isr::kNoClosureSlot;
     std::filesystem::path evidenceRoot_ {};
     EvidenceRootGate evidenceRootGate_;
+    // ★ 段階3修正2 (Major 4): このエンジンの最終 manifest 出力結果（Engine 単位）。
+    std::atomic<bool> finalEvidenceManifestWritten_ { false };
     std::atomic<bool> closureEvidenceEnabled_ { true };
     std::atomic<std::uint64_t> closureEvidenceRootSwitchFailureCount_ { 0 };
     std::atomic<std::uint64_t> closureEvidenceSlotExhaustedCount_ { 0 };
@@ -6655,7 +6709,7 @@ public:
     void throttleTimerFlushForTest() noexcept;
     void resetTimerFlushThrottleForTest() noexcept;
     [[nodiscard]] convo::isr::PayloadClosureDescriptor
-        buildDescriptorForTest (const RuntimePublishWorld& world) const;
+        makeDescriptorForTest (const RuntimePublishWorld& world) const;
     [[nodiscard]] bool runPrecheckForTest (const RuntimePublishWorld& world) noexcept;
     void emitEvidenceNowForTest (bool force) noexcept { emitEvidenceTickNonRt (force); }
     void holdFlushGuardForTest() noexcept;
@@ -6690,6 +6744,11 @@ public:
 #if defined(CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS)
     [[nodiscard]] std::uint64_t latestIssuedTicketForTest() const noexcept;
     void failNextGateOpenForTest() noexcept { evidenceRootGate_.failNextOpenForTest(); }
+    // ★ 段階3修正3 (Major 2): 次の gate 取得を count 回失敗させる（終了時 manifest の経路）。
+    void failNextEvidenceGateEnterForTest (int count = 1) noexcept
+    {
+        evidenceRootGate_.failEnterForTest (count);
+    }
     void pauseEmitInsideIoForTest() noexcept;
     void resumeEmitInsideIoForTest() noexcept;
     [[nodiscard]] bool pauseEmitReachedForTest() const noexcept;

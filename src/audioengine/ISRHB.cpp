@@ -687,15 +687,17 @@ bool HBVerifierRuntime::checkBoundedEpochLag(std::uint64_t maxLag) const noexcep
     return true;
 }
 
-HBScenarioResult HBVerifierRuntime::evaluateRetireDelay() const noexcept
+RetireDelayEvidence HBVerifierRuntime::evaluateRetireDelayEvidence() const noexcept
 {
-    // N_req = ceil(ln(0.05)/ln(0.95)) = 59（95% 信頼で超過率 5% 未満、超過 0 件の場合）
-    constexpr std::uint64_t kNReq = 59;
+    // N_req は ISRHB.h の kRetireDelayRequiredObservations（値は 59 のまま）。
+    constexpr std::uint64_t kNReq = kRetireDelayRequiredObservations;
 
     const auto& recorder = convo::isr::RetireLatencyRecorder::instance();
 
     // 判定は「最終 drain 直前（runtime）」の状態で行う。drainAll の解放は通常経路に混ぜない。
+    RetireDelayEvidence evidence;
     auto stage = recorder.runtimeStage();
+    evidence.stageFromRuntime = stage.valid;
 
     if (! stage.valid)
     {
@@ -707,12 +709,33 @@ HBScenarioResult HBVerifierRuntime::evaluateRetireDelay() const noexcept
         stage.overflow = snapshot.overflow;
         stage.idExhausted = snapshot.idExhausted;
         stage.postShutdownRequests = snapshot.postShutdownRequests;
+        stage.postShutdownCompletions = snapshot.postShutdownCompletions;
+        stage.recordMisses = snapshot.recordMisses;
         stage.pending = (snapshot.requests > snapshot.completions)
                           ? (snapshot.requests - snapshot.completions) : 0;
 
         for (std::size_t p = 0; p < convo::isr::RetireLatencyRecorder::kPathCount; ++p)
             stage.paths[p] = snapshot.paths[p];
     }
+
+    // ★ 段階3: 「計測できたか」を判定と分けて持つ。記録が 1 件も無い run の 0 値を
+    //   合格として扱わないための材料で、判定条件そのものではない。
+    // ★ 段階3修正 (Major 1): stage の有効性を測定実績の根拠にしない。markShutdownPhase() →
+    //   captureRuntimeStage() は記録 0 件でも runtime stage を valid にするため、
+    //   stageFromRuntime を初期値にすると 0 件 run が measured / insufficient_observations に
+    //   なってしまう。実績は記録カウンタだけで判定する。
+    bool anyActivity = false;
+
+    anyActivity = stage.requests > 0u || stage.completions > 0u
+               || stage.unmatchedCompletions > 0u || stage.overflow > 0u
+               || stage.idExhausted > 0u || stage.postShutdownRequests > 0u
+               || stage.postShutdownCompletions > 0u || stage.recordMisses > 0u;
+
+    for (std::size_t p = 0; p < convo::isr::RetireLatencyRecorder::kPathCount && ! anyActivity; ++p)
+        anyActivity = stage.paths[p].count > 0u;
+
+    evidence.measurementAvailable = anyActivity;
+    evidence.unavailableReason = anyActivity ? nullptr : "recorder_no_requests";
 
     using Path = convo::isr::RetireLatencyRecorder::Path;
 
@@ -750,23 +773,30 @@ HBScenarioResult HBVerifierRuntime::evaluateRetireDelay() const noexcept
     };
 
     if (stage.overflow > 0 || stage.idExhausted > 0)
-        return insufficient ("observation_overflow");
-
-    if (stage.pending > 0)
-        return insufficient ("incomplete_requests");
-
-    if (normalCount < kNReq)
-        return insufficient ("insufficient_observations");
-
-    if (normalMaxNs > convo::isr::RetireLatencyRecorder::kThresholdNs)
+        evidence.result = insufficient ("observation_overflow");
+    else if (stage.pending > 0)
+        evidence.result = insufficient ("incomplete_requests");
+    else if (normalCount < kNReq)
+        evidence.result = insufficient ("insufficient_observations");
+    else if (normalMaxNs > convo::isr::RetireLatencyRecorder::kThresholdNs)
     {
         result.passed = false;
         result.reason = "latency_exceeds_threshold";
-        return result;
+        evidence.result = result;
+    }
+    else
+    {
+        result.passed = true;
+        evidence.result = result;
     }
 
-    result.passed = true;
-    return result;
+    evidence.stage = stage;
+    return evidence;
+}
+
+HBScenarioResult HBVerifierRuntime::evaluateRetireDelay() const noexcept
+{
+    return evaluateRetireDelayEvidence().result;
 }
 
 bool HBVerifierRuntime::checkObserveRaceFree() const noexcept
