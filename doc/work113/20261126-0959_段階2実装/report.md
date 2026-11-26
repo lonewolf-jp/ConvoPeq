@@ -323,3 +323,13 @@ RAII で有効にし、それ以外の区間は `minimalEvidence` のままで�
 | `doc/work113/20261126-0959_段階2実装/dir.txt` | 報告書生成時の作業用ファイル（内容は report.md のパスのみ）。削除はせず除外のみ |
 | `evidence/` | 実行時証跡（git 管理外）。実行前後で不変を確認済み |
 | `build/` ほか生成物 | ビルド成果物 |
+
+## 9.2 2026-11-26 Stage B 実測と Waive 反映の追補
+
+- 本報告 §5.5 / §7 に記載した M5 / M6 の Owner Waive（2026-11-26）は、目標未達を合格へ読み替えない条件付き受容として反映済み。実測値と残余リスクはそのまま保持する。
+- Stage B（Phase 5〜9）の live 実測は `stage2-live-20261126-01` として別報告 `doc/work113/20261126-段階2受入_段階3-4設計/stage2-live-20261126.md` に記録した。
+- 段階2の受入れ対象は `closure_graph.json` の実測化に限定し、status=valid / provenance=runtime / nodeCount=3 / edgeCount=2 / publishTicket=5 をもって GO とする。
+- Stage B の `retire_delay` は max 約5.74秒 / 134観測 / required 59 / 50ms閾値超過の実測FAIL。段階3の producer はこの値を fail のまま出力する。
+- IR geometry は UnknownSourceGeometry のため検証不能のまま許可された。完全な IR geometry contract の検証成立とは扱わない。
+- `stageB_gate.json` の `G1_exitCode=null` は集計記録欠落。collector log の exitCode=0 と区別して保持する。
+- この追補時点の作業ツリーは branch `impl/per-entry-20261125` / HEAD `b537d97f2754c57e5d021189594ce809290251dc`。本追補は文書更新のみであり、`src/`、`.github/scripts/`、既存 `evidence/` は変更していない。
