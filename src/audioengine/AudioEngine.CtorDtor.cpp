@@ -493,6 +493,10 @@ AudioEngine::~AudioEngine()
     //   engine の evidenceRoot_ へ最終評価を書く（gate で root 切替と排他）。
     emitFinalRetireEvidenceNonRt();
 
+    // ★ 段階4: payload tier report を最終 manifest より前に確定させる
+    //   （manifest は確定済み report の provenance / status / runId を評価する）。
+    emitFinalPayloadTierEvidenceNonRt();
+
     // ★ F1'-b (2026-10-25) 監査対応（欠陥 C）: 延期リストの最終 drain。
     //   EBR store を全部 drain した後でも、pin 残留で延期された DSPCore は
     //   エンジン再試行リストに残っている。ここで 1 度試行し、

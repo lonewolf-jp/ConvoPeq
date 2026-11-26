@@ -108,18 +108,48 @@ $artifacts = @{
     runId           = $runId
   }
   "payload_tier_report.json"   = @{
-    schema        = "payload_tier_report_v1"
-    provenance    = "seed"
-    status        = "generated"
-    violations    = 0
-    families      = @(
-      @{ name = "activeNode"; tier = "InlineImmutable" },
-      @{ name = "fadingNode"; tier = "ImmutableShared" },
-      @{ name = "transitionNext"; tier = "ImmutableShared" },
-      @{ name = "retireSlot"; tier = "MutableAuthority" }
+    schema               = "payload_tier_report_v1"
+    provenance           = "seed"
+    status               = "generated"
+    transitionObserved   = $false
+    topologyPublishCount = 1
+    measurementComplete  = $true
+    reason               = ""
+    families             = @(
+      @{ name = "activeNode"; tier = "InlineImmutable"; observations = 1 }
     )
-    generatedAtNs = $generatedAtNs
-    runId         = $runId
+    familyObservations   = @{
+      activeNode     = 1
+      fadingNode     = 0
+      transitionNext = 0
+      fadingAndTransitionNextShareRuntimeUuid = $false
+    }
+    aggregateValidation  = @{
+      descriptorCount       = 1
+      evaluated             = 1
+      notEvaluated          = 0
+      accepted              = 1
+      rejected              = 0
+      skippedEmptyTopology  = 0
+      rejectedInvalidTier   = 0
+      rejectedForbiddenTier = 0
+      rejectedRtLocalLeak   = 0
+      rejectedExternalPinnedWithoutLifetime = 0
+      rejectedInlineImmutableWithExternalResource = 0
+    }
+    nodeTierScan         = @{
+      nodeCount          = 1
+      rtLocalOnlyCount   = 0
+      forbiddenCount     = 0
+      invalidCount       = 0
+      externalPinnedCount = 0
+    }
+    historyOverflowCount = 0
+    historyRetained      = 1
+    violations           = 0
+    rtLocalLeaks         = 0
+    generatedAtNs        = $generatedAtNs
+    runId                = $runId
   }
   "runtime_budget_report.json" = @{
     schema             = "runtime_budget_report_v1"

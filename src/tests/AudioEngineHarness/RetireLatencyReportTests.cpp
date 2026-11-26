@@ -1139,7 +1139,7 @@ void testR317()
            std::to_string (jsonInt (manifest, "generatedAtNs")));
 }
 
-// ── R3-18: Debug フィルタ（retire report を含む・含まないものは含まない） ─────
+// ── R3-18: Debug フィルタ（producer report を含む・含まないものは含まない） ─────
 void testR318()
 {
     const char* included[] = {
@@ -1149,6 +1149,8 @@ void testR318()
         "shutdown_trace.json",
         "retire_timeline.json",
         "retire_latency_report.json",
+        // ★ 段階4: payload tier report も producer が測る artifact として収録する。
+        "payload_tier_report.json",
         "publication_failure_log.json",
         "publication_progress_log.json",
         "deferred_health.json"
@@ -1159,8 +1161,6 @@ void testR318()
 
     check (! convo::isr::isDebugEvidenceArtifact ("epoch_reclaim_audit.json"),
            "R3-18 debug filter excludes epoch_reclaim_audit.json");
-    check (! convo::isr::isDebugEvidenceArtifact ("payload_tier_report.json"),
-           "R3-18 debug filter excludes payload_tier_report.json");
     check (! convo::isr::isDebugEvidenceArtifact (""),
            "R3-18 debug filter rejects an empty name");
 }
@@ -1605,8 +1605,9 @@ void testR330()
         idC = harness.engine().evidenceEngineInstanceId();
         check (harness.engine().setEvidenceRootForTest (rootC.path, std::chrono::milliseconds (5000)),
                "R3-30 C accepted the evidence root");
-        // 終了処理は retire report と manifest で enter() を 2 回呼ぶ。両方を失敗させる。
-        harness.engine().failNextEvidenceGateEnterForTest (2);
+        // 終了処理は retire report / payload tier report / manifest で enter() を 3 回呼ぶ。
+        //   3 回とも失敗させ、manifest が gate 無しで書かれないことを固定する。
+        harness.engine().failNextEvidenceGateEnterForTest (3);
     }
 
     const auto c = convo::isr::peekFinalManifestOutcome (idC);
