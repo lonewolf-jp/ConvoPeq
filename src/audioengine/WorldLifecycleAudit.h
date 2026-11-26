@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <atomic>
 #include <cassert>
+#include <filesystem>
 #include <functional>
 #include "TelemetryRecorder.h"   // FixedRingBuffer
 #include "RuntimePublicationState.h"   // CorrelationId
@@ -85,11 +86,11 @@ public:
     }
 
     // ★ 診断用ダンプ（RingBuffer から最新レコードを取得）
-    void emitSnapshot() const noexcept;
+    void emitSnapshot(const std::filesystem::path& root) const noexcept;
 
     // ★ 診断用: 定期ダンプを AudioEngine の emitEvidenceTickNonRt から呼び出すためのヘルパー
     //   出力先: evidence/world_lifecycle_audit.json
-    void tryDumpPeriodic() noexcept;
+    void tryDumpPeriodic(const std::filesystem::path& root) noexcept;
 
     // [work37 Phase 4.2] HealthEvent callback — PolicyEngine 連携用
     void setHealthEventCallback(WorldHealthEventCallback cb) noexcept {

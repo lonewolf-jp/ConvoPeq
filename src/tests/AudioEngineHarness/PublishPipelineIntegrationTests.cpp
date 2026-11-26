@@ -1501,6 +1501,10 @@ static int runRtMeasureRunLocal(int blocks)
 // N1BypassAudioAnalysis.cpp (PR #168 受け入れ検証: Bypass 切替のオフライン音声分析)
 int runN1BypassAudioAnalysis(const juce::String& outDir, const juce::String& mode);
 
+// ClosureEvidenceTests.cpp (段階2: closure_graph.json の実測化)
+int runClosureEvidenceTests();
+int runClosureEvidencePureTests();
+
 int main(int argc, char* argv[])
 {
     // 出力を無バッファにする。Debug で中断したとき、どの検査まで進んだかを失わないため。
@@ -1510,6 +1514,11 @@ int main(int argc, char* argv[])
     //   AudioEngineHarness --n1-analysis <出力先> <post|pre>
     if (argc >= 4 && std::string(argv[1]) == "--n1-analysis")
         return runN1BypassAudioAnalysis(juce::String(argv[2]), juce::String(argv[3]));
+
+    // ★ 段階2: closure evidence の実測化テスト。既定スイートにも soak 分岐にも入れない
+    //   （slot 容量を消費する T21h を最後に実行する専用の実行単位）。
+    if (argc >= 2 && std::string(argv[1]) == "--closure-evidence")
+        return runClosureEvidenceTests();
 
     // R-106 metric v2: 測定ドライバ（CONVOPEQ_RT_MEASURE_RUN 指定時のみ）。
     if (const char* runBlocks = std::getenv("CONVOPEQ_RT_MEASURE_RUN"))
@@ -1922,6 +1931,10 @@ int runFpmM2();
 
     // ★ B-03: mixed f1/f2 setter の非有限値拒否（setState 経路を含む）。
     if (runRuntimeParameterGuardTests() != 0)
+        return 1;
+
+    // ★ 段階2: closure validator の等価性・上限分類・metadata の所有型・walker の副作用なし。
+    if (runClosureEvidencePureTests() != 0)
         return 1;
 
     // ★ D162-2-I2: testCallerDestroyTerminalDisposition を最後に実行する。

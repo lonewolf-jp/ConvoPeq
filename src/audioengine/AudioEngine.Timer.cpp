@@ -703,6 +703,8 @@ void AudioEngine::timerCallback()
     //     proof obligation の未充足（B）。D101 実装 + sustained observation 後に再監査。
     //   evidence: evidence/phase-i-t2-r-observation-and-derivation-audit.md
 
+    // ★ 段階2: flush を emit より先に置く。同じ tick の実測が manifest に載る。
+    flushClosureEvidenceNonRt(false);
     emitEvidenceTickNonRt(false);
 
     {
@@ -1922,7 +1924,12 @@ void AudioEngine::onHealthEvent(const convo::HealthEvent& event) noexcept
 
         // 強制診断ダンプ
         emitEvidenceTickNonRt(true);
-        worldLifecycleAudit_.tryDumpPeriodic();
+        // ★ 段階2: root は Engine の evidenceRoot_。切り替えと排他するため gate を保持して読む。
+        if (evidenceRootGate_.enter())
+        {
+            GateLeave gateLeave { evidenceRootGate_ };
+            worldLifecycleAudit_.tryDumpPeriodic(evidenceRoot_);
+        }
         return;
     }
 
