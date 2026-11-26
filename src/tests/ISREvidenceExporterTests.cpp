@@ -487,13 +487,35 @@ int main()
     check(fieldOf(payload, "reason") == "provenance_synthetic-x", "A-5f reason carries provenance",
           fieldOf(payload, "reason"));
 
+    // ★ 段階3修正 (Minor 1): retire report は producer が所有し、processToken / runId が
+    //   一致するときだけ実測。別 run の artifact を今回 run の実測として扱わない。
     const auto latency = detailFor(manifest, "retire_latency_report.json");
-    check(fieldOf(latency, "measured") == "true", "A-6 pre-existing runtime artifact measured");
+    check(fieldOf(latency, "measured") == "false",
+          "A-6 artifact from another run is not measured", fieldOf(latency, "reason"));
+    check(fieldOf(latency, "reason") == "run_id_mismatch",
+          "A-6b reason=run_id_mismatch", fieldOf(latency, "reason"));
     const auto latencyFile = readFile(evidence / "retire_latency_report.json");
     check(latencyFile.find("\"runId\":\"run-other\"") != std::string::npos,
-          "A-6b existing runId is not overwritten");
+          "A-6c existing runId is not overwritten");
     check(latencyFile.find("987654321") != std::string::npos,
-          "A-6c existing generatedAtNs is not overwritten");
+          "A-6d existing generatedAtNs is not overwritten");
+
+    // 同一 run・同一 process token なら実測として扱う（限界の明示）。
+    {
+        const auto sameDir = root / "a6";
+        std::error_code mkEc;
+        std::filesystem::create_directories(sameDir, mkEc);
+        writeFile(sameDir / "retire_latency_report.json",
+                  "{\"schema\":\"retire_latency_report_v1\",\"provenance\":\"runtime\","
+                  "\"runId\":\"" + convo::isr::runtimeEvidenceRunId() + "\","
+                  "\"processToken\":\"" + convo::isr::evidenceProcessToken() + "\","
+                  "\"generatedAtNs\":987654321,\"status\":\"measured\"}");
+        convo::isr::EvidenceExporter sameRunExporter;
+        sameRunExporter.exportEvidence(nullptr, 0, /*forceFullEvidence=*/true, sameDir);
+        const auto sameManifest = readFile(sameDir / "evidence_manifest.json");
+        check(fieldOf(detailFor(sameManifest, "retire_latency_report.json"), "measured") == "true",
+              "A-6e same run and same process token is measured");
+    }
 
     const auto mutation = detailFor(manifest, "mutation_fault_trace.json");
     check(fieldOf(mutation, "measured") == "true", "A-7 exporter-authored trace is measured");

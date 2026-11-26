@@ -1504,6 +1504,8 @@ int runN1BypassAudioAnalysis(const juce::String& outDir, const juce::String& mod
 // ClosureEvidenceTests.cpp (段階2: closure_graph.json の実測化)
 int runClosureEvidenceTests();
 int runClosureEvidencePureTests();
+// RetireLatencyReportTests.cpp (段階3: retire_latency_report.json の実測 producer)
+int runRetireLatencyReportTests();
 
 int main(int argc, char* argv[])
 {
@@ -1519,6 +1521,10 @@ int main(int argc, char* argv[])
     //   （slot 容量を消費する T21h を最後に実行する専用の実行単位）。
     if (argc >= 2 && std::string(argv[1]) == "--closure-evidence")
         return runClosureEvidenceTests();
+    // ★ 段階3: retire_latency_report の実測 producer 契約（R3-01〜R3-12）。
+    //   エンジンを起動しない軽量テスト。既定スイートには入れない。
+    if (argc >= 2 && std::string(argv[1]) == "--retire-latency-report")
+        return runRetireLatencyReportTests();
 
     // R-106 metric v2: 測定ドライバ（CONVOPEQ_RT_MEASURE_RUN 指定時のみ）。
     if (const char* runBlocks = std::getenv("CONVOPEQ_RT_MEASURE_RUN"))

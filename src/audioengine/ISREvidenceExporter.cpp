@@ -1,8 +1,14 @@
 #include "ISREvidenceExporter.h"
 #include "ISRClosureArtifactStore.h"
 #include "ISRSealedObject.h"
+#include "ISREvidenceRunIdentity.h"   // ★ 段階3修正: processToken / runId の同一性判定
+#include "AtomicAccess.h"             // ★ 段階3修正: 最終 manifest フラグ（atomic dot-call 回避）
 
 #include <array>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -39,6 +45,56 @@ bool writeTextFile(const std::filesystem::path& path, std::string_view content)
 
     file << content;
     return file.good();
+}
+
+// ★ 段階3修正2 (Major 4): manifest の atomic 置換。
+//   一時ファイル → サイズ検査 → rename（MSVC は MoveFileExW(REPLACE_EXISTING)）。
+//   失敗時は一時ファイルと既存 target の両方を消す（古い manifest を「今回の成功」に
+//   見せない）。成功判定は置換後のファイルサイズ一致まで含める。
+bool writeTextFileAtomic(const std::filesystem::path& path, std::string_view content)
+{
+    auto tmp = path;
+    tmp += ".tmp";
+
+    const auto fail = [&path, &tmp]() noexcept
+    {
+        std::error_code ignored;
+        std::filesystem::remove(tmp, ignored);
+        std::filesystem::remove(path, ignored);
+        return false;
+    };
+
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+
+    {
+        std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
+        if (!file.is_open())
+            return fail();
+
+        file.write(content.data(), static_cast<std::streamsize>(content.size()));
+        file.flush();
+        const bool ok = file.good();
+        file.close();
+
+        if (!ok || file.fail())
+            return fail();
+    }
+
+    {
+        std::error_code sizeEc;
+        const auto written = std::filesystem::file_size(tmp, sizeEc);
+        if (sizeEc || written != static_cast<std::uintmax_t>(content.size()))
+            return fail();
+    }
+
+    std::filesystem::rename(tmp, path, ec);
+    if (ec)
+        return fail();
+
+    std::error_code finalEc;
+    const auto finalSize = std::filesystem::file_size(path, finalEc);
+    return !finalEc && finalSize == static_cast<std::uintmax_t>(content.size());
 }
 
 std::string readTextFile(const std::filesystem::path& path)
@@ -276,6 +332,50 @@ ArtifactAssessment assessArtifact(const std::filesystem::path& path, bool existe
     return result;
 }
 
+// ★ 段階3修正 (Minor 1): cross-run stale の判定。
+//   producer は processToken を書く。別プロセスの artifact は今回 run の測定ではない。
+//   processToken を持たない旧 artifact は runId の一致で判定し、runId も無いものは
+//   fail-closed（未測定）にする。runId が既定値 runtime-local 同士の旧 artifact だけは
+//   判別材料が無いため許容する（限界として報告に明記する）。
+ArtifactAssessment assessRetireLatencyArtifact (const std::filesystem::path& path,
+                                                bool existedBeforeExport,
+                                                std::string_view expectedRunId,
+                                                std::string_view expectedProcessToken)
+{
+    auto result = assessArtifact (path, existedBeforeExport);
+    if (! result.measured)
+        return result;
+
+    const auto text = readTextFile (path);
+    const auto processToken = jsonFieldToken (text, "processToken");
+    const auto runId = jsonFieldToken (text, "runId");
+
+    // ★ 段階3修正2 (Major 5): processToken だけで判定しない。同一プロセスでも runId が
+    //   違えば別 run の測定である。token / runId の両方を独立に検査する。
+    //   token 欠落は旧世代 artifact として runId だけで判定し、runId 欠落は fail-closed。
+    if (! processToken.empty() && processToken != expectedProcessToken)
+    {
+        result.measured = false;
+        result.reason = "stale_process_token";
+        return result;
+    }
+
+    if (runId.empty())
+    {
+        result.measured = false;
+        result.reason = "run_id_missing";
+        return result;
+    }
+
+    if (runId != expectedRunId)
+    {
+        result.measured = false;
+        result.reason = "run_id_mismatch";
+    }
+
+    return result;
+}
+
 // ── テレメトリJSON生成ヘルパー (P1-5) ──
 
 std::string buildFailureLogJson(const TelemetryRecorder::TelemetrySnapshot& snap)
@@ -412,7 +512,7 @@ const char* artifactSource(const char* name) noexcept
         {"publication_progress_log.json", "runtime"},
         {"deferred_health.json", "runtime"},
         {"payload_tier_report.json", "ci"},
-        {"retire_latency_report.json", "ci"},
+        {"retire_latency_report.json", "runtime"},
     };
 
     for (const auto& e : table)
@@ -444,6 +544,30 @@ std::string jsonFieldToken(std::string_view json, std::string_view key)
     }
     const auto endToken = json.find_first_of(",}\n\r", pos);
     return std::string(json.substr(pos, (endToken == std::string_view::npos ? json.size() : endToken) - pos));
+}
+
+// ★ 段階3修正 (Minor 2): Debug ビルドで manifest に収録する artifact の一覧。
+//   retire_latency_report.json は app が測る artifact なので、Debug でも
+//   measured / not_measured の状態を manifest に出す（測定契機は変えない）。
+bool debugEvidenceArtifactListed (const char* name) noexcept
+{
+    static constexpr const char* kDebugArtifacts[] = {
+        "closure_graph.json",
+        "mutation_fault_trace.json",
+        "hb_graph_trace.json",
+        "shutdown_trace.json",
+        "retire_timeline.json",
+        "retire_latency_report.json",
+        "publication_failure_log.json",
+        "publication_progress_log.json",
+        "deferred_health.json"
+    };
+
+    for (const auto* allowed : kDebugArtifacts)
+        if (std::string_view (allowed) == std::string_view (name))
+            return true;
+
+    return false;
 }
 
 
@@ -493,22 +617,11 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         //   v2 追加フィールド（laneCounters / lifecycleCounters / lifecycleSample）は runtime 初期値 0。
         {"retire_timeline.json", "{\"artifact\":\"retire_timeline.json\",\"schema\":\"retire_timeline_v2\",\"status\":\"not_measured\",\"epochMode\":\"shared\",\"rollbackMode\":\"shared\",\"rollbackReady\":false,\"rollbackFlags\":{\"global\":true,\"publicationOnly\":false,\"crossfadeOnly\":false,\"retirePathOnly\":true},\"totalTransitions\":0,\"laneCounters\":{\"rtIntent\":0,\"coordination\":0,\"epoch\":0,\"reclaim\":0,\"quarantine\":0},\"lifecycleCounters\":{\"visible\":0,\"compareEligible\":0,\"telemetryRetained\":0,\"replayRetainedOptional\":0,\"reclaimEligible\":0,\"reclaimed\":0},\"lifecycleSample\":[],\"reason\":\"retire timeline was not emitted in this run\"}"},
         {"shutdown_trace.json", "{\"artifact\":\"shutdown_trace.json\",\"schema\":\"shutdown_trace_v1\",\"status\":\"not_measured\",\"phase\":0,\"verified\":false,\"sh1_callbackCount\":0,\"sh2_activeCrossfade\":0,\"sh3_pendingRetire\":0,\"sh4_observerCount\":0,\"sh5_lateCallbackCount\":0,\"sh6_postStopEnqueueCount\":0,\"reason\":\"shutdown FSM produced no trace in this run\"}"},
-        {"retire_latency_report.json", "{\"artifact\":\"retire_latency_report.json\",\"schema\":\"retire_latency_report_v1\",\"status\":\"not_measured\",\"withinThreshold\":false,\"reason\":\"retire latency is measured by the CI scenario runner, not by the app\"}"},
+        {"retire_latency_report.json", "{\"artifact\":\"retire_latency_report.json\",\"schema\":\"retire_latency_report_v1\",\"status\":\"not_measured\",\"thresholdNs\":50000000,\"requiredObservations\":59,\"observations\":0,\"maxLatencyNs\":0,\"withinThreshold\":false,\"passed\":false,\"paths\":[],\"completeness\":{\"stage\":{\"valid\":false,\"source\":\"unavailable\"}},\"reason\":\"the runtime produced no retire latency report in this run\"}"},
         {"payload_tier_report.json", "{\"artifact\":\"payload_tier_report.json\",\"schema\":\"payload_tier_report_v1\",\"status\":\"not_measured\",\"violations\":0,\"reason\":\"payload-tier violations are measured by the CI scenario runner, not by the app\",\"families\":[{\"name\":\"activeNode\",\"tier\":\"InlineImmutable\"},{\"name\":\"fadingNode\",\"tier\":\"ImmutableShared\"},{\"name\":\"transitionNext\",\"tier\":\"ImmutableShared\"},{\"name\":\"retireSlot\",\"tier\":\"MutableAuthority\"}]}"},
         {"publication_failure_log.json", failureLogJson.c_str()},
         {"publication_progress_log.json", progressLogJson.c_str()},
         {"deferred_health.json", deferredHealthJson.c_str()}
-    }};
-
-    const std::array<const char*, 8> debugArtifacts{{
-        "closure_graph.json",
-        "mutation_fault_trace.json",
-        "hb_graph_trace.json",
-        "shutdown_trace.json",
-        "retire_timeline.json",
-        "publication_failure_log.json",
-        "publication_progress_log.json",
-        "deferred_health.json"
     }};
 
     std::string manifest = "{\n";
@@ -526,18 +639,9 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         manifest += "  \"minimalEvidence\": true\n";
         manifest += "}\n";
 
-        writeTextFile(root / "evidence_manifest.json", manifest);
+        lastManifestWriteSucceeded_ = writeTextFileAtomic (root / "evidence_manifest.json", manifest);
         return;
     }
-
-    const auto shouldEmitInDebug = [&debugArtifacts](const char* artifactName) noexcept {
-        for (const auto* allowed : debugArtifacts) {
-            if (std::string_view(allowed) == std::string_view(artifactName)) {
-                return true;
-            }
-        }
-        return false;
-    };
 
     bool first = true;
     std::string detail;
@@ -546,7 +650,7 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
     for (std::size_t i = 0; i < artifacts.size(); ++i) {
         const auto& [name, content] = artifacts[i];
 
-        if (isDebug && !shouldEmitInDebug(name)) {
+        if (isDebug && !debugEvidenceArtifactListed (name)) {
             continue;
         }
 
@@ -584,13 +688,18 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         }
 
         const bool exists = fileExistsAndNonEmpty(path);
+        const bool isRetireLatency = (std::string_view (name) == "retire_latency_report.json");
+
         if (!exists) {
             const auto contentWithMetadata = withRuntimeMetadata(content, runId, generatedAtNs,
                                                                  /*authoredByExporter=*/true);
             writeTextFile(path, contentWithMetadata);
-        } else {
+        } else if (!isRetireLatency) {
             ensureArtifactRuntimeMetadata(path, runId, generatedAtNs);
         }
+        // ★ 段階3修正 (Minor 1): retire report は producer が所有する。exporter が
+        //   runId / generatedAtNs / provenance を補うと、前回 run の stale artifact を
+        //   今回 run のものに見せてしまうため、既存ファイルには一切触れない。
 
         if (!first) {
             manifest += ",\n";
@@ -604,7 +713,10 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         // ★ B-11 A-1: 各 artifact が実測か placeholder かを明示する
         //   （生成が成功したことは ISR 安全性の一般保証ではない）。
         //   measured は「ファイルが存在する」ではなく「実測由来である」を意味する。
-        const auto assessment = assessArtifact(path, exists);
+        // ★ 段階3修正 (Minor 1): retire report だけは processToken / runId の一致も要求する。
+        const auto assessment = isRetireLatency
+            ? assessRetireLatencyArtifact (path, exists, runId, convo::isr::evidenceProcessToken())
+            : assessArtifact(path, exists);
         if (!firstDetail) {
             detail += ",\n";
         }
@@ -623,18 +735,19 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
     manifest += "\n  ]\n";
     manifest += "}\n";
 
-    writeTextFile(root / "evidence_manifest.json", manifest);
+    lastManifestWriteSucceeded_ = writeTextFileAtomic (root / "evidence_manifest.json", manifest);
 
+    // ★ 段階3修正2 (3-2): 補助 artifact も呼出し側が指定した root に書く。
+    //   従来は artifactRoot() 固定で、Engine の evidenceRoot_ と食い違っていた。
     if (!isDebug) {
-        BudgetManager{}.budgetCheck();
-        FailureHandler{}.handleFailure();
-        IntrospectionConsole{}.introspect();
+        BudgetManager{}.budgetCheck(root);
+        FailureHandler{}.handleFailure(root);
+        IntrospectionConsole{}.introspect(root);
     }
 }
 
-void BudgetManager::budgetCheck()
+void BudgetManager::budgetCheck(const std::filesystem::path& root)
 {
-    const auto root = artifactRoot();
     std::uint64_t totalBytes = 0;
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
@@ -668,9 +781,8 @@ void BudgetManager::budgetCheck()
     writeTextFile(root / "runtime_budget_report.json", oss.str());
 }
 
-void FailureHandler::handleFailure()
+void FailureHandler::handleFailure(const std::filesystem::path& root)
 {
-    const auto root = artifactRoot();
     // ★ B-11: 存在ではなく内容（status / verified）で判断する。従来はファイルの
     //   存在だけで Quarantine を選ぶため、同じ run で "status":"ok" と Quarantine が
     //   併存していた。不明な内容は安全側（violation 扱い）に倒す。
@@ -716,9 +828,8 @@ void FailureHandler::handleFailure()
     writeTextFile(root / "recovery_trace.json", oss.str());
 }
 
-void IntrospectionConsole::introspect()
+void IntrospectionConsole::introspect(const std::filesystem::path& root)
 {
-    const auto root = artifactRoot();
     std::ostringstream oss;
     oss << "{\n"
         << "  \"artifact\": \"runtime_snapshot.json\",\n"
@@ -742,6 +853,87 @@ void reapplyRuntimeMetadata(const std::filesystem::path& path,
                             std::uint64_t generatedAtNs)
 {
     ensureArtifactRuntimeMetadata(path, runId, generatedAtNs);
+}
+
+// ★ 段階3修正 (Minor 2): Debug フィルタの述語（テスト可能にするため公開）。
+bool isDebugEvidenceArtifact (const char* name) noexcept
+{
+    return debugEvidenceArtifactListed (name);
+}
+
+// ★ 段階3修正3 (Major 1): 最終 manifest の結果は engineInstanceId 単位で保持する。
+//   プロセスの「直近の結果」を Engine 固有の結果として扱わない。並行終了でも 1 エンジン
+//   1 エントリなので上書き・誤取得が起きない。参照も消去も ID 指定の 1 件だけを対象にする。
+namespace
+{
+std::mutex g_finalManifestMutex;
+std::map<std::uint64_t, FinalManifestOutcome> g_finalManifestOutcomes;
+} // namespace
+
+void recordFinalManifestOutcome (const FinalManifestOutcome& outcome) noexcept
+{
+    if (outcome.engineInstanceId == 0)
+        return;   // 未採番のエンジンは記録しない（ID で照合できないため）
+
+    try
+    {
+        std::lock_guard<std::mutex> lock (g_finalManifestMutex);
+        g_finalManifestOutcomes[outcome.engineInstanceId] = outcome;
+    }
+    catch (...)
+    {
+        // 記録できないときは何もしない（成功を主張しない）。
+    }
+}
+
+std::optional<FinalManifestOutcome> peekFinalManifestOutcome (std::uint64_t engineInstanceId)
+{
+    try
+    {
+        std::lock_guard<std::mutex> lock (g_finalManifestMutex);
+        const auto it = g_finalManifestOutcomes.find (engineInstanceId);
+
+        if (it == g_finalManifestOutcomes.end())
+            return std::nullopt;
+
+        return it->second;
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
+
+std::optional<FinalManifestOutcome> takeFinalManifestOutcome (std::uint64_t engineInstanceId) noexcept
+{
+    try
+    {
+        std::lock_guard<std::mutex> lock (g_finalManifestMutex);
+        const auto it = g_finalManifestOutcomes.find (engineInstanceId);
+
+        if (it == g_finalManifestOutcomes.end())
+            return std::nullopt;
+
+        const auto outcome = it->second;
+        g_finalManifestOutcomes.erase (it);
+        return outcome;
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
+
+void clearFinalManifestOutcomesForTest() noexcept
+{
+    try
+    {
+        std::lock_guard<std::mutex> lock (g_finalManifestMutex);
+        g_finalManifestOutcomes.clear();
+    }
+    catch (...)
+    {
+    }
 }
 
 // ★ Live Runtime 証拠: 実行中のプロセスが観測した値を書く（値の生成はしない）。

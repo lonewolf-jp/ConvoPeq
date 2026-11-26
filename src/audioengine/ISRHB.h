@@ -7,8 +7,14 @@
 #include <filesystem>
 #include <mutex>
 
+#include "ISRRetireLatency.h"   // ★ 段階3: RetireDelayEvidence が StageStats を保持する
+
 namespace convo {
 namespace isr {
+
+// N_req = ceil(ln(0.05)/ln(0.95)) = 59（95% 信頼で超過率 5% 未満、超過 0 件の場合）。
+// 値は変更しない。retire_latency_report はこの定数と一致することを static_assert で固定する。
+inline constexpr std::uint64_t kRetireDelayRequiredObservations = 59;
 
 /**
  * ISR 10層 Architecture Layer 6: Happens-Before Graph
@@ -102,6 +108,18 @@ struct HBScenarioResult
     std::uint64_t maxLatencyNs = 0;     // 有効観測の最大遅延
 };
 
+// ★ 段階3: retire_delay の判定に使った stage を判定結果と一緒に返す。
+//   retire_latency_report の producer はこの 1 回の評価結果だけを写し、
+//   判定ロジックも測定値も二重に実装しない（HB レポートと同じ測定根拠）。
+struct RetireDelayEvidence
+{
+    HBScenarioResult result;
+    convo::isr::RetireLatencyRecorder::StageStats stage;
+    bool stageFromRuntime = false;          // runtimeStage() が captured 済みか
+    bool measurementAvailable = false;      // 記録が 1 件でもあるか
+    const char* unavailableReason = nullptr;  // measurementAvailable==false のときだけ非 null
+};
+
 /**
  * HB verifier (CI/Debug build only)
  */
@@ -113,6 +131,10 @@ public:
     void emitViolationReport(const std::filesystem::path& outputPath) const;
     bool simulateReorderScenario(HBReorderScenario scenario) const noexcept;
     std::array<HBScenarioResult, 4> runScenarioSuite() const noexcept;
+
+    // ★ 段階3: retire_delay の判定と、その判定に使った stage をまとめて返す。
+    //   evaluateRetireDelay() はこの結果の result を返す（判定は 1 箇所だけ）。
+    RetireDelayEvidence evaluateRetireDelayEvidence() const noexcept;
 
     void setTraceRuntime(HBTraceRuntime* traceRuntime) noexcept;
 

@@ -168,7 +168,7 @@ inline void forceSemanticTransactionState(std::atomic<std::uint8_t>& state,
             forceSemanticTransactionState(semanticTransactionState_, convo::isr::SemanticTransactionState::Rejected);
         }
         convo::fetchAddAtomic(publicationRejectCount_, static_cast<std::uint64_t>(1), std::memory_order_acq_rel);
-        debugRuntime_.validateOwnershipClosure();
+        emitOwnershipClosureEvidenceNonRt();
         emitEvidenceTickNonRt(true);
         return false;
     };
@@ -257,9 +257,9 @@ inline void forceSemanticTransactionState(std::atomic<std::uint8_t>& state,
     if (!hasActive && !hasFading && !hasTransitionNext)
         return true;
 
-    // ★ 段階2: descriptor の構築は buildClosureDescriptorFromWorld に集約する
+    // ★ 段階2: descriptor の構築は makeClosureDescriptorFromWorld に集約する
     //   （precheck と publish 後の証跡が同じ関数を使う。内容は従来と同一）。
-    const convo::isr::PayloadClosureDescriptor closure = buildClosureDescriptorFromWorld (world);
+    const convo::isr::PayloadClosureDescriptor closure = makeClosureDescriptorFromWorld (world);
 
     convo::isr::TieredPayloadDescriptor descriptor{};
     descriptor.tier = hasTransitionNext
@@ -325,6 +325,8 @@ void AudioEngine::onRuntimePublishedNonRt(const RuntimePublishWorld& world) noex
     };
 
     debugRuntime_.recordShadowCompareObservation(world.publication.sequenceId, world.semanticHash);
+    // ★ 段階3修正2 (3-1): 記録は上で完了。出力は non RT のこの経路で、root を gate で守って行う。
+    flushShadowCompareCadenceNonRt();
 
     const bool observeRollbackRequested = convo::exchangeAtomic(observeMonotonicRollbackRequested_, false, std::memory_order_acq_rel);
     const bool shadowEscalated = debugRuntime_.escalationCount() > 0;
@@ -409,8 +411,8 @@ void AudioEngine::onRuntimePublishedNonRt(const RuntimePublishWorld& world) noex
     const bool diagTickDue = (diagLastTicks == 0 || (diagNowTicks - diagLastTicks) >= diagIntervalTicks);
     if (diagTickDue)
     {
-        debugRuntime_.emitCIArtifacts();
-        debugRuntime_.emitHBTrace();
+        // ★ 段階3修正 (Major 2C): root は evidenceRoot_。gate 保持中に DebugRuntime へ渡す。
+        emitDebugEvidenceArtifactsNonRt();
     }
     // ★ 段階2: 証跡の登録は emit より前（emit の中の exporter が最新 ticket を見るため）。
     const auto closureReg = noteClosurePublishBeginNonRt (world);
@@ -674,7 +676,7 @@ void AudioEngine::bumpGateFailure() noexcept
 }
 
 convo::isr::PayloadClosureDescriptor
-AudioEngine::buildClosureDescriptorFromWorld (const RuntimePublishWorld& world) const
+AudioEngine::makeClosureDescriptorFromWorld (const RuntimePublishWorld& world) const
 {
     // precheck（runPublicationPrecheckNonRt）と publish 後の証跡構築が共有する。
     // 内容は従来の precheck 内構築と同一（node 順・edges 順・closureId の導出）。
@@ -783,7 +785,7 @@ void AudioEngine::noteClosureEvidenceDescriptorNonRt (const RuntimePublishWorld&
 
     try
     {
-        auto descriptor = buildClosureDescriptorFromWorld (world);
+        auto descriptor = makeClosureDescriptorFromWorld (world);
         if (descriptor.nodes.empty())
         {
             convo::fetchAddAtomic (closureEvidenceEmptyDescriptorCount_, std::uint64_t { 1 },
@@ -1081,6 +1083,9 @@ bool AudioEngine::setEvidenceRootForTest (const std::filesystem::path& root,
         evidenceRoot_.swap (newRoot);
         closureEvidenceOutputPath_.swap (newOutputPath);
         closureEvidenceSlot_ = newSlot;
+        // ★ 段階3修正2 (Critical 1): DebugRuntime の root も同じ区間で追随させる。
+        //   gate は閉じているので writer は存在しない。
+        (void) debugRuntime_.setEvidenceRoot (evidenceRoot_);
         return true;
     }();
 
@@ -1169,9 +1174,9 @@ void AudioEngine::noteWorldForTest (const RuntimePublishWorld& world) noexcept
 }
 
 convo::isr::PayloadClosureDescriptor
-AudioEngine::buildDescriptorForTest (const RuntimePublishWorld& world) const
+AudioEngine::makeDescriptorForTest (const RuntimePublishWorld& world) const
 {
-    return buildClosureDescriptorFromWorld (world);
+    return makeClosureDescriptorFromWorld (world);
 }
 
 AudioEngine::ClosurePublishRegistration
@@ -1505,6 +1510,137 @@ void AudioEngine::emitEvidenceTickNonRt(bool force) noexcept
         }
         std::filesystem::remove(tmpPath, ec);
     }
+}
+
+// ★ 段階3修正2 (Critical 1 / 3-1): DebugRuntime の証跡書込みを evidenceRoot_ に揃え、
+//   root 切替（setEvidenceRootForTest）との競合を gate で排他する。
+//   root はインスタンスが保持する（proof-scope の引数なし契約を守るため）。
+void AudioEngine::emitDebugEvidenceArtifactsNonRt() noexcept
+{
+    if (! evidenceRootGate_.enter())
+        return;
+
+    GateLeave gateLeave { evidenceRootGate_ };
+
+    // 既存挙動の維持: atomic dot-call scan は証跡モードに関係なく毎秒 1 ファイル書く。
+    // 証跡モードでは emitCIArtifacts が同じ処理を含むため、二重に書かない。
+    if (convo::isr::isEvidenceEmissionEnabledNow())
+        debugRuntime_.emitCIArtifacts();
+    else
+        debugRuntime_.runAtomicDotCallScan();
+}
+
+// ★ 段階3修正2 (3-1): Shadow Compare の累積カウンタを publish ごとに書く。
+//   記録（recordShadowCompareObservation）と出力を分離し、出力だけを gate の内側で行う。
+void AudioEngine::flushShadowCompareCadenceNonRt() noexcept
+{
+    if (! evidenceRootGate_.enter())
+        return;
+
+    GateLeave gateLeave { evidenceRootGate_ };
+    debugRuntime_.emitShadowCompareCadenceReport();
+}
+
+// ★ 段階3修正 (Major 2C): 最終 retire report を engine の root に書き、
+//   HB report の有無に依存させない。書込みは gate で排他する。
+void AudioEngine::emitFinalRetireEvidenceNonRt() noexcept
+{
+    if (! convo::isr::isEvidenceEmissionEnabledNow())
+        return;
+
+    if (! evidenceRootGate_.enter())
+        return;
+
+    GateLeave gateLeave { evidenceRootGate_ };
+    debugRuntime_.emitFinalViolationReport();
+}
+
+// ★ 段階3修正 (Major 2C): reject 経路の ownership closure も evidenceRoot_ に書く。
+//   既存挙動どおり証跡モードに依存せず 1 ファイル書き、gate を取れないときは何もしない
+//   （current_path へ逃げない）。
+void AudioEngine::emitOwnershipClosureEvidenceNonRt() noexcept
+{
+    if (! evidenceRootGate_.enter())
+        return;
+
+    GateLeave gateLeave { evidenceRootGate_ };
+    debugRuntime_.validateOwnershipClosure();
+}
+
+// ★ 段階3修正2 (Major 4): 最終状態の manifest を 1 エンジン 1 回だけ出力する。
+//   retire report（emitFinalRetireEvidenceNonRt）と、その後の終了処理で書かれた
+//   artifact を同じ root で評価する。通常 Release では呼ばれない（述語で早期 return）。
+//   成否は exporter の戻り値で判定し、成功したときだけ成功状態にする。
+void AudioEngine::exportFinalEvidenceManifestNonRt() noexcept
+{
+    if (! convo::isr::isEvidenceEmissionEnabledNow())
+        return;
+
+    if (! evidenceRootGate_.enter())
+    {
+        // ★ 段階3修正3 (Major 2): gate を取得できなかったことを「未試行・失敗」として
+        //   記録する。root は読まない（gate 無しで evidenceRoot_ を触ると同期契約を破る）。
+        //   エンジン ID で記録するので、別エンジンの成功結果には触れない。
+        convo::isr::FinalManifestOutcome outcome;
+        outcome.engineInstanceId = engineInstanceId_;
+        outcome.attempted = false;
+        outcome.written = false;
+        outcome.failure = "gate_unavailable";
+
+        try
+        {
+            outcome.runId = convo::isr::runtimeEvidenceRunId();
+        }
+        catch (...)
+        {
+            outcome.runId.clear();
+        }
+
+        convo::publishAtomic (finalEvidenceManifestWritten_, false, std::memory_order_release);
+        convo::isr::recordFinalManifestOutcome (outcome);
+        return;
+    }
+
+    GateLeave gateLeave { evidenceRootGate_ };
+
+    convo::isr::TelemetryRecorder::TelemetrySnapshot telemetrySnapshot {};
+    const convo::isr::TelemetryRecorder::TelemetrySnapshot* telemetryPtr = nullptr;
+
+    if (runtimeOrchestrator_ != nullptr)
+    {
+        telemetrySnapshot = runtimeOrchestrator_->telemetryRecorder().captureSnapshot();
+        telemetryPtr = &telemetrySnapshot;
+    }
+
+    evidenceExporter_.exportEvidence (telemetryPtr, 0,
+                                      convo::isr::isForceEvidenceEmission(),
+                                      evidenceRoot_);
+
+    // ★ 段階3修正2 (Major 4): 成否は exporter が記録した manifest 書込み結果で判定する
+    //   （temp 書込み・サイズ検査・rename・最終サイズのすべてが成功したときだけ true）。
+    const bool written = evidenceExporter_.lastManifestWriteSucceeded();
+
+    convo::publishAtomic (finalEvidenceManifestWritten_, written, std::memory_order_release);
+
+    // ★ 段階3修正3 (Major 1): エンジン識別子・runId・root に結び付けて記録する。
+    //   参照は MainApplication が「終了させたエンジン」の ID を指定して行う。
+    convo::isr::FinalManifestOutcome outcome;
+    outcome.engineInstanceId = engineInstanceId_;
+    outcome.root = evidenceRoot_;
+
+    try
+    {
+        outcome.runId = convo::isr::runtimeEvidenceRunId();
+    }
+    catch (...)
+    {
+        outcome.runId.clear();   // runId を取れない結果は成功扱いにしない（照合で落ちる）
+    }
+
+    outcome.attempted = true;
+    outcome.written = written;
+    outcome.failure = written ? std::string {} : std::string ("write_failed");
+    convo::isr::recordFinalManifestOutcome (outcome);
 }
 
 // [PR-3/3A] Orchestrator 経路のみ。Deferred は submitPublishRequest が自動 enqueue する。

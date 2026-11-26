@@ -765,7 +765,7 @@ void testT2b (const std::filesystem::path& base)
     for (const auto& c : cases)
     {
         auto world = makeWorld (c.active, c.fading, c.generation, 1u);
-        const auto descriptor = engine->buildDescriptorForTest (*world);
+        const auto descriptor = engine->makeDescriptorForTest (*world);
 
         check (descriptor.nodes.size() == c.expectedNodes, "T2b node count", c.id);
         check (descriptor.edges.size() / 2u == c.expectedEdges, "T2b edge count", c.id);
@@ -1170,7 +1170,7 @@ void testMeasurements (const std::filesystem::path& base)
     // M1: descriptor builder
     {
         for (int i = 0; i < 100; ++i)
-            (void) engine->buildDescriptorForTest (*world);
+            (void) engine->makeDescriptorForTest (*world);
 
         std::vector<double> micros;
         micros.reserve (10000);
@@ -1178,7 +1178,7 @@ void testMeasurements (const std::filesystem::path& base)
         for (int i = 0; i < 10000; ++i)
         {
             const auto start = std::chrono::steady_clock::now();
-            (void) engine->buildDescriptorForTest (*world);
+            (void) engine->makeDescriptorForTest (*world);
             const auto end = std::chrono::steady_clock::now();
             micros.push_back (std::chrono::duration<double, std::micro> (end - start).count());
         }
