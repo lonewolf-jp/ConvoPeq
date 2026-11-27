@@ -323,23 +323,6 @@ void MainApplication::shutdown()
     //   特定できる（D119-BLOCKER-2 診断）。
     juce::Logger::writeToLog("[D123] SHUTDOWN: mainWindow.reset() completed");
 
-    juce::Logger::writeToLog("MainApplication shutting down.");
-    juce::Logger::writeToLog("[D123] LOGGER_DETACH / SHUTDOWN_END");
-    // ★ review: CLI ロガーは mainWindow.reset()（~AudioEngine を含む）の後まで保持し、
-    //   ここで元のロガーへ戻してから解放する。
-    if (cliLogger != nullptr)
-    {
-        juce::Logger::setCurrentLogger (loggerBeforeCli);
-        cliLogger.reset();
-        loggerBeforeCli = nullptr;
-    }
-    juce::Logger::setCurrentLogger(nullptr);
-    fileLogger.reset();
-
-#ifdef _WIN32
-    timeEndPeriod(1);
-#endif
-
     // ★ B-11 A-3: 証跡モードでは、エンジンの終了処理（shutdown_trace を含む）が終わった
     //   この時点で manifest を書き直す。Commit 時点の評価では shutdown_trace がまだ
     //   placeholder であり、実測値と manifest が食い違うため。
@@ -374,6 +357,12 @@ void MainApplication::shutdown()
             convo::isr::EvidenceExporter finalExporter;
             finalExporter.exportEvidence(nullptr, 0, /*forceFullEvidence=*/true, fallbackRoot);
             const bool fallbackOk = finalExporter.lastManifestWriteSucceeded();
+            // ★ 是正 (Major): fallback の manifest 書込みに失敗した場合も fail-closed。
+            //   先に設定した evidenceOk（callback 0 等）を成功へ戻さないため、失敗時だけ更新する。
+            if (! fallbackOk)
+            {
+                juce::JUCEApplicationBase::setApplicationReturnValue (kLiveExitEvidenceFailed);
+            }
 
             std::string detail = "[verify-runtime-evidence-live] final manifest written by fallback";
             detail += fallbackOk ? " (ok)" : " (FAILED)";
@@ -393,6 +382,23 @@ void MainApplication::shutdown()
                  + std::to_string (shuttingDownEngineId)).c_str());
         }
     }
+
+    juce::Logger::writeToLog("MainApplication shutting down.");
+    juce::Logger::writeToLog("[D123] LOGGER_DETACH / SHUTDOWN_END");
+    // ★ review: CLI ロガーは mainWindow.reset()（~AudioEngine を含む）の後まで保持し、
+    //   ここで元のロガーへ戻してから解放する。
+    if (cliLogger != nullptr)
+    {
+        juce::Logger::setCurrentLogger (loggerBeforeCli);
+        cliLogger.reset();
+        loggerBeforeCli = nullptr;
+    }
+    juce::Logger::setCurrentLogger(nullptr);
+    fileLogger.reset();
+
+#ifdef _WIN32
+    timeEndPeriod(1);
+#endif
 
     // ★ B-11 A-3: ここで強制モードを解除する。通常の Release 起動では一度も有効化しない。
     convo::isr::setForceEvidenceEmission(false);
