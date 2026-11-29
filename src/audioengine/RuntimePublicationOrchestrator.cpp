@@ -909,7 +909,7 @@ void RuntimePublicationOrchestrator::retireRegisteredDSP(
     DSPLifetimeManager lifetimeMgr{engine_};
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
     juce::Logger::writeToLog(juce::String::formatted(
-        "[D162-2B_RETIRE] dsp=%p gen=%llu origin=%s",
+        "[D162-2B_RETIRE] dsp=%p gen=%llu origin=%hs",
         (void*)dsp, (unsigned long long)req.generation,
         origin != nullptr ? origin : "unknown"));
 #endif
