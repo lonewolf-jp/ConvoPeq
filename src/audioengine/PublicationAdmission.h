@@ -77,9 +77,26 @@ public:
     //   ★ 責務分離: この struct は「判定」のみ。Store 変更は View が行う
     //   （ADR principle: Admission = Decision only; View = Store mutation;
     //    ADR-C4 §Consequences）。Admission は Storage Authority を持たない。
+    //
+    // ★ P0-A/案C (2026-11-29): DeferredDiscardCause を additive に追加する。
+    //   DiscardReason の既存 semantics（telemetry / CLI / 既存テスト）は変えない。
+    //   「再評価してよいのは SequenceStale だけ」を判定できる粒度だけを別に持つ。
+    enum class DeferredDiscardCause : uint8_t {
+        None = 0,
+        SequenceStale,          // idle 等の publish で sequence だけが進んだ（再評価する）
+        TtlExpired,             // 30 秒超過（再評価しない）
+        GenerationSuperseded,   // 新しい build 要求が来ている（再評価しない）
+        Shutdown,               // 終了中（再評価しない）
+        RedriveBudget,          // recovery redrive 上限（再評価しない）
+        IrLoadFailed,           // 予約: Admission は生成しない（IR ロード失敗は UI 側で完結）
+        Other
+    };
+
     struct DeferredAdmissionResult {
         DeferredDecision decision{DeferredDecision::Discard};  // 明示的に設定される（初期値は Discard）
         DiscardReason discardReason{DiscardReason::None};  // decision==Discard のとき有効
+        // ★ P0-A/案C: decision==Discard のとき有効（再評価可否の判定に使う）。
+        DeferredDiscardCause discardCause{DeferredDiscardCause::None};
     };
 
     // enqueue 時点の immutable metadata（DeferredPublishSlot に格納・Snapshot 化）。

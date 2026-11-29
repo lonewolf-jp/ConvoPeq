@@ -45,7 +45,7 @@ PublicationAdmission::Decision RuntimePublicationOrchestrator::trySubmitImpl(
     //   for the scope so the message-thread reclaimer cannot free a world that this
     //   scope still observes. Fail-closed: without a registered epoch the world is
     //   treated as absent instead of being dereferenced unprotected.
-    convo::RCUReader submitReader { engine_.getRetireRouter() };
+    convo::RCUReader submitReader { engine_.getRetireRouter(), publishSubmitTagId_ };
     const convo::RCUReaderGuard submitReadGuard (submitReader);
     const bool worldReadProtected = submitReadGuard.rootEnterSucceeded();
 
@@ -412,6 +412,9 @@ void RuntimePublicationOrchestrator::submitPublishRequest(
         case PublicationAdmission::Decision::Accepted:
             return;
         case PublicationAdmission::Decision::DeferredFadingActive:
+            // ★ Phase 5 IRFix-R: 観測専用カウンタ（判定には使わない）。
+            convo::fetchAddAtomic(engine_.deferredFadingActiveCount_, std::uint64_t{1},
+                                  std::memory_order_acq_rel);
             enqueueDeferred(req);
             return;
         // ★ D162-2-B (C′ / H1 修正 S4 — latent path repair):
@@ -631,6 +634,11 @@ void RuntimePublicationOrchestrator::enqueueDeferred(
         (unsigned long long)req.generation,
         (void*)engine_.resolveDSPHandle(req.newDSP)));
 #endif
+    convo::publishAtomic(deferredGenerationSnapshot_, static_cast<int>(req.generation), std::memory_order_relaxed);
+    convo::publishAtomic(deferredSequenceSnapshot_,
+                         static_cast<PublicationSequenceId>(engine_.getLastCommittedPublicationSequence()),
+                         std::memory_order_relaxed);
+    convo::publishAtomic(deferredEnqueueUsSnapshot_, now, std::memory_order_relaxed);
     convo::publishAtomic(hasDeferred_, true, std::memory_order_release);
 
     // ★ v19: DeferredHealth 記録
@@ -813,12 +821,63 @@ std::optional<DeferredPublishView> RuntimePublicationOrchestrator::peekDeferred(
 
 // ★ Phase-1: evaluateDeferred 用の Observation Snapshot 構築 (engine-state → POD)。
 //   Policy はこれを直参照しない。5値: currentGeneration / lastSequence / shutdown / nowUs / ttlUs。
+bool RuntimePublicationOrchestrator::isDeferredRequestStale() noexcept
+{
+    if (! convo::consumeAtomic(hasDeferred_, std::memory_order_acquire))
+        return true;
+
+    const int gen = convo::consumeAtomic(deferredGenerationSnapshot_, std::memory_order_relaxed);
+    const auto seq = convo::consumeAtomic(deferredSequenceSnapshot_, std::memory_order_relaxed);
+    const auto enqUs = convo::consumeAtomic(deferredEnqueueUsSnapshot_, std::memory_order_relaxed);
+
+    if (gen != engine_.currentBuildGeneration())
+        return true;
+    // ★ P0-C (C3): 公開済み World の sequence を含めた実効値で判定する。
+    if (seq < effectiveDeferredSequenceNonRt())
+        return true;
+
+    const auto nowUs = convo::getCurrentTimeUs();
+    if (nowUs > enqUs && (nowUs - enqUs) > kDeferredPublishTTLUs)
+        return true;
+
+    return false;
+}
+
+// ★ P0-C (C3): World の sequence 観測。
+//   既存の Publication observer（submitPublishRequest と同じ call-local RCU reader）を使う。
+//   reader guard の寿命を超えて World ポインタを持ち出さない — ここで値だけをコピーする。
+//   入場に失敗した場合・World が無い場合は 0（「観測できなかった」）を返し、推測しない。
+PublicationSequenceId RuntimePublicationOrchestrator::observePublishedWorldSequenceNonRt() noexcept
+{
+    convo::RCUReader publicationReader { engine_.getRetireRouter(), deferredObserveTagId_ };
+    const convo::RCUReaderGuard publicationGuard (publicationReader);
+    if (! publicationGuard.rootEnterSucceeded())
+        return 0;
+
+    const auto* world = engine_.observePublishedWorld();
+    if (world == nullptr)
+        return 0;
+
+    return static_cast<PublicationSequenceId>(world->publication.sequenceId);
+}
+
+// ★ P0-C (C3): 実効 sequence = max(observed, committed)。
+//   - World 公開直後（committed 更新前）でも新しい sequence を観測できる。
+//   - World を観測できない場合でも committed を下回らない（0 へ後退しない）。
+//   - committed 側は読むだけ。ここから lastCommittedPublicationSequence_ を更新しない。
+PublicationSequenceId RuntimePublicationOrchestrator::effectiveDeferredSequenceNonRt() noexcept
+{
+    const auto committed = engine_.getLastCommittedPublicationSequence();
+    const auto observed  = observePublishedWorldSequenceNonRt();
+    return (observed > committed) ? observed : committed;
+}
+
 PublicationAdmission::DeferredAdmissionSnapshot
-RuntimePublicationOrchestrator::buildDeferredAdmissionSnapshot() const noexcept
+RuntimePublicationOrchestrator::buildDeferredAdmissionSnapshot() noexcept
 {
     return PublicationAdmission::DeferredAdmissionSnapshot{
         .currentGeneration = engine_.currentBuildGeneration(),
-        .lastSequence = engine_.getLastCommittedPublicationSequence(),
+        .lastSequence = effectiveDeferredSequenceNonRt(),
         .shutdown = engine_.isShutdownInProgress(),
         .nowUs = convo::getCurrentTimeUs(),
         .ttlUs = kDeferredPublishTTLUs
@@ -1052,9 +1111,21 @@ void RuntimePublicationOrchestrator::processDeferredAdmission(bool wasRecoveryWa
                 (unsigned long long)slotRequestSnapshot.generation,
                 (void*)engine_.resolveDSPHandle(slotRequestSnapshot.newDSP)));
 #endif
+            if (result.discardReason == DiscardReason::StaleDiscard)
+            {
+                // ★ Phase 5 IRFix-R: 観測専用カウンタ（判定には使わない）。
+                convo::fetchAddAtomic(engine_.deferredStaleDiscardCount_, std::uint64_t{1},
+                                      std::memory_order_acq_rel);
+            }
             retireRegisteredDSP(slotRequestSnapshot, "deferred-discard");
             view->discard(result.discardReason);
             view.reset();
+            // ★ P0-A/案C (2026-11-29): sequence だけが進んだ discard は要求自体が有効なままなので、
+            //   Message Thread へ「現在の UI 状態で Structural rebuild を作り直す」通知を出す。
+            //   TTL / generation / shutdown / redrive budget は通知しない（再評価対象外）。
+            if (result.discardCause == PublicationAdmission::DeferredDiscardCause::SequenceStale)
+                engine_.noteDeferredSequenceStaleDiscard(slotRequestSnapshot.generation,
+                                                         slotRequestSnapshot.sealedSnapshot.structuralHash);
             // ★ STG-8-D1: deferred slot が recovery obligation を保持していた場合、
             //   単一 Completion Authority で終端化する（D105-R5-9 MUST-1）。
             //   DSP retire（handle map→EBR）と table 終端（id-based CAS）は独立資源のため

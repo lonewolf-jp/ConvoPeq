@@ -76,10 +76,18 @@ public:
                         //   Will be removed after B-1 CAS-only claimFadingRuntimeDSP().
                         auto* prevRaw = engine_.exchangeFadingRuntimeDSP(oldDSP);
                         engine_.crossfadeRuntime_.complete();
-                        lifetime.retire(oldDSP);
-                        if (prevRaw != oldDSP) {
-                            if (prevRaw != nullptr)
-                                lifetime.retire(prevRaw);
+                        // ★ Phase 5 Gate 3: World 参照中の即時退役は UAF。
+                        //   退役候補として登録し、公開 World から fading が消えるまで保留する。
+                        engine_.notePendingDspRetireNonRt(oldDSP,
+                                                          oldHandle,
+                                                          convo::isr::CrossfadeId {},
+                                                          0);
+                        if (prevRaw != oldDSP && prevRaw != nullptr)
+                        {
+                            engine_.notePendingDspRetireNonRt(prevRaw,
+                                                              convo::isr::DSPHandle::null(),
+                                                              convo::isr::CrossfadeId {},
+                                                              0);
                         }
                         // ★ enqueueHealthEvent で非同期投入（層の逆流＋同期実行防止）
                         const uint64_t abortCount = engine_.crossfadeRuntime_.incrementEmergencyAbortCount();
@@ -120,8 +128,14 @@ public:
             //   呼ばれるため NEW DSP の handle を返し、old==new の同一 crossfade を登録していた。
             const bool claimed = engine_.claimFadingRuntimeDSP(oldDSP);
             if (!claimed) {
-                // CAS 失敗 → 別の遷移が既にスロットを占有。oldDSP を直接 retire。
-                lifetime.retire(oldDSP);
+                // CAS 失敗 → 別の遷移が既にスロットを占有。
+                // ★ Phase 5 Gate 3: oldDSP は公開 World の fading であり得るため即時退役しない。
+                //   Pending DSP Retire Registry に登録し、World から参照が消えるまで保留する。
+                //   slot は別個体が占有しているので、退役時に slot は触らない（handle のみ閉じる）。
+                engine_.notePendingDspRetireNonRt(oldDSP,
+                                                  oldHandle,
+                                                  convo::isr::CrossfadeId {},
+                                                  0);
                 // ★ STG-11-D18 (F-B): register/begin は行わない（phantom record 防止）。
                 //   ramp.start は下で無条件実行し、先行 fade の可聴タイミングを維持する。
             } else {

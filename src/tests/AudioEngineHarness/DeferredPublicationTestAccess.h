@@ -36,6 +36,22 @@ public:
         convo::publishAtomic(e.testFadingRuntimePresent_, on, std::memory_order_release);
     }
 
+    // ★ Phase 5 IRFix-R: Harness には message loop が無く JUCE Timer が発火しないため、
+    //   Timer の該当区間（view 写像 → Pin drain → DSP crossfade poll）を 1 tick 分駆動する。
+    //   production の関数をそのまま呼ぶ（テスト専用の別経路は作らない）。
+    static void driveDspCrossfadeTick(AudioEngine& e) noexcept
+    {
+        e.driveDspCrossfadeTickForTestNonRt();
+    }
+
+    // ★ Phase 5 IRFix-R: full Timer tick。deferred structural / finalize-aware の期限処理も
+    //   含めて 1 tick 分駆動する（Harness の message pump だけでは tick が遅れ、
+    //   STG-6-D1 の settle 中に deferred rebuild が残るため）。
+    static void driveFullTimerTick(AudioEngine& e) noexcept
+    {
+        e.timerCallback();
+    }
+
     // ★ R-51 診断: 破棄経路が参照する static owner が「このエンジン」を指しているか。
     //   destroyDSPCoreNodeRetryable は owner が nullptr だと pin 判定を行わずに解放するため、
     //   失敗時にどちらの分岐かを切り分けるための観測専用アクセサ。
@@ -57,6 +73,87 @@ public:
     static void setRetirePressureThrottle(AudioEngine& e, bool on) noexcept
     {
         convo::publishAtomic(e.retirePressurePublicationThrottleActive_, on, std::memory_order_release);
+    }
+
+    // ★ P0-A/案C (2026-11-29): SequenceStale discard 通知の test-only 注入。
+    //   本番は Orchestrator の discard 分岐（discardCause==SequenceStale）が同じ関数を呼ぶ。
+    //   harness では wake が committed sequence の更新より先に走り、deferred が Ready に
+    //   なるため（P0-C の窓）、通知だけを注入して再評価経路を決定的に検証する。
+    static void noteSequenceStaleDiscard(AudioEngine& e, int generation,
+                                         std::uint64_t structuralHash) noexcept
+    {
+        e.noteDeferredSequenceStaleDiscard(generation, structuralHash);
+    }
+
+    // ★ P0-A/案C: commit 済み convolver projection の観測（再評価の冪等判定用）。
+    [[nodiscard]] static std::uint64_t committedConvolverStructuralHash(AudioEngine& e) noexcept
+    {
+        return convo::consumeAtomic(e.lastCommittedConvolverStructuralHash_, std::memory_order_acquire);
+    }
+
+    [[nodiscard]] static bool committedConvolverHasIr(AudioEngine& e) noexcept
+    {
+        return convo::consumeAtomic(e.lastCommittedConvolverHasIr_, std::memory_order_acquire);
+    }
+
+    // ★ P0-A/案C: 現在の rebuild generation（通知の世代照合に使う）。
+    [[nodiscard]] static int rebuildGeneration(AudioEngine& e) noexcept
+    {
+        return convo::consumeAtomic(e.rebuildRequestGeneration, std::memory_order_acquire);
+    }
+
+    // ★ P0-C (C3): sequence 観測の契約テスト用アクセサ（すべて観測専用・状態を変えない）。
+    //   本番と同じ関数を呼ぶ（テスト用の別実装は作らない）。
+    [[nodiscard]] static convo::isr::PublicationSequenceId observedWorldSequence(AudioEngine& e) noexcept
+    {
+        return e.runtimeOrchestrator_->observePublishedWorldSequenceNonRt();
+    }
+
+    [[nodiscard]] static convo::isr::PublicationSequenceId effectiveDeferredSequence(AudioEngine& e) noexcept
+    {
+        return e.runtimeOrchestrator_->effectiveDeferredSequenceNonRt();
+    }
+
+    [[nodiscard]] static convo::isr::PublicationSequenceId admissionSnapshotSequence(AudioEngine& e) noexcept
+    {
+        return e.runtimeOrchestrator_->buildDeferredAdmissionSnapshot().lastSequence;
+    }
+
+    // ★ P0-C (C3): P0-C の窓（World 公開済み・committed 未更新）を決定論的に作るための
+    //   test-only 設定。RT 経路には存在しない。呼出し側が必ず元の値へ戻すこと。
+    static void setLastCommittedPublicationSequence(AudioEngine& e,
+                                                    convo::isr::PublicationSequenceId value) noexcept
+    {
+        convo::publishAtomic(e.lastCommittedPublicationSequence_, value, std::memory_order_release);
+    }
+
+    // ★ 案C: SequenceStale 通知の latch 状態（IR ロード中の保持を検証する）。
+    [[nodiscard]] static bool deferredDiscardNoticePending(AudioEngine& e) noexcept
+    {
+        return convo::consumeAtomic(e.deferredDiscardNoticePending_, std::memory_order_acquire);
+    }
+
+    // ★ 案C: Shutdown 中の通知拒否を、実際の `isShutdownInProgress()` で確認するための seam。
+    //   releaseResources は最後に Unprepared へ戻すため、停止後のエンジンは
+    //   「shutdown 中」ではない。Releasing を一時的に設定して判定を検証する。
+    //   呼出し側が必ず元の値へ戻すこと（停止済みエンジンでのみ使う）。
+    static void setReleasingStateForTest(AudioEngine& e) noexcept
+    {
+        convo::publishAtomic(e.lifecycleState,
+                             AudioEngine::EngineLifecycleState::Releasing,
+                             std::memory_order_release);
+    }
+
+    [[nodiscard]] static int lifecycleStateForTest(AudioEngine& e) noexcept
+    {
+        return static_cast<int>(convo::consumeAtomic(e.lifecycleState, std::memory_order_acquire));
+    }
+
+    static void restoreLifecycleStateForTest(AudioEngine& e, int state) noexcept
+    {
+        convo::publishAtomic(e.lifecycleState,
+                             static_cast<AudioEngine::EngineLifecycleState>(state),
+                             std::memory_order_release);
     }
 
     // ★ STG-8-D1: rebuild generation の test-only  bump。

@@ -1,5 +1,6 @@
 #include <JuceHeader.h>
 #include "AudioEngine.h"
+#include "RetireScanThreadScope.h"        // ★ Phase 4B: scanThread の保存・復元
 #include "DiagnosticsConfig.h"
 #include "core/RuntimeReaderContext.h"
 #include "RuntimeBuilder.h"
@@ -581,19 +582,546 @@ void AudioEngine::runWorldRetirementMeasurementStep() noexcept
         worldRetirementReference_.onMeasurementEnd();
 }
 
+
+//==============================================================================
+// ★ Phase 5 Gate 3: DSP crossfade completion / pending retire（Message Thread 専用）
+//==============================================================================
+
+// ★ Phase 5 IRFix-R: Guard A の view 写像を関数へ抽出した（timerCallback と test seam が同一経路）。
+AudioEngine::TimerWorldView AudioEngine::sampleTimerWorldViewNonRt() noexcept
+{
+    TimerWorldView view {};
+    {
+        const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message,
+                                                      mtTimerTagId_ };
+        const auto runtimeReadHandle = makeRuntimeReadHandle(messageCtx);
+        const auto* runtimeWorld = getRuntimeWorldFromReadHandle(runtimeReadHandle);
+
+        view.worldPresent = (runtimeWorld != nullptr);
+        view.worldAddress = (runtimeWorld != nullptr)
+                                ? reinterpret_cast<std::uintptr_t>(runtimeWorld) : 0;
+        view.generation = (runtimeWorld != nullptr) ? runtimeWorld->generation : 0;
+        view.transitionActive = hasFadingRuntimeInWorld(runtimeReadHandle);
+        const auto* currentSnapshot = getRuntimeSnapshotFromReadHandle(runtimeReadHandle);
+        view.snapshotPresent = (currentSnapshot != nullptr);
+        view.snapshotEqHash = (currentSnapshot != nullptr) ? currentSnapshot->eqCoeffHash : 0;
+        view.transitionPolicy = (runtimeWorld != nullptr)
+            ? runtimeWorld->execution.transitionPolicy
+            : static_cast<int>(convo::TransitionPolicy::SmoothOnly);
+        view.fadeTimeSec = (runtimeWorld != nullptr)
+            ? runtimeWorld->overlap.fadeTimeSec : 0.0;
+        view.latencyCompensationSamples = (runtimeWorld != nullptr)
+            ? runtimeWorld->execution.latencyCompensationSamples : 0;
+        view.runtimeUuid = (runtimeWorld != nullptr) ? runtimeWorld->topology.runtimeUuid : 0;
+        view.fadingRuntimeUuid = (runtimeWorld != nullptr) ? runtimeWorld->topology.fadingRuntimeUuid : 0;
+        view.adaptiveCoeffGeneration = (runtimeWorld != nullptr)
+            ? runtimeWorld->coefficient.adaptiveCoeffGeneration : 0;
+        view.publicationSequenceId = (runtimeWorld != nullptr) ? runtimeWorld->publication.sequenceId : 0;
+        view.publicationEpoch = (runtimeWorld != nullptr) ? runtimeWorld->publication.epoch : 0;
+        view.crossfadePending = hasPendingCrossfadeInWorld(runtimeReadHandle);
+        view.useDryAsOld = shouldUseDryAsOldInWorld(runtimeReadHandle);
+
+        auto* activeDsp = resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
+        view.activeDspAddress = reinterpret_cast<std::uintptr_t>(activeDsp);
+        view.currentDspPresent = (activeDsp != nullptr);
+        if (activeDsp != nullptr)
+        {
+            view.adaptiveBankSwitchCount = convo::consumeAtomic(activeDsp->adaptiveBankSwitchCount,
+                                                                std::memory_order_relaxed);
+            view.activeDspUuid = activeDsp->runtimeUuid;
+        }
+
+        auto* fadingDsp = resolveFadingRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
+        view.fadingDspAddress = reinterpret_cast<std::uintptr_t>(fadingDsp);
+        view.fadingDspPresent = (fadingDsp != nullptr);
+
+        // ★ 段階① (2026-11-11, Owner 承認): EQ ドメインの reclaim ドライバ（100 ms・Message Thread）
+        //   - publish（epoch 前進）は m_epochAdvancePending が true のときだけ。滞留だけでは前進させない。
+        //   - pending なしでも滞留があれば reclaim のみ実行する（判定は lock-free のみ）。
+        //   - Shutdown 中は呼ばない（teardown 中の drain 契約に触れない）。
+        //   - 対象は published RuntimeWorld の current DSP が持つ EQProcessor。
+        //     legacy activeRuntimeDSPSlot は placeholder 専用の非所有 mirror のため使わない。
+        //   - 周期は既存の startTimer(100) をそのまま使う（新規 timer / thread は追加しない）。
+        if (! isShutdownInProgress())
+        {
+            if (activeDsp != nullptr)
+            {
+                activeDsp->eqRt().driveRetireReclaimNonRt();
+                view.eqDriverRan = true;
+            }
+        }
+    }   // Guard A 解放
+
+    return view;
+}
+
+// CrossfadeRuntime の AudioThread ack だけを完了根拠にする。
+//   - ramp 実走の完了 ack（notifyRampComplete）
+//   - Watchdog 要求に対する安全中断 ack（acknowledgeCrossfadeAbortIfRequestedRT）
+// 時間経過では complete() を呼ばない。
+void AudioEngine::pollDspCrossfadeCompletionNonRt(const TimerWorldView& view) noexcept
+{
+    jassert(juce::MessageManager::existsAndIsCurrentThread());
+
+    if (isShutdownInProgress())
+        return;
+
+    // ★ Phase 5 IRFix-R: 完了時に Registry 満杯で登録できなかった個体を、登録できるまで
+    //   毎 tick 再試行する（complete() 後でも所有権を失わない）。
+    retryPendingDspCompletionRegisterNonRt();
+
+    // 診断用イベントを drain する（完了権威は atomic ack。Queue は監視専用）。
+    convo::isr::CompletedFadeEvent completedEvent;
+    while (crossfadeRuntime_.consumeCompletedFade(completedEvent))
+    {
+    }
+
+    if (! crossfadeRuntime_.isPending())
+    {
+        finalizePendingDspRetiresNonRt(view);
+        maybeWakeDeferredAfterIdleWorldNonRt();
+        return;
+    }
+
+    const auto generation = crossfadeRuntime_.getCrossfadeGeneration();
+
+    if (crossfadeRuntime_.isCompletionAcknowledgedFor(generation))
+    {
+        finalizeDspCrossfadeCompletionNonRt(view);
+        finalizePendingDspRetiresNonRt(view);
+        maybeWakeDeferredAfterIdleWorldNonRt();
+        return;
+    }
+
+    // 耐久監視は RuntimeHealthMonitor（EVENT_CROSSFADE_TIMEOUT → requestAbort）が担う。
+    // ここでは時間を完了根拠に使わない（保留のまま次 tick へ）。
+    finalizePendingDspRetiresNonRt(view);
+    maybeWakeDeferredAfterIdleWorldNonRt();
+}
+
+void AudioEngine::finalizeDspCrossfadeCompletionNonRt(const TimerWorldView& view) noexcept
+{
+    jassert(juce::MessageManager::existsAndIsCurrentThread());
+
+    if (isShutdownInProgress())
+        return;
+
+    // ★ Phase 5 IRFix-R: complete() は世代を進めるため、完了世代は必ず complete() の前に読む。
+    const auto completedGeneration = crossfadeRuntime_.getCrossfadeGeneration();
+
+    // 1. 完了時点の fading 個体を捕捉する（endCrossfade より前）。
+    auto* fadingDsp = convo::consumeAtomic(fadingRuntimeDSPSlot, std::memory_order_acquire);
+    auto fadingHandle = dspHandleRuntime_.getFadingRuntimeDSPHandle();
+    const auto fadingUuid = view.fadingRuntimeUuid;
+    const auto fadingAddress = view.fadingDspAddress;
+
+    // 2. Authority の active record を閉じる。handle は record が active なうちに閉じる。
+    auto records = crossfadeAuthorityRuntime_.getActiveCrossfades();
+    bool recordClosed = false;
+    for (const auto& record : records)
+    {
+        if (! fadingHandle.isNull()
+            && record.fromHandle != fadingHandle
+            && record.toHandle != fadingHandle)
+            continue;
+
+        if (fadingHandle.isNull())
+            fadingHandle = record.fromHandle;
+
+        dspHandleRuntime_.endCrossfade(record.id);
+        crossfadeAuthorityRuntime_.unregisterCrossfade(record.id);
+        recordClosed = true;
+    }
+    juce::ignoreUnused(recordClosed);
+
+    // 3. pending を落とす（idle publish の前提条件）。以後の再 Arm は World 側の要求で決まる。
+    crossfadeRuntime_.complete();
+    crossfadeRuntime_.setStartDelayBlocks(0);
+    crossfadeRuntime_.setDryHoldSamples(0);
+    refreshCrossfadePreparedSnapshotFromAtomics();
+
+    convo::fetchAddAtomic(dspCrossfadeCompletedCount_, std::uint64_t{1}, std::memory_order_acq_rel);
+
+    // 4. 退役対象を Registry へ登録する（requiredSequence は publish 成功後に設定する）。
+    //    ★ Phase 5 IRFix-R: 登録に失敗しても所有権は失わない。complete() 済みで完了 ack は
+    //    消えているため再入できないが、fading slot と捕捉済み handle はそのまま残る。
+    //    ここで捕捉値をラッチし、次 tick 以降に登録を再試行する（即時退役はしない）。
+    bool registered = false;
+    if (fadingDsp != nullptr)
+    {
+        registered = pendingDspRetires_.tryRegister(fadingDsp, fadingHandle,
+                                                    convo::isr::CrossfadeId {}, fadingUuid, 0);
+        if (! registered)
+        {
+            pendingDspCompletionRetire_.active = true;
+            pendingDspCompletionRetire_.dsp = fadingDsp;
+            pendingDspCompletionRetire_.handle = fadingHandle;
+            pendingDspCompletionRetire_.runtimeUuid = fadingUuid;
+            pendingDspCompletionRetire_.requiredSequence = 0;
+            pendingDspRetires_.noteRegistrationDeferred();
+            convo::fetchAddAtomic(dspCrossfadeRegisterDeferredCount_, std::uint64_t{1},
+                                  std::memory_order_acq_rel);
+        }
+    }
+
+    // 5. deferred wake のベースライン（この World より新しい World で fading が消えたら wake）。
+    //    publish より先に置く（helper が enqueue した sequence を同じ baseline に記録する）。
+    dspCrossfadeIdlePublishBaseline_.active = (fadingUuid != 0);
+    dspCrossfadeIdlePublishBaseline_.fadingRuntimeUuid = fadingUuid;
+    dspCrossfadeIdlePublishBaseline_.fadingDspAddress = fadingAddress;
+    dspCrossfadeIdlePublishBaseline_.fadingWorldSequence = view.publicationSequenceId;
+    dspCrossfadeIdlePublishBaseline_.idlePublishSequence = 0;
+
+    // 6. deferred rebuild が実際に待っている場合に限り idle World を publish する。
+    //    ★ Phase 5 IRFix-R: 完了単独では publish しない。失敗した IR ロード中に publication が
+    //    進むと STG-6-D1（失敗ロードは publish しない）を破るため。deferred が無い場合、
+    //    fading 参照は次の自然な publish まで残るが、次に rebuild が来た時点で Admission が
+    //    DeferredFadingActive に落とし、Timer がここで idle World を出して解消する。
+    //    退役は World 非参照と sequence で別途 gate される（publish は退役の許可ではない）。
+    const auto requiredSeq = publishIdleWorldForDeferredNonRt(view);
+
+    diagLog("[XFADE] dsp completion: generation="
+            + juce::String(static_cast<juce::int64>(completedGeneration))
+            + " fadingUuid=" + juce::String(static_cast<juce::int64>(fadingUuid))
+            + " idlePublishSeq=" + juce::String(static_cast<juce::int64>(requiredSeq))
+            + " registered=" + juce::String(static_cast<int>(registered)));
+}
+
+void AudioEngine::retryPendingDspCompletionRegisterNonRt() noexcept
+{
+    if (! pendingDspCompletionRetire_.active || isShutdownInProgress())
+        return;
+
+    auto& latch = pendingDspCompletionRetire_;
+    if (pendingDspRetires_.tryRegister(latch.dsp, latch.handle, convo::isr::CrossfadeId {},
+                                       latch.runtimeUuid, latch.requiredSequence))
+    {
+        latch = PendingDspCompletionRetire {};
+        return;
+    }
+
+    // まだ満杯。保持したまま次 tick へ（退役しない）。
+    pendingDspRetires_.noteRegistrationDeferred();
+    convo::fetchAddAtomic(dspCrossfadeRegisterDeferredCount_, std::uint64_t{1},
+                          std::memory_order_acq_rel);
+}
+
+convo::isr::PublicationSequenceId AudioEngine::publishIdleWorldForDeferredNonRt(
+    const TimerWorldView& view) noexcept
+{
+    jassert(juce::MessageManager::existsAndIsCurrentThread());
+
+    if (isShutdownInProgress() || runtimeOrchestrator_ == nullptr)
+        return 0;
+
+    // ★ Phase 5 IRFix-R: deferred rebuild が無いなら publish しない（STG-6-D1 の契約）。
+    if (! runtimeOrchestrator_->hasDeferredRequest())
+        return 0;
+
+    // 既に superseded（generation / sequence / TTL）な deferred 要求のために publication を
+    // 増やさない。RebuildThread が evaluateDeferred で discard する。
+    if (runtimeOrchestrator_->isDeferredRequestStale())
+        return 0;
+
+    // 同じ published World に対して二重 enqueue しない（commit 待ちの間は再発行しない）。
+    if (dspCrossfadeIdlePublishBaseline_.active
+        && dspCrossfadeIdlePublishBaseline_.idlePublishSequence != 0)
+        return dspCrossfadeIdlePublishBaseline_.idlePublishSequence;
+
+    if (idlePublishForDeferredAtWorldSequence_ != 0
+        && idlePublishForDeferredAtWorldSequence_
+            == static_cast<std::uint64_t>(view.publicationSequenceId))
+        return 0;
+
+    const auto seq = tryPublishIdleWorldFireAndForget(view,
+                                                      convo::ObserveChannel::Message,
+                                                      mtTimerFadeTagId_);
+    if (seq == 0)
+        return 0;
+
+    convo::fetchAddAtomic(idlePublishOnCompletionCount_, std::uint64_t{1},
+                          std::memory_order_acq_rel);
+    idlePublishForDeferredAtWorldSequence_ = static_cast<std::uint64_t>(view.publicationSequenceId);
+
+    if (dspCrossfadeIdlePublishBaseline_.active)
+        dspCrossfadeIdlePublishBaseline_.idlePublishSequence = seq;
+    if (pendingDspCompletionRetire_.active
+        && pendingDspCompletionRetire_.requiredSequence == 0)
+        pendingDspCompletionRetire_.requiredSequence = seq;
+
+    PendingDSPRetireRegistry::Entry entries[PendingDSPRetireRegistry::kCapacity] {};
+    const auto count = pendingDspRetires_.snapshot(entries, PendingDSPRetireRegistry::kCapacity);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        if (entries[i].requiredSequence == 0)
+            (void) pendingDspRetires_.setRequiredSequence(entries[i], seq);
+    }
+
+    return seq;
+}
+
+void AudioEngine::maybeWakeDeferredAfterIdleWorldNonRt() noexcept
+{
+    if (! dspCrossfadeIdlePublishBaseline_.active)
+        return;
+    if (isShutdownInProgress() || runtimeOrchestrator_ == nullptr)
+        return;
+
+    const bool hasDeferred = runtimeOrchestrator_->hasDeferredRequest();
+
+    // ★ Phase 5 IRFix-R: enqueue ではなく「公開 World から fading が実際に消えたこと」を確認する。
+    //   sequence が完了時点の World より進み、対象 individual への参照が current/fading/
+    //   transition.next のいずれにも残っていない場合だけ成立する。
+    bool fadingResolved = false;
+    {
+        const convo::RuntimeReaderContext ctx{ messageThreadRcuReader,
+                                               convo::ObserveChannel::Message,
+                                               mtTimerFadeTagId_ };
+        const auto readHandle = makeRuntimeReadHandle(ctx);
+        const auto* world = getRuntimeWorldFromReadHandle(readHandle);
+        if (world != nullptr)
+        {
+            const auto& baseline = dspCrossfadeIdlePublishBaseline_;
+            const auto* target = reinterpret_cast<const void*>(baseline.fadingDspAddress);
+            fadingResolved = (world->publication.sequenceId > baseline.fadingWorldSequence)
+                && (world->topology.fadingRuntimeUuid != baseline.fadingRuntimeUuid)
+                && (target == nullptr
+                    || (static_cast<const void*>(world->engine.fading) != target
+                        && static_cast<const void*>(world->engine.transition.next) != target));
+        }
+    }
+
+    if (! fadingResolved)
+    {
+        // ★ Phase 5 IRFix-R: 旧 World のまま。deferred が待っているなら idle World を
+        //   1 回だけ補い、公開が置き換わってから次 tick で wake 判定する。
+        if (hasDeferred && dspCrossfadeIdlePublishBaseline_.idlePublishSequence == 0)
+            (void) publishIdleWorldForDeferredNonRt(sampleTimerWorldViewNonRt());
+        return;
+    }
+
+    dspCrossfadeIdlePublishBaseline_.active = false;
+    convo::fetchAddAtomic(idlePublishObservedOnCompletionCount_, std::uint64_t{1},
+                          std::memory_order_acq_rel);
+
+    // deferred request が無ければ wake しない（F6-4 と同じ）。
+    if (! hasDeferred)
+        return;
+
+    // ★ Phase 5 IRFix-R: 実際に idle World が成立した後でのみ redrive budget をリセットする。
+    //   recoveryRetryReady には触れない（provenance 非汚染）。
+    runtimeOrchestrator_->resetRedriveBudget();
+    {
+        std::lock_guard<std::mutex> lock(rebuildMutex);
+        publishRetryReady = true;
+    }
+    rebuildCV.notify_one();
+    convo::fetchAddAtomic(deferredWakeAfterIdlePublishCount_, std::uint64_t{1},
+                          std::memory_order_acq_rel);
+}
+
+void AudioEngine::finalizePendingDspRetiresNonRt(const TimerWorldView& view) noexcept
+{
+    jassert(juce::MessageManager::existsAndIsCurrentThread());
+
+    if (isShutdownInProgress())
+        return;
+
+    PendingDSPRetireRegistry::Entry entries[PendingDSPRetireRegistry::kCapacity] {};
+    const auto count = pendingDspRetires_.snapshot(entries, PendingDSPRetireRegistry::kCapacity);
+    if (count == 0)
+        return;
+
+    // (1) 保留 tick を進める。deferred rebuild が待っている場合だけ idle World を補う
+    //     （完了時に publish 済みなら helper が二重 enqueue しない）。
+    bool needsPublish = false;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const auto ticks = pendingDspRetires_.bumpTicks(entries[i]);
+        entries[i].ticksWaiting = ticks;
+        if (entries[i].requiredSequence == 0)
+            needsPublish = true;
+    }
+
+    if (needsPublish)
+        (void) publishIdleWorldForDeferredNonRt(view);
+
+    // (2) 退役条件: World から対象個体の参照が消え、sequence が整合し、
+    //     crossfade record も閉じていること。
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const auto entry = entries[i];
+
+        // ★ Phase 5 Gate 3: 条件は「World が対象個体を参照しないこと」であり、
+        //   fading が 0 であることではない。次の crossfade が別個体を fading に
+        //   持っていても、この個体への参照が消えていれば退役してよい。
+        bool worldReleased = false;
+        {
+            const convo::RuntimeReaderContext ctx{ messageThreadRcuReader,
+                                                   convo::ObserveChannel::Message,
+                                                   mtTimerFadeTagId_ };
+            const auto readHandle = makeRuntimeReadHandle(ctx);
+            const auto* world = getRuntimeWorldFromReadHandle(readHandle);
+
+            const auto* target = static_cast<const void*>(entry.dsp);
+            const bool worldReferencesTarget = (world != nullptr)
+                && ((world->engine.current == target)
+                    || (world->engine.fading == target)
+                    || (world->engine.transition.current == target)
+                    || (world->engine.transition.next == target)
+                    || (entry.runtimeUuid != 0
+                        && (world->topology.runtimeUuid == entry.runtimeUuid
+                            || world->topology.fadingRuntimeUuid == entry.runtimeUuid)));
+
+            worldReleased = (world != nullptr)
+                && (entry.requiredSequence == 0
+                    || world->publication.sequenceId >= entry.requiredSequence)
+                && ! worldReferencesTarget;
+        }
+
+        if (! worldReleased)
+        {
+            pendingDspRetires_.noteDeferred();
+            continue;
+        }
+
+        if (! entry.handle.isNull()
+            && crossfadeAuthorityRuntime_.hasCrossfadeInvolving(entry.handle))
+        {
+            pendingDspRetires_.noteDeferred();
+            continue;
+        }
+
+        // slot は expected 一致時のみクリアする（新しい crossfade の occupant を消さない）。
+        if (convo::consumeAtomic(fadingRuntimeDSPSlot, std::memory_order_acquire) == entry.dsp)
+        {
+            DSPCore* expectedDsp = entry.dsp;
+            if (! convo::compareExchangeAtomic(fadingRuntimeDSPSlot, expectedDsp,
+                                               static_cast<DSPCore*>(nullptr),
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_acquire))
+            {
+                pendingDspRetires_.noteDeferred();
+                continue;
+            }
+        }
+
+        // 退役要求の非重複: key 一致で取り除けた 1 回だけ Observe を投入する。
+        if (! pendingDspRetires_.removeIfMatches(entry))
+            continue;
+
+        if (! entry.handle.isNull())
+            runtimePublicationBridge_.submitObserve(entry.handle, currentPublicationEpoch());
+
+        pendingDspRetires_.noteRetiredByTimer();
+        convo::publishAtomic(lastTimerRetiredRuntimeUuid_, entry.runtimeUuid,
+                             std::memory_order_release);
+
+        diagLog("[XFADE] dsp retire: slot="
+                + juce::String(static_cast<int>(entry.handle.slot))
+                + " generation=" + juce::String(static_cast<juce::int64>(entry.handle.generation))
+                + " runtimeUuid=" + juce::String(static_cast<juce::int64>(entry.runtimeUuid)));
+    }
+}
+
+convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
+    const TimerWorldView& view,
+    convo::ObserveChannel channel,
+    std::uint32_t tagId) noexcept
+{
+    // ★ Phase 5 Gate 2B: Guard B（MT:TimerFade）を共通化したもの。
+    //   identity → activeHandle → Pin → Build → Registry 登録 → Enqueue の順序を守る。
+    //   Receipt の同期待ちは行わない。Pin は registry が commit まで保持する。
+    const convo::RuntimeReaderContext fadeCtx{ messageThreadRcuReader, channel, tagId };
+    const auto fadeHandle = makeRuntimeReadHandle(fadeCtx);
+    const auto* latestWorld = getRuntimeWorldFromReadHandle(fadeHandle);
+    auto* currentAfterFade = resolveActiveRuntimeDSPFromRuntimeWorldOnly(fadeHandle);
+
+    const bool identityOk = view.worldPresent
+        && (latestWorld != nullptr)
+        && ! isShutdownInProgress()
+        && ! crossfadeRuntime_.isPending()
+        && (latestWorld->topology.runtimeUuid == view.runtimeUuid)
+        && (latestWorld->topology.fadingRuntimeUuid == view.fadingRuntimeUuid)
+        && (reinterpret_cast<std::uintptr_t>(latestWorld->engine.current) == view.activeDspAddress);
+
+    if (! identityOk || currentAfterFade == nullptr)
+    {
+        convo::fetchAddAtomic(idlePublishSkippedCount_, std::uint64_t{1}, std::memory_order_acq_rel);
+        return 0;
+    }
+
+    const auto activeHandle = dspHandleRuntime_.getActiveRuntimeDSPHandle();
+    auto pin = tryPinDSPHandle(activeHandle);
+
+    if (! pin || pin.get() != currentAfterFade)
+    {
+        convo::fetchAddAtomic(idlePublishPinFailureCount_, std::uint64_t{1}, std::memory_order_acq_rel);
+        return 0;
+    }
+
+    auto worldBuilder = convo::RuntimeBuilder(*this);
+    // ★ P0-A (F1): idle World の dspProjection は active DSP を正本とする。
+    //   currentBuildSnapshot_ は「最新の build 要求」であり commit 済み DSP の状態ではない。
+    //   sealedSnapshot を渡すと Builder が active DSP を読まず、deferred 中の IR-B が
+    //   IR-A の idle World に投影される。publishIdleWorldOnly() と同じ null 経路に統一する。
+    auto worldOwner = worldBuilder.buildRuntimePublishWorld(
+        currentAfterFade, nullptr,
+        convo::TransitionPolicy::SmoothOnly, 0.0, false,
+        nullptr,
+        fadeHandle);
+
+    if (worldOwner == nullptr)
+    {
+        convo::fetchAddAtomic(idlePublishBuildFailureCount_, std::uint64_t{1}, std::memory_order_acq_rel);
+        return 0;
+    }
+
+    const auto seq = worldOwner->publication.sequenceId;
+
+    if (! pendingPublishPins_.tryInsert(seq, pin))
+    {
+        convo::fetchAddAtomic(idlePublishPinRegistryRejectedCount_, std::uint64_t{1},
+                              std::memory_order_acq_rel);
+        return 0;
+    }
+
+    // 登録後は registry が Pin を所有する。Enqueue は handle 値だけを使い、
+    // insert 後に DSP を dereference しない（Shutdown の drain と競合しても安全）。
+    auto result = enqueueRuntimePublicationFireAndForget(
+        std::move(worldOwner),
+        RegistrationContext::alreadyRegistered(activeHandle),
+        convo::isr::DSPHandle::null());
+
+    if (! PublishStageResultTraits::isCommitted(result.stage)
+        || result.ownership != OwnershipDisposition::Transferred)
+    {
+        pendingPublishPins_.remove(seq);
+        convo::fetchAddAtomic(idlePublishEnqueueFailureCount_, std::uint64_t{1},
+                              std::memory_order_acq_rel);
+        return 0;
+    }
+
+    return seq;
+}
+
+void AudioEngine::driveDspCrossfadeTickForTestNonRt() noexcept
+{
+    const TimerWorldView view = sampleTimerWorldViewNonRt();
+    pendingPublishPins_.drainCompletedNonRt(
+        [this](convo::isr::PublicationSequenceId seq) noexcept
+        {
+            return waitForPublishReceipt(seq, 0);
+        });
+    pollDspCrossfadeCompletionNonRt(view);
+}
+
 void AudioEngine::timerCallback()
 {
-    const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message };
-    const auto runtimeReadHandle = makeRuntimeReadHandle(messageCtx);
-    const auto* runtimeWorld = getRuntimeWorldFromReadHandle(runtimeReadHandle);
+    // ★ Phase 4B (v3.2.2 §6.3): timer 全体（processDeferredReleases を含む）の走査主体を記録する。
+    //   抜けるときに呼出し前の値へ戻す。個別の set/Unknown は置かない。
+    const convo::isr::RetireScanThreadScope scanThreadScope { convo::isr::PerEntryScanThread::EngineTimerCallback };
 
-    // ★ 段階① (2026-11-11, Owner 承認): EQ ドメインの reclaim ドライバ（100 ms・Message Thread）
-    //   - publish（epoch 前進）は m_epochAdvancePending が true のときだけ。滞留だけでは前進させない。
-    //   - pending なしでも滞留があれば reclaim のみ実行する（判定は lock-free のみ）。
-    //   - Shutdown 中は呼ばない（teardown 中の drain 契約に触れない）。
-    //   - 対象は published RuntimeWorld の current DSP が持つ EQProcessor。
-    //     legacy activeRuntimeDSPSlot は placeholder 専用の非所有 mirror のため使わない。
-    //   - 周期は既存の startTimer(100) をそのまま使う（新規 timer / thread は追加しない）。
     // ★ v6.6 2.2: tick リング（Message Thread の単一書き手）。
     //   入口時刻を先に取り、EQ ドライバを呼んだかを domain として記録する。
     //   走査の詳細（stopReason / headId / entriesScanned）は、tryReclaim が
@@ -602,20 +1130,27 @@ void AudioEngine::timerCallback()
     const std::uint64_t tickEnterTs = (perEntryTick != nullptr)
                                           ? convo::isr::RetirePerEntryRecorder::steadyNowNs()
                                           : 0u;
-    bool eqDriverRan = false;
 
-    if (! isShutdownInProgress())
-    {
-        if (auto* eqDriverDsp = resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle))
+    // ★ Phase 5 Gate 2B: Guard A（MT:Timer）。Reader はこのブロックだけ。
+    //   World から後続処理に必要な値を TimerWorldView に写し、EQ driver を実行する。
+    //   World ポインタ・DSP ポインタはブロック外へ持ち出さない（アドレスは比較・診断のみ）。
+    TimerWorldView view = sampleTimerWorldViewNonRt();
+
+    // ★ P0-A/案C (2026-11-29): SequenceStale discard の再評価（pending が無ければ no-op）。
+    //   AsyncUpdater と二重に呼ばれ得るが、pending の exchange で冪等。
+    reevaluateDeferredDiscardNoticeNonRt();
+
+    // ★ Phase 5 Gate 2B: commit 済み idle publish の Pin を解放する。
+    //   Timer は Receipt を待たない。watermark の到達判定だけを行い、待機しない。
+    pendingPublishPins_.drainCompletedNonRt(
+        [this](convo::isr::PublicationSequenceId seq) noexcept
         {
-            convo::isr::RetirePerEntryRecorder::setScanThread (
-                convo::isr::PerEntryScanThread::EngineTimerCallback);
-            eqDriverDsp->eqRt().driveRetireReclaimNonRt();
-            convo::isr::RetirePerEntryRecorder::setScanThread (
-                convo::isr::PerEntryScanThread::Unknown);
-            eqDriverRan = true;
-        }
-    }
+            return waitForPublishReceipt(seq, 0);
+        });
+
+    // ★ Phase 5 Gate 3: DSP クロスフェードの完了は CrossfadeRuntime の AudioThread ack のみ。
+    //   GlobalSnapshot の fade（m_coordinator.tryCompleteFade）とは独立に毎 tick 評価する。
+    pollDspCrossfadeCompletionNonRt(view);
 
     if (perEntryTick != nullptr)
     {
@@ -629,7 +1164,7 @@ void AudioEngine::timerCallback()
         tick.prevTsNs = s_prevTickTs;
         tick.intervalNs = (s_prevTickTs != 0u && tickEnterTs >= s_prevTickTs)
                               ? (tickEnterTs - s_prevTickTs) : 0u;
-        tick.domain = eqDriverRan
+        tick.domain = view.eqDriverRan
                           ? static_cast<std::uint8_t> (convo::isr::PerEntryDomain::EQ)
                           : static_cast<std::uint8_t> (convo::isr::PerEntryDomain::EngineISR);
         tick.stopReason = static_cast<std::uint8_t> (convo::isr::PerEntryStopReason::NotRun);
@@ -665,8 +1200,7 @@ void AudioEngine::timerCallback()
             const double jitterThreshold = std::max(20.0, expectedMs * 0.1);
             if (std::abs(jitterMs) > jitterThreshold) {
                 const int estimatedMissed = static_cast<int>(std::abs(jitterMs) / expectedMs);
-                const uint64_t gen = (runtimeWorld != nullptr)
-                    ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+                const uint64_t gen = view.generation;
                 const auto seq = convo::fetchAddAtomic(diagSequenceCounter(), uint64_t{1}, std::memory_order_acq_rel) + 1u;
                 diagLog(diagPrefix(gen) + " [Seq=" + juce::String(static_cast<juce::int64>(seq))
                     + "] [TIMER] jitter: interval=" + juce::String(timerIntervalMs, 2) + "ms"
@@ -678,8 +1212,8 @@ void AudioEngine::timerCallback()
     }
 #endif
 
-    const bool transitionActive = hasFadingRuntimeInWorld(runtimeReadHandle);
-    const auto* currentSnapshot = getRuntimeSnapshotFromReadHandle(runtimeReadHandle);
+    const bool transitionActive = view.transitionActive;
+    const bool currentSnapshotPresent = view.snapshotPresent;
 
     // ★ T1 (D86): Non-RT sampler — A/R loads → signedWide → estimate → max → window tag（D83.2 責務分離）。
     //   100ms 周期（timerCallback）・MessageThread Non-RT。releaseObserved は storage 側の
@@ -709,19 +1243,11 @@ void AudioEngine::timerCallback()
 
     {
         const int active = transitionActive ? 1 : 0;
-        const int policy = (runtimeWorld != nullptr)
-            ? runtimeWorld->execution.transitionPolicy
-            : static_cast<int>(convo::TransitionPolicy::SmoothOnly);
-        auto* currentRuntime = resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
-        auto* fadingRuntime = resolveFadingRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
-        const uint64_t currentPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(currentRuntime));
-        const uint64_t nextPtr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fadingRuntime));
-        const double fadeSec = (runtimeWorld != nullptr)
-            ? runtimeWorld->overlap.fadeTimeSec
-            : 0.0;
-        const int latencyDelta = (runtimeWorld != nullptr)
-            ? runtimeWorld->execution.latencyCompensationSamples
-            : 0;
+        const int policy = view.transitionPolicy;
+        const uint64_t currentPtr = static_cast<uint64_t>(view.activeDspAddress);
+        const uint64_t nextPtr = static_cast<uint64_t>(view.fadingDspAddress);
+        const double fadeSec = view.fadeTimeSec;
+        const int latencyDelta = view.latencyCompensationSamples;
 
         if (active != rtAuxMutable_.debugLastReportedTransitionActive
             || policy != rtAuxMutable_.debugLastReportedTransitionPolicy
@@ -749,17 +1275,15 @@ void AudioEngine::timerCallback()
     }
 
     {
-        const uint64_t revision = (runtimeWorld != nullptr) ? runtimeWorld->generation : static_cast<std::uint64_t>(0);
+        const uint64_t revision = view.generation;
         // ★ UAF 対策: RuntimeWorld（EBR 保護対象）から直接 uuid を読み取る。
         //   DSPCore ポインタ経由の間接参照は、DSPCore が EBR 解放済みの場合に
         //   Use-After-Free（0xC0000005）を引き起こす可能性がある。
         //   runtimeUuid は DSPCore 構築時に一度設定される不変値であり、
         //   RuntimeWorld の topology フィールドにコピー済みのため安全。
         //   （EngineRuntime.currentRuntimeUuid 等は deprecated のため topology 側へ統一）
-        const auto currentUuid =
-            runtimeWorld ? runtimeWorld->topology.runtimeUuid : 0ULL;
-        const auto fadingUuid =
-            runtimeWorld ? runtimeWorld->topology.fadingRuntimeUuid : 0ULL;
+        const auto currentUuid = view.runtimeUuid;
+        const auto fadingUuid = view.fadingRuntimeUuid;
         // RuntimeBuilder の現在の実装では transition UUID は
         // current/fading UUID と同じ値になる
         const auto transitionCurrentUuid = currentUuid;
@@ -787,9 +1311,9 @@ void AudioEngine::timerCallback()
         {
             // ★ Log world pointer every 10th tick to detect stale cache
             static int tickCounter = 0;
-            if (++tickCounter % 10 == 0 && runtimeWorld != nullptr)
+            if (++tickCounter % 10 == 0 && view.worldPresent)
             {
-                diagLog("[VERIFY] worldPtr=0x" + juce::String::toHexString(static_cast<juce::int64>(reinterpret_cast<uintptr_t>(runtimeWorld)))
+                diagLog("[VERIFY] worldPtr=0x" + juce::String::toHexString(static_cast<juce::int64>(view.worldAddress))
                     + " rev=" + juce::String(static_cast<juce::int64>(revision)));
             }
         }
@@ -868,8 +1392,8 @@ void AudioEngine::timerCallback()
 
     // AdaptiveCoeff authority divergence: worldGen vs live bankGen
     {
-        const int worldGen = (runtimeWorld != nullptr)
-            ? static_cast<int>(runtimeWorld->coefficient.adaptiveCoeffGeneration)
+        const int worldGen = view.worldPresent
+            ? static_cast<int>(view.adaptiveCoeffGeneration)
             : -1;
         const int liveBankIdx = convo::consumeAtomic(currentAdaptiveCoeffBankIndex, std::memory_order_acquire);
         const auto& bank = getAdaptiveCoeffBankForIndex(liveBankIdx);
@@ -894,14 +1418,13 @@ void AudioEngine::timerCallback()
     // ★ 2026-06-23: DSP instance UUID を出力し、OLD DSP と NEW DSP の切り替えを区別可能に。
     //   runtimeUuid は DSPCore 構築時に一度設定され不変のため Timer スレッドから安全に読取可。
     {
-        auto* dsp = resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
-        if (dsp != nullptr)
+        if (view.currentDspPresent)
         {
-            const uint64_t count = dsp->adaptiveBankSwitchCount.load(std::memory_order_relaxed);
+            const uint64_t count = view.adaptiveBankSwitchCount;
             if (count != rtAuxMutable_.debugLastReportedBankSwitchCount)
             {
                 rtAuxMutable_.debugLastReportedBankSwitchCount = count;
-                diagLog("[ADAPTIVE_SWITCH] dspUuid=" + juce::String(static_cast<juce::int64>(dsp->runtimeUuid))
+                diagLog("[ADAPTIVE_SWITCH] dspUuid=" + juce::String(static_cast<juce::int64>(view.activeDspUuid))
                     + " count=" + juce::String(static_cast<juce::int64>(count)));
             }
         }
@@ -909,16 +1432,13 @@ void AudioEngine::timerCallback()
 
     // 回復経路: current snapshot が欠落した状態を放置すると
     // EQ変更が演算経路へ乗らないため、Message Thread 側で自己修復する。
-    auto* currentDspForRuntime = resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
-#if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
-    auto* fadingDspForRuntime = resolveFadingRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
-#endif
+    const bool currentDspPresent = view.currentDspPresent;
 
     // T1: 公開済みRuntimeへのNonRTからの可変更新を避けるため、
     // Timerからのdither内部状態更新は行わない。
 
     {
-        const uint64_t currentEqHash = (currentSnapshot != nullptr) ? currentSnapshot->eqCoeffHash : 0;
+        const uint64_t currentEqHash = view.snapshotEqHash;
         const bool hasEqHash = (currentEqHash != 0);
         const bool lookupMiss = hasEqHash && !eqCacheManager.containsNonRt(currentEqHash);
 
@@ -944,13 +1464,13 @@ void AudioEngine::timerCallback()
     }
 
     if (!isShutdownInProgress()
-        && currentDspForRuntime != nullptr
+        && currentDspPresent
         && !m_coordinator.isFading()
-        && currentSnapshot == nullptr)
+        && ! currentSnapshotPresent)
     {
         diagLog("[VERIFY] snapshot bootstrap: current was null, creating snapshot from current state");
-        const auto snapshotGeneration = (runtimeWorld != nullptr)
-            ? runtimeWorld->generation
+        const auto snapshotGeneration = view.worldPresent
+            ? view.generation
             : convo::consumeAtomic(lastCommittedRuntimeGeneration_, std::memory_order_acquire);
         createSnapshotFromCurrentState(snapshotGeneration);
         diagLog("[VERIFY] snapshot bootstrap: createSnapshotFromCurrentState done");
@@ -958,10 +1478,10 @@ void AudioEngine::timerCallback()
 
     {
         const uint64_t createdHash = convo::consumeAtomic(rtAuxMutable_.debugLastCreatedEqHash, std::memory_order_acquire);
-        const int dspReady = (currentDspForRuntime != nullptr) ? 1 : 0;
+        const int dspReady = currentDspPresent ? 1 : 0;
         const int coordIsFading = m_coordinator.isFading() ? 1 : 0;
         const int updateFadeReturned = coordIsFading;
-        const int fromNull = (currentSnapshot == nullptr) ? 1 : 0;
+        const int fromNull = currentSnapshotPresent ? 0 : 1;
         const int toNull = -1;
 
         if (createdHash != rtAuxMutable_.debugLastReportedCreatedEqHash ||
@@ -1117,15 +1637,14 @@ void AudioEngine::timerCallback()
     // ★ XFADE start 検出: crossfadeRuntime_ が非pending→pendingに遷移した瞬間を記録
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
     {
-        const bool hasFading = (fadingDspForRuntime != nullptr);
-        const bool hasPendingCrossfade = hasPendingCrossfadeInWorld(runtimeReadHandle)
-            || shouldUseDryAsOldInWorld(runtimeReadHandle);
+        const bool hasFading = view.fadingDspPresent;
+        const bool hasPendingCrossfade = view.crossfadePending || view.useDryAsOld;
 
         static bool s_prevPending = false;
         const bool nowPending = crossfadeRuntime_.isPending();
         if (nowPending && !s_prevPending) {
             const double expectedSec = crossfadeRuntime_.getQueuedFadeTimeSec();
-            const uint64_t gen = (runtimeWorld != nullptr) ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+        const uint64_t gen = view.generation;
             const auto seq = convo::fetchAddAtomic(diagSequenceCounter(), uint64_t{1}, std::memory_order_acq_rel) + 1u;
             diagLog(diagPrefix(gen) + " [Seq=" + juce::String(static_cast<juce::int64>(seq))
                 + "] [XFADE] start expected=" + juce::String(expectedSec, 3) + "s");
@@ -1158,70 +1677,98 @@ void AudioEngine::timerCallback()
         {
             const double elapsedSec = static_cast<double>(crossfadeRuntime_.getFadeAgeUs()) / 1'000'000.0;
             const double expectedSec = crossfadeRuntime_.getQueuedFadeTimeSec();
-            const uint64_t gen = (runtimeWorld != nullptr) ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+        const uint64_t gen = view.generation;
             const auto seq = convo::fetchAddAtomic(diagSequenceCounter(), uint64_t{1}, std::memory_order_acq_rel) + 1u;
             diagLog(diagPrefix(gen) + " [Seq=" + juce::String(static_cast<juce::int64>(seq))
                 + "] [XFADE] completed: elapsed=" + juce::String(elapsedSec, 3) + "s"
                 + " expected=" + juce::String(expectedSec, 3) + "s");
         }
 #endif
-        // ★ PR2/PR4: Authority の Registry から active crossfade を取得
-        auto records = crossfadeAuthorityRuntime_.getActiveCrossfades();
-        if (!records.empty())
-        {
-            // 単一 Crossfade 前提を表明
-            jassert(records.size() == 1);
-            const auto xfadeId = records.front().id;
-            crossfadeRuntime_.notifyFadeComplete(xfadeId);
-            convo::isr::CompletedFadeEvent ev;
-            while (crossfadeRuntime_.consumeCompletedFade(ev))
-            {
-                dspHandleRuntime_.endCrossfade(ev.id);
-                crossfadeAuthorityRuntime_.unregisterCrossfade(ev.id);
-            }
-        }
-
-        // ★ B-1: CAS-based fading slot clear (replaces exchangeFadingRuntimeDSP)
-        {
-            DSPCore* current = convo::consumeAtomic(fadingRuntimeDSPSlot, std::memory_order_acquire);
-            if (current != nullptr
-                && convo::compareExchangeAtomic(fadingRuntimeDSPSlot, current,
-                                                 static_cast<DSPCore*>(nullptr),
-                                                 std::memory_order_acq_rel,
-                                                 std::memory_order_acquire))
-            {
-                // ★ ISR: Observer — Intent Queue push のみ。Retire は Coordinator の責務。
-                //   Self-contained Intent: getFadingRuntimeDSPHandle から DSPHandle を取得して emit
-                const auto fadingHandle = dspHandleRuntime_.getFadingRuntimeDSPHandle();
-                if (!fadingHandle.isNull())
-                    runtimePublicationBridge_.submitObserve(fadingHandle, currentPublicationEpoch());
-            }
-        }
-        crossfadeRuntime_.complete();
-        crossfadeRuntime_.setStartDelayBlocks(0);
-        crossfadeRuntime_.setDryHoldSamples(0);
-        refreshCrossfadePreparedSnapshotFromAtomics();
+        // ★ Phase 5 Gate 3: DSP クロスフェードの完了処理はこのブロックでは行わない。
+        //   GlobalSnapshot の fade（m_coordinator）と DSP crossfade（CrossfadeRuntime）は
+        //   別権威である。DSP 側の完了は pollDspCrossfadeCompletionNonRt（AudioThread ack）
+        //   だけが判定し、World から fading が消えるまで退役させない。
+        //   旧実装はここで fading slot をクリアして Observe を出していたため、公開 World が
+        //   fading DSP を参照している間に物理破棄する UAF を生んだ（Gate 3 C0000005）。
 
         // Phase4: フェード完了時の RuntimeGraph を idle 状態へ同期する。
-        // これにより AudioThread は atomic fallback ではなく publish world だけで
-        // crossfade 状態を正しく観測できる。
-        auto* currentAfterFade = resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
-        if (currentAfterFade != nullptr)
+        // ★ Phase 5 Gate 2B: Guard B（MT:TimerFade）。
+        //   identity → activeHandle → Pin → Build → Registry 登録 → Enqueue の順序を守る。
+        //   Receipt の同期待ちは行わない。Pin は registry が commit まで保持する。
         {
-            // Migrated to publishWorld() with pre-built RuntimePublishWorld (Sprint-2 P1-A)
-            auto worldBuilder = convo::RuntimeBuilder(*this);
-            auto worldOwner = worldBuilder.buildRuntimePublishWorld(currentAfterFade,
-                                                                     nullptr,
-                                                                     convo::TransitionPolicy::SmoothOnly,
-                                                                     0.0,
-                                                                     false,
-                                                                     &currentBuildSnapshot_); // [WORK113-16 Phase 1] 最終 commit の sealed input を引継ぎ（EQ projection 含む）
-            // ★ B4: idle publish (#5) — oldHandle は null 固定
-            const auto pubResultTimer = commitRuntimePublication(std::move(worldOwner),
-                                     RegistrationContext::needsRegistration(currentAfterFade),
-                                     convo::isr::DSPHandle::null());
-            juce::ignoreUnused(pubResultTimer);
-        }
+            const convo::RuntimeReaderContext fadeCtx{ messageThreadRcuReader,
+                                                       convo::ObserveChannel::Message,
+                                                       mtTimerFadeTagId_ };
+            const auto fadeHandle = makeRuntimeReadHandle(fadeCtx);
+            const auto* latestWorld = getRuntimeWorldFromReadHandle(fadeHandle);
+            auto* currentAfterFade = resolveActiveRuntimeDSPFromRuntimeWorldOnly(fadeHandle);
+
+            const bool identityOk = view.worldPresent
+                && (latestWorld != nullptr)
+                && ! isShutdownInProgress()
+                && ! crossfadeRuntime_.isPending()
+                && (latestWorld->topology.runtimeUuid == view.runtimeUuid)
+                && (latestWorld->topology.fadingRuntimeUuid == view.fadingRuntimeUuid)
+                && (reinterpret_cast<std::uintptr_t>(latestWorld->engine.current) == view.activeDspAddress);
+
+            if (! identityOk || currentAfterFade == nullptr)
+            {
+                convo::fetchAddAtomic(idlePublishSkippedCount_, std::uint64_t{1}, std::memory_order_acq_rel);
+            }
+            else
+            {
+                const auto activeHandle = dspHandleRuntime_.getActiveRuntimeDSPHandle();
+                auto pin = tryPinDSPHandle(activeHandle);
+
+                if (! pin || pin.get() != currentAfterFade)
+                {
+                    convo::fetchAddAtomic(idlePublishPinFailureCount_, std::uint64_t{1}, std::memory_order_acq_rel);
+                }
+                else
+                {
+                    auto worldBuilder = convo::RuntimeBuilder(*this);
+                    // ★ P0-A (F1): 自然完了の idle World も active DSP を正本とする
+                    //   （currentBuildSnapshot_ は最新の build 要求であり commit 済み DSP ではない）。
+                    auto worldOwner = worldBuilder.buildRuntimePublishWorld(
+                        currentAfterFade, nullptr,
+                        convo::TransitionPolicy::SmoothOnly, 0.0, false,
+                        nullptr,
+                        fadeHandle);
+
+                    if (worldOwner == nullptr)
+                    {
+                        convo::fetchAddAtomic(idlePublishBuildFailureCount_, std::uint64_t{1}, std::memory_order_acq_rel);
+                    }
+                    else
+                    {
+                        const auto seq = worldOwner->publication.sequenceId;
+
+                        if (! pendingPublishPins_.tryInsert(seq, pin))
+                        {
+                            convo::fetchAddAtomic(idlePublishPinRegistryRejectedCount_, std::uint64_t{1},
+                                                  std::memory_order_acq_rel);
+                        }
+                        else
+                        {
+                            // 登録後は registry が Pin を所有する。Enqueue は handle 値だけを使い、
+                            // insert 後に DSP を dereference しない（Shutdown の drain と競合しても安全）。
+                            auto result = enqueueRuntimePublicationFireAndForget(
+                                std::move(worldOwner),
+                                RegistrationContext::alreadyRegistered(activeHandle),
+                                convo::isr::DSPHandle::null());
+
+                            if (! PublishStageResultTraits::isCommitted(result.stage)
+                                || result.ownership != OwnershipDisposition::Transferred)
+                            {
+                                pendingPublishPins_.remove(seq);
+                                convo::fetchAddAtomic(idlePublishEnqueueFailureCount_, std::uint64_t{1},
+                                                      std::memory_order_acq_rel);
+                            }
+                        }
+                    }
+                }
+            }
+        }   // Guard B 解放
 
         // ★ D135-3 Gate 2 Rev.2 §1-1 (S0): natural fade completion — episode 会計の正常終端。
         //   tryCompleteFade() の CAS edge（ramp 実走破）でのみ到達し、timeout recovery /
@@ -1256,7 +1803,7 @@ void AudioEngine::timerCallback()
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
     // ★ work70: [MEM_SNAP] Publish snapshot (timerCallback 毎に定期出力)
     {
-        const uint64_t gen = (runtimeWorld != nullptr) ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+        const uint64_t gen = view.generation;
         const uint64_t nucBytes = convo::diag::allocatedBytes();
         const uint64_t nucPeak  = convo::diag::peakBytes();
         const uint64_t nucTotalA = convo::diag::totalAllocBytes();
@@ -1309,21 +1856,22 @@ void AudioEngine::timerCallback()
         double dspAlignedMB = 0.0;
         double dspLatencyMB = 0.0;
         // ★ D172-3 (D172-2 contract): TRK source = RuntimeWorld current DSP
-        //   （旧: legacy activeRuntimeDSPSlot — non-owning placeholder mirror を観測
-        //     authority として使用していた。slot 値は置換 destroy 後に dangling になり
-        //     得るため dereference を廃止 — D172-1 CONFIRMED LIFETIME HAZARD）。
-        //   既存 runtimeReadHandle（callback 冒頭 :428 取得・callback 全体スコープ）の
-        //     epoch pin 下で world current を解決する — RT path（Latency.cpp）と同一。
-        //   world 未公開時（resolver が nullptr）は TRK = 0。
-        auto* activeDSP = resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
-        if (activeDSP != nullptr)
+        //   Guard D の Reader 区間で world current を解決する。world 未公開時は TRK = 0。
         {
-            auto stats = activeDSP->collectTrackedMemoryStatistics();
-            dspTrackedTotalMB = stats.totalTracked() / (1024.0 * 1024.0);
-            dspOversamplingMB = stats.oversampling / (1024.0 * 1024.0);
-            dspEqMB = stats.eqProcessor / (1024.0 * 1024.0);
-            dspAlignedMB = stats.alignedBuffers / (1024.0 * 1024.0);
-            dspLatencyMB = stats.latencyBuffers / (1024.0 * 1024.0);
+            // ★ Phase 5 Gate 2B: Guard D（MT:TimerDiag）。TRK 統計は診断ビルドだけが取得する。
+            const convo::RuntimeReaderContext diagCtx{ messageThreadRcuReader,
+                                                       convo::ObserveChannel::Message,
+                                                       mtTimerDiagTagId_ };
+            const auto diagHandle = makeRuntimeReadHandle(diagCtx);
+            if (auto* activeDSP = resolveActiveRuntimeDSPFromRuntimeWorldOnly(diagHandle))
+            {
+                auto stats = activeDSP->collectTrackedMemoryStatistics();
+                dspTrackedTotalMB = stats.totalTracked() / (1024.0 * 1024.0);
+                dspOversamplingMB = stats.oversampling / (1024.0 * 1024.0);
+                dspEqMB = stats.eqProcessor / (1024.0 * 1024.0);
+                dspAlignedMB = stats.alignedBuffers / (1024.0 * 1024.0);
+                dspLatencyMB = stats.latencyBuffers / (1024.0 * 1024.0);
+            }
         }
 
         juce::Logger::writeToLog(juce::String::formatted(
@@ -1383,102 +1931,113 @@ void AudioEngine::timerCallback()
     }
 #endif
 
-    if (!m_coordinator.isFading())
+    // ★ Phase 5 Gate 3: 旧フォールバック（!m_coordinator.isFading() で fading slot をクリアし
+    //   Observe を出す）は、DSP crossfade が進行中でも World 参照中の DSP を退役させる UAF 経路だった。
+    //   ここでは「退役候補として登録する」だけにし、World から参照が消えるまで退役しない。
+    if (! isShutdownInProgress())
     {
-        // ★ B-1: CAS-based fading slot clear
-        DSPCore* current = convo::consumeAtomic(fadingRuntimeDSPSlot, std::memory_order_acquire);
-        if (current != nullptr
-            && convo::compareExchangeAtomic(fadingRuntimeDSPSlot, current,
-                                             static_cast<DSPCore*>(nullptr),
-                                             std::memory_order_acq_rel,
-                                             std::memory_order_acquire))
+        if (! crossfadeRuntime_.isPending())
         {
-            DSPLifetimeManager lifetimeMgr(*this);
-            // ★ ISR: Observer — Intent Queue push のみ
-            //   Self-contained Intent: getFadingRuntimeDSPHandle から DSPHandle を取得
-            const auto fadingHandle = dspHandleRuntime_.getFadingRuntimeDSPHandle();
-            if (!fadingHandle.isNull())
-                runtimePublicationBridge_.submitObserve(fadingHandle, currentPublicationEpoch());
-        }
-    }
-
-
-
-    // 内部プロセッサのクリーンアップを実行する。
-    if (auto* dsp = currentDspForRuntime)
-    {
-        dsp->eqState->cleanupForRuntime();
-        dsp->convolverState->cleanupForRuntime();
-
-        // M2: PsychoacousticDither の RNG リングは Audio Thread 外で補充する。
-        // timerCallback は Message Thread で実行されるため、RT 制約に抵触しない。
-        const bool activePsychoacoustic = (dsp->noiseShaperType == NoiseShaperType::Psychoacoustic);
-        if (activePsychoacoustic && dsp->ditherBitDepth > 0)
-            dsp->dither.refillRandomRingNonRt();
-
-        const bool activeFixed4Tap = (dsp->noiseShaperType == NoiseShaperType::Fixed4Tap);
-        const bool activeFixed15Tap = (dsp->noiseShaperType == NoiseShaperType::Fixed15Tap);
-        const bool activeDitherEnabled = (dsp->ditherBitDepth > 0);
-
-        if (activeFixed4Tap && activeDitherEnabled)
-        {
-            dsp->fixedNoiseShaper.setDiagnosticsWindowSamples(
-                static_cast<uint32_t>(convo::consumeAtomic(fixedNoiseWindowSamples, std::memory_order_acquire)));
-
-            const uint32 now = juce::Time::getMillisecondCounter();
-            const uint32 intervalMs = static_cast<uint32>(
-                std::max(250, convo::consumeAtomic(fixedNoiseLogIntervalMs, std::memory_order_acquire)));
-            if ((now - rtAuxMutable_.fixedNoiseLastLogMs) >= intervalMs)
+            if (auto* leftover = convo::consumeAtomic(fadingRuntimeDSPSlot, std::memory_order_acquire))
             {
-                rtAuxMutable_.fixedNoiseLastLogMs = now;
-                const auto diag = dsp->fixedNoiseShaper.getDiagnostics();
-                if (diag.windowSamples > 0)
+                // ★ Phase 5 IRFix-R: handle が null の個体は Observe を投入できない。
+                //   完了時に捕捉済み handle を保持している場合はラッチ（再試行）が所有権を持つ。
+                //   ここで null handle を登録すると「退役したように見えて実体が残る」ため行わない。
+                const auto leftoverHandle = dspHandleRuntime_.getFadingRuntimeDSPHandle();
+                if (! leftoverHandle.isNull())
                 {
-                    DBG_LOG(
-                        "[Fixed4Tap] bitDepth=" + juce::String(diag.bitDepth)
-                        + " rmsL=" + juce::String(diag.rmsErrorL, 9)
-                        + " rmsR=" + juce::String(diag.rmsErrorR, 9)
-                        + " peak=" + juce::String(diag.peakAbsError, 9)
-                        + " windowSamples=" + juce::String((int)diag.windowSamples));
-                }
-                else
-                {
-                    DBG_LOG(
-                        "[Fixed4Tap] waiting for diagnostics window"
-                        " (bitDepth=" + juce::String(dsp->ditherBitDepth)
-                        + ", targetWindow=" + juce::String(convo::consumeAtomic(fixedNoiseWindowSamples, std::memory_order_acquire))
-                        + ")");
+                    notePendingDspRetireNonRt(leftover,
+                                              leftoverHandle,
+                                              convo::isr::CrossfadeId {},
+                                              0);
                 }
             }
         }
-        else if (activeFixed15Tap && activeDitherEnabled)
-        {
-            dsp->fixed15TapNoiseShaper.setDiagnosticsWindowSamples(
-                static_cast<uint32_t>(convo::consumeAtomic(fixedNoiseWindowSamples, std::memory_order_acquire)));
+    }
 
-            const uint32 now = juce::Time::getMillisecondCounter();
-            const uint32 intervalMs = static_cast<uint32>(
-                std::max(250, convo::consumeAtomic(fixedNoiseLogIntervalMs, std::memory_order_acquire)));
-            if ((now - rtAuxMutable_.fixedNoiseLastLogMs) >= intervalMs)
+    // 内部プロセッサのクリーンアップを実行する。
+    // ★ Phase 5 Gate 2B: Guard C（MT:TimerCleanup）。shutdown 中は実行しない（cleanup 自体は削除しない）。
+    if (! isShutdownInProgress())
+    {
+        const convo::RuntimeReaderContext cleanupCtx{ messageThreadRcuReader,
+                                                      convo::ObserveChannel::Message,
+                                                      mtTimerCleanupTagId_ };
+        const auto cleanupHandle = makeRuntimeReadHandle(cleanupCtx);
+        if (auto* dsp = resolveActiveRuntimeDSPFromRuntimeWorldOnly(cleanupHandle))
+        {
+            dsp->eqState->cleanupForRuntime();
+            dsp->convolverState->cleanupForRuntime();
+
+            // M2: PsychoacousticDither の RNG リングは Audio Thread 外で補充する。
+            // timerCallback は Message Thread で実行されるため、RT 制約に抵触しない。
+            const bool activePsychoacoustic = (dsp->noiseShaperType == NoiseShaperType::Psychoacoustic);
+            if (activePsychoacoustic && dsp->ditherBitDepth > 0)
+                dsp->dither.refillRandomRingNonRt();
+
+            const bool activeFixed4Tap = (dsp->noiseShaperType == NoiseShaperType::Fixed4Tap);
+            const bool activeFixed15Tap = (dsp->noiseShaperType == NoiseShaperType::Fixed15Tap);
+            const bool activeDitherEnabled = (dsp->ditherBitDepth > 0);
+
+            if (activeFixed4Tap && activeDitherEnabled)
             {
-                rtAuxMutable_.fixedNoiseLastLogMs = now;
-                const auto diag = dsp->fixed15TapNoiseShaper.getDiagnostics();
-                if (diag.windowSamples > 0)
+                dsp->fixedNoiseShaper.setDiagnosticsWindowSamples(
+                    static_cast<uint32_t>(convo::consumeAtomic(fixedNoiseWindowSamples, std::memory_order_acquire)));
+
+                const uint32 now = juce::Time::getMillisecondCounter();
+                const uint32 intervalMs = static_cast<uint32>(
+                    std::max(250, convo::consumeAtomic(fixedNoiseLogIntervalMs, std::memory_order_acquire)));
+                if ((now - rtAuxMutable_.fixedNoiseLastLogMs) >= intervalMs)
                 {
-                    DBG_LOG(
-                        "[Fixed15Tap] bitDepth=" + juce::String(diag.bitDepth)
-                        + " rmsL=" + juce::String(diag.rmsErrorL, 9)
-                        + " rmsR=" + juce::String(diag.rmsErrorR, 9)
-                        + " peak=" + juce::String(diag.peakAbsError, 9)
-                        + " windowSamples=" + juce::String((int)diag.windowSamples));
+                    rtAuxMutable_.fixedNoiseLastLogMs = now;
+                    const auto diag = dsp->fixedNoiseShaper.getDiagnostics();
+                    if (diag.windowSamples > 0)
+                    {
+                        DBG_LOG(
+                            "[Fixed4Tap] bitDepth=" + juce::String(diag.bitDepth)
+                            + " rmsL=" + juce::String(diag.rmsErrorL, 9)
+                            + " rmsR=" + juce::String(diag.rmsErrorR, 9)
+                            + " peak=" + juce::String(diag.peakAbsError, 9)
+                            + " windowSamples=" + juce::String((int)diag.windowSamples));
+                    }
+                    else
+                    {
+                        DBG_LOG(
+                            "[Fixed4Tap] waiting for diagnostics window"
+                            " (bitDepth=" + juce::String(dsp->ditherBitDepth)
+                            + ", targetWindow=" + juce::String(convo::consumeAtomic(fixedNoiseWindowSamples, std::memory_order_acquire))
+                            + ")");
+                    }
                 }
-                else
+            }
+            else if (activeFixed15Tap && activeDitherEnabled)
+            {
+                dsp->fixed15TapNoiseShaper.setDiagnosticsWindowSamples(
+                    static_cast<uint32_t>(convo::consumeAtomic(fixedNoiseWindowSamples, std::memory_order_acquire)));
+
+                const uint32 now = juce::Time::getMillisecondCounter();
+                const uint32 intervalMs = static_cast<uint32>(
+                    std::max(250, convo::consumeAtomic(fixedNoiseLogIntervalMs, std::memory_order_acquire)));
+                if ((now - rtAuxMutable_.fixedNoiseLastLogMs) >= intervalMs)
                 {
-                    DBG_LOG(
-                        "[Fixed15Tap] waiting for diagnostics window"
-                        " (bitDepth=" + juce::String(dsp->ditherBitDepth)
-                        + ", targetWindow=" + juce::String(convo::consumeAtomic(fixedNoiseWindowSamples, std::memory_order_acquire))
-                        + ")");
+                    rtAuxMutable_.fixedNoiseLastLogMs = now;
+                    const auto diag = dsp->fixed15TapNoiseShaper.getDiagnostics();
+                    if (diag.windowSamples > 0)
+                    {
+                        DBG_LOG(
+                            "[Fixed15Tap] bitDepth=" + juce::String(diag.bitDepth)
+                            + " rmsL=" + juce::String(diag.rmsErrorL, 9)
+                            + " rmsR=" + juce::String(diag.rmsErrorR, 9)
+                            + " peak=" + juce::String(diag.peakAbsError, 9)
+                            + " windowSamples=" + juce::String((int)diag.windowSamples));
+                    }
+                    else
+                    {
+                        DBG_LOG(
+                            "[Fixed15Tap] waiting for diagnostics window"
+                            " (bitDepth=" + juce::String(dsp->ditherBitDepth)
+                            + ", targetWindow=" + juce::String(convo::consumeAtomic(fixedNoiseWindowSamples, std::memory_order_acquire))
+                            + ")");
+                    }
                 }
             }
         }
@@ -1503,7 +2062,7 @@ void AudioEngine::timerCallback()
     //   Scenario identifier is external/manual (annotated in log post-hoc); no embedded detection logic.
     {
         const auto obs = getRuntimeBackpressureTelemetry();
-        const uint64_t gen = (runtimeWorld != nullptr) ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+        const uint64_t gen = view.generation;
         diagLog(diagPrefix(gen)
             + " [D101_9_T5_OBS]"
             + " T_store=" + juce::String(static_cast<juce::int64>(obs.terminalStoreCount))
@@ -1532,7 +2091,7 @@ void AudioEngine::timerCallback()
             rtAuxMutable_.debugLastReportedQuarantineResident = backpressure.quarantineResident;
             rtAuxMutable_.debugLastReportedRetirePressureLevel = backpressure.retirePressureLevel;
 
-            const uint64_t gen = (runtimeWorld != nullptr) ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+        const uint64_t gen = view.generation;
             diagLog(diagPrefix(gen) + " [BACKPRESSURE] retireDepth="
                 + juce::String(static_cast<juce::int64>(backpressure.retireQueueDepth))
                 + " fallback=" + juce::String(static_cast<juce::int64>(backpressure.fallbackQueueDepth))
@@ -1558,7 +2117,7 @@ void AudioEngine::timerCallback()
             lastMemLogUs = nowUs;
             const auto memInfo = getProcessMemoryInfo();
             s_cachedMemInfo = memInfo;  // ★ XRUN消費ループ用にキャッシュ更新
-            const uint64_t gen = (runtimeWorld != nullptr) ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+        const uint64_t gen = view.generation;
             const auto seq = convo::fetchAddAtomic(diagSequenceCounter(), uint64_t{1}, std::memory_order_acq_rel) + 1u;
 
             // Delta計算（初回は0）
@@ -1653,7 +2212,7 @@ void AudioEngine::timerCallback()
             s_prevCbMaxUs = cbMaxUs;
 
             if (hasChange && (ivMaxUs > 0 || cbMaxUs > 0 || cbCount > 0)) {
-                const uint64_t gen = (runtimeWorld != nullptr) ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+        const uint64_t gen = view.generation;
                 const auto seq = convo::fetchAddAtomic(diagSequenceCounter(), uint64_t{1}, std::memory_order_acq_rel) + 1u;
                 diagLog(diagPrefix(gen) + " [Seq=" + juce::String(static_cast<juce::int64>(seq))
                     + "] [CBSUMMARY] intervalMax=" + juce::String(static_cast<double>(ivMaxUs) / 1000.0, 3) + "ms"
@@ -1667,11 +2226,9 @@ void AudioEngine::timerCallback()
 
     // ★ 計測ログ: WORLD count（Active/Fading/Retired）
     {
-        auto* activeDsp = resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
-        auto* fadingDsp = resolveFadingRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
         const auto backpressure = getRuntimeBackpressureTelemetry();
-        const int activeCount = (activeDsp != nullptr) ? 1 : 0;
-        const int fadingCount = (fadingDsp != nullptr) ? 1 : 0;
+        const int activeCount = view.currentDspPresent ? 1 : 0;
+        const int fadingCount = view.fadingDspPresent ? 1 : 0;
 
         if (activeCount != rtAuxMutable_.debugLastReportedWorldActiveCount
             || fadingCount != rtAuxMutable_.debugLastReportedWorldFadingCount
@@ -1680,7 +2237,7 @@ void AudioEngine::timerCallback()
             rtAuxMutable_.debugLastReportedWorldActiveCount = activeCount;
             rtAuxMutable_.debugLastReportedWorldFadingCount = fadingCount;
 
-            const uint64_t gen = (runtimeWorld != nullptr) ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+        const uint64_t gen = view.generation;
             diagLog(diagPrefix(gen) + " [WORLD] Active=" + juce::String(activeCount)
                 + " Fading=" + juce::String(fadingCount)
                 + " RetireQueue=" + juce::String(static_cast<juce::int64>(backpressure.retireQueueDepth))
@@ -1694,7 +2251,7 @@ void AudioEngine::timerCallback()
         const uint64_t xRunDropped = convo::exchangeAtomic(rtAuxMutable_.xRunDropCount, 0, std::memory_order_acq_rel);
         if (xRunDropped > 0)
         {
-            const uint64_t gen = (runtimeWorld != nullptr) ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+        const uint64_t gen = view.generation;
             diagLog(diagPrefix(gen) + " [XRUN] dropped="
                 + juce::String(static_cast<juce::int64>(xRunDropped))
                 + " events (ring buffer full)");
@@ -1714,7 +2271,7 @@ void AudioEngine::timerCallback()
             ++s_xRunPopCount;
             const auto backpressure = getRuntimeBackpressureTelemetry();
             const auto lifecycle = getRuntimeLifecycleDiagnostics();
-            const uint64_t gen = (runtimeWorld != nullptr) ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+        const uint64_t gen = view.generation;
 
             // ★ ACTIVATE イベント（callbackMs==0 && intervalMs==0 が ACTIVATE）
             if (ev.callbackMs == 0.0 && ev.intervalMs == 0.0)
@@ -1725,10 +2282,8 @@ void AudioEngine::timerCallback()
 
             // ★ XRUN イベント — メモリ情報はキャッシュを使用
             const juce::String xrunId = "XRUN#" + juce::String(static_cast<juce::int64>(ev.sequenceNumber));
-            const auto* activeDsp = resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
-            const auto* fadingDsp = resolveFadingRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
-            const int activeCount = (activeDsp != nullptr) ? 1 : 0;
-            const int fadingCount = (fadingDsp != nullptr) ? 1 : 0;
+            const int activeCount = view.currentDspPresent ? 1 : 0;
+            const int fadingCount = view.fadingDspPresent ? 1 : 0;
 
             diagLog(diagPrefix(gen) + " [" + xrunId + "]"
                 + " Callback=" + juce::String(ev.callbackMs, 2) + "ms"
@@ -1756,7 +2311,7 @@ void AudioEngine::timerCallback()
                 rtAuxMutable_.lastCbHistDumpedWriteCount = wc;
                 if (s_xRunPopCount > 0)
                 {
-                    const uint64_t gen = (runtimeWorld != nullptr) ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+        const uint64_t gen = view.generation;
                 const uint64_t start = (wc > RTLocalState::kCallbackTimingSlots)
                     ? wc - RTLocalState::kCallbackTimingSlots : 0;
                 for (uint64_t i = start; i < wc; ++i)
@@ -1788,7 +2343,7 @@ void AudioEngine::timerCallback()
         if (s_timerExecStartMs > 0.0) {
             const double execMs = juce::Time::getMillisecondCounterHiRes() - s_timerExecStartMs;
             if (execMs > 10.0) {
-                const uint64_t gen = (runtimeWorld != nullptr) ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+        const uint64_t gen = view.generation;
                 const auto seq = convo::fetchAddAtomic(diagSequenceCounter(), uint64_t{1}, std::memory_order_acq_rel) + 1u;
                 diagLog(diagPrefix(gen) + " [Seq=" + juce::String(static_cast<juce::int64>(seq))
                     + "] [TIMER] exec=" + juce::String(execMs, 3) + "ms");
@@ -1817,8 +2372,7 @@ void AudioEngine::timerCallback()
 
     // ★ [work62] DiagDrain: RTスレッドが書き込んだ DiagEvent リングバッファを消費
     {
-        const uint64_t gen = (runtimeWorld != nullptr)
-            ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+        const uint64_t gen = view.generation;
 
         DiagEvent event;
         int drained = 0;
@@ -1847,8 +2401,7 @@ void AudioEngine::timerCallback()
 
     // ★ [work62] DiagStatistics: per-tick カウンタを exchangeAtomic で取得
     {
-        const uint64_t gen = (runtimeWorld != nullptr)
-            ? static_cast<uint64_t>(runtimeWorld->generation) : 0;
+            const uint64_t gen = view.generation;
 
         const uint64_t pushed = convo::exchangeAtomic(rtAuxMutable_.diagTickPushed.value, 0, std::memory_order_acq_rel);
         const uint64_t popped = convo::exchangeAtomic(rtAuxMutable_.diagTickPopped.value, 0, std::memory_order_acq_rel);
@@ -1973,93 +2526,20 @@ void AudioEngine::onHealthEvent(const convo::HealthEvent& event) noexcept
         return;
     }
 
-    // ★ Practical-5: Crossfade Timeout 回復処理
+    // ★ Practical-5 / Phase 5 Gate 3: Crossfade Timeout は「異常検出」だけを行う。
+    //   時間経過を完了根拠にせず、退役もしない。AudioThread に安全中断を要求し、
+    //   abort ack を pollDspCrossfadeCompletionNonRt が観測してから通常の完了経路へ進む。
     if (event.eventCode == convo::EVENT_CROSSFADE_TIMEOUT)
     {
-        diagLog("[HEALTH] Crossfade timeout detected, initiating recovery");
-
-        // 1. 滞留中の fading DSP を強制退役
-        // ★ B-1: CAS-based fading slot clear
-        DSPCore* current = convo::consumeAtomic(fadingRuntimeDSPSlot, std::memory_order_acquire);
-        if (current != nullptr
-            && convo::compareExchangeAtomic(fadingRuntimeDSPSlot, current,
-                                             static_cast<DSPCore*>(nullptr),
-                                             std::memory_order_acq_rel,
-                                             std::memory_order_acquire))
+        if (crossfadeRuntime_.isPending())
         {
-            DSPLifetimeManager lifetime(*this);
-            // ★ ISR: Observer — Intent Queue push のみ
-            const auto fadingHandle = dspHandleRuntime_.getFadingRuntimeDSPHandle();
-            if (!fadingHandle.isNull())
-                runtimePublicationBridge_.submitObserve(fadingHandle, currentPublicationEpoch());
+            const auto generation = crossfadeRuntime_.getCrossfadeGeneration();
+            crossfadeRuntime_.requestAbort(generation);
+            convo::fetchAddAtomic(crossfadeAbortRequestCount_, std::uint64_t{1},
+                                  std::memory_order_acq_rel);
+            diagLog("[HEALTH] Crossfade timeout: safe abort requested (no forced retire)"
+                    + juce::String(" generation=") + juce::String(static_cast<juce::int64>(generation)));
         }
-
-        // 2. ★ PR2/PR4: Authority の Registry から全 active レコードを取得
-        auto records = crossfadeAuthorityRuntime_.getActiveCrossfades();
-        jassert(records.size() <= 1);
-        if (records.size() > 1) {
-            diagLog("[DIAG] Crossfade: multiple active crossfades detected (count="
-                + juce::String(static_cast<int>(records.size()))
-                + "), clearing all via timeout recovery");
-        }
-        for (const auto& record : records)
-            crossfadeAuthorityRuntime_.unregisterCrossfade(record.id);
-
-        // 3. CrossfadeRuntime を complete 状態に戻す（pending=false）
-        crossfadeRuntime_.complete();
-
-        // ★ A-4: publish 前準備 — publishIdleWorldOnly は前準備を含まない
-        crossfadeRuntime_.setDryHoldSamples(0);
-        refreshCrossfadePreparedSnapshotFromAtomics();
-
-        // ★ A-4: Idle world publish — AudioThread が正しく idle 状態を観測できるよう発行
-        {
-            const convo::RuntimeReaderContext messageCtx{
-                messageThreadRcuReader, convo::ObserveChannel::Message };
-            const auto runtimeReadHandle = makeRuntimeReadHandle(messageCtx);
-            auto* currentAfterFade =
-                resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
-            (void)publishIdleWorldOnly(currentAfterFade,
-                convo::TransitionPolicy::HardReset);
-        }
-
-        // ★ D135-1 §5: timeout recovery は publishIdleWorldOnly (commitRuntimePublication,
-        //   sync) で zero-fading world を live commit 済み。pending deferred request
-        //   (hasDeferred_) が存在すれば rebuild thread だけに 1 回再駆動を依頼する。
-        if (runtimeOrchestrator_ != nullptr && runtimeOrchestrator_->hasDeferredRequest()) {
-            const auto recoverySeq = getLastCommittedPublicationSequence();
-            runtimeOrchestrator_->setRecoveryPublishSeq(recoverySeq);
-            // ★ D135-5/8: blind producer-side reset removed. Recovery-retry budget reset is now
-            //   gated on recoveryRetryReady provenance in processDeferredAdmission (P3).
-            //   The provenance stamp below (publishRetryReady) wakes the rebuild thread; the
-            //   atomic recoveryRetryReady flag lets the consumer distinguish recovery redrive
-            //   (reset budget) from ordinary retry (increment count).
-#if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
-            {
-                const convo::RuntimeReaderContext msgCtx{
-                    messageThreadRcuReader, convo::ObserveChannel::Message };
-                const auto handle = makeRuntimeReadHandle(msgCtx);
-                const auto* rw = getRuntimeWorldFromReadHandle(handle);
-                const auto worldFadingUuid = (rw != nullptr)
-                    ? static_cast<juce::int64>(rw->topology.fadingRuntimeUuid) : -1;
-                diagLog(juce::String("[D135] recovery-redrive")
-                    + " recoveryWorldSeq=" + juce::String(static_cast<juce::int64>(recoverySeq))
-                    + " observedWorldSeq=" + juce::String(static_cast<juce::int64>(getLastCommittedPublicationSequence()))
-                    + " worldFadingUuid=" + juce::String(worldFadingUuid)
-                    + " hasDeferred=" + juce::String(1)
-                    + " currentGen=" + juce::String(static_cast<juce::int64>(
-                        convo::consumeAtomic(rebuildRequestGeneration, std::memory_order_acquire))));
-            }
-#endif
-            {
-                std::lock_guard<std::mutex> lock(rebuildMutex);
-                convo::publishAtomic(recoveryRetryReady, true, std::memory_order_release);
-                publishRetryReady = true;
-            }
-            rebuildCV.notify_one();
-        }
-
-        diagLog("[HEALTH] Crossfade timeout recovery completed");
     }
 
     // ★ A-3: EVENT_READER_STUCK — Evidence 出力 + Reader quarantine + High優先度Retire

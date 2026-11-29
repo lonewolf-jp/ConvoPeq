@@ -2,6 +2,7 @@
 
 #include "IReaderEpochProvider.h"
 #include "ReaderMeasureRegistry.h"
+#include "ReaderTagCell.h"       // ★ Phase 4A: タグ ID の不変テーブル
 #include <atomic>
 #include <functional>
 #include <thread>
@@ -25,8 +26,17 @@ namespace convo {
 class RCUReader
 {
 public:
-    explicit RCUReader(IReaderEpochProvider& provider) noexcept
+    // ★ Phase 4A (v3.2.2 §16.8.4): 事前解決済みのタグ ID を渡す ctor。
+    //   テーブル・文字列・ハッシュに触らない（RT ではないが、解決を 1 回に固定する）。
+    RCUReader(IReaderEpochProvider& provider, std::uint32_t tagId) noexcept
         : epochProvider(&provider)
+        , tagId_(convo::ReaderTagRef::normalize(tagId))
+    {
+    }
+
+    // 既存 ctor（互換）。既定タグ "RCUReader" を ctor で 1 回だけ解決する（非 RT）。
+    explicit RCUReader(IReaderEpochProvider& provider) noexcept
+        : RCUReader(provider, convo::readerTagTable().resolve("RCUReader"))
     {
     }
     RCUReader(const RCUReader&) = delete;
@@ -38,6 +48,23 @@ public:
     //   rootEnterSucceeded_ は所有者スレッドだけが書き、thread-confined を維持する。
     //   他スレッドの入場は nested と誤認せず、状態を一切変更せずに false を返す。
     bool enter() noexcept
+    {
+        return enterInternal (tagId_);
+    }
+
+    // ★ Phase 4E: 呼出し箇所ごとのタグで入場する（観測目的）。
+    //   - タグは最外層の入場でだけ記録される。nested 入場は depth を増やすだけで
+    //     記録済みタグを上書きしない（enterInternal の nested 分岐が先に返る）。
+    //   - slot 所有権のタグ（setReaderSlotOwnerTag / registerReaderThreadWithTagId）は
+    //     従来どおり ctor で固定した tagId_ を使う。Reader の寿命・所有権は変えない。
+    //   - tagId == 0 は「固定タグを使う」の意味（既存 enter() と同じ）。
+    bool enterWithTag (std::uint32_t tagId) noexcept
+    {
+        return enterInternal (tagId != 0u ? convo::ReaderTagRef::normalize (tagId) : tagId_);
+    }
+
+private:
+    bool enterInternal (std::uint32_t tagIdForMeasure) noexcept
     {
         const uint64_t my = currentThreadToken();
 
@@ -74,17 +101,19 @@ public:
         const int tid = acquireThreadSlot();
         if (tid >= 0)
         {
+            // ★ Phase 4A: slot のタグを現在の占有者として公開する（認可は provider が判定）。
+            epochProvider->setReaderSlotOwnerTag(tid, tagId_);
             epochProvider->enterReader(tid);
             convo::publishAtomic(rootEnterSucceeded_, true, std::memory_order_release);
-            measureIdx_ = convo::ReaderMeasureRegistry::claim ("RCUReader",
-                                                               static_cast<std::uint32_t> (tid), 1u,
-                                                               this, epochProvider);
+            measureIdx_ = convo::ReaderMeasureRegistry::claimId (tagIdForMeasure,
+                                                                 static_cast<std::uint32_t> (tid), 1u,
+                                                                 this, epochProvider);
             return true;
         }
 
         // 4) slot 取得失敗: owner と depth をロールバック
         convo::publishAtomic(rootEnterSucceeded_, false, std::memory_order_release);
-        convo::ReaderMeasureRegistry::enterFailures_.fetch_add (1u, std::memory_order_relaxed);
+        convo::ReaderMeasureRegistry::noteEnterFailure (tagIdForMeasure);   // ★ Phase 5 E-1b: total + tag 別
         convo::fetchSubAtomic(nestingDepth, static_cast<uint32_t>(1), std::memory_order_acq_rel);
         uint64_t expectedOwnerOnRelease = my;
         convo::compareExchangeAtomic(ownerThreadToken,
@@ -95,6 +124,7 @@ public:
         return false;
     }
 
+public:
     // === 限定公開API (P0-14: EpochDomain型を露出しない) ===
 
     /** 現在のepoch番号を取得 (Router移行後も維持) */
@@ -220,7 +250,8 @@ private:
         }
         else
         {
-            reservedTid = epochProvider->registerReaderThread();
+            // ★ Phase 4A (v3.2.2 §16.8.4): 文字列ではなく事前解決済みの ID で登録する。
+            reservedTid = epochProvider->registerReaderThreadWithTagId(tagId_);
         }
 
         // release: 新たに割り当てた activeThreadId を公開；
@@ -234,6 +265,7 @@ private:
     std::atomic<uint32_t> nestingDepth { 0 };
     std::atomic<uint64_t> ownerThreadToken { 0 };
     IReaderEpochProvider* epochProvider = nullptr;
+    std::uint32_t tagId_ = 0;   // ★ Phase 4A: 事前解決済みのタグ ID
     int measureIdx_ = -1;   // ★ 計測: ReaderMeasureRegistry のレコード番号
     // ★ P1-A / C-01: per-enter 成否追跡。所有者スレッドだけが true/false を書く設計だが、
     //   「所有者解放 → 次スレッドの enter → 旧所有者の false 書き込み」の順序が成立し得るため、
@@ -246,6 +278,8 @@ class RCUReaderGuard
 public:
     // ★ Gate 1 (2026-11-11): 成否を「この呼出し」で保持する（共有フラグを読まない）。
     explicit RCUReaderGuard(RCUReader& r) noexcept : reader(&r), ok_(r.enter()) {}
+    // ★ Phase 4E: 呼出し箇所タグ付きの入場（0 は固定タグ）。
+    RCUReaderGuard(RCUReader& r, std::uint32_t tagId) noexcept : reader(&r), ok_(r.enterWithTag(tagId)) {}
     // ★ Gate 1: 入場に失敗した guard は exit を呼ばない（depth を壊さない）
     ~RCUReaderGuard() noexcept { if (reader && ok_) reader->exit(); }
 

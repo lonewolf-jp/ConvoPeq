@@ -74,6 +74,9 @@ int runV11EngineRetireProtectionTests();
 int runSTG9ReclaimAccountingTests();
 // STG11D18CrossfadeTests.cpp (★ STG-11-D18-1: crossfade overlap guards)
 int runSTG11D18CrossfadeTests();
+// Phase5Gate3CrossfadeTests.cpp (★ Phase 5 Gate 3: completion authority + pending retire)
+int runPhase5Gate3CrossfadeTests();
+int runPhase5IRFixRTests();
 // EngineInstanceCountTests.cpp (2026-10-30: live AudioEngine instance diagnostic)
 int runEngineInstanceCountTests();
 // RtMeasureRingTests.cpp (R-06 U1: fixed-length RT measurement ring, mechanics only)
@@ -1509,6 +1512,80 @@ int runRetireLatencyReportTests();
 // PayloadTierEvidenceTests.cpp (段階4: payload_tier_report.json の実測 producer)
 int runPayloadTierEvidenceTests();
 
+// ★ Phase 3A′ (2026-11-27): uiEqEditor の retire が実行中の CoordinatorLoop で回収されること。
+//   実測（evidence/retire_entries.jsonl）では UI 編集用 EQ を駆動する主体が無く、setter が
+//   積んだ retire は shutdown まで残っていた。ここでは実 AudioEngine（simulated audio thread）
+//   を起動し、CoordinatorLoop が uiEqEditor を回収することを確認する（opt-in）。
+static int runUiEqCoordinatorReclaimOnly()
+{
+    AudioEngineHarness h;
+    if (! h.start (48000.0, 512))
+    {
+        std::fprintf (stderr, "[UIEQ] harness start failed\n");
+        return 1;
+    }
+
+    bool ok = true;
+    auto& eq = h.engine().getEQProcessor();
+    auto settle = [&eq] (int timeoutMs) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds (timeoutMs);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            const auto s = eq.retireDriverStats();
+            if (s.pendingRetire == 0 && s.resident == 0)
+                return true;
+            std::this_thread::sleep_for (std::chrono::milliseconds (2));
+        }
+        return false;
+    };
+
+    // (1) UI 編集相当の setter で retire を積み、CoordinatorLoop が回収する。
+    eq.setBandGain (0, 3.0f);
+    eq.setBandGain (1, -3.0f);
+    // 直後に CoordinatorLoop が回収するため、ここでの pending は観測できなくてもよい。
+    // 判定は settle（最終状態）で行う。
+    (void) eq.retireDriverStats();
+    if (! settle (1000))
+    {
+        const auto s = eq.retireDriverStats();
+        std::fprintf (stderr, "[UIEQ] 1: coordinator did not reclaim (pending=%u resident=%u)\n",
+                      static_cast<unsigned> (s.pendingRetire), static_cast<unsigned> (s.resident));
+        ok = false;
+    }
+
+    // (2) Reader 保護中は回収しない（publish は進む）。保護を外すと回収される。
+    {
+        auto readGuard = eq.acquireReadGuard ("uiEq-coordinator-harness");
+        if (! readGuard.active())
+        {
+            std::fprintf (stderr, "[UIEQ] 2: read guard was not acquired\n");
+            ok = false;
+        }
+
+        eq.setBandGain (2, 1.5f);
+        std::this_thread::sleep_for (std::chrono::milliseconds (30));
+        const auto held = eq.retireDriverStats();
+        if (held.pendingRetire == 0 && held.resident == 0)
+        {
+            std::fprintf (stderr, "[UIEQ] 2: reclaimed under an active reader\n");
+            ok = false;
+        }
+    }
+    if (! settle (1000))
+    {
+        const auto s = eq.retireDriverStats();
+        std::fprintf (stderr, "[UIEQ] 3: residue after the reader exited (pending=%u resident=%u)\n",
+                      static_cast<unsigned> (s.pendingRetire), static_cast<unsigned> (s.resident));
+        ok = false;
+    }
+
+    if (ok)
+        std::printf ("[UIEQ] PASS (running CoordinatorLoop drains uiEqEditor with reader grace)\n");
+
+    h.stop();
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char* argv[])
 {
     // 出力を無バッファにする。Debug で中断したとき、どの検査まで進んだかを失わないため。
@@ -1562,6 +1639,19 @@ int main(int argc, char* argv[])
     // ★ B-07: 復元要求（setState）と公開値・保存スナップショットの同期検証（opt-in）。
     if (std::getenv("CONVOPEQ_NS_RESTORE_SYNC_TEST") != nullptr)
         return runNoiseShaperRestoreSyncTests();
+
+    // ★ Phase 3A′: uiEqEditor の coordinator 回収だけを実行する限定入口（opt-in）。
+    if (std::getenv("CONVOPEQ_UIEQ_RECLAIM_ONLY") != nullptr)
+        return runUiEqCoordinatorReclaimOnly();
+
+
+    // ★ Phase 5 Gate 3: crossfade completion authority / pending retire only.
+    if (std::getenv("CONVOPEQ_PHASE5_GATE3_ONLY") != nullptr)
+        return runPhase5Gate3CrossfadeTests();
+
+    // ★ Phase 5 IRFix-R: completion → idle World publish → deferred wake / retry only.
+    if (std::getenv("CONVOPEQ_PHASE5_IRFIXR_ONLY") != nullptr)
+        return runPhase5IRFixRTests();
 
     // ★ 2026-11-08: D12（FrozenRuntimeWorld の release 順序を含む）だけを実行する。
     //   既定スイートが環境依存の測定区間で停止する場合の限定実行用（opt-in）。
@@ -1880,6 +1970,10 @@ int runFpmM2();
 
     // ★ STG-11-D18-1: crossfade overlap guards.
     if (runSTG11D18CrossfadeTests() != 0)
+        return 1;
+
+    // ★ Phase 5 Gate 3: DSP crossfade completion authority / pending retire.
+    if (runPhase5Gate3CrossfadeTests() != 0)
         return 1;
 
     // ★ STG-11-D1 / Candidate B: EQ-owned router lifetime 終端回帰（新規 CTest target なし）。
