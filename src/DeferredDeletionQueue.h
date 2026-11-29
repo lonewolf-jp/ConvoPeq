@@ -271,9 +271,9 @@ private:
                     if (capturePublishTs)
                     {
                         // ★ v6.6 2.1: 公開直前の代理値（非 RT のみ）。計測が無効なら触らない。
-                        if (auto* snap = perEntryScan_.load (std::memory_order_acquire))
-                            snap->slots[pos & kMask].publishedTsNs.store (
-                                steadyNowNs(), std::memory_order_relaxed);
+                        if (auto* snap = convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire))
+                            convo::publishAtomic (snap->slots[pos & kMask].publishedTsNs,
+                                                  steadyNowNs(), std::memory_order_relaxed);
                     }
                     convo::publishAtomic(seq_atom, pos + 1, std::memory_order_release); // release: dequeue の seq acquire と HB しエントリ書き込み完了を公知
                     return true;
@@ -298,14 +298,14 @@ public:
 
     [[nodiscard]] bool perEntryMeasurementAllocated() const noexcept
     {
-        return perEntryScan_.load (std::memory_order_acquire) != nullptr;
+        return convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire) != nullptr;
     }
 
     // 初回評価を確定した回数（計測が有効なときだけ意味を持つ）。
     // 同じ head を複数 consumer が同時に評価しても、この値は 1 件につき 1 しか増えない。
     [[nodiscard]] std::uint64_t firstScanCaptureWins() const noexcept
     {
-        auto* snap = perEntryScan_.load (std::memory_order_acquire);
+        auto* snap = convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire);
         return (snap != nullptr) ? snap->captureWins.load (std::memory_order_relaxed) : 0u;
     }
 
@@ -342,7 +342,7 @@ public:
 
     void releaseConsumerClaimForTest() noexcept
     {
-        consumerClaim_.store (false, std::memory_order_release);
+        convo::publishAtomic (consumerClaim_, false, std::memory_order_release);
     }
 
     struct FirstScanPairView
@@ -358,12 +358,12 @@ public:
     [[nodiscard]] bool readFirstScanPairForTest (std::uint32_t slotIndex,
                                                  FirstScanPairView& out) const noexcept
     {
-        auto* snap = perEntryScan_.load (std::memory_order_acquire);
+        auto* snap = convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire);
         if (snap == nullptr)
             return false;
 
         auto& s = snap->slots[slotIndex & kMask];
-        const std::uint64_t stamp = s.stamp.load (std::memory_order_acquire);
+        const std::uint64_t stamp = convo::consumeAtomic (s.stamp, std::memory_order_acquire);
         out.seq = static_cast<std::uint32_t> (stamp >> 1);
         out.confirmed = ((stamp & 1ull) != 0ull);
         out.minReaderEpoch = s.minReaderEpoch.load (std::memory_order_relaxed);
@@ -375,7 +375,7 @@ public:
     // 初回評価を確定した直後に呼ばれるフック（テストが consumer を決定的に停止させる）。
     static void setCapturePauseHookForTest (void (*hook)()) noexcept
     {
-        capturePauseHook_.store (hook, std::memory_order_release);
+        convo::publishAtomic (capturePauseHook_, hook, std::memory_order_release);
     }
 #endif
 
@@ -472,22 +472,23 @@ public:
             {
                 auto firstScan = firstScanRef (entry);
                 std::uint64_t expectedTs = 0;
-                if (firstScan.compare_exchange_strong (expectedTs, scanStartTsNs,
-                                                       std::memory_order_acq_rel,
-                                                       std::memory_order_acquire))
+                if (convo::compareExchangeAtomicRef (firstScan, expectedTs, scanStartTsNs,
+                                                     std::memory_order_acq_rel,
+                                                     std::memory_order_acquire))
                 {
                     scanFirstScanTs = scanStartTsNs;   // 初回評価者
                     if (perEntryOn)
                     {
-                        if (auto* snap = perEntryScan_.load (std::memory_order_acquire))
+                        if (auto* snap = convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire))
                         {
                             snap->captureWins.fetch_add (1, std::memory_order_relaxed);
                             auto& slot = snap->slots[scanPos & kMask];
                             slot.minReaderEpoch.store (minReaderEpoch, std::memory_order_relaxed);
                             slot.currentEpoch.store (currentEpochAtScan, std::memory_order_relaxed);
-                            slot.currentEpochValid.store (currentEpochValid ? 1u : 0u,
-                                                          std::memory_order_relaxed);
-                            slot.stamp.store (captureStampOf (seq), std::memory_order_release);
+                            convo::publishAtomic (slot.currentEpochValid,
+                                                  currentEpochValid ? 1u : 0u,
+                                                  std::memory_order_relaxed);
+                            convo::publishAtomic (slot.stamp, captureStampOf (seq), std::memory_order_release);
                         }
                     }
 
@@ -528,10 +529,10 @@ public:
                         std::uint64_t entryPublishedTs = 0;
                         if (perEntryOn)
                         {
-                            if (auto* snap = perEntryScan_.load (std::memory_order_acquire))
+                            if (auto* snap = convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire))
                             {
                                 auto& slot = snap->slots[scanPos & kMask];
-                                if (slot.stamp.load (std::memory_order_acquire) == captureStampOf (seq))
+                                if (convo::consumeAtomic (slot.stamp, std::memory_order_acquire) == captureStampOf (seq))
                                 {
                                     scanMinReader = slot.minReaderEpoch.load (std::memory_order_relaxed);
                                     scanCurrentEpoch = slot.currentEpoch.load (std::memory_order_relaxed);
@@ -539,7 +540,7 @@ public:
                                         slot.currentEpochValid.load (std::memory_order_relaxed) != 0;
                                 }
                                 // 公開時刻は読んだら 0 に戻す（次の occupant が RT でも古い値を拾わない）。
-                                entryPublishedTs = slot.publishedTsNs.exchange (0, std::memory_order_acq_rel);
+                                entryPublishedTs = convo::exchangeAtomic (slot.publishedTsNs, 0, std::memory_order_acq_rel);
                             }
                         }
                         convo::isr::RetireLatencyRecorder::instance().recordSafe (entry.ptr);   // ★ A(D1): epoch 安全到達
@@ -652,7 +653,7 @@ public:
                         convo::isr::RetireLatencyRecorder::instance().recordComplete (
                             entry.ptr, convo::isr::RetireLatencyRecorder::Path::DrainAll,
                             entry.domainId,   // ★ domain tag: entry の刻印をそのまま記録
-                            firstScanRef (entry).load (std::memory_order_acquire));   // ★ A(D1)
+                            convo::consumeAtomicRef (firstScanRef (entry), std::memory_order_acquire));   // ★ A(D1)
                         entry.deleter(entry.ptr);
                         // ★ T1 (D86): type==World の terminal deleter 実行後 → world 破棄観測（shutdown drain 含む）。
                         if (entryType == DeletionEntryType::World)
@@ -722,7 +723,7 @@ public:
         snapshot.domainId = src.domainId;
         snapshot.publicationSequenceId = src.publicationSequenceId;
         snapshot.generation = src.generation;
-        snapshot.firstScanTsNs = firstScanRef (src).load (std::memory_order_acquire);
+        snapshot.firstScanTsNs = convo::consumeAtomicRef (firstScanRef (src), std::memory_order_acquire);
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
         snapshot.objectBytes = src.objectBytes;
 #endif
@@ -868,7 +869,7 @@ private:
     // 計測が有効なときだけ確保する。呼出しは構築時（非 RT）に限る＝reclaim 経路では確保しない。
     PerEntryScanSnapshot* ensurePerEntryScan() noexcept
     {
-        auto* existing = perEntryScan_.load (std::memory_order_acquire);
+        auto* existing = convo::consumeAtomicPtr (perEntryScan_, std::memory_order_acquire);
         if (existing != nullptr)
             return existing;
 
@@ -877,9 +878,9 @@ private:
             return nullptr;
 
         PerEntryScanSnapshot* expected = nullptr;
-        if (! perEntryScan_.compare_exchange_strong (expected, block,
-                                                     std::memory_order_acq_rel,
-                                                     std::memory_order_acquire))
+        if (! convo::compareExchangeAtomic (perEntryScan_, expected, block,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire))
         {
             delete block;   // 負けた側は解放する（記録は勝者の 1 個だけを使う）
             return expected;
@@ -898,7 +899,7 @@ private:
     {
     public:
         explicit ConsumerClaimGuard (std::atomic<bool>& flag) noexcept : flag_ (flag) {}
-        ~ConsumerClaimGuard() { flag_.store (false, std::memory_order_release); }
+        ~ConsumerClaimGuard() { convo::publishAtomic (flag_, false, std::memory_order_release); }
         ConsumerClaimGuard (const ConsumerClaimGuard&) = delete;
         ConsumerClaimGuard& operator= (const ConsumerClaimGuard&) = delete;
 
@@ -913,7 +914,7 @@ private:
     [[nodiscard]] static bool tryClaimConsumer (std::atomic<bool>& flag,
                                                 ClaimUser user) noexcept
     {
-        if (flag.exchange (true, std::memory_order_acquire))
+        if (convo::exchangeAtomic (flag, true, std::memory_order_acquire))
         {
             consumerClaimBusyCount_.fetch_add (1, std::memory_order_relaxed);
             if (user == ClaimUser::Reclaim)
@@ -935,7 +936,7 @@ private:
 
     static void invokeCapturePauseHook() noexcept
     {
-        if (auto* hook = capturePauseHook_.load (std::memory_order_acquire))
+        if (auto* hook = convo::consumeAtomic (capturePauseHook_, std::memory_order_acquire))
             hook();
     }
 #else

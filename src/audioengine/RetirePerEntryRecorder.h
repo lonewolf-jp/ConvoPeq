@@ -19,6 +19,8 @@
 
 #pragma once
 
+#include "AtomicAccess.h"   // convo::consumeAtomic / publishAtomic 等（atomic dot-call を直接書かない）
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -184,7 +186,7 @@ public:
 
     [[nodiscard]] bool enabled() const noexcept
     {
-        return enabled_.load (std::memory_order_acquire);
+        return convo::consumeAtomic (enabled_, std::memory_order_acquire);
     }
 
     // 有効化の手順（spec 4）: reset の成功確認 → closed = false
@@ -311,9 +313,9 @@ private:
             for (std::size_t i = 0; i < Rings; ++i)
             {
                 bool expected = true;
-                if (slotFree[i].compare_exchange_strong (expected, false,
-                                                         std::memory_order_acq_rel,
-                                                         std::memory_order_acquire))
+                if (convo::compareExchangeAtomic (slotFree[i], expected, false,
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_acquire))
                     return static_cast<std::uint32_t> (i);
             }
             return kInvalidRing;
@@ -321,16 +323,19 @@ private:
 
         void write (const Payload& p, TlsHandle& tls, const std::atomic<bool>& recordingClosed) noexcept
         {
-            inflight.fetch_add (1, std::memory_order_seq_cst);
+            // C3: writer の inflight 加算 → closed 読みは store-buffer リトマスであり、
+            // acquire/release へ弱めると「writer が closed を見落とし、waiter が inflight==0 を見る」
+            // 結果が許される。seq_cst を維持する（計画 §5.2）。
+            inflight.fetch_add (1, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 
             // 閉鎖は記録全体で 1 つのフラグ（spec 2.6 の recordingClosed）。
-            if (recordingClosed.load (std::memory_order_seq_cst))
+            if (recordingClosed.load (std::memory_order_seq_cst))   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
             {
-                inflight.fetch_sub (1, std::memory_order_release);
+                convo::fetchSubAtomic (inflight, 1, std::memory_order_release);
                 return;
             }
 
-            const std::uint64_t genNow = generation.load (std::memory_order_seq_cst);
+            const std::uint64_t genNow = generation.load (std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 
             if (tls.ring == kInvalidRing || tls.generation != genNow)
             {
@@ -342,44 +347,44 @@ private:
             if (tls.ring == kInvalidRing)
             {
                 overflow.fetch_add (1, std::memory_order_relaxed);
-                inflight.fetch_sub (1, std::memory_order_release);
+                convo::fetchSubAtomic (inflight, 1, std::memory_order_release);
                 return;
             }
 
             const std::size_t ring = static_cast<std::size_t> (tls.ring);
             const std::uint64_t index = totalWrites[ring].load (std::memory_order_relaxed);
             payload[ring][static_cast<std::size_t> (index % Cap)] = p;
-            totalWrites[ring].store (index + 1u, std::memory_order_release);
-            inflight.fetch_sub (1, std::memory_order_release);
+            convo::publishAtomic (totalWrites[ring], index + 1u, std::memory_order_release);
+            convo::fetchSubAtomic (inflight, 1, std::memory_order_release);
         }
 
         // TLS 終了時の解放（admission を通す）
         void release (std::uint32_t ring, std::uint64_t gen,
                       const std::atomic<bool>& recordingClosed) noexcept
         {
-            inflight.fetch_add (1, std::memory_order_seq_cst);
+            inflight.fetch_add (1, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 
-            if (recordingClosed.load (std::memory_order_seq_cst)
-                || generation.load (std::memory_order_seq_cst) != gen
+            if (recordingClosed.load (std::memory_order_seq_cst)   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+                || generation.load (std::memory_order_seq_cst) != gen   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
                 || ring == kInvalidRing)
             {
-                inflight.fetch_sub (1, std::memory_order_release);
+                convo::fetchSubAtomic (inflight, 1, std::memory_order_release);
                 return;
             }
 
-            slotFree[ring].store (true, std::memory_order_release);
-            inflight.fetch_sub (1, std::memory_order_release);
+            convo::publishAtomic (slotFree[ring], true, std::memory_order_release);
+            convo::fetchSubAtomic (inflight, 1, std::memory_order_release);
         }
 
         [[nodiscard]] bool isIdle() const noexcept
         {
-            return inflight.load (std::memory_order_seq_cst) == 0;
+            return inflight.load (std::memory_order_seq_cst) == 0;   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
         }
 
         // 絶対期限まで待つ（全リングで 1 つの期限を共有する）。
         [[nodiscard]] bool waitIdleUntil (std::uint64_t deadlineNs) const noexcept
         {
-            while (inflight.load (std::memory_order_seq_cst) != 0)
+            while (inflight.load (std::memory_order_seq_cst) != 0)   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
             {
                 if (clockNowNs() >= deadlineNs)
                     return false;
@@ -397,22 +402,22 @@ private:
 
         [[nodiscard]] std::uint64_t retainedCount (std::size_t ring) const noexcept
         {
-            const std::uint64_t total = totalWrites[ring].load (std::memory_order_acquire);
+            const std::uint64_t total = convo::consumeAtomic (totalWrites[ring], std::memory_order_acquire);
             return total < Cap ? total : Cap;
         }
 
         [[nodiscard]] std::uint64_t droppedCount (std::size_t ring) const noexcept
         {
-            const std::uint64_t total = totalWrites[ring].load (std::memory_order_acquire);
+            const std::uint64_t total = convo::consumeAtomic (totalWrites[ring], std::memory_order_acquire);
             return total > Cap ? (total - Cap) : 0u;
         }
 
         // 全リングが idle になった後にだけ呼ぶ（世代前進 + スロット初期化）。
         void bumpGeneration() noexcept
         {
-            generation.fetch_add (1, std::memory_order_seq_cst);
+            convo::fetchAddAtomic (generation, 1, std::memory_order_acq_rel);   // C2: 全リング idle 後のみ呼ばれる（計画 §5.5）
             for (std::size_t i = 0; i < Rings; ++i)
-                slotFree[i].store (true, std::memory_order_release);
+                convo::publishAtomic (slotFree[i], true, std::memory_order_release);
         }
 
 
@@ -548,7 +553,7 @@ public:
         RingStat s;
         if (ring >= kSampleRings)
             return s;
-        s.totalWrites = samples_.totalWrites[ring].load (std::memory_order_acquire);
+        s.totalWrites = convo::consumeAtomic (samples_.totalWrites[ring], std::memory_order_acquire);
         s.retained = samples_.retainedCount (ring);
         s.dropped = samples_.droppedCount (ring);
         return s;
@@ -572,26 +577,26 @@ public:
     {
         switch (kind)
         {
-            case 0: entries_.inflight.fetch_add (delta, std::memory_order_seq_cst); break;
-            case 1: ticks_.inflight.fetch_add (delta, std::memory_order_seq_cst); break;
-            case 2: publishes_.inflight.fetch_add (delta, std::memory_order_seq_cst); break;
-            default: samples_.inflight.fetch_add (delta, std::memory_order_seq_cst); break;
+            case 0: convo::fetchAddAtomic (entries_.inflight, delta, std::memory_order_acq_rel); break;
+            case 1: convo::fetchAddAtomic (ticks_.inflight, delta, std::memory_order_acq_rel); break;
+            case 2: convo::fetchAddAtomic (publishes_.inflight, delta, std::memory_order_acq_rel); break;
+            default: convo::fetchAddAtomic (samples_.inflight, delta, std::memory_order_acq_rel); break;
         }
     }
 
     [[nodiscard]] bool debugClosed (int /*kind*/) const noexcept
     {
-        return recordingClosed_.load (std::memory_order_seq_cst);
+        return convo::consumeAtomic (recordingClosed_, std::memory_order_acquire);
     }
 
     [[nodiscard]] std::uint64_t debugGeneration (int kind) const noexcept
     {
         switch (kind)
         {
-            case 0: return entries_.generation.load (std::memory_order_seq_cst);
-            case 1: return ticks_.generation.load (std::memory_order_seq_cst);
-            case 2: return publishes_.generation.load (std::memory_order_seq_cst);
-            default: return samples_.generation.load (std::memory_order_seq_cst);
+            case 0: return convo::consumeAtomic (entries_.generation, std::memory_order_acquire);
+            case 1: return convo::consumeAtomic (ticks_.generation, std::memory_order_acquire);
+            case 2: return convo::consumeAtomic (publishes_.generation, std::memory_order_acquire);
+            default: return convo::consumeAtomic (samples_.generation, std::memory_order_acquire);
         }
     }
 #endif
@@ -620,7 +625,7 @@ private:
                 continue;
             }
 
-            const std::uint64_t total = set.totalWrites[ring].load (std::memory_order_acquire);
+            const std::uint64_t total = convo::consumeAtomic (set.totalWrites[ring], std::memory_order_acquire);
             const std::uint64_t n = total < Cap ? total : Cap;
             for (std::uint64_t k = 0; k < n; ++k)
             {
@@ -677,7 +682,7 @@ inline RetirePerEntryRecorder* RetirePerEntryRecorder::instance() noexcept
 inline bool RetirePerEntryRecorder::enableAndReset() noexcept
 {
     // 1) 記録全体を閉じる（1 つのフラグ）。
-    recordingClosed_.store (true, std::memory_order_seq_cst);
+    recordingClosed_.store (true, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 
     // 2) 全リングで 1 つの期限を共有する（spec 2.6: 全体で 50 ms）。
     const std::uint64_t deadline = RingSetOf<PerEntryRecord, kEntryRings, kEntryCapacity>::clockNowNs()
@@ -692,7 +697,7 @@ inline bool RetirePerEntryRecorder::enableAndReset() noexcept
     {
         // 3) 失敗: 世代を進めず、closed のまま維持する。
         resetDeferred_.fetch_add (1, std::memory_order_relaxed);
-        enabled_.store (false, std::memory_order_release);
+        convo::publishAtomic (enabled_, false, std::memory_order_release);
         return false;
     }
 
@@ -706,14 +711,14 @@ inline bool RetirePerEntryRecorder::enableAndReset() noexcept
     sampleValidTls_ = 0;   // TLS の観測状態も初期化する
 
     // 5) 再開は 1 つの境界で行う（リングごとに順番に開かない）。
-    enabled_.store (true, std::memory_order_release);
-    recordingClosed_.store (false, std::memory_order_seq_cst);
+    convo::publishAtomic (enabled_, true, std::memory_order_release);
+    recordingClosed_.store (false, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
     return true;
 }
 
 inline void RetirePerEntryRecorder::closeForDump() noexcept
 {
-    recordingClosed_.store (true, std::memory_order_seq_cst);
+    recordingClosed_.store (true, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 }
 
 inline void RetirePerEntryRecorder::recordEntry (const PerEntryRecord& r) noexcept
