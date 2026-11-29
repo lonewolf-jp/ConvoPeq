@@ -501,7 +501,7 @@ AudioEngine::~AudioEngine()
             }
             const auto deferredAfter = deferredDestroyResidentCount();
             juce::Logger::writeToLog(juce::String::formatted(
-                "[F1_DEFERRED_SHUTDOWN] before=%zu after=%zu%s",
+                "[F1_DEFERRED_SHUTDOWN] before=%zu after=%zu%hs",
                 deferredBefore, deferredAfter,
                 deferredAfter > 0 ? " (uncollected: pins still held — leaked, not UAF)" : ""));
             if (deferredAfter > 0)
