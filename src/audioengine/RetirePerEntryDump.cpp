@@ -292,7 +292,7 @@ const char* domainName (std::uint8_t d)
 bool RetirePerEntryRecorder::dumpAll() noexcept
 {
     // 1 実行につき 1 回だけ書く（shutdown 経路が複数回呼ばれても上書きしない）。
-    if (dumpedRuns_.load (std::memory_order_acquire) != 0)
+    if (convo::consumeAtomic (dumpedRuns_, std::memory_order_acquire) != 0)
         return true;
 
     return dumpAllTo (envOr (kOutEnv, kDefaultOut).c_str());
