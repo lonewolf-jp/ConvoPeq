@@ -236,8 +236,17 @@ public:
 private:
     struct TlsHandle
     {
-        std::uint32_t ring = kInvalidRing;
-        std::uint64_t generation = 0;
+        // 既定メンバ初期化子（= kInvalidRing）は Clang がクラス完成後まで遅延解析する。
+        // そのためクラス内の inline static thread_local の {} 初期化からは参照できず、
+        // 「enclosing class の外で初期化子が必要」として拒否される（MSVC は通る）。
+        // 既定コンストラクタで初期化し、値と初期化の意味は従来と同じに保つ。
+        std::uint32_t ring;
+        std::uint64_t generation;
+
+        constexpr TlsHandle() noexcept
+            : ring (kInvalidRing), generation (0)
+        {
+        }
     };
 
     struct EntryTls
