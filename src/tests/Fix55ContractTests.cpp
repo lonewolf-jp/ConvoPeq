@@ -17,7 +17,9 @@
 #include "TailLayerMultiplier.h"
 #include "core/FadeEngine.h"
 #include "core/CommandBuffer.h"
+#include "audioengine/RetireScanThreadScope.h"
 #include "core/ReaderMeasureRegistry.h"
+#include "core/ReaderTagCell.h"
 
 namespace
 {
@@ -60,12 +62,16 @@ void checkTailMultiplierRounding()
     check (convo::sanitizeTailL1L2Multiplier (2) == 2, "C-20 2 is already valid");
 }
 
-// ---- C-29: 集計スロットはタグを書いてから used=1 になる ----
+// ---- C-29 (T72): 集計は tagId 直索引。タグ文字列は不変テーブルから解決する ----
 void checkAggregateTagPublication()
 {
     using Registry = convo::ReaderMeasureRegistry;
 
     const char* tag = "fix55-c29";
+    const std::uint32_t tagId = convo::readerTagTable().resolve (tag);
+
+    check (tagId >= 1u, "C-29 the tag resolves to a valid id");
+
     for (int round = 0; round < 8; ++round)
     {
         const int idx = Registry::claim (tag, 0u, 1u, nullptr, nullptr);
@@ -77,22 +83,18 @@ void checkAggregateTagPublication()
         Registry::close (idx);
     }
 
-    bool foundTagged = false;
-    bool readyWithEmptyTag = false;
-    for (int i = 0; i < Registry::kTags; ++i)
-    {
-        if (convo::consumeAtomic (Registry::aggs_[i].used, std::memory_order_acquire) != 1)
-            continue;
+    const std::uint64_t count =
+        convo::consumeAtomic (Registry::aggs_[tagId].count, std::memory_order_acquire);
 
-        const char* aggregateTag = Registry::aggs_[i].tag;
-        if (aggregateTag[0] == '\0')
-            readyWithEmptyTag = true;
-        if (std::strncmp (aggregateTag, tag, sizeof (Registry::aggs_[i].tag)) == 0)
-            foundTagged = true;
-    }
+    char text[32] {};
+    std::uint64_t ordinal = 0;
+    const bool resolved = convo::readerTagTable().lookup (tagId, text, ordinal);
 
-    check (! readyWithEmptyTag, "C-29 no aggregate is published with an empty tag");
-    check (foundTagged, "C-29 the tag is visible once the aggregate is published");
+    check (count >= 8u, "C-29 the aggregate is indexed by tagId (no tag scan)");
+    check (resolved && std::strcmp (text, tag) == 0,
+           "C-29 the tag text is published in the immutable table");
+    check (convo::consumeAtomic (Registry::aggs_[0].count, std::memory_order_acquire) == 0u,
+           "C-29 tagId 0 is never aggregated");
 }
 
 // ---- C-36: equal-power 近似は [0,1] ----
@@ -135,6 +137,69 @@ void checkSpscRing()
     check (ring.push (5), "C-37 SPSC ring accepts after a pop");
 }
 
+// ---- T8 (Phase 4B): RetireScanThreadScope は呼出し前の値を復元する ----
+void checkRetireScanThreadScope()
+{
+    using convo::isr::PerEntryScanThread;
+    using convo::isr::RetirePerEntryRecorder;
+    using convo::isr::RetireScanThreadScope;
+
+    const PerEntryScanThread original = RetirePerEntryRecorder::scanThread();
+
+    // 初期値 Unknown / CoordinatorLoop / WaitForDrain の 3 通り。
+    const PerEntryScanThread initials[] = { PerEntryScanThread::Unknown,
+                                            PerEntryScanThread::CoordinatorLoop,
+                                            PerEntryScanThread::WaitForDrain };
+
+    bool allRestored = true;
+    bool allApplied = true;
+    bool nestedRestored = true;
+    bool earlyRestored = true;
+
+    for (const PerEntryScanThread initial : initials)
+    {
+        RetirePerEntryRecorder::setScanThread (initial);
+
+        {
+            const RetireScanThreadScope scope { PerEntryScanThread::EngineTimerCallback };
+
+            if (RetirePerEntryRecorder::scanThread() != PerEntryScanThread::EngineTimerCallback)
+                allApplied = false;
+
+            {
+                const RetireScanThreadScope inner { PerEntryScanThread::TestHook };
+
+                if (RetirePerEntryRecorder::scanThread() != PerEntryScanThread::TestHook)
+                    allApplied = false;
+            }
+
+            if (RetirePerEntryRecorder::scanThread() != PerEntryScanThread::EngineTimerCallback)
+                nestedRestored = false;
+        }
+
+        if (RetirePerEntryRecorder::scanThread() != initial)
+            allRestored = false;
+
+        // early return 相当: スコープをブロックの途中で抜ける。
+        {
+            const RetireScanThreadScope scope { PerEntryScanThread::CoordinatorLoop };
+
+            if (RetirePerEntryRecorder::scanThread() != PerEntryScanThread::CoordinatorLoop)
+                earlyRestored = false;
+        }
+
+        if (RetirePerEntryRecorder::scanThread() != initial)
+            earlyRestored = false;
+    }
+
+    RetirePerEntryRecorder::setScanThread (original);
+
+    check (allApplied, "T8 RetireScanThreadScope applies the requested scan thread");
+    check (allRestored, "T8 RetireScanThreadScope restores the previous value (3 initial states)");
+    check (nestedRestored, "T8 nesting restores the outer scope value");
+    check (earlyRestored, "T8 leaving the block restores the previous value");
+}
+
 } // namespace
 
 int main()
@@ -144,6 +209,7 @@ int main()
     checkAggregateTagPublication();
     checkEqualPowerRange();
     checkSpscRing();
+    checkRetireScanThreadScope();
 
     if (g_failures != 0)
     {

@@ -86,6 +86,7 @@ std::string buildRetireLatencyReportJson (const RetireLatencyReportInput& input)
     json << "  \"status\": \"" << (measured ? "measured" : "not_measured") << "\",\n";
     json << "  \"provenance\": \"runtime\",\n";
     json << "  \"generatedAtNs\": " << input.generatedAtNs << ",\n";
+    json << "  \"clockDomain\": \"unix-epoch-ns\",\n";   // ★ P1-A
     json << "  \"runId\": \"";
     appendEscaped (json, input.runId);
     json << "\",\n";

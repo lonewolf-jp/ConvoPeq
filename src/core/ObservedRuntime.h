@@ -34,6 +34,15 @@ struct ObservedRuntime
     {
     }
 
+    // ★ Phase 4E: 呼出し箇所タグ付き（観測目的）。
+    ObservedRuntime(RCUReader& reader, std::uint32_t tagId) noexcept
+        : guard(reader, tagId)
+#ifndef NDEBUG
+        , ownerThreadId(std::this_thread::get_id())
+#endif
+    {
+    }
+
     ObservedRuntime(const ObservedRuntime&) = delete;
     ObservedRuntime& operator=(const ObservedRuntime&) = delete;
     ObservedRuntime(ObservedRuntime&&) noexcept = default;

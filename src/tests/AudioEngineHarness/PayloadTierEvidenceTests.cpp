@@ -294,7 +294,7 @@ PayloadTierReportInput makeInput (const PayloadTierEvidenceRecorder& recorder)
     input.snapshot = recorder.snapshot();
     input.runId = "payload-tier-tests";
     input.processToken = convo::isr::evidenceProcessToken();
-    input.generatedAtNs = convo::isr::evidenceNowNs();
+    input.generatedAtNs = convo::isr::evidenceWallClockNs();
     return input;
 }
 

@@ -30,6 +30,10 @@ bool CoordinatorLoop::stopLoop() noexcept
 
 void CoordinatorLoop::run()
 {
+    // ★ Phase 3A (P0-A): 専用 RCU reader の slot をこのスレッドで登録する。
+    //   closeReaderRegistration() より前に完了させる（shutdown の idle 判定に含める）。
+    engine_.primeCoordinatorReader();
+
     while (!threadShouldExit())
     {
         if (engine_.isShutdownInProgress())

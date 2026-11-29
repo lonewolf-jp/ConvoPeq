@@ -41,7 +41,14 @@ namespace convo::isr {
 // processToken + "#" + scopeId。
 [[nodiscard]] std::string evidenceRunTokenForScope (std::uint64_t scopeId);
 
-// steady clock の ns。
+// steady clock の ns（経過時間・順序付け用。証跡の生成時刻には使わない）。
 [[nodiscard]] std::uint64_t evidenceNowNs() noexcept;
+
+// ★ Phase 3A (P1-A): Unix epoch の ns。証跡の generatedAtNs はこの値を使う。
+//   steady clock を epoch として扱ってはならない（duration には使わない）。
+[[nodiscard]] std::uint64_t evidenceWallClockNs() noexcept;
+
+// 証跡の generatedAtNs が従う clock domain 名（"unix-epoch-ns"）。
+[[nodiscard]] const char* evidenceClockDomainName() noexcept;
 
 }  // namespace convo::isr

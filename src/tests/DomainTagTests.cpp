@@ -20,6 +20,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <string>
+#include <thread>
 #include <type_traits>
 
 #if defined (_WIN32)
@@ -276,8 +279,217 @@ int runAssertProbe()   // #15-c
     std::printf ("  failures=%d\n%s\n", g_failures, g_failures == 0 ? "PASS" : "FAIL");
     return g_failures == 0 ? 0 : 1;
 }
-} // namespace
+//==============================================================================
+// ★ Phase 4A (v3.2.2 §16.10): ReaderSlot のタグ所有者
+//   T45 / T46 / T80 / T81 / T82 / T83 / T84 / T85 / T86
+//==============================================================================
+void testReaderSlotTagOwnership()
+{
+    auto domain = std::make_unique<convo::EpochDomain> (convo::RetireDomainId::EngineISR);
 
+    const std::uint32_t tagA = convo::readerTagTable().resolve ("domain-tag-A");
+    const std::uint32_t tagB = convo::readerTagTable().resolve ("domain-tag-B");
+
+    check (tagA >= 1u && tagB >= 1u && tagA != tagB, "T45 two tags resolve to distinct ids");
+
+    int slotA = -1;
+    bool registerSetsBoth = false;
+    bool nestedKeeps = false;
+    bool exitClears = false;
+    bool crossRejected = false;
+
+    std::atomic<bool> aEntered { false };
+    std::atomic<bool> aMayExit { false };
+
+    std::thread threadA ([&] {
+        slotA = domain->registerReaderThreadWithTagId (tagA);
+
+        if (slotA >= 0)
+        {
+            const auto registered = domain->getReaderSlotDetail (slotA);
+            registerSetsBoth = (registered.ownerThreadId != 0
+                                && registered.ownerThreadId == registered.tagOwnerThreadId);
+
+            domain->enterReader (slotA);
+            domain->enterReader (slotA);   // nested
+
+            aEntered.store (true);
+            while (! aMayExit.load())
+                std::this_thread::yield();
+
+            domain->exitReader (slotA);    // 内側の退出
+            const auto nested = domain->getReaderSlotDetail (slotA);
+            nestedKeeps = (nested.tagOwnerThreadId != 0
+                           && nested.ownerTagState == convo::ReaderTagState::Ok);
+
+            domain->exitReader (slotA);    // 最外層の退出
+            const auto exited = domain->getReaderSlotDetail (slotA);
+            exitClears = (exited.tagOwnerThreadId == 0
+                          && exited.ownerTagState == convo::ReaderTagState::Unset
+                          && exited.ownerTag[0] == '\0');
+        }
+
+        aEntered.store (true);
+    });
+
+    while (! aEntered.load())
+        std::this_thread::yield();
+
+    // T80: 保持中の slot への別スレッド（main）からの更新は拒否される。
+    {
+        const std::uint32_t before = domain->tagUpdateRejects();
+        domain->setReaderSlotOwnerTag (slotA, tagB);
+        crossRejected = (domain->tagUpdateRejects() == before + 1u);
+    }
+
+    aMayExit.store (true);
+    threadA.join();
+
+    check (slotA == 0, "T83 the first registration takes slot 0");
+    check (registerSetsBoth,
+           "T86 register publishes ownerThreadId and tagOwnerThreadId with the same value");
+    check (crossRejected, "T80 an update from a non-owner thread is rejected");
+    check (nestedKeeps, "T82 a nested exit keeps the outermost tag");
+    check (exitClears, "T82 the outermost exit clears tagOwnerThreadId and ownerTagRef");
+
+    // T80: 退出済み slot への更新も拒否される。
+    {
+        const std::uint32_t before = domain->tagUpdateRejects();
+        domain->setReaderSlotOwnerTag (slotA, tagB);
+        check (domain->tagUpdateRejects() == before + 1u,
+               "T80 an update on an inactive slot is rejected");
+    }
+
+    // T46: B が同じ slot を register で取り、退出する。
+    int slotB = -1;
+    std::thread threadB ([&] {
+        slotB = domain->registerReaderThreadWithTagId (tagB);
+        if (slotB >= 0)
+        {
+            domain->enterReader (slotB);
+            domain->exitReader (slotB);
+        }
+    });
+    threadB.join();
+
+    check (slotB == slotA, "T46 register reuses the released slot");
+
+    // T83: A が reserve で復帰し、自分のタグを設定できる（v3.2.1 では拒否された）。
+    bool reserveSucceeded = false;
+    bool tagRestored = false;
+    bool ownerDiffers = false;
+    std::thread threadA2 ([&] {
+        reserveSucceeded = domain->reserveReaderThread (slotA);
+
+        if (reserveSucceeded)
+        {
+            domain->setReaderSlotOwnerTag (slotA, tagA);
+            const auto d = domain->getReaderSlotDetail (slotA);
+            tagRestored = (d.ownerTagState == convo::ReaderTagState::Ok
+                           && std::strcmp (d.ownerTag, "domain-tag-A") == 0);
+            ownerDiffers = (d.ownerThreadId != 0 && d.ownerThreadId != d.tagOwnerThreadId);
+            domain->enterReader (slotA);
+            domain->exitReader (slotA);
+        }
+    });
+    threadA2.join();
+
+    check (reserveSucceeded, "T83 reserveReaderThread re-acquires the released slot");
+    check (tagRestored, "T83 the restored owner can set its tag");
+    check (ownerDiffers, "T83 ownerThreadId stays the EBR owner while tagOwnerThreadId is the reserver");
+
+    // T85: ReaderSlotDetail の契約
+    const auto detail = domain->getReaderSlotDetail (0);
+    check (detail.ownerTagState == convo::ReaderTagState::Unset, "T85 an exited slot reports unset");
+    check (detail.ownerTag[0] == '\0', "T85 unset reports an empty tag");
+    check (domain->getReaderSlotDetail (-1).ownerTagState == convo::ReaderTagState::Unset,
+           "T85 an out-of-range index reports unset");
+}
+
+// ---- T81 / T84: 診断 API のタグ解決（ownerThreadId でゲートしない） ----
+void testStuckReaderTagResolution()
+{
+    auto domain = std::make_unique<convo::EpochDomain> (convo::RetireDomainId::EngineISR);
+    const std::uint32_t tag = convo::readerTagTable().resolve ("domain-stuck");
+
+    const int slot = domain->registerReaderThreadWithTagId (tag);
+    check (slot >= 0, "T81 a tagged reader registers");
+
+    if (slot < 0)
+        return;
+
+    domain->enterReader (slot);
+    std::this_thread::sleep_for (std::chrono::milliseconds (1200));
+    (void) domain->publishEpoch();
+
+    const auto stuck = domain->detectStuckReaders (0u);
+
+    check (stuck.isStuck, "T84 detectStuckReaders reports the held reader");
+    check (stuck.ownerTagState == convo::ReaderTagState::Ok,
+           "T84 the tag resolves without gating on ownerThreadId");
+    check (std::strcmp (stuck.ownerTag, "domain-stuck") == 0,
+           "T84 the resolved tag text is correct");
+    check (stuck.ownerTagSeq >= 1u, "T84 ownerTagSeq carries the table ordinal");
+
+    const auto detail = domain->getReaderSlotDetail (slot);
+    check (detail.ownerTagState == convo::ReaderTagState::Ok, "T81 ReaderSlotDetail resolves the tag");
+    check (detail.tagOwnerThreadId != 0, "T81 tagOwnerThreadId is published while the reader holds");
+
+    domain->exitReader (slot);
+}
+
+// ---- 監査修正 4: dumpHoldWitness の案A schema（§13.14） ----
+void testHoldWitnessDumpSchema()
+{
+    const std::uint32_t tag = convo::readerTagTable().resolve ("domain-holds-v2");
+
+    auto& w = convo::EpochDomain::holdWitness_[0];
+    convo::publishAtomic (w.maxHoldUs, std::uint64_t{1234}, std::memory_order_relaxed);
+    convo::publishAtomic (w.count, std::uint32_t{5}, std::memory_order_relaxed);
+    convo::publishAtomic (w.tagId, tag, std::memory_order_relaxed);
+    convo::publishAtomic (w.domainKey, std::uint64_t{0x2A}, std::memory_order_relaxed);
+
+    const char* path = "domain_hold_witness_v2_test.json";
+    std::FILE* f = std::fopen (path, "wb");
+
+    check (f != nullptr, "hold witness: the output file opens");
+
+    if (f == nullptr)
+        return;
+
+    convo::EpochDomain::dumpHoldWitness (f);
+    std::fclose (f);
+
+    std::string json;
+
+    if (std::FILE* rf = std::fopen (path, "rb"))
+    {
+        char buffer[4096] {};
+        std::size_t n = 0;
+
+        while ((n = std::fread (buffer, 1, sizeof (buffer), rf)) > 0)
+            json.append (buffer, n);
+
+        std::fclose (rf);
+    }
+
+    std::remove (path);
+
+    check (json.find ("\"schema\": \"retire_reader_holds_v2\"") != std::string::npos,
+           "hold witness: schema is v2");
+    check (json.find ("\"attribution\": \"none\"") != std::string::npos,
+           "hold witness: attribution is none");
+    check (json.find ("\"note\":") != std::string::npos,
+           "hold witness: the note is present");
+    check (json.find ("\"domain\": \"0x2a\"") != std::string::npos,
+           "hold witness: domain is printed as 0x%llx");
+    check (json.find ("\"tag\": \"domain-holds-v2\"") != std::string::npos,
+           "hold witness: the tag is resolved");
+    check (json.find ("retire_reader_holds_v1") == std::string::npos,
+           "hold witness: the v1 schema is gone");
+}
+
+} // namespace
 int main (int argc, char** argv)
 {
     // --assert-probe は引数位置に依存させない（デバッガ経由では結果ファイル等が先に来る）
@@ -296,6 +508,9 @@ int main (int argc, char** argv)
     testConstructorContract();
     testRecorderInvariants();
     testCompatibilityAndSizes();
+    testReaderSlotTagOwnership();
+    testStuckReaderTagResolution();
+    testHoldWitnessDumpSchema();
 
     std::printf ("  failures=%d\n%s\n", g_failures, g_failures == 0 ? "PASS" : "FAIL");
     return g_failures == 0 ? 0 : 1;

@@ -14,6 +14,7 @@
 
 #include "../DeferredDeletionQueue.h"
 #include "IEpochProvider.h"
+#include "ReaderTagCell.h"         // ★ Phase 4A: タグ ID の不変テーブル
 #include "RetireDomain.h"          // ★ domain tag (v2.9): 退役ドメインの刻印元
 #include "DrainCapability.h"         // ★ WORK113 Queue/Gate/Drain: shutdown 権限
 #include "audioengine/AtomicAccess.h"
@@ -50,6 +51,12 @@ public:
     static constexpr int kMaxReaders = 64;
     static constexpr uint64_t kInactiveEpoch = std::numeric_limits<uint64_t>::max();
     static constexpr uint64_t kReservedEpoch = std::numeric_limits<uint64_t>::max() - 1;
+
+    // ★ Phase 4A: タグ ID / タグ所有者の store は lock-free であること（既存の計測カウンタと同じ方針）。
+    static_assert (std::atomic<std::uint32_t>::is_always_lock_free,
+                   "EpochDomain: uint32 atomic は lock-free");
+    static_assert (std::atomic<std::uint64_t>::is_always_lock_free,
+                   "EpochDomain: uint64 atomic は lock-free");
 
     //==========================================================================
     // ★ WORK113 Queue/Gate/Drain 再設計（v4.13）
@@ -264,6 +271,8 @@ public:
 
     [[nodiscard]] std::uint32_t reacquireAfterFence() const noexcept { return convo::consumeAtomic(reacquireAfterFence_, std::memory_order_acquire); }
     [[nodiscard]] std::uint32_t enterAfterFence() const noexcept { return convo::consumeAtomic(enterAfterFence_, std::memory_order_acquire); }
+    // ★ Phase 4A (v3.2.2): setReaderSlotOwnerTag の拒否回数（認可不一致 / inactive / 範囲外）。
+    [[nodiscard]] std::uint32_t tagUpdateRejects() const noexcept { return convo::consumeAtomic(tagUpdateRejects_, std::memory_order_acquire); }
 
     // ── 停止性: close → waitForIdle → epochAtFence ───────────────────
     bool closePublishersAndWaitIdle(std::chrono::milliseconds timeout) noexcept
@@ -414,6 +423,9 @@ public:
             // ★ Phase 3: quarantineFlags ゼロ初期化
             convo::publishAtomic(slot.quarantineFlags, static_cast<uint8_t>(0), std::memory_order_release);
             convo::publishAtomic(slot.admissionPending, static_cast<uint8_t>(0), std::memory_order_release);
+            // ★ Phase 4A (v3.2.2): タグ所有者とタグは未設定で開始する。
+            convo::publishAtomic(slot.tagOwnerThreadId, static_cast<uint64_t>(0), std::memory_order_release);
+            slot.ownerTagRef.assign(0u);
         }
 
         // ★ WORK113 Queue Lifetime: queue は shared_ptr で所有する（確保失敗は fail-closed）。
@@ -498,15 +510,29 @@ public:
         return registerReaderThread(tag);
     }
 
-    // ★ C-3: タグ名付き Reader 登録
+    // ★ C-3: タグ名付き Reader 登録（非 RT。文字列を ID に解決して ID 版へ委譲する）
     // ★ work88 (X3 §6.3 / INV-X3-4): reader registration permanently closed — shutdown 後は
     //   新規登録を拒否する（registrationClosed_）。登録済み slot の enter/exit は継続可能
     //   （既存 Reader の epoch 安全性は維持 — 十八次別視点14）。
     int registerReaderThread(const char* tag) noexcept
     {
+        // v3.2.2 §16.6: nullptr は 0（untagged）。"unnamed" へは変換しない。
+        const std::uint32_t tagId = (tag != nullptr)
+                                        ? convo::readerTagTable().resolve(tag)
+                                        : 0u;
+        return registerReaderThreadWithTagId(tagId);
+    }
+
+    // ★ Phase 4A (v3.2.2 §16.6): 事前解決済み ID での登録。RT 可。
+    int registerReaderThreadWithTagId(std::uint32_t tagId) noexcept override
+    {
+        if (tagId > convo::ReaderTagRef::kMaxTagId)
+            tagId = 0u;
+
         if (! readerAdmissionGate_.tryEnter())
         {
-            enterAfterFence_.fetch_add(1, std::memory_order_relaxed);
+            (void) convo::fetchAddAtomic(enterAfterFence_, std::uint32_t{1},
+                                         std::memory_order_relaxed);
             return -1;
         }
         if (convo::fetchOrAtomic(registrationClosed_, 0u, std::memory_order_acq_rel) != 0u)
@@ -525,25 +551,27 @@ public:
                                              std::memory_order_acq_rel,
                                              std::memory_order_acquire))
             {
+                auto& slot = readers[static_cast<size_t>(i)];
+
                 // release: depth ゼロ化を slot 取得後に他スレッドが観測できるよう publish。
-                convo::publishAtomic(readers[static_cast<size_t>(i)].depth,
+                convo::publishAtomic(slot.depth,
                                      static_cast<uint32_t>(0),
                                      std::memory_order_release);
-                // ★ C-3: 所有者タグ設定（CAS 成功後は単一スレッドのみがアクセス可能）
-                if (tag != nullptr) {
-                    std::strncpy(readers[static_cast<size_t>(i)].ownerTag, tag,
-                                 sizeof(readers[static_cast<size_t>(i)].ownerTag) - 1);
-                    readers[static_cast<size_t>(i)].ownerTag[
-                        sizeof(readers[static_cast<size_t>(i)].ownerTag) - 1] = '\0';
-                }
+
                 // ★ work92 B-4: ownerThreadId を単調 ID 採番に統一（BUG-063/BIG 2-6）。
                 //   ownerThreadId 初期値 0 = 無効値のため、採番は 1 起点静止
                 //   （acquireUniqueThreadId 契約）と整合。
-                convo::publishAtomic(readers[static_cast<size_t>(i)].ownerThreadId,
-                                     convo::acquireUniqueThreadId(),
-                                     std::memory_order_release);
+                // ★ v3.2.2: 採番は 1 回だけ行い、EBR の所有者とタグの所有者に同じ値を公開する
+                //   （2 回採番すると両者が別 ID になり、v3.2.1 の認可欠陥が再発する）。
+                const std::uint64_t selfId = convo::acquireUniqueThreadId();
+                convo::publishAtomic(slot.ownerThreadId, selfId, std::memory_order_release);
+                convo::publishAtomic(slot.tagOwnerThreadId, selfId, std::memory_order_release);
+
+                // ★ Phase 4A: タグは 1 store（文字列コピーなし）。
+                slot.ownerTagRef.assign(tagId);
+
                 // ★ WORK113: 予約を admission として保持し、enterReader で終了する。
-                convo::publishAtomic(readers[static_cast<size_t>(i)].admissionPending,
+                convo::publishAtomic(slot.admissionPending,
                                      static_cast<uint8_t>(1),
                                      std::memory_order_release);
                 return i;
@@ -558,7 +586,8 @@ public:
     {
         if (! readerAdmissionGate_.tryEnter())
         {
-            enterAfterFence_.fetch_add(1, std::memory_order_relaxed);
+            (void) convo::fetchAddAtomic(enterAfterFence_, std::uint32_t{1},
+                                         std::memory_order_relaxed);
             return false;
         }
         if (readerIndex < 0 || readerIndex >= kMaxReaders)
@@ -585,11 +614,17 @@ public:
 
         if (reserved)
         {
+            auto& slot = readers[static_cast<size_t>(readerIndex)];
             // release: depth ゼロ化を他スレッドが観測できるよう予約成功後に publish。
-            convo::publishAtomic(readers[static_cast<size_t>(readerIndex)].depth,
+            convo::publishAtomic(slot.depth,
                                  static_cast<uint32_t>(0),
                                  std::memory_order_release);
-            convo::publishAtomic(readers[static_cast<size_t>(readerIndex)].admissionPending,
+            // ★ Phase 4A (v3.2.2 §16.8.8): タグ更新の認可をこの占有者へ移す。
+            //   ownerThreadId は EBR の所有権を表すため変更しない。
+            convo::publishAtomic(slot.tagOwnerThreadId,
+                                 convo::acquireUniqueThreadId(),
+                                 std::memory_order_release);
+            convo::publishAtomic(slot.admissionPending,
                                  static_cast<uint8_t>(1),
                                  std::memory_order_release);
         }
@@ -623,7 +658,7 @@ public:
         // ★ WORK113 Reader admission: fence 閉鎖後は拒否し、閉鎖前の入場は enter まで数える。
         if (! readerAdmissionGate_.tryEnter())
         {
-            reacquireAfterFence_.fetch_add(1, std::memory_order_relaxed);
+            (void) convo::fetchAddAtomic(reacquireAfterFence_, std::uint32_t{1}, std::memory_order_relaxed);
             return false;
         }
 
@@ -637,7 +672,7 @@ public:
         //   （admission はここで終了させるため、shutdown の静止確認は待たされない）。
         if (shutdownReaderFenceEngaged())
         {
-            reacquireAfterFence_.fetch_add(1, std::memory_order_relaxed);
+            (void) convo::fetchAddAtomic(reacquireAfterFence_, std::uint32_t{1}, std::memory_order_relaxed);
             readerAdmissionGate_.exit();
             return false;
         }
@@ -648,7 +683,7 @@ public:
         //   shutdown 側も同じ語を RMW で更新するため、片方は必ず相手の更新を見る。
         if (retireDrainExclusionActive())
         {
-            reacquireDuringDrainExclusion_.fetch_add(1, std::memory_order_relaxed);
+            (void) convo::fetchAddAtomic(reacquireDuringDrainExclusion_, std::uint32_t{1}, std::memory_order_relaxed);
             readerAdmissionGate_.exit();
             return false;
         }
@@ -687,6 +722,8 @@ public:
 
         // Same publish as reserveReaderThread: depth==0 visible before enterReader().
         convo::publishAtomic(slot.depth, static_cast<uint32_t>(0), std::memory_order_release);
+        // ★ Phase 4A (v3.2.2 §16.8.8): タグ更新の認可をこの占有者へ移す。
+        convo::publishAtomic(slot.tagOwnerThreadId, callerId, std::memory_order_release);
         // ★ WORK113: 予約を admission として保持し、enterReader の完了で終了する。
         convo::publishAtomic(slot.admissionPending, static_cast<uint8_t>(1),
                              std::memory_order_release);
@@ -697,6 +734,40 @@ public:
         // resurrect the slot into the normal accounting and could inflate the reclaim
         // barrier.
         return true;
+    }
+
+    // ★ Phase 4A (v3.2.2 §16.5.1 / §16.8.8): 呼出し元が現在所有している slot のタグを更新する。
+    //   RT 可。認可は tagOwnerThreadId（register / reserve / reacquire の CAS 成功者が設定）。
+    //   ownerThreadId は EBR の所有権を表すため、読みも書きもしない。
+    void setReaderSlotOwnerTag(int readerIndex, std::uint32_t tagId) noexcept override
+    {
+        if (readerIndex < 0 || readerIndex >= kMaxReaders)
+        {
+            (void) convo::fetchAddAtomic(tagUpdateRejects_, std::uint32_t{1},
+                                         std::memory_order_relaxed);
+            return;
+        }
+
+        auto& slot = readers[static_cast<size_t>(readerIndex)];
+        const std::uint64_t callerId = convo::acquireUniqueThreadId();
+
+        if (callerId == 0
+            || convo::consumeAtomic(slot.tagOwnerThreadId, std::memory_order_acquire) != callerId)
+        {
+            (void) convo::fetchAddAtomic(tagUpdateRejects_, std::uint32_t{1},
+                                         std::memory_order_relaxed);
+            return;
+        }
+
+        // 予約中（kReservedEpoch）は許可し、退出後の inactive だけを拒否する。
+        if (convo::consumeAtomic(slot.epoch, std::memory_order_acquire) == kInactiveEpoch)
+        {
+            (void) convo::fetchAddAtomic(tagUpdateRejects_, std::uint32_t{1},
+                                         std::memory_order_relaxed);
+            return;
+        }
+
+        slot.ownerTagRef.assignIfDifferent(tagId);
     }
 
     [[deprecated("Use RCUReader::enter() instead. See refactoring_plan.md P1-18.")]]
@@ -783,11 +854,12 @@ public:
             if (startUs != 0 && nowUs > startUs && (nowUs - startUs) >= 1000ull)
             {
                 auto& w = holdWitness_[static_cast<size_t>(readerIndex)];
-                w.count.fetch_add(1u, std::memory_order_relaxed);
-                w.slot.store(static_cast<uint32_t>(readerIndex), std::memory_order_relaxed);
-                w.domainKey.store(reinterpret_cast<uint64_t>(this), std::memory_order_relaxed);
-                std::strncpy(w.tag, slot.ownerTag, sizeof(w.tag) - 1);
-                uint64_t expected = w.maxHoldUs.load(std::memory_order_relaxed);
+                (void) convo::fetchAddAtomic(w.count, std::uint32_t{1}, std::memory_order_relaxed);
+                convo::publishAtomic(w.slot, static_cast<std::uint32_t>(readerIndex), std::memory_order_relaxed);
+                convo::publishAtomic(w.domainKey, reinterpret_cast<std::uint64_t>(this), std::memory_order_relaxed);
+                // ★ Phase 4A: タグは ID の 1 store（RT の strncpy 32 B を削除）。
+                convo::publishAtomic(w.tagId, slot.ownerTagRef.current(), std::memory_order_relaxed);
+                uint64_t expected = convo::consumeAtomic(w.maxHoldUs, std::memory_order_relaxed);
                 while (nowUs - startUs > expected
                        && ! convo::compareExchangeWeakAtomic (w.maxHoldUs, expected, nowUs - startUs,
                                                               std::memory_order_relaxed,
@@ -804,6 +876,15 @@ public:
 
         if (previousDepth > 1)
             return;
+
+        // ★ Phase 4A (v3.2.2 §16.5.1): 最外層の退出でタグ所有権を無効化する。
+        //   順序は固定: witness（上で記録済み）→ tagOwnerThreadId=0 → ownerTagRef Unset
+        //   → residency 0 → epoch inactive。clear が inactive 化より前なので、
+        //   次占有者が reserve で tagOwnerThreadId を自分に設定した後で
+        //   旧所有者が 0 を書く競合は起きない。
+        convo::publishAtomic(slot.tagOwnerThreadId, static_cast<uint64_t>(0),
+                             std::memory_order_release);
+        slot.ownerTagRef.assign(0u);
 
         // ★ Practical-8: 最終 exit 時に滞留時刻をクリア
         convo::publishAtomic(slot.residencyStartTimestampUs, uint64_t{0}, std::memory_order_release);
@@ -1283,7 +1364,41 @@ public:
                 std::chrono::steady_clock::now().time_since_epoch()).count());
         const uint64_t residencyUs = (startUs != 0 && depth > 0) ? (nowUs - startUs) : 0;
 
-        return ReaderSlotDetail{epoch, depth, residencyUs, (depth > 0)};
+        ReaderSlotDetail detail{};
+        detail.epoch = epoch;
+        detail.depth = depth;
+        detail.residencyTimeUs = residencyUs;
+        detail.active = (depth > 0);
+        detail.ownerThreadId = convo::consumeAtomic(slot.ownerThreadId, std::memory_order_acquire);
+        detail.tagOwnerThreadId = convo::consumeAtomic(slot.tagOwnerThreadId, std::memory_order_acquire);
+
+        // ★ Phase 4A (v3.2.2 §16.5.1): ownerThreadId でゲートしない。
+        //   タグ所有者と安定読み（前後 2 回の ID 一致）で解決する。
+        const std::uint32_t tagIdA = slot.ownerTagRef.current();
+        const std::uint32_t tagIdB = slot.ownerTagRef.current();
+
+        if (detail.tagOwnerThreadId == 0 || tagIdA == 0 || tagIdA != tagIdB)
+        {
+            detail.ownerTagState = ReaderTagState::Unset;
+            detail.ownerTag[0] = '\0';
+            detail.ownerTagSeq = 0;
+            return detail;
+        }
+
+        std::uint64_t ordinal = 0;
+        if (convo::readerTagTable().lookup(tagIdA, detail.ownerTag, ordinal))
+        {
+            detail.ownerTagState = ReaderTagState::Ok;
+            detail.ownerTagSeq = ordinal;
+        }
+        else
+        {
+            detail.ownerTagState = ReaderTagState::Unknown;
+            detail.ownerTag[0] = '\0';
+            detail.ownerTagSeq = 0;
+        }
+
+        return detail;
     }
 
     // [work37 Phase 2.1] 複合判定: epoch差 AND residency 時間条件
@@ -1319,7 +1434,7 @@ public:
             if (readerEpoch == kInactiveEpoch)
                 return false;
 
-            const uint64_t ec = slot.enterCount.load(std::memory_order_relaxed);
+            const uint64_t ec = convo::consumeAtomic(slot.enterCount, std::memory_order_relaxed);
             const uint32_t depth = convo::consumeAtomic(slot.depth, std::memory_order_acquire);
 
             // ★ P4.5: residencyTime を実時間ベースで計算（epoch差ではなくsteady_clock）
@@ -1357,11 +1472,33 @@ public:
             info.enterCount = ec;
             info.isStuck = true;
             info.residencyTimeUs = residencyUs;
-            // [work37 9.42] + BUG-063: ownerThreadId を先に acquire し、非0時のみ ownerTag をコピー
+            // ★ Phase 4A (v3.2.2 §16.5.1): ownerThreadId は従来どおり EBR の所有権を返す。
+            //   タグは ownerThreadId でゲートせず、tagOwnerThreadId と安定読みで解決する。
             info.ownerThreadId = convo::consumeAtomic(slot.ownerThreadId, std::memory_order_acquire);
-            if (info.ownerThreadId != 0) {
-                std::strncpy(info.ownerTag, slot.ownerTag, sizeof(info.ownerTag) - 1);
-                info.ownerTag[sizeof(info.ownerTag) - 1] = '\0';
+            {
+                const std::uint64_t tagOwner =
+                    convo::consumeAtomic(slot.tagOwnerThreadId, std::memory_order_acquire);
+                const std::uint32_t tagIdA = slot.ownerTagRef.current();
+                const std::uint32_t tagIdB = slot.ownerTagRef.current();
+
+                info.ownerTagState = ReaderTagState::Unset;
+                info.ownerTagSeq = 0;
+                info.ownerTag[0] = '\0';
+
+                if (tagOwner != 0 && tagIdA != 0 && tagIdA == tagIdB)
+                {
+                    std::uint64_t ordinal = 0;
+                    if (convo::readerTagTable().lookup(tagIdA, info.ownerTag, ordinal))
+                    {
+                        info.ownerTagState = ReaderTagState::Ok;
+                        info.ownerTagSeq = ordinal;
+                    }
+                    else
+                    {
+                        info.ownerTagState = ReaderTagState::Unknown;
+                        info.ownerTag[0] = '\0';
+                    }
+                }
             }
             return true;
         };
@@ -1416,8 +1553,12 @@ private:
         std::atomic<uint64_t> enterCount { 0 };  // ★ P3-1: enter 回数のみカウント（軽量）
         std::atomic<uint64_t> residencyStartTimestampUs { 0 }; // ★ P4.5: steady_clock ベースの滞留開始時刻
         // ★ C-3: Reader 所有者情報
-        std::atomic<uint64_t> ownerThreadId { 0 };       // std::thread::id のハッシュ値
-        char ownerTag[32] {};  // "AudioThread", "TimerThread" 等（CAS 排他下で設定、stale read 許容）
+        std::atomic<uint64_t> ownerThreadId { 0 };       // EBR の所有権（reacquire の検証）
+        // ★ Phase 4A (v3.2.2 §16.5.1): タグ更新の認可専用。0 = 認可なし。
+        //   EBR の安全性には寄与しない（診断と setReaderSlotOwnerTag だけが読む）。
+        std::atomic<uint64_t> tagOwnerThreadId { 0 };
+        // ★ Phase 4A: 現在のタグ ID（1 語・write-once ではないが単一 atomic）。
+        ReaderTagRef ownerTagRef {};
 
         // ★ Phase 3: Reader Quarantine フラグ
         //   bit 0 (kQuarantinedFlag):   隔離済 — getMinReaderEpoch から除外
@@ -1457,6 +1598,7 @@ private:
     std::atomic<std::uint32_t> retireDrainExclusion_ { 0u };
     std::atomic<std::uint32_t> reacquireDuringDrainExclusion_ { 0 };
     std::atomic<std::uint32_t> enterAfterFence_ { 0 };
+    std::atomic<std::uint32_t> tagUpdateRejects_ { 0 };   // ★ Phase 4A: setReaderSlotOwnerTag の拒否回数
     std::atomic<std::uint32_t> epochIdleTimeouts_ { 0 };
     std::atomic<std::uint32_t> latePublisherAttempts_ { 0 };
     std::atomic<std::uint64_t> epochAtFence_ { 0 };
@@ -1490,13 +1632,13 @@ public:
         std::atomic<uint64_t> maxHoldUs;
         std::atomic<uint32_t> count;
         std::atomic<uint32_t> slot;
-        char tag[32];
+        std::atomic<uint32_t> tagId;   // ★ Phase 4A: char tag[32] を置換（1 store）
         std::atomic<uint64_t> domainKey;
 
         // ★ icx (Clang) 対応: 既定メンバ初期化子は外側クラス定義内では使えない。
         //   static inline 配列 holdWitness_ の {} 初期化のため constexpr ctor にする。
         constexpr HoldWitness() noexcept
-            : maxHoldUs(0), count(0), slot(0xFFFFFFFFu), tag{}, domainKey(0) {}
+            : maxHoldUs(0), count(0), slot(0xFFFFFFFFu), tagId(0), domainKey(0) {}
     };
     static inline HoldWitness holdWitness_[kMaxReaders]{};
 
@@ -1505,20 +1647,42 @@ public:
     {
         if (f == nullptr)
             return;
-        std::fprintf(f, "{\n  \"schema\": \"retire_reader_holds_v1\",\n");
-        std::fprintf(f, "  \"note\": \"1ms 以上の reader 区画の最長保持時間（スロット単位・固定容量）\",\n");
+        // ★ 監査修正 4 (2026-11-28): 設計 §13.14 案A。slot 単位の参考統計であり、
+        //   最大保持を発生させた主体を帰属しない（attribution = none）。
+        std::fprintf(f, "{\n  \"schema\": \"retire_reader_holds_v2\",\n");
+        std::fprintf(f, "  \"note\": \"slot 単位の参考統計。tag はその slot で最後に観測したタグであり、最大保持を発生させた主体を示す保証はない。帰属には reader_registry の maxHold(state=ok) を使う。\",\n");
+        std::fprintf(f, "  \"attribution\": \"none\",\n");
         std::fprintf(f, "  \"slots\": [");
         bool first = true;
         for (int i = 0; i < kMaxReaders; ++i)
         {
             const auto& w = holdWitness_[static_cast<size_t>(i)];
-            const uint64_t h = w.maxHoldUs.load(std::memory_order_relaxed);
+            const uint64_t h = convo::consumeAtomic(w.maxHoldUs, std::memory_order_relaxed);
             if (h == 0)
                 continue;
-            std::fprintf(f, "%s\n    {\"slot\": %d, \"tag\": \"%s\", \"maxHoldUs\": %llu, \"count\": %u}",
-                         first ? "" : ",", i, w.tag,
+
+            // ★ Phase 4A (v3.2.2 §16.5.1): tagId を不変テーブルで解決する。
+            const std::uint32_t tagId = convo::consumeAtomic(w.tagId, std::memory_order_relaxed);
+            char tagText[kReaderTagTextBytes] {};
+            std::uint64_t tagOrdinal = 0;
+            const bool tagOk = convo::readerTagTable().lookup(tagId, tagText, tagOrdinal);
+            const ReaderTagState tagState = (tagId == 0)
+                                                ? ReaderTagState::Unset
+                                                : (tagOk ? ReaderTagState::Ok : ReaderTagState::Unknown);
+
+            // ★ 監査修正 4: domain は 0x%llx。既存の atomic 値を読むだけで、
+            //   RT 側の記録処理や EBR の意味は変えない。
+            const std::uint64_t domainKey = convo::consumeAtomic(w.domainKey, std::memory_order_relaxed);
+
+            std::fprintf(f, "%s\n    {\"slot\": %d, \"maxHoldUs\": %llu, \"count\": %u, \"tag\": \"%s\", \"tagState\": \"%s\", \"tagId\": %u, \"tagSeq\": %llu, \"domain\": \"0x%llx\"}",
+                         first ? "" : ",", i,
                          (unsigned long long) h,
-                         w.count.load(std::memory_order_relaxed));
+                         convo::consumeAtomic(w.count, std::memory_order_relaxed),
+                         (tagState == ReaderTagState::Ok) ? tagText : "",
+                         convo::readerTagStateText(tagState),
+                         tagId,
+                         (unsigned long long) tagOrdinal,
+                         (unsigned long long) domainKey);
             first = false;
         }
         std::fprintf(f, "%s]\n}\n", first ? "" : "\n  ");

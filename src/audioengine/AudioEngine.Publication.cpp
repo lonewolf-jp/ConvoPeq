@@ -56,7 +56,7 @@ uint64_t AudioEngine::advanceRetireEpoch() noexcept
     //   thread, the RebuildThread and CoordinatorLoop workers. Register a reader before
     //   observing the published world so the message-thread reclaimer cannot free the
     //   previous world while its fields are read here. Fail-closed on enter failure.
-    convo::RCUReader decisionReader { getRetireRouter() };
+    convo::RCUReader decisionReader { getRetireRouter(), publishDecisionTagId_ };
     const convo::RCUReaderGuard decisionGuard (decisionReader);
     const bool worldProtected = decisionGuard.rootEnterSucceeded();
 
