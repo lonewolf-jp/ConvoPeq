@@ -9,6 +9,7 @@
 #include "DSPLifetimeManager.h"
 #include "RuntimePublicationOrchestrator.h"  // ★ ISR: deferred publish consume/submit (Builder role)
 #include "OversamplingPolicy.h"
+#include "core/TimeUtils.h"                  // ★ P0-A/案C: getCurrentTimeUs()
 
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
 #include <windows.h>
@@ -451,10 +452,155 @@ void AudioEngine::submitRebuildIntent(convo::RebuildKind kind,
     triggerAsyncUpdate();
 }
 
+void AudioEngine::noteDeferredSequenceStaleDiscard(int generation,
+                                                   std::uint64_t structuralHash) noexcept
+{
+    // ★ P0-A/案C (2026-11-29): SequenceStale で discard された要求を、Message Thread で
+    //   現在の UI 状態から作り直すための通知。payload（DSPHandle / DSPCore）は渡さない。
+    //   shutdown 開始後は新規要求を作らない（再投入禁止）。
+    if (isShutdownInProgress())
+        return;
+
+    {
+        std::lock_guard<std::mutex> lock(deferredDiscardNoticeMutex_);
+        deferredDiscardNotice_.valid = true;
+        deferredDiscardNotice_.generation = generation;
+        deferredDiscardNotice_.structuralHash = structuralHash;
+        deferredDiscardNotice_.discardedAtUs = static_cast<std::int64_t>(convo::getCurrentTimeUs());
+    }
+
+    convo::fetchAddAtomic(deferredDiscardNoticeCount_, std::uint64_t{1}, std::memory_order_acq_rel);
+    convo::publishAtomic(deferredDiscardNoticePending_, true, std::memory_order_release);
+
+    // 既存の Message Thread dispatch（AudioEngine は juce::AsyncUpdater）。
+    triggerAsyncUpdate();
+}
+
+void AudioEngine::clearDeferredDiscardNotice() noexcept
+{
+    convo::publishAtomic(deferredDiscardNoticePending_, false, std::memory_order_release);
+
+    {
+        std::lock_guard<std::mutex> lock(deferredDiscardNoticeMutex_);
+        deferredDiscardNotice_ = DeferredDiscardNotice {};
+    }
+
+    convo::publishAtomic(deferredDiscardReevalHash_, std::uint64_t{0}, std::memory_order_release);
+    convo::publishAtomic(deferredDiscardReevalKeyValid_, false, std::memory_order_release);
+    convo::publishAtomic(deferredDiscardReevalKeyHasIr_, false, std::memory_order_release);
+    convo::publishAtomic(deferredDiscardReevalAttempts_, 0, std::memory_order_release);
+}
+
+void AudioEngine::reevaluateDeferredDiscardNoticeNonRt() noexcept
+{
+    // ★ P0 (2026-11-29): pending を **消費する前に** 前提条件を判定する。
+    //   IR ロード中に exchange で消費すると通知が捨てられ、ロード終了が
+    //   postCoalescedChangeNotification を伴わない経路（applyComputedIR の検証失敗・
+    //   stale generation の commit 破棄）では再評価の機会が失われる。
+    //   ここで pending を保持すれば、timerCallback（Message Thread・100 ms）と
+    //   ロード完了通知のどちらでも同じ判定に到達する（消費は exchange で冪等）。
+    if (! convo::consumeAtomic(deferredDiscardNoticePending_, std::memory_order_acquire))
+        return;
+
+    if (isShutdownInProgress())
+    {
+        clearDeferredDiscardNotice();
+        return;
+    }
+
+    // IR ロード中は判定しない（hash / loaded が暫定値）。pending は保持する。
+    // ロード完了時は postCoalescedChangeNotification → convolverParamsChanged が、
+    // 通知を伴わない終了では次回 timerCallback が本関数を呼ぶ。
+    if (uiConvolverProcessor.isLoadingIR())
+        return;
+
+    if (! convo::exchangeAtomic(deferredDiscardNoticePending_, false, std::memory_order_acq_rel))
+        return;
+
+    DeferredDiscardNotice notice;
+    {
+        std::lock_guard<std::mutex> lock(deferredDiscardNoticeMutex_);
+        notice = deferredDiscardNotice_;
+        // ★ valid は落とさない: 消費中に新しい notice が来た場合、pending=true が残り、
+        //   次回の消費で最新の内容を処理できる（latch の取りこぼし防止）。
+    }
+
+    if (! notice.valid)
+        return;
+
+    // 新しい build が始まっていれば、この通知は既に用済み（generation 不一致は再評価しない）。
+    if (notice.generation != convo::consumeAtomic(rebuildRequestGeneration, std::memory_order_acquire))
+        return;
+
+    const auto nowUs = static_cast<std::int64_t>(convo::getCurrentTimeUs());
+    if (notice.discardedAtUs <= 0 || nowUs - notice.discardedAtUs > kDeferredDiscardReevalDeadlineUs)
+        return;
+
+    // IR ロード中かどうかは pending 消費前に判定済み（この区間で新たにロードが始まる
+    // 可能性はあるが、その場合も通知が捨てられるだけで、timerCallback が再評価する）。
+    const bool uiHasIr = uiConvolverProcessor.isIRLoaded();
+    const bool committedHasIr = convo::consumeAtomic(lastCommittedConvolverHasIr_, std::memory_order_acquire);
+    const std::uint64_t uiHash = uiHasIr ? uiConvolverProcessor.getStructuralHash() : 0;
+
+    bool needsRebuild = (uiHasIr != committedHasIr);
+    if (! needsRebuild && uiHasIr)
+        needsRebuild = (uiHash != convo::consumeAtomic(lastCommittedConvolverStructuralHash_,
+                                                       std::memory_order_acquire));
+
+    if (! needsRebuild)
+    {
+        // 既に committed。重複通知はここで冪等に落ちる（再投入しない）。
+        convo::publishAtomic(deferredDiscardReevalHash_, std::uint64_t{0}, std::memory_order_release);
+        convo::publishAtomic(deferredDiscardReevalKeyValid_, false, std::memory_order_release);
+        convo::publishAtomic(deferredDiscardReevalKeyHasIr_, false, std::memory_order_release);
+        convo::publishAtomic(deferredDiscardReevalAttempts_, 0, std::memory_order_release);
+        return;
+    }
+
+    // 同一状態（hasIr + structuralHash）に対する再評価回数の上限（無限 build 連鎖の防止）。
+    // ★ P0 (2026-11-29): hash の 0 は「IR なし」と「キー未初期化」で衝突するため、
+    //   valid フラグと hasIr を含めた 3 値で同一性を判定する。
+    const std::uint64_t prevHash = convo::consumeAtomic(deferredDiscardReevalHash_, std::memory_order_acquire);
+    const bool prevValid = convo::consumeAtomic(deferredDiscardReevalKeyValid_, std::memory_order_acquire);
+    const bool prevHasIr = convo::consumeAtomic(deferredDiscardReevalKeyHasIr_, std::memory_order_acquire);
+    int attempts = convo::consumeAtomic(deferredDiscardReevalAttempts_, std::memory_order_acquire);
+    if (! prevValid || prevHasIr != uiHasIr || prevHash != uiHash)
+    {
+        attempts = 0;
+        convo::publishAtomic(deferredDiscardReevalHash_, uiHash, std::memory_order_release);
+        convo::publishAtomic(deferredDiscardReevalKeyHasIr_, uiHasIr, std::memory_order_release);
+        convo::publishAtomic(deferredDiscardReevalKeyValid_, true, std::memory_order_release);
+    }
+
+    if (attempts >= kDeferredDiscardMaxReevaluations)
+    {
+        convo::fetchAddAtomic(deferredDiscardReevalLimitCount_, std::uint64_t{1}, std::memory_order_acq_rel);
+        diagLog("[DEFERRED-REEVAL] limit reached hash="
+                + juce::String::toHexString(static_cast<juce::int64>(uiHash)));
+        return;
+    }
+
+    convo::publishAtomic(deferredDiscardReevalAttempts_, attempts + 1, std::memory_order_release);
+    convo::fetchAddAtomic(deferredDiscardReevalCount_, std::uint64_t{1}, std::memory_order_acq_rel);
+
+    diagLog("[DEFERRED-REEVAL] SequenceStale discard -> new Structural request hash="
+            + juce::String::toHexString(static_cast<juce::int64>(uiHash))
+            + " attempt=" + juce::String(attempts + 1));
+
+    // 新しい要求は現在の UI 状態から作る（discard 済み payload の再利用・restamp は行わない）。
+    submitRebuildIntent(convo::RebuildKind::Structural,
+                        RebuildTelemetryReason::DeferredStructuralRebuildRequested,
+                        RebuildTelemetryClass::Structural,
+                        RebuildTelemetryPolicy::Replaceable);
+}
+
 void AudioEngine::handleAsyncUpdate()
 {
     if (isShutdownInProgress())
         return;
+
+    // ★ P0-A/案C: SequenceStale discard の再評価（Message Thread・pending が無ければ no-op）。
+    reevaluateDeferredDiscardNoticeNonRt();
 
     // [PR-3] Old pending commit path removed. Orchestrator handles deferred commits.
 
@@ -816,7 +962,7 @@ AudioEngine::requestRebuildImpl(double sampleRate, int samplesPerBlock, bool for
                     const double processingRate = sampleRate * static_cast<double>(osResult.resolvedOsFactor);
                     // A-closure (reader safety): hold the EBR reader slot across the
                     // getEQState() dereference below (fail-closed when unavailable).
-                    auto eqReadGuard = getEQProcessor().acquireReadGuard("RebuildDispatch");   // ★ 計測タグ
+                    auto eqReadGuard = getEQProcessor().acquireReadGuardById(rebuildDispatchReadTagId_);   // ★ Phase 4A: ID 入口
                     auto* eqState = eqReadGuard.active() ? getEQProcessor().getEQState() : nullptr;
                     if (eqState)
                     {

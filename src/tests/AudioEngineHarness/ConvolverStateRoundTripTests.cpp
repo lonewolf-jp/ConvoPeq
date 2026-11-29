@@ -15,6 +15,7 @@
 // AudioEngineHarness 側に配置（runDeferredFlowIntegrationTests と同一パターン）。
 
 #include "AudioEngineHarness.h"
+#include "DeferredPublicationTestAccess.h"
 
 #include "InputBitDepthTransform.h"
 #include "MklFftEvaluator.h"
@@ -2823,6 +2824,19 @@ bool checkSTG41StaleAsyncOverwrite()
 //   default 8x state で短尺 valid WAV の preset 要求は適用失敗するが、
 //   error が報告され、既存 state が保持され、意図しない publish がないこと。
 //==============================================================================
+// ★ Phase 5 IRFix-R: 保留中の callAsync（coalesced change notification）を確実に消化する。
+//   PeekMessage/DispatchMessage が JUCE の async callback を運ぶことを sentinel で確認する。
+static void stg61FlushAsyncCallbacks() noexcept
+{
+    std::atomic<bool> done { false };
+    juce::MessageManager::callAsync([&done] { done.store(true, std::memory_order_release); });
+    for (int i = 0; i < 2000 && ! done.load(std::memory_order_acquire); ++i)
+    {
+        stg41PumpMessages();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 static long long stg61PublishedSeq(AudioEngine& e)
 {
     return static_cast<long long>(e.getLastCommittedPublicationSequence());
@@ -2834,14 +2848,24 @@ static bool stg61SettlePublication(AudioEngine& e, int timeoutMs)
     // 確実に消化するため、backlog ゼロ＋1500ms 安定を要求する。
     const auto t0 = std::chrono::steady_clock::now();
     long long last = stg61PublishedSeq(e);
+    auto lastCompleted = e.dspCrossfadeTelemetry().dspCrossfadeCompleted;
     int stableMs = 0;
     while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(timeoutMs))
     {
         stg41PumpMessages();
+        // ★ Phase 5 IRFix-R: Timer tick を 1 回明示的に駆動し、未処理の完了 / idle publish を
+        //   probe の前に消化する（Harness の message pump だけでは tick が遅れる）。
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         const long long cur = stg61PublishedSeq(e);
+        const auto completed = e.dspCrossfadeTelemetry().dspCrossfadeCompleted;
         const bool backlogClear = (e.getPublicationBacklogCount() == 0);
-        if (cur == last && backlogClear)
+        // ★ Phase 5 IRFix-R: 完了に伴う idle World publish は Timer tick で遅れて出る。
+        //   publication / crossfade 完了 / deferred request の 3 つが落ち着くまで待ち、
+        //   probe の直前に「未処理の完了や deferred rebuild」が残らないようにする
+        //   （失敗ロードは publish しない、という契約自体は弱めない）。
+        const bool noDeferred = ! DeferredPublicationTestAccess::orchestrator(e).hasDeferredRequest();
+        if (cur == last && completed == lastCompleted && backlogClear && noDeferred)
         {
             stableMs += 50;
             if (stableMs >= 1500)
@@ -2850,6 +2874,7 @@ static bool stg61SettlePublication(AudioEngine& e, int timeoutMs)
         else
         {
             last = cur;
+            lastCompleted = completed;
             stableMs = 0;
         }
     }
@@ -2894,6 +2919,7 @@ bool checkSTG61LoadFailureReported()
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
+    stg61FlushAsyncCallbacks();
     if (!baseEff || !stg61SettlePublication(e, 15000))
     {
         std::fprintf(stderr, "[STG-6-D1] SETUP FAILURE: baseline not effective/quiescent\n");
@@ -2920,6 +2946,17 @@ bool checkSTG61LoadFailureReported()
     std::fprintf(stderr, "[STG-6-D1] probe: err=%s name=%s len=%d finalized=%d seq=%lld->%lld\n",
                  err.toRawUTF8(), nameAfter.toRawUTF8(), lenAfter,
                  static_cast<int>(finalizedAfter), seqBefore, seqAfter);
+    {
+        const auto xf = e.dspCrossfadeTelemetry();
+        std::fprintf(stderr, "[STG-6-D1] telemetry: completed=%llu idlePub=%llu observed=%llu wake=%llu deferredFading=%llu stale=%llu pendingRetire=%llu\n",
+                     static_cast<unsigned long long>(xf.dspCrossfadeCompleted),
+                     static_cast<unsigned long long>(xf.idlePublishOnCompletion),
+                     static_cast<unsigned long long>(xf.idlePublishObservedOnCompletion),
+                     static_cast<unsigned long long>(xf.deferredWakeAfterIdlePublish),
+                     static_cast<unsigned long long>(xf.deferredFadingActive),
+                     static_cast<unsigned long long>(xf.staleDiscard),
+                     static_cast<unsigned long long>(xf.pendingRetiredByTimer));
+    }
     h.stop();
 
     bool ok = true;

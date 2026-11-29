@@ -9,6 +9,7 @@
 #include "ISRRetireOverflowRing.h"         // ★ Phase1: RetireOverflowRing 完全型
 #include "DSPLifetimeManager.h"            // ★ FUTURE-9: runCoordinatorPhase
 #include "ISRCoordinatorLoop.h"            // ★ FUTURE-9: coordinatorLoop_ complete type
+#include "RetireScanThreadScope.h"         // ★ Phase 4B: scanThread の保存・復元
 #include "RtMeasureRing.h"                 // R-06 / U2: 1 秒ごとの非 RT 集計
 
 #if defined(CONVOPEQ_ENABLE_DRAIN_TEST_FACTORY)
@@ -327,6 +328,10 @@ bool AudioEngine::isFullyDrained() noexcept
 
 bool AudioEngine::waitForDrain(int timeoutMs, int pollIntervalMs) noexcept
 {
+    // ★ Phase 4B (v3.2.2 §6.3): 走査主体を記録し、抜けるときに呼出し前の値へ戻す。
+    //   early return（タイムアウト）でも dtor が復元する。
+    const convo::isr::RetireScanThreadScope scanThreadScope { convo::isr::PerEntryScanThread::WaitForDrain };
+
     ASSERT_NON_RT_THREAD();
     // ★ P1-4: waitForDrain は AudioStopped 以降でのみ呼ばれる。
     //   新しい ShutdownPhase が追加された場合はここに追加すること。
@@ -343,10 +348,6 @@ bool AudioEngine::waitForDrain(int timeoutMs, int pollIntervalMs) noexcept
 
     const int boundedTimeoutMs = juce::jlimit(1, 10000, timeoutMs);
     const int boundedPollIntervalMs = juce::jlimit(1, 5, pollIntervalMs);
-
-    // ★ v6.6 2.5: この待機ループで走査するスレッド種別を記録する（完了記録に載せる）。
-    convo::isr::RetirePerEntryRecorder::setScanThread (
-        convo::isr::PerEntryScanThread::WaitForDrain);
 
     const double startMs = juce::Time::getMillisecondCounterHiRes();
 
@@ -390,16 +391,12 @@ bool AudioEngine::waitForDrain(int timeoutMs, int pollIntervalMs) noexcept
         const double elapsedMs = juce::Time::getMillisecondCounterHiRes() - startMs;
         if (elapsedMs >= static_cast<double>(boundedTimeoutMs))
         {
-            convo::isr::RetirePerEntryRecorder::setScanThread (
-                convo::isr::PerEntryScanThread::Unknown);
             return false;
         }
 
         juce::Thread::sleep(boundedPollIntervalMs);
     }
 
-    convo::isr::RetirePerEntryRecorder::setScanThread (
-        convo::isr::PerEntryScanThread::Unknown);
     return true;
 }
 
@@ -446,12 +443,22 @@ void AudioEngine::shutdownCoordinatorLoop() noexcept
     {
         // ★ Q2: join の成否を観測可能にする（Q2 は join 成功のみを producer 不在とみなす）。
         const bool joined = coordinatorLoop_->stopLoop();
+        // ★ Phase 5 Gate 2B: join 成功だけが「以後 commit は来ない」線形化点である。
+        //   ここで pending publish pin を全件回収する。join 失敗時は commit が続く可能性を
+        //   排除できないため解放しない（UAF を選ばず、終了時リークを選ぶ）。
+        if (joined)
+            pendingPublishPins_.drainAllForShutdown();
+        else
+            juce::Logger::writeToLog("[PINS] coordinator join failed: pending publish pins retained");
         coordinatorLoop_.reset();
         convo::publishAtomic(coordinatorLoopStopped, joined, std::memory_order_release);
     }
     else
     {
         // loop を起動していない = producer 不在（停止済みとして扱う）。
+        // ★ Phase 5 Gate 2B: releaseResources が先に join 済みの経路も含むため、
+        //   冪等に全件回収する（drainAllForShutdown は 2 回目以降 no-op）。
+        pendingPublishPins_.drainAllForShutdown();
         convo::publishAtomic(coordinatorLoopStopped, true, std::memory_order_release);
     }
 }
@@ -469,8 +476,82 @@ struct DiagPhaseTickGuard
 };
 } // namespace
 
+// ★ Phase 3A (P0-A): Coordinator thread で RCU reader の slot を登録する。
+//   CoordinatorLoop::run() の先頭（= closeReaderRegistration より前）で 1 回だけ呼ぶ。
+//   enter/exit は空の保護区間で、登録だけが目的である。
+void AudioEngine::primeCoordinatorReader() noexcept
+{
+    if (coordinatorThreadRcuReader.enter())
+        coordinatorThreadRcuReader.exit();
+}
+
+// ★ Phase 3A (P0-A): 保留 retire があるときだけ retire epoch を前進させ、EQ ドメインを回収する。
+//   呼出し元: CoordinatorLoop（Non-RT）。RT 経路には何も追加しない。
+//   不変条件:
+//     1) 同じ head (slot, sequence, epoch) への publishEpoch は 1 回だけ（publishes_ ring 保護）。
+//     2) epoch 前進が失敗したら記録しない（次 tick で再試行でき、進行性を失わない）。
+//     3) 回収条件は entry.epoch < minReaderEpoch のまま（reader 保護中は解放しない）。
+//     4) reader slot を取得できないときは何もしない（fail-safe）。
+void AudioEngine::driveRetireReclaimFromCoordinator() noexcept
+{
+    if (isShutdownInProgress())
+        return;
+
+    // ★ Phase 4B (v3.2.2 §6.3): scanThread は runCoordinatorPhase の scope が設定する。
+    //   この関数は runCoordinatorPhase からのみ呼ばれるため、ここでは設定しない
+    //   （直接 set/Unknown すると呼出し前の値を壊す）。
+
+    // (1) EQ ドメイン。駆動対象は 3 種で、いずれも「誰が所有し、いつまで生きるか」が
+    //   CoordinatorLoop から参照できる形で保証されているものに限る。
+    //   (a) uiEqEditor: AudioEngine のメンバ。破棄は AudioEngine のメンバ破棄（CoordinatorLoop
+    //       join の後）。UI 編集（setBand* / setState）は自身の EQ ドメインに retire を積むが、
+    //       process() を持たず prepare/release の flush まで駆動されないため、ここで駆動する。
+    //   (b) active DSP: publish 済み World の current。read handle が World の寿命を保護する。
+    //   (c) fading DSP: publish 済み World の fading。active と同じ handle で保護され、
+    //       crossfade 中に active の走査対象から外れた retire をここで回収する。
+    //       （ハンドル外でポインタを保持しない。毎 tick 引き直す。）
+    uiEqEditor.driveRetireReclaimFromCoordinatorNonRt();
+
+    {
+        // ObserveChannel はスレッドではなく監査主体を表す。CoordinatorLoop は Message /
+        // Publication と別の主体であり、逆行検出スロットを共有すると他スレッドの観測と
+        // 交錯して偽の rollback 要求を出し得るため、予約済みの Worker1 を専用に使う。
+        const auto coordinatorCtx = convo::makeWorkerReaderContext (coordinatorThreadRcuReader, 1);
+        const auto handle = makeRuntimeReadHandle(coordinatorCtx);
+
+        if (coordinatorThreadRcuReader.rootEnterSucceeded())
+        {
+            if (auto* activeDsp = resolveActiveRuntimeDSPFromRuntimeWorldOnly(handle))
+                activeDsp->eqRt().driveRetireReclaimFromCoordinatorNonRt();
+
+            if (auto* fadingDsp = resolveFadingRuntimeDSPFromRuntimeWorldOnly(handle))
+                fadingDsp->eqRt().driveRetireReclaimFromCoordinatorNonRt();
+        }
+    }
+
+    // (2) Engine ドメイン: 先頭 entry が未だ epoch 安全でないときだけ前進する。
+    //   reader 保護は持たない（depth==0 の slot は minReaderEpoch から除外される）。
+    const auto head = m_epochDomain.inspectRetireHead();
+    if (! head.valid || head.epochOlderThanMinReader)
+        return;
+
+    const convo::isr::RetireHeadIdentity identity{ true, head.headSlotIndex,
+                                                   head.headSequence, head.headEpoch };
+    if (! coordinatorRetireAdvanceGate_.shouldAdvance(identity))
+        return;
+
+    const auto before = m_epochDomain.currentEpoch();
+    (void) advanceRetireEpoch();
+    if (m_epochDomain.currentEpoch() != before)
+        coordinatorRetireAdvanceGate_.record(identity);
+}
+
 void AudioEngine::runCoordinatorPhase() noexcept
 {
+    // ★ Phase 4B (v3.2.2 §6.3): フェーズ全体の走査主体を記録する。
+    //   early return（shutdown / diag budget）でも dtor が呼出し前の値へ戻す。
+    const convo::isr::RetireScanThreadScope scanThreadScope { convo::isr::PerEntryScanThread::CoordinatorLoop };
+
     // ★ WORK113 変更 2 (DIAG): フェーズの開始（奇数）と完了（偶数）。
     //   完了側はスコープガードで保証する。
     std::unique_lock<std::timed_mutex> diagPhaseLock(diagPhaseMutex_, std::defer_lock);
@@ -612,5 +693,9 @@ void AudioEngine::runCoordinatorPhase() noexcept
     //   preserves existing phase ordering (processIntent → deferred resubmit → overflow drain).
     //   Q/E/T drain is the final step, ensuring epoch advances from overflow drain
     //   are visible before draining retirement stores.
+    // ★ Phase 3A (P0-A): 保留 retire があるときだけ epoch を前進させ、その後 drain する。
+    //   同一 head への前進は 1 回だけ（CoordinatorRetireAdvanceGate）。
+    driveRetireReclaimFromCoordinator();
+
     drainDeferredRetireQueues(false);
 }

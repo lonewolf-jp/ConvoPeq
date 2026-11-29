@@ -17,6 +17,7 @@
 
 class AudioEngine;
 class RuntimePublicationOrchestrator;
+class DeferredPublicationTestAccess;
 
 namespace convo::isr {
 
@@ -165,6 +166,13 @@ public:
 
     // hasDeferredRequest: 保留中 publish 要求確認 (DrainAudit / RuntimeHealth / Stall 用)。
     [[nodiscard]] bool hasDeferredRequest() const noexcept { return convo::consumeAtomic(hasDeferred_, std::memory_order_acquire); }
+    // ★ Phase 5 IRFix-R: Timer が「解消のための idle publish」を出してよいかの判定。
+    //   RebuildThread の evaluateDeferred と同じ基準（generation / sequence / TTL）を
+    //   enqueue 時に固定した snapshot で評価する。既に superseded な deferred 要求のために
+    //   publication を増やさない（STG-6-D1 の「失敗ロードは publish しない」契約を守る）。
+    //   ★ P0-C (C3): sequence 判定は effectiveDeferredSequenceNonRt()（観測 World と committed の
+    //   大きい方）を使う。non-const: 判定内で Publication reader を入場させるため。
+    [[nodiscard]] bool isDeferredRequestStale() noexcept;
     // ★ D135-1: test 用 — retry 世代/カウント取得 (hasDeferred と併せて観測)
     [[nodiscard]] int getRetryGeneration() const noexcept { return deferredRetryGeneration_; }
     [[nodiscard]] uint8_t getRetryCount() const noexcept { return deferredRetryCount_; }
@@ -321,6 +329,10 @@ private:
     // ★ C-2.1: std::optional<PublishRequest> → DeferredPublishSlot
     std::optional<DeferredPublishSlot> deferredSlot_;
     std::atomic<bool> hasDeferred_{false};
+    // ★ Phase 5 IRFix-R: enqueue 時の identity（hasDeferred_ の release store より前に書く）。
+    std::atomic<int> deferredGenerationSnapshot_{0};
+    std::atomic<PublicationSequenceId> deferredSequenceSnapshot_{0};
+    std::atomic<std::uint64_t> deferredEnqueueUsSnapshot_{0};
 
     // ★ C-2.1: 監査カウンタ
     std::atomic<uint64_t> deferredOverwriteCount_{0};
@@ -365,9 +377,30 @@ private:
     void invalidateDeferredObligation() noexcept;
 
     // ★ Phase-1 private helpers (Single Thread Owner / RebuildThread 前提)
-    [[nodiscard]] PublicationAdmission::DeferredAdmissionSnapshot buildDeferredAdmissionSnapshot() const noexcept;
+    [[nodiscard]] PublicationAdmission::DeferredAdmissionSnapshot buildDeferredAdmissionSnapshot() noexcept;
+
+    // ★ P0-C (C3): 契約テスト用（観測専用・値のコピーのみ）。DeferredPublicationTestAccess は
+    //   AudioEngine の friend だが Orchestrator の private には届かないため、ここで限定公開する。
+    friend class DeferredPublicationTestAccess;
+
+    // ★ P0-C (C3): 公開済み World の sequence を Publication observer で観測する。
+    //   RCU reader guard の内側でだけ World を参照し、sequence 値だけをコピーして返す。
+    //   観測できない場合（入場失敗・World 不在）は 0 を返す — 推測値は返さない。
+    //   `lastCommittedPublicationSequence_` は読むだけで、ここからは更新しない。
+    [[nodiscard]] PublicationSequenceId observePublishedWorldSequenceNonRt() noexcept;
+
+    // ★ P0-C (C3): deferred 判定に使う実効 sequence。
+    //   max(観測 World sequence, committed sequence)。World を観測できない場合も
+    //   committed を下回らないため、sequence の単調性が保たれる。
+    [[nodiscard]] PublicationSequenceId effectiveDeferredSequenceNonRt() noexcept;
 
     AudioEngine& engine_;
+
+    // ★ Phase 4A (v3.2.2 §16.8.4): PublishSubmit reader のタグ ID（ctor で非 RT 解決）。
+    std::uint32_t publishSubmitTagId_ { convo::readerTagTable().resolve ("PublishSubmit") };
+    // ★ P0-C (C3): deferred sequence 観測専用の reader タグ（ctor で非 RT 解決）。
+    //   PublishSubmit と共有すると ReaderMeasureRegistry の計測が混ざるため分ける。
+    std::uint32_t deferredObserveTagId_ { convo::readerTagTable().resolve ("DeferredObserve") };
 
     // ★ v19: StateOwner + TelemetryRecorder (分離)
     RuntimePublicationStateOwner stateOwner_;

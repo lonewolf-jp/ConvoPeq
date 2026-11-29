@@ -156,32 +156,41 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
     crossfadeRuntime_.reset();
     crossfadeRuntime_.getGain().reset(safeSampleRate, 0.03);
     crossfadeRuntime_.getGain().setCurrentAndTargetValue(1.0);
-    const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message };
-    const auto runtimeReadHandle = makeRuntimeReadHandle(messageCtx);
+    // ★ Phase 5 A-1 (2026-11-28 Owner 承認): Reader は「最初の World 読み取り → build → commit」に限定する。
+    //   World 由来ポインタ（currentForPublish / fadingForPublish）をこのスコープの外へ持ち出さない。
+    //   後続の判定は、同じ World から得た値のコピー（hadCurrentRuntime）だけを使う。
+    bool hadCurrentRuntime = false;
     {
-        auto* currentForPublish = resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
-        auto* fadingForPublish = resolveFadingRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
-        const bool hasAnyRuntime = (currentForPublish != nullptr) || (fadingForPublish != nullptr);
-        if (hasAnyRuntime)
+        const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message,
+                                                      mtPrepareTagId_ };
+        const auto runtimeReadHandle = makeRuntimeReadHandle(messageCtx);
         {
-            const auto policy = getTransitionPolicyFromRuntimeWorld(runtimeReadHandle, convo::TransitionPolicy::SmoothOnly);
-            const auto fadeTimeSec = getOverlapFadeTimeFromRuntimeWorld(runtimeReadHandle, 0.0);
-            const bool transitionActive = hasFadingRuntimeInWorld(runtimeReadHandle);
+            auto* currentForPublish = resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
+            auto* fadingForPublish = resolveFadingRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
+            hadCurrentRuntime = (currentForPublish != nullptr);
+            const bool hasAnyRuntime = (currentForPublish != nullptr) || (fadingForPublish != nullptr);
+            if (hasAnyRuntime)
+            {
+                const auto policy = getTransitionPolicyFromRuntimeWorld(runtimeReadHandle, convo::TransitionPolicy::SmoothOnly);
+                const auto fadeTimeSec = getOverlapFadeTimeFromRuntimeWorld(runtimeReadHandle, 0.0);
+                const bool transitionActive = hasFadingRuntimeInWorld(runtimeReadHandle);
 
-            // Migrated to publishWorld() with pre-built RuntimePublishWorld (Sprint-2 P1-A)
-            auto worldBuilder = convo::RuntimeBuilder(*this);
-            auto worldOwner = worldBuilder.buildRuntimePublishWorld(currentForPublish,
-                                                                     fadingForPublish,
-                                                                     policy,
-                                                                     fadeTimeSec,
-                                                                     transitionActive);
-            // ★ B4: idle publish (#2) — oldHandle は null 固定（old DSP retire 意図なし）
-            const auto pubResult1 = commitRuntimePublication(std::move(worldOwner),
-                                     RegistrationContext::needsRegistration(currentForPublish),
-                                     convo::isr::DSPHandle::null());
-            juce::ignoreUnused(pubResult1);
+                // Migrated to publishWorld() with pre-built RuntimePublishWorld (Sprint-2 P1-A)
+                auto worldBuilder = convo::RuntimeBuilder(*this);
+                auto worldOwner = worldBuilder.buildRuntimePublishWorld(currentForPublish,
+                                                                         fadingForPublish,
+                                                                         policy,
+                                                                         fadeTimeSec,
+                                                                         transitionActive);
+                // ★ B4: idle publish (#2) — oldHandle は null 固定（old DSP retire 意図なし）
+                const auto pubResult1 = commitRuntimePublication(std::move(worldOwner),
+                                         RegistrationContext::needsRegistration(currentForPublish),
+                                         convo::isr::DSPHandle::null());
+                juce::ignoreUnused(pubResult1);
+            }
         }
-    }
+    }   // ← ここで Reader 解放。以降は World 由来ポインタを使わない。
+
     selectAdaptiveCoeffBankForCurrentSettings();
 
     dspCrossfadeFloatBuffer.setSize(2, std::max(SAFE_MAX_BLOCK_SIZE, bufferSize), false, false, true);
@@ -257,7 +266,7 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
     diagLog("[DIAG] prepareToPlay: lifecycleState set to Prepared");
 
     // 初回IRロード前でも currentDSP を常に有効にし、DSP->DSP クロスフェードへ統一する。
-    const bool hasPublishedCurrent = (resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle) != nullptr);
+    const bool hasPublishedCurrent = hadCurrentRuntime;   // ★ Phase 5 A-1: Reader 内で取得した値のコピー
     diagLog("[DIAG] prepareToPlay: hasPublishedCurrent=" + juce::String(static_cast<int>(hasPublishedCurrent)));
     if (!hasPublishedCurrent && !hasActiveRuntimeDSP())
     {
@@ -338,7 +347,7 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
     reprepareUiConvolverForProcessingGeometry(safeSampleRate, bufferSize);
     if (rateChanged)
         uiConvolverProcessor.invalidatePendingLoads();
-    const bool hasCurrentRuntime = (resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle) != nullptr);
+    const bool hasCurrentRuntime = hadCurrentRuntime;   // ★ Phase 5 A-1: Reader 内で取得した値のコピー
     if (rateChanged || blockSizeChanged || !hasCurrentRuntime) {
         if (juce::MessageManager::getInstance()->isThisTheMessageThread()) {
             submitRebuildIntent(convo::RebuildKind::Structural,

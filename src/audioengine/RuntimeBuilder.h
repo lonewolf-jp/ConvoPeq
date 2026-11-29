@@ -147,6 +147,53 @@ public:
                              bool active,
                              const convo::RuntimeBuildSnapshot* sealedSnapshot = nullptr) noexcept
     {
+        // 既存呼び出し元の互換: 従来どおり engine の published World を観測して委譲する。
+        return buildLegacyWorld(current, next, policy, fadeTimeSec, active, sealedSnapshot,
+                                engine.observePublishedWorld());
+    }
+
+    // ★ Phase 5 Gate 2B: 観測済み Runtime World を明示的に受け取るオーバーロード。
+    //   Guard B が保持する RuntimeReadHandle をそのまま渡す。生ポインタを公開面に出さない。
+    //   契約: observedHandle は呼び出しの間、生存していること（Builder は保持しない）。
+    [[nodiscard]] convo::aligned_unique_ptr<RuntimePublishWorld>
+    buildRuntimePublishWorld(AudioEngine::DSPCore* current,
+                             AudioEngine::DSPCore* next,
+                             convo::TransitionPolicy policy,
+                             double fadeTimeSec,
+                             bool active,
+                             const convo::RuntimeBuildSnapshot* sealedSnapshot,
+                             const AudioEngine::RuntimeReadHandle& observedHandle) noexcept
+    {
+        return buildLegacyWorld(current, next, policy, fadeTimeSec, active, sealedSnapshot,
+                                observedHandle.runtimeWorldPtr());
+    }
+
+    // Bootstrap World: 初期化時に初回 publish する最小限の RuntimePublishWorld を生成する。
+    // 全てのデフォルト値で初期化され、AudioEngine::initialize() 実行直後に
+    // RuntimeIntentCoordinator::publishWorld() で公開される。
+    // これにより publishRuntimeStateNonRt が初回コール時に world==nullptr の
+    // fallback を必要としなくなる。
+    [[nodiscard]] convo::aligned_unique_ptr<RuntimePublishWorld>
+    createBootstrapWorld() noexcept;
+
+    BuildResult build(const BuildInput& in,
+                      const ConvolverProcessor::BuildSnapshot& convolverBuildSnapshot) noexcept;
+    // Warmup validation (still used by RebuildDispatch)
+    BuildError validateWarmup(const AudioEngine::DSPCore& runtime) const noexcept;
+
+private:
+    // ★ Phase 5 Gate 2B: 旧シグネチャの spec 組み立てを 1 箇所に閉じる。
+    //   currentWorld は呼び出し側が Reader 保護下で観測したポインタ。
+    //   Builder は保持しない（buildRuntimePublishWorld(spec) の中で値だけを写す）。
+    [[nodiscard]] convo::aligned_unique_ptr<RuntimePublishWorld>
+    buildLegacyWorld(AudioEngine::DSPCore* current,
+                     AudioEngine::DSPCore* next,
+                     convo::TransitionPolicy policy,
+                     double fadeTimeSec,
+                     bool active,
+                     const convo::RuntimeBuildSnapshot* sealedSnapshot,
+                     const RuntimePublishWorld* currentWorld) noexcept
+    {
         RuntimePublishSpecification spec;
         spec.topology.activeDSP = current;
         spec.topology.fadingDSP = next;
@@ -193,7 +240,7 @@ public:
                 spec.adaptive.coeffGeneration = convo::consumeAtomic(bank.generation, std::memory_order_relaxed);
             }
         }
-        spec.currentRuntimeWorld = engine.observePublishedWorld();
+        spec.currentRuntimeWorld = currentWorld;
         // const 版に委譲 → unique_ptr<const T> から unique_ptr<T> へは
         // ムーブ不可のため、内部実装呼び出し
         auto constWorld = buildRuntimePublishWorld(sealedSnapshot, spec);
@@ -202,20 +249,6 @@ public:
             const_cast<RuntimePublishWorld*>(constWorld.release()));
     }
 
-    // Bootstrap World: 初期化時に初回 publish する最小限の RuntimePublishWorld を生成する。
-    // 全てのデフォルト値で初期化され、AudioEngine::initialize() 実行直後に
-    // RuntimeIntentCoordinator::publishWorld() で公開される。
-    // これにより publishRuntimeStateNonRt が初回コール時に world==nullptr の
-    // fallback を必要としなくなる。
-    [[nodiscard]] convo::aligned_unique_ptr<RuntimePublishWorld>
-    createBootstrapWorld() noexcept;
-
-    BuildResult build(const BuildInput& in,
-                      const ConvolverProcessor::BuildSnapshot& convolverBuildSnapshot) noexcept;
-    // Warmup validation (still used by RebuildDispatch)
-    BuildError validateWarmup(const AudioEngine::DSPCore& runtime) const noexcept;
-
-private:
     AudioEngine& engine;
 };
 

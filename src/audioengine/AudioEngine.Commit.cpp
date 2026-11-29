@@ -384,6 +384,12 @@ void AudioEngine::onRuntimePublishedNonRt(const RuntimePublishWorld& world) noex
     //   commit と独立に維持する。
     convo::publishAtomic(lastCommittedRuntimeGeneration_, world.generation, std::memory_order_release);
     convo::publishAtomic(lastCommittedPublicationSequence_, world.publication.sequenceId, std::memory_order_release);
+    // ★ Phase 5 IRFix-R: 公開 World の convolver 投影を「committed」として記録する。
+    //   これらは従来 reset だけで、commit 時に更新されていなかった。未更新だと
+    //   convolverParamsChanged が常に needsStructuralRebuild=true と判断し、
+    //   失敗した IR ロードの通知でも rebuild 要求が出る（STG-6-D1 違反の原因）。
+    convo::publishAtomic(lastCommittedConvolverHasIr_, world.dspProjection.irLoaded, std::memory_order_release);
+    convo::publishAtomic(lastCommittedConvolverStructuralHash_, world.dspProjection.structuralHash, std::memory_order_release);
     convo::fetchAddAtomic(publishedWorldCount_, static_cast<std::uint64_t>(1), std::memory_order_acq_rel);
     // ★ T1 (D86): retirement obligation 生成（publish 成功）→ acquireObserved++。
     //   atomic observation counter・CoordinatorLoop Non-RT（D83 #8）・authority でない（D76.4）。
@@ -1083,7 +1089,7 @@ AudioEngine::writeClosureEvidence (const PendingClosureEvidence& pending,
         convo::isr::ClosureArtifactMetadata metadata;      // 所有文字列（§10.3）
         metadata.runId = convo::isr::runtimeEvidenceRunId();
         metadata.runToken = convo::isr::evidenceRunTokenForScope (pending.scopeId);
-        metadata.generatedAtNs = convo::isr::evidenceNowNs();
+        metadata.generatedAtNs = convo::isr::evidenceWallClockNs();   // ★ P1-A: epoch ns
         metadata.publishTicket = pending.ticket;
 
         const bool valid = (validation.status == convo::isr::ClosureValidationStatus::Valid);
@@ -1669,7 +1675,7 @@ void AudioEngine::writePayloadTierEvidenceNonRt() noexcept
         input.snapshot = payloadTierRecorder_.snapshot();
         input.runId = convo::isr::runtimeEvidenceRunId();
         input.processToken = convo::isr::evidenceProcessToken();
-        input.generatedAtNs = convo::isr::evidenceNowNs();
+        input.generatedAtNs = convo::isr::evidenceWallClockNs();      // ★ P1-A: epoch ns
 
         const auto json = convo::isr::buildPayloadTierReportJson (input);
         (void) convo::isr::writePayloadTierReportAtomic (

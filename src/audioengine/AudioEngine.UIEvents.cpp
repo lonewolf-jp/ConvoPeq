@@ -70,6 +70,15 @@ void AudioEngine::convolverParamsChanged(ConvolverProcessor* processor)
             return;
         }
 
+        // ★ Phase 5 IRFix-R: IR ロード中は構造ハッシュ / loaded 状態が暫定値になる。
+        //   この間に rebuild を発行すると、失敗したロードでも World が進み得る
+        //   （STG-6-D1: 失敗ロードは publish しない）。確定後の通知で改めて評価する。
+        if (uiConvolverProcessor.isLoadingIR())
+        {
+            diagLog("[DIAG] convolverParamsChanged: suppressed while IR loading");
+            return;
+        }
+
         bool needsStructuralRebuild = false;
         double srForRebuild = 0.0;
         uint64_t uiStructuralHash = 0;

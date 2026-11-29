@@ -385,6 +385,12 @@ void AudioEngine::getNextAudioBlock (const juce::AudioSourceChannelInfo& bufferT
         DSPCore::ProcessingState procState = stateWithPin.state;
 
         DSPCore* fading = resolveFadingRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandleRef);
+
+        // ★ Phase 5 Gate 3: Watchdog の安全中断要求をこの block の先頭で処理する。
+        //   fading DSP を使う遅延ゲートより前に gain を非 smoothing へ戻すため、
+        //   この block 以降は fading を参照しない（ack は明示的に発行する）。
+        (void) acknowledgeCrossfadeAbortIfRequestedRT();
+
         const auto& preparedCrossfade = authority.preparedCrossfade;
         bool useDryAsOld = preparedCrossfade.useDryAsOld || preparedCrossfade.firstIrDryCrossfadePending;
 
@@ -502,7 +508,7 @@ void AudioEngine::getNextAudioBlock (const juce::AudioSourceChannelInfo& bufferT
             //   identity 非携帯の純シグナル（SPSC push のみ・alloc/lock/blocking なし）。
             //   Timer が active crossfade records を解決して endCrossfade → retire に進む。
             if (crossfadeWasSmoothing && !crossfadeRuntime_.getGain().isSmoothing())
-                crossfadeRuntime_.notifyRampComplete();
+                crossfadeRuntime_.notifyRampComplete(dspCrossfadeGenerationAtArm_RT);
         }
         else
         {
