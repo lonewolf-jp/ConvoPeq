@@ -1630,7 +1630,7 @@ public:
         publishAtomic(m_pendingIRChange, true, std::memory_order_release);
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
         juce::Logger::writeToLog(juce::String::formatted(
-            "[D125_IRFLAG_SET] caller=%s pendingIRGen=%llu thread=%p",
+            "[D125_IRFLAG_SET] caller=%hs pendingIRGen=%llu thread=%p",
             callerTag ? callerTag : "unknown",
             (unsigned long long) pendingIRGeneration,
             juce::Thread::getCurrentThreadId()));
@@ -5347,7 +5347,7 @@ inline void holdRetireQueuesForShutdownNonRt (const char* reason,
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
     {
         juce::Logger::writeToLog(juce::String::formatted(
-            "[WORK113] shutdown hold: reason=%s publishersIdle=%d readerAdmissionsIdle=%d "
+            "[WORK113] shutdown hold: reason=%hs publishersIdle=%d readerAdmissionsIdle=%d "
             "activeReaders=%u engineReadersIdle=%d - D queue kept "
             "result=%d pending=%lld quarantineCount=%llu quarantinePending=%llu",
             reason != nullptr ? reason : "unknown",
