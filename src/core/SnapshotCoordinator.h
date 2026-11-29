@@ -105,7 +105,12 @@ public:
     // - reader guard を保持した ObserveToken 相当（ObservedRuntime）を返す。
     // - 呼び出し側は本トークン寿命内で snapshot を参照する。
     ObservedRuntime observeCurrentRuntime(RCUReader& reader) const noexcept {
-        ObservedRuntime observed(reader);
+        return observeCurrentRuntime(reader, 0u);
+    }
+
+    // ★ Phase 4E: 呼出し箇所タグ付き（tagId == 0 は reader の固定タグ）。
+    ObservedRuntime observeCurrentRuntime(RCUReader& reader, std::uint32_t tagId) const noexcept {
+        ObservedRuntime observed(reader, tagId);
         // acquire: switchImmediate/publishNew の m_current release と HB し最新スナップを観測。
         observed.ptr = m_slots.loadCurrent(std::memory_order_acquire);
         return observed;

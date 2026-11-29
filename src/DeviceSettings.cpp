@@ -2,6 +2,7 @@
 // DeviceSettings.cpp  ── v0.2 (JUCE 8.0.12対応)
 //============================================================================
 #include "DeviceSettings.h"
+#include "AppDataRoot.h"       // ★ Phase 4E: 設定ルートの単一解決点
 #include "NoiseShaperLearningComponent.h"
 #include "OversamplingPolicy.h"
 #include "InputInspection.h"   // ★ B-05: XML のサイズ・深さ・DOCTYPE 検査
@@ -800,32 +801,13 @@ void DeviceSettings::updateBitDepthList()
 
 juce::File DeviceSettings::getSettingsFile()
 {
-    auto appDataDir = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
-                          .getChildFile ("ConvoPeq");
-
-    if (! appDataDir.exists())
-    {
-        auto result = appDataDir.createDirectory();
-        if (!result.wasOk())
-            juce::Logger::writeToLog("Warning: Could not create settings directory");
-    }
-
-    return appDataDir.getChildFile ("device_settings.xml");
+    // ★ Phase 4E: ルート解決は convo::appDataRoot() に一元化（CONVOPEQ_APPDATA_DIR 対応）。
+    return convo::appDataRoot().getChildFile ("device_settings.xml");
 }
 
 juce::File DeviceSettings::getNoiseShaperStateFile()
 {
-    auto appDataDir = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
-                          .getChildFile ("ConvoPeq");
-
-    if (! appDataDir.exists())
-    {
-        auto result = appDataDir.createDirectory();
-        if (!result.wasOk())
-            juce::Logger::writeToLog("Warning: Could not create settings directory");
-    }
-
-    return appDataDir.getChildFile ("noise_shaper_learn.xml");
+    return convo::appDataRoot().getChildFile ("noise_shaper_learn.xml");
 }
 
 namespace {

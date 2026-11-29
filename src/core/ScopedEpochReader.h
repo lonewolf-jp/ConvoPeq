@@ -12,6 +12,7 @@
 #include <limits>
 
 #include "IReaderEpochProvider.h"
+#include "ReaderTagCell.h"               // ★ Phase 4A: タグ ID の不変テーブル
 #include "audioengine/AtomicAccess.h"   // ★ atomic 直接 dot-call を廃止
 
 namespace convo
@@ -52,21 +53,30 @@ namespace convo
 //==============================================================================
 class ScopedEpochReader
 {
+private:
+    struct TagIdInit {};
+
 public:
     // ★ 計測 (2026-11-10 Owner 承認): 生成箇所を識別するタグ。
     //   既定は nullptr（従来どおり無タグで登録する）。
+    //
+    // ★ Phase 4A (v3.2.2 §16.8.4): この文字列入口は **非 RT 専用**。
+    //   文字列の解決は ctor で完了し、以降は ID 経路だけを通る。
+    //   tag == nullptr は resolve を呼ばず 0（untagged）にする。
     explicit ScopedEpochReader (IReaderEpochProvider& provider,
                                 const char* tag = nullptr) noexcept
-        : provider_ (&provider),
-          slot_ (acquireSlot (provider, tag, &depth_))
+        : ScopedEpochReader (provider,
+                             tag != nullptr ? convo::readerTagTable().resolve (tag) : 0u,
+                             TagIdInit{})
     {
-        if (slot_ >= 0)
-        {
-            provider_->enterReader (slot_);
-            // ★ 計測 (2026-11-11 Owner 承認): guard インスタンス単位の入場記録
-            measureIdx_ = claimMeasure (tag, static_cast<uint32_t> (slot_),
-                                        static_cast<uint32_t> (depth_), &provider);
-        }
+    }
+
+    // ★ Phase 4A (v3.2.2 §16.8.4): RT 用の ID 入口。
+    //   テーブル・文字列・ハッシュに触らない（resolve を呼ばない）。
+    [[nodiscard]] static ScopedEpochReader fromTagId (IReaderEpochProvider& provider,
+                                                      std::uint32_t tagId) noexcept
+    {
+        return ScopedEpochReader (provider, tagId, TagIdInit{});
     }
 
     ~ScopedEpochReader() { reset(); }
@@ -76,8 +86,9 @@ public:
 
     ScopedEpochReader (ScopedEpochReader&& other) noexcept
         : provider_ (other.provider_),
-          slot_ (other.slot_),
+          tagId_ (other.tagId_),
           depth_ (other.depth_),
+          slot_ (other.slot_),
           measureIdx_ (other.measureIdx_)
     {
         other.provider_ = nullptr;
@@ -93,7 +104,29 @@ public:
     /** Reader slot index (diagnostics); -1 when inactive. */
     [[nodiscard]] int slotIndex() const noexcept { return slot_; }
 
+    /** ★ Phase 4A: この guard が使うタグ ID（診断用）。 */
+    [[nodiscard]] std::uint32_t tagId() const noexcept { return tagId_; }
+
 private:
+    // ★ Phase 4A: ID 入口の実体。オーバーロードの曖昧さを避けるため TagIdInit で区別する。
+    ScopedEpochReader (IReaderEpochProvider& provider, std::uint32_t tagId, TagIdInit) noexcept
+        : provider_ (&provider),
+          tagId_ (convo::ReaderTagRef::normalize (tagId)),
+          slot_ (acquireSlot (provider, tagId_, &depth_))
+    {
+        if (slot_ >= 0)
+        {
+            // ★ Phase 4A: slot のタグは最外層の取得時だけ設定する（nested は外側を維持）。
+            if (depth_ == 1)
+                provider_->setReaderSlotOwnerTag (slot_, tagId_);
+
+            provider_->enterReader (slot_);
+            // ★ 計測 (2026-11-11 Owner 承認): guard インスタンス単位の入場記録
+            measureIdx_ = claimMeasureId (tagId_, static_cast<uint32_t> (slot_),
+                                          static_cast<uint32_t> (depth_), &provider);
+        }
+    }
+
     void reset() noexcept
     {
         // ★ 計測: guard の退出を記録する（idx は 1 回だけ消費される）
@@ -227,7 +260,7 @@ private:
         return nullptr;
     }
 
-    static int acquireSlot (IReaderEpochProvider& provider, const char* tag = nullptr,
+    static int acquireSlot (IReaderEpochProvider& provider, std::uint32_t tagId = 0u,
                             int* outDepth = nullptr) noexcept
     {
         if (auto* entry = find (provider))
@@ -255,18 +288,22 @@ private:
             //   差し替える（下の LRU）。
         }
 
-        const int slot = (tag != nullptr) ? provider.registerReaderThreadWithTag (tag)
-                                     : provider.registerReaderThread();
+        // ★ Phase 4A (v3.2.2 §16.8.4): 文字列ではなく事前解決済みの ID で登録する（RT 可）。
+        const int slot = provider.registerReaderThreadWithTagId (tagId);
 
         if (slot < 0)
             return -1;   // fail-closed: registration closed or slots exhausted
+
+        // ★ 監査修正 5 (2026-11-28): 新規登録が成功した時点で外側 depth は 1。
+        //   キャッシュに空きも eviction candidate もない場合でも必ず 1 にする
+        //   （ここを落とすと depth_ == 0 のままタグ設定を飛ばしてしまう）。
+        if (outDepth != nullptr) *outDepth = 1;
 
         if (auto* entry = find (provider))
         {
             // 旧 slot は不要になるが、他スレッドの slot ではないため放置する。
             entry->slot = slot;
             entry->depth = 1;
-            if (outDepth != nullptr) *outDepth = 1;
         }
         else if (auto* entry = findFree())
         {
@@ -274,7 +311,6 @@ private:
             entry->slot = slot;
             entry->depth = 1;
             entry->lastUse = nextUseValue();
-            if (outDepth != nullptr) *outDepth = 1;
         }
         else if (auto* victim = findEvictionCandidate())
         {
@@ -286,7 +322,6 @@ private:
             victim->slot = slot;
             victim->depth = 1;
             victim->lastUse = nextUseValue();
-            if (outDepth != nullptr) *outDepth = 1;
         }
 
         return slot;
@@ -300,8 +335,11 @@ private:
     }
 
     IReaderEpochProvider* provider_ = nullptr;
-    int slot_ = -1;
+    std::uint32_t tagId_ = 0;   // ★ Phase 4A: 事前解決済みのタグ ID
+    // ★ Step 4 修正 (2026-11-28): depth_ は slot_ の初期化中に acquireSlot() が
+    //   書き込むため、必ず slot_ より先に初期化される宣言順にする。
     int depth_ = 0;         // ★ 計測: 入場時のネスト深さ
+    int slot_ = -1;
     int measureIdx_ = -1;   // ★ 計測: 固定表のレコード番号
 
 public:
@@ -322,13 +360,13 @@ public:
         std::atomic<uint32_t> slot;
         std::atomic<uint32_t> depth;
         std::atomic<uint32_t> seq;
-        char tag[32];
+        std::atomic<uint32_t> tagId;             // ★ Phase 4A: char tag[32] を置換
 
         // ★ icx (Clang) 対応: 既定メンバ初期化子は外側クラス定義内では使えない。
         //   static inline 配列 measure_ の {} 初期化のため constexpr ctor にする。
         constexpr MeasureRecord() noexcept
             : state(0), enterUs(0), exitUs(0), threadTag(0), providerKey(0),
-              slot(0xFFFFFFFFu), depth(0), seq(0), tag{} {}
+              slot(0xFFFFFFFFu), depth(0), seq(0), tagId(0) {}
     };
 
     static inline MeasureRecord measure_[kMeasureSlots]{};
@@ -341,9 +379,23 @@ public:
             std::chrono::steady_clock::now().time_since_epoch()).count());
     }
 
+    // 文字列版（非 RT）。既存の呼出し元の互換を維持する。
     static int claimMeasure (const char* tag, std::uint32_t slot, std::uint32_t depth,
                              const void* provider) noexcept
     {
+        const std::uint32_t tagId = (tag != nullptr)
+                                        ? convo::readerTagTable().resolve (tag)
+                                        : 0u;
+        return claimMeasureId (tagId, slot, depth, provider);
+    }
+
+    // ID 版（RT 可）。tagId を 1 store するだけで、memset / strncpy をしない。
+    static int claimMeasureId (std::uint32_t tagId, std::uint32_t slot, std::uint32_t depth,
+                               const void* provider) noexcept
+    {
+        if (tagId > convo::ReaderTagRef::kMaxTagId)
+            tagId = 0u;
+
         for (int i = 0; i < kMeasureSlots; ++i)
         {
             std::uint8_t expected = 0;
@@ -351,26 +403,25 @@ public:
                                               std::memory_order_acq_rel,
                                               std::memory_order_relaxed))
             {
-                measure_[i].enterUs.store (nowUsMeas(), std::memory_order_relaxed);
-                measure_[i].exitUs.store (0, std::memory_order_relaxed);
-                measure_[i].slot.store (slot, std::memory_order_relaxed);
-                measure_[i].depth.store (depth, std::memory_order_relaxed);
+                convo::publishAtomic (measure_[i].enterUs, nowUsMeas(), std::memory_order_relaxed);
+                convo::publishAtomic (measure_[i].exitUs, std::uint64_t{0}, std::memory_order_relaxed);
+                convo::publishAtomic (measure_[i].slot, slot, std::memory_order_relaxed);
+                convo::publishAtomic (measure_[i].depth, depth, std::memory_order_relaxed);
                 convo::publishAtomic (measure_[i].providerKey, static_cast<std::uint64_t> (
                     reinterpret_cast<std::uintptr_t> (provider)), std::memory_order_relaxed);
-                convo::publishAtomic (measure_[i].threadTag, 
+                convo::publishAtomic (measure_[i].threadTag,
                     static_cast<std::uint64_t> (std::hash<std::thread::id>{}(std::this_thread::get_id())),
                     std::memory_order_relaxed);
-                measure_[i].seq.store (measureSeq_.fetch_add (1u, std::memory_order_relaxed) + 1u,
-                                       std::memory_order_relaxed);
-                std::memset (measure_[i].tag, 0, sizeof (measure_[i].tag));
-                if (tag != nullptr)
-                    std::strncpy (measure_[i].tag, tag, sizeof (measure_[i].tag) - 1);
-                else
-                    std::strncpy (measure_[i].tag, "untagged", sizeof (measure_[i].tag) - 1);
+                convo::publishAtomic (measure_[i].seq,
+                                      convo::fetchAddAtomic (measureSeq_, std::uint32_t{1},
+                                                             std::memory_order_relaxed) + 1u,
+                                      std::memory_order_relaxed);
+                // ★ 既存 race は別 Issue のまま（state=1 の公開後に tagId を書く）。
+                convo::publishAtomic (measure_[i].tagId, tagId, std::memory_order_relaxed);
                 return i;
             }
         }
-        measureFailures_.fetch_add (1u, std::memory_order_relaxed);
+        (void) convo::fetchAddAtomic (measureFailures_, std::uint64_t{1}, std::memory_order_relaxed);
         return -1;
     }
 
@@ -378,8 +429,23 @@ public:
     {
         if (idx < 0 || idx >= kMeasureSlots)
             return;
-        measure_[idx].exitUs.store (nowUsMeas(), std::memory_order_relaxed);
-        convo::publishAtomic (measure_[idx].state, 2, std::memory_order_release);
+        convo::publishAtomic (measure_[idx].exitUs, nowUsMeas(), std::memory_order_relaxed);
+        convo::publishAtomic (measure_[idx].state, static_cast<std::uint8_t>(2),
+                              std::memory_order_release);
+    }
+
+    // タグ ID の解決結果（非 RT）。
+    static void resolveMeasureTag (std::uint32_t tagId, char out[kReaderTagTextBytes],
+                                   std::uint64_t& ordinalOut) noexcept
+    {
+        ordinalOut = 0;
+        if (out != nullptr)
+            out[0] = '\0';
+
+        if (tagId == 0u)
+            return;
+
+        (void) convo::readerTagTable().lookup (tagId, out, ordinalOut);
     }
 
     // NonRT から呼ぶこと。タグ別集計と「終了時に active な guard」を分けて出す。
@@ -392,7 +458,7 @@ public:
         std::fprintf (f, "{\n  \"schema\": \"guard_instance_measure_v1\",\n");
         std::fprintf (f, "  \"slots\": %d,\n", kMeasureSlots);
 
-        // --- タグ別集計（退出済みのみ） ---
+        // --- タグ別集計（退出済みのみ）。★ Phase 4A: tagId でグループ化する。 ---
         std::fprintf (f, "  \"exitedByTag\": [");
         bool firstTag = true;
         for (int i = 0; i < kMeasureSlots; ++i)
@@ -400,38 +466,57 @@ public:
             const auto& r = measure_[i];
             if (convo::consumeAtomic (r.state, std::memory_order_acquire) != 2)
                 continue;
-            const std::uint64_t hold = (r.exitUs.load (std::memory_order_relaxed)
-                                        - r.enterUs.load (std::memory_order_relaxed));
-            std::uint32_t count = 0;
-            std::uint64_t maxHold = 0, sumHold = 0;
-            for (int j = 0; j < kMeasureSlots; ++j)
-            {
-                const auto& q = measure_[j];
-                if (convo::consumeAtomic (q.state, std::memory_order_acquire) != 2)
-                    continue;
-                if (std::strncmp (q.tag, r.tag, sizeof (r.tag)) != 0)
-                    continue;
-                const std::uint64_t h = q.exitUs.load (std::memory_order_relaxed)
-                                        - q.enterUs.load (std::memory_order_relaxed);
-                ++count; sumHold += h; if (h > maxHold) maxHold = h;
-            }
-            // 同じタグは 1 回だけ出す
+
+            const std::uint32_t tagId = convo::consumeAtomic (r.tagId, std::memory_order_relaxed);
+
+            // 同じ tagId は 1 回だけ出す。
             bool already = false;
             for (int j = 0; j < i; ++j)
             {
                 const auto& q = measure_[j];
                 if (convo::consumeAtomic (q.state, std::memory_order_acquire) == 2
-                    && std::strncmp (q.tag, r.tag, sizeof (r.tag)) == 0)
+                    && convo::consumeAtomic (q.tagId, std::memory_order_relaxed) == tagId)
                 {
-                    already = true; break;
+                    already = true;
+                    break;
                 }
             }
             if (already)
                 continue;
-            std::fprintf (f, "%s\n    {\"tag\": \"%s\", \"count\": %u, \"maxHoldUs\": %llu, \"sumHoldUs\": %llu}",
-                          firstTag ? "" : ",", r.tag, count,
-                          (unsigned long long) maxHold, (unsigned long long) sumHold);
-            (void) hold;
+
+            std::uint32_t count = 0;
+            std::uint64_t maxHold = 0;
+            std::uint64_t sumHold = 0;
+            for (int j = 0; j < kMeasureSlots; ++j)
+            {
+                const auto& q = measure_[j];
+                if (convo::consumeAtomic (q.state, std::memory_order_acquire) != 2)
+                    continue;
+                if (convo::consumeAtomic (q.tagId, std::memory_order_relaxed) != tagId)
+                    continue;
+                const std::uint64_t h = convo::consumeAtomic (q.exitUs, std::memory_order_relaxed)
+                                        - convo::consumeAtomic (q.enterUs, std::memory_order_relaxed);
+                ++count;
+                sumHold += h;
+                if (h > maxHold)
+                    maxHold = h;
+            }
+
+            char tagText[kReaderTagTextBytes] {};
+            std::uint64_t tagOrdinal = 0;
+            resolveMeasureTag (tagId, tagText, tagOrdinal);
+            const ReaderTagState tagState = (tagId == 0u)
+                                                ? ReaderTagState::Unset
+                                                : (tagText[0] != '\0' ? ReaderTagState::Ok
+                                                                      : ReaderTagState::Unknown);
+
+            std::fprintf (f, "%s\n    {\"tag\": \"%s\", \"tagId\": %u, \"tagState\": \"%s\", \"tagSeq\": %llu, \"count\": %u, \"maxHoldUs\": %llu, \"sumHoldUs\": %llu}",
+                          firstTag ? "" : ",", tagText, tagId,
+                          convo::readerTagStateText (tagState),
+                          (unsigned long long) tagOrdinal,
+                          count,
+                          (unsigned long long) maxHold,
+                          (unsigned long long) sumHold);
             firstTag = false;
         }
         std::fprintf (f, "%s],\n", firstTag ? "" : "\n  ");
@@ -444,17 +529,30 @@ public:
             const auto& r = measure_[i];
             if (convo::consumeAtomic (r.state, std::memory_order_acquire) != 1)
                 continue;
-            const std::uint64_t enter = r.enterUs.load (std::memory_order_relaxed);
+
+            const std::uint64_t enter = convo::consumeAtomic (r.enterUs, std::memory_order_relaxed);
+            const std::uint32_t tagId = convo::consumeAtomic (r.tagId, std::memory_order_relaxed);
+
+            char tagText[kReaderTagTextBytes] {};
+            std::uint64_t tagOrdinal = 0;
+            resolveMeasureTag (tagId, tagText, tagOrdinal);
+            const ReaderTagState tagState = (tagId == 0u)
+                                                ? ReaderTagState::Unset
+                                                : (tagText[0] != '\0' ? ReaderTagState::Ok
+                                                                      : ReaderTagState::Unknown);
+
             std::fprintf (f,
-                "%s\n    {\"tag\": \"%s\", \"slot\": %u, \"depth\": %u, \"thread\": %llu, \"provider\": \"0x%llx\", \"enterUs\": %llu, \"holdUs\": %llu, \"seq\": %u}",
-                firstActive ? "" : ",", r.tag,
-                r.slot.load (std::memory_order_relaxed),
-                r.depth.load (std::memory_order_relaxed),
-                (unsigned long long) r.threadTag.load (std::memory_order_relaxed),
-                (unsigned long long) r.providerKey.load (std::memory_order_relaxed),
+                "%s\n    {\"tag\": \"%s\", \"tagId\": %u, \"tagState\": \"%s\", \"tagSeq\": %llu, \"slot\": %u, \"depth\": %u, \"thread\": %llu, \"provider\": \"0x%llx\", \"enterUs\": %llu, \"holdUs\": %llu, \"seq\": %u}",
+                firstActive ? "" : ",", tagText, tagId,
+                convo::readerTagStateText (tagState),
+                (unsigned long long) tagOrdinal,
+                convo::consumeAtomic (r.slot, std::memory_order_relaxed),
+                convo::consumeAtomic (r.depth, std::memory_order_relaxed),
+                (unsigned long long) convo::consumeAtomic (r.threadTag, std::memory_order_relaxed),
+                (unsigned long long) convo::consumeAtomic (r.providerKey, std::memory_order_relaxed),
                 (unsigned long long) enter,
                 (unsigned long long) (now - enter),
-                r.seq.load (std::memory_order_relaxed));
+                convo::consumeAtomic (r.seq, std::memory_order_relaxed));
             firstActive = false;
         }
         std::fprintf (f, "%s],\n", firstActive ? "" : "\n  ");
@@ -467,7 +565,7 @@ public:
             int n = 0;
             for (int i = 0; i < kMeasureSlots; ++i)
                 if (convo::consumeAtomic (measure_[i].state, std::memory_order_acquire) == 1
-                    && measure_[i].depth.load (std::memory_order_relaxed) == d)
+                    && convo::consumeAtomic (measure_[i].depth, std::memory_order_relaxed) == d)
                     ++n;
             if (n == 0)
                 continue;

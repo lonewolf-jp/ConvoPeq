@@ -448,6 +448,7 @@ std::string buildPayloadTierReportJson (const PayloadTierReportInput& input)
     appendEscaped (json, input.processToken);
     json << "\",\n";
     json << "  \"generatedAtNs\": " << input.generatedAtNs << ",\n";
+    json << "  \"clockDomain\": \"unix-epoch-ns\",\n";   // ★ P1-A
     json << "  \"transitionObserved\": " << (snapshot.transitionObserved ? "true" : "false") << ",\n";
     json << "  \"topologyPublishCount\": " << snapshot.publishedObservations << ",\n";
     json << "  \"measurementComplete\": " << (measurementComplete ? "true" : "false") << ",\n";

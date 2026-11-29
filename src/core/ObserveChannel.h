@@ -28,7 +28,8 @@ namespace convo {
 // 1. observeLastSeenGeneration_ / observeLastSeenSequenceId_ 配列は std::array で静的に確保される
 // 2. チャネル追加は再コンパイルが必要だが、Worker は最大8までが現実的な上限
 // 3. Reserved0/Reserved1 は拡張予備として確保
-// 現時点で使用するのは Worker0（NoiseShaperLearner）のみ。
+// 現時点で使用するのは Worker0（NoiseShaperLearner）と Worker1（CoordinatorLoop の
+// retire reclaim 観測）である。
 //
 // ■ チャネル追加基準
 // 新しい観測主体を追加する場合、以下の基準で判断する:
@@ -39,8 +40,8 @@ enum class ObserveChannel : int {
     Audio       = 0,   // Audio Thread（getNextAudioBlock）
     Message     = 1,   // Message Thread + JUCE Timer
     Publication = 2,   // RuntimePublicationOrchestrator
-    Worker0     = 3,   // NoiseShaperLearner（現時点で唯一の Worker）
-    Worker1     = 4,   // 将来用予約
+    Worker0     = 3,   // NoiseShaperLearner
+    Worker1     = 4,   // CoordinatorLoop（retire epoch 前進 / reclaim の観測）
     Worker2     = 5,   // 将来用予約
     Worker3     = 6,   // 将来用予約
     Worker4     = 7,   // 将来用予約

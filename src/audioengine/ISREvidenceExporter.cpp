@@ -117,14 +117,6 @@ bool fileExistsAndNonEmpty(const std::filesystem::path& path)
     return std::filesystem::file_size(path, ec) > 0 && !ec;
 }
 
-std::uint64_t nowNs() noexcept
-{
-    return static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
-}
-
 std::string buildModeName() noexcept
 {
 #if defined(NDEBUG)
@@ -178,7 +170,8 @@ std::string withRuntimeMetadata(std::string_view rawJson,
     const bool hasProvenance = (json.find("\"provenance\"") != std::string::npos);
     const bool hasRunId = (json.find("\"runId\"") != std::string::npos);
     const bool hasGeneratedAtNs = (json.find("\"generatedAtNs\"") != std::string::npos);
-    if (hasProvenance && hasRunId && hasGeneratedAtNs) {
+    const bool hasClockDomain = (json.find("\"clockDomain\"") != std::string::npos);
+    if (hasProvenance && hasRunId && hasGeneratedAtNs && hasClockDomain) {
         return json;
     }
 
@@ -201,6 +194,13 @@ std::string withRuntimeMetadata(std::string_view rawJson,
     if (!hasGeneratedAtNs) {
         metadata += ",\"generatedAtNs\":";
         metadata += std::to_string(generatedAtNs);
+    }
+    // ★ Phase 3A (P1-A): generatedAtNs を補ったときだけ clockDomain も補う。
+    //   既存 artifact の generatedAtNs は書き換えない（domain 不明の値を epoch と誤認しない）。
+    if (!hasGeneratedAtNs && !hasClockDomain) {
+        metadata += ",\"clockDomain\":\"";
+        metadata += evidenceClockDomainName();
+        metadata += "\"";
     }
 
     if (!metadata.empty()) {
@@ -586,7 +586,7 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
     const bool evidenceForced = forceFullEvidence;
     const auto proofLevel = proofLevelForBuildMode(buildMode, evidenceForced);
     const auto runId = runtimeRunId();
-    const auto generatedAtNs = nowNs();
+    const auto generatedAtNs = convo::isr::evidenceWallClockNs();   // ★ P1-A: epoch ns
     const bool isRelease = (buildMode == "Release") && ! evidenceForced;
     const bool isDebug = (buildMode == "Debug");
 
@@ -637,6 +637,7 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
     manifest += "  \"buildMode\": \"" + escapeJson(buildMode) + "\",\n";
     manifest += "  \"proofLevel\": \"" + escapeJson(proofLevel) + "\",\n";
     manifest += "  \"generatedAtNs\": " + std::to_string(generatedAtNs) + ",\n";
+    manifest += "  \"clockDomain\": \"unix-epoch-ns\",\n";   // ★ P1-A
     manifest += "  \"artifacts\": [\n";
 
     if (isRelease) {
@@ -773,7 +774,8 @@ void BudgetManager::budgetCheck(const std::filesystem::path& root)
         << "  \"artifact\": \"runtime_budget_report.json\",\n"
         << "  \"schema\": \"runtime_budget_report_v1\",\n"
         << "  \"buildMode\": \"" << buildModeName() << "\",\n"
-        << "  \"generatedAtNs\": " << nowNs() << ",\n"
+        << "  \"generatedAtNs\": " << convo::isr::evidenceWallClockNs() << ",\n"
+        << "  \"clockDomain\": \"unix-epoch-ns\",\n"
         << "  \"artifactTotalBytes\": " << totalBytes << ",\n"
         << "  \"limits\": {\n"
         << "    \"closureTraversal\": \"O(N) bounded\",\n"
@@ -821,7 +823,8 @@ void FailureHandler::handleFailure(const std::filesystem::path& root)
     std::ostringstream oss;
     oss << "{\n"
         << "  \"artifact\": \"recovery_trace.json\",\n"
-        << "  \"generatedAtNs\": " << nowNs() << ",\n"
+        << "  \"generatedAtNs\": " << convo::isr::evidenceWallClockNs() << ",\n"
+        << "  \"clockDomain\": \"unix-epoch-ns\",\n"
         << "  \"recoveryActions\": [\n"
         << "    {\"failure\":\"closure invalid\", \"action\":\"RejectPublish\"},\n"
         << "    {\"failure\":\"tier violation\", \"action\":\"RejectPublish\"},\n"
@@ -842,7 +845,8 @@ void IntrospectionConsole::introspect(const std::filesystem::path& root)
     oss << "{\n"
         << "  \"artifact\": \"runtime_snapshot.json\",\n"
         << "  \"buildMode\": \"" << buildModeName() << "\",\n"
-        << "  \"generatedAtNs\": " << nowNs() << ",\n"
+        << "  \"generatedAtNs\": " << convo::isr::evidenceWallClockNs() << ",\n"
+        << "  \"clockDomain\": \"unix-epoch-ns\",\n"
         << "  \"summary\": {\n"
         << "    \"runtime\": \"minimal operational state\",\n"
         << "    \"retire\": \"summary only\",\n"
@@ -990,7 +994,8 @@ bool writeLiveRuntimeEvidence(const LiveRuntimeObservation& observation,
     //   このファイルは実行中プロセスの観測値そのものなので provenance=runtime。
     oss << "  \"provenance\": \"runtime\",\n";
     oss << "  \"status\": \"measured\",\n";
-    oss << "  \"generatedAtNs\": " << observation.emittedAtNs << ",\n";
+    oss << "  \"generatedAtNs\": " << convo::isr::evidenceWallClockNs() << ",\n";   // ★ P1-A: epoch ns
+    oss << "  \"clockDomain\": \"unix-epoch-ns\",\n";
     oss << "  \"runId\": \"" << escapeJson(observation.runId) << "\",\n";
     oss << "  \"processId\": " << observation.processId << ",\n";
     oss << "  \"startedAtNs\": " << observation.startedAtNs << ",\n";

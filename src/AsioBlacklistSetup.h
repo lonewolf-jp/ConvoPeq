@@ -44,10 +44,10 @@ inline bool ensureBlacklistFile (const juce::File& file)
     return file.replaceWithText (kDefaultAsioBlacklistText) && file.existsAsFile();
 }
 
-// 実行ファイル隣接を優先し、失敗したらユーザー領域へフォールバックする。
-//   返る file は、失敗時には診断用に実行ファイル隣接のパスを指す。
-inline BlacklistFileResolution resolveBlacklistFile (const juce::File& executableDirectory,
-                                                     const juce::File& userApplicationDirectory)
+// ★ Phase 4E: ConvoPeq のアプリケーションデータルートを直接受け取る版。
+//   呼出し側が convo::appDataRoot() を渡す（CONVOPEQ_APPDATA_DIR の差し替えに追随する）。
+inline BlacklistFileResolution resolveBlacklistFileInRoot (const juce::File& executableDirectory,
+                                                           const juce::File& convoPeqAppDataRoot)
 {
     BlacklistFileResolution resolution;
     resolution.file = executableDirectory.getChildFile ("asio_blacklist.txt");
@@ -58,9 +58,7 @@ inline BlacklistFileResolution resolveBlacklistFile (const juce::File& executabl
         return resolution;
     }
 
-    auto userFile = userApplicationDirectory
-                        .getChildFile ("ConvoPeq")
-                        .getChildFile ("asio_blacklist.txt");
+    auto userFile = convoPeqAppDataRoot.getChildFile ("asio_blacklist.txt");
     userFile.getParentDirectory().createDirectory();
 
     if (ensureBlacklistFile (userFile))
@@ -72,6 +70,15 @@ inline BlacklistFileResolution resolveBlacklistFile (const juce::File& executabl
 
     resolution.status = BlacklistFileStatus::unavailable;
     return resolution;
+}
+
+// 既存の呼出し規約（userApplicationDirectory = %APPDATA% 相当）。
+//   ConvoPeq サブディレクトリを付けて上記へ委譲する。既存テストの契約を変えない。
+inline BlacklistFileResolution resolveBlacklistFile (const juce::File& executableDirectory,
+                                                     const juce::File& userApplicationDirectory)
+{
+    return resolveBlacklistFileInRoot (executableDirectory,
+                                       userApplicationDirectory.getChildFile ("ConvoPeq"));
 }
 
 // コマンドラインが自動実行か。GUI 起動では false。

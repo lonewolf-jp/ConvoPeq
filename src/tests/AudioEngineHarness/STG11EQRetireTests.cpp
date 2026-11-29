@@ -1198,6 +1198,28 @@ static bool checkRetireDriverContract()
         if (after.publishTimerPending != before.publishTimerPending) fail("7: off-thread call published");
     }
 
+    // ---- 8) ★ Phase 3A (P0-A): CoordinatorLoop 専用入口 ----
+    //   Coordinator は Message Thread ではないが、専用入口は off-thread 拒否に数えず、
+    //   pending を消費して epoch を前進させる。既存の Message Thread 入口（7）の契約は不変。
+    {
+        eq->prepareToPlay(kGate1SampleRate, kGate1BlockSize);   // prepare で pending を清算
+        eq->setBandGain(0, 7.0f);                               // pending = true
+        const auto before = eq->retireDriverStats();
+
+        std::thread coordinatorThread([&] { eq->driveRetireReclaimFromCoordinatorNonRt(); });
+        coordinatorThread.join();
+
+        const auto after = eq->retireDriverStats();
+        if (after.offThreadRejects != before.offThreadRejects)
+            fail("8: coordinator entry must not count as an off-thread reject");
+        if (after.currentEpoch != before.currentEpoch + 1)
+            fail("8: coordinator entry did not advance the EQ epoch");
+        if (after.publishTimerPending != before.publishTimerPending + 1)
+            fail("8: coordinator entry did not publish the pending advance");
+        if (after.pendingRetire != 0)
+            fail("8: coordinator entry left D queue residue");
+    }
+
     // ---- 最終: 音声処理が崩れていないこと ----
     {
         eq->prepareToPlay(kGate1SampleRate, kGate1BlockSize);
@@ -1210,6 +1232,71 @@ static bool checkRetireDriverContract()
                     s.reclaimOnlyRuns, s.idleTicks, s.offThreadRejects);
     }
 
+    return ok;
+}
+
+// =============================================================================
+// ★ Phase 3A′ (2026-11-27): 未公開 DSP の prepare で残る retire の回収
+//   実測（evidence/retire_entries.jsonl）では、build 中の EQProcessor が prepare で
+//   enqueue した retire が、publish されるまで 42〜96 ms 回収されずに残っていた。
+//   原因は prepareToPlay が自前の ScopedEpochReader を保持したまま
+//   flushPendingEpochAdvance() で epoch を前進させていたこと。publish 時点の
+//   minReaderEpoch が旧 epoch のままで entry が safe-below にならず、保護解除後に
+//   再走査する駆動主体も無いため、publish まで残る。
+//   修正: publish を reader 保護の外へ出し、prepare の retire を pending として記録する。
+// =============================================================================
+static bool checkPreparePublishOutsideReaderScope()
+{
+    static juce::ScopedJuceInitialiser_GUI juceInit;
+    bool ok = true;
+
+    auto fail = [&ok](const char* what) {
+        std::fprintf(stderr, "PREP: %s\n", what);
+        ok = false;
+    };
+
+    auto coordinator = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+    auto eq = std::make_unique<EQProcessor>();
+    eq->setRetireCoordinator(coordinator.get());
+
+    // (1) 1 回目の prepare（rate change）: 旧 BandNode を retire し、同じ prepare 内で
+    //     publish + reclaim まで完了する（残らない）。
+    const auto before = eq->retireDriverStats();
+    eq->prepareToPlay(48000.0, 4096);
+    const auto first = eq->retireDriverStats();
+
+    if (first.pendingRetire != 0)
+        fail("1: first prepare left D-queue retires");
+    if (first.resident != 0)
+        fail("1: first prepare left resident retires");
+    if (first.currentEpoch != before.currentEpoch + 1)
+        fail("1: first prepare did not publish exactly one epoch");
+    if (eq->eqRetireDropCount() != 0)
+        fail("1: retire was dropped");
+
+    // (2) 2 回目の prepare（rate change 2 回目）も残さない。
+    eq->prepareToPlay(96000.0, 4096);
+    const auto second = eq->retireDriverStats();
+
+    if (second.pendingRetire != 0)
+        fail("2: second prepare left D-queue retires");
+    if (second.resident != 0)
+        fail("2: second prepare left resident retires");
+    if (second.currentEpoch != first.currentEpoch + 1)
+        fail("2: second prepare did not publish exactly one epoch");
+    if (eq->eqRetireDropCount() != 0)
+        fail("2: retire was dropped");
+
+    // (3) 駆動しない 40 ms でも変化しない（自発的な回収・publish が無い）。
+    juce::Thread::sleep(40);
+    const auto idle = eq->retireDriverStats();
+    if (idle.pendingRetire != 0 || idle.resident != 0)
+        fail("3: retire appeared without a driver");
+    if (idle.currentEpoch != second.currentEpoch)
+        fail("3: epoch advanced without a driver");
+
+    if (ok)
+        std::printf("  PREP: PASS (prepare publishes outside the reader scope; no residue)\n");
     return ok;
 }
 
@@ -1394,13 +1481,18 @@ int runSTG11EQRetireTests()
         std::fprintf(stderr, "FAIL: stage-1 retire reclaim driver contract\n");
         ok = false;
     }
+    if (!checkPreparePublishOutsideReaderScope())
+    {
+        std::fprintf(stderr, "FAIL: prepare publish outside reader scope (Phase 3A')\n");
+        ok = false;
+    }
     if (!checkLatencyClassificationContract())
     {
         std::fprintf(stderr, "FAIL: stage-3 latency classification contract\n");
         ok = false;
     }
     if (ok)
-        std::printf("STG11EQRetireTests: PASS (TD1-1/TD1-2/TD1-3/TD1-4a/TD1-4b/Gate1/Stage1/Stage3)\n");
+        std::printf("STG11EQRetireTests: PASS (TD1-1/TD1-2/TD1-3/TD1-4a/TD1-4b/Gate1/Stage1/Stage3/PreparePublish)\n");
     return ok ? 0 : 1;
 }
 

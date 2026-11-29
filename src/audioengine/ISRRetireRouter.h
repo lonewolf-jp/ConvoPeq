@@ -238,6 +238,11 @@ public:
     uint64_t currentEpoch() const noexcept override;
     uint64_t getMinReaderEpoch() const noexcept override;
     int registerReaderThread() noexcept override;
+    // ★ Phase 4A (v3.2.2 §16.7): タグ登録とタグ更新の委譲。
+    //   文字列版は非 RT、ID 版と setReaderSlotOwnerTag は RT 可。Router はタグ表を持たない。
+    int registerReaderThreadWithTag(const char* tag) noexcept override;
+    int registerReaderThreadWithTagId(std::uint32_t tagId) noexcept override;
+    void setReaderSlotOwnerTag(int readerIndex, std::uint32_t tagId) noexcept override;
     bool reserveReaderThread(int readerIndex) noexcept override;
     // V-11: forward ownership-checked re-acquisition to the provider so an already
     // registered reader keeps EBR protection after registration close.

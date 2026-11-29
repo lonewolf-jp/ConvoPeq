@@ -1,4 +1,5 @@
 #include "MixedPhasePersistentCache.h"
+#include "AppDataRoot.h"       // ★ Phase 4E: 設定ルートの単一解決点
 
 #include <JuceHeader.h>
 #include <algorithm>
@@ -254,9 +255,7 @@ juce::File MixedPhasePersistentCache::getCacheDirectory()
     // v2 artifacts are never auto-loaded, migrated, auto-deleted, nor LRU
     // candidates. Every public path funnels through here (the single sink), so
     // this is the only place that selects the namespace.
-    auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-                   .getChildFile("ConvoPeq")
-                   .getChildFile(kCacheNamespaceV3);
+    auto dir = convo::appDataRoot().getChildFile(kCacheNamespaceV3);
     if (!dir.exists())
      {
          auto result = dir.createDirectory();

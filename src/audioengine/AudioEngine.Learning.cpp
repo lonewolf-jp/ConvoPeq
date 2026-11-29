@@ -124,7 +124,8 @@ void AudioEngine::processLearningCommands() noexcept
                 requestedLearningResume = cmd.resume;
                 requestedLearningGeneration = cmd.irGeneration;
 
-                const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message };
+                const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message,
+                                                              mtLearningTagId_ };
                 const auto runtimeReadHandle = makeRuntimeReadHandle(messageCtx);
                 auto* dsp = resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
                 // noiseShaperType 判定は AudioEngine の atomic 設定値を基準とする。
