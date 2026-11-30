@@ -4732,7 +4732,7 @@ public:
         };
 
         // 登録元は MessageThread（Timer）と CoordinatorLoop（DSPTransition）の 2 本だが、
-        // どちらも NonRT である。固定容量の critical section を mutex で排他する。
+        // どちらも NonRT である。固定容量の排他区間を mutex で保護する。
         // AudioThread からは決して呼ばない（RT 制約に影響しない）。
         [[nodiscard]] bool tryRegister(DSPCore* dsp,
                                        convo::isr::DSPHandle handle,

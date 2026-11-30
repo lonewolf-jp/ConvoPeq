@@ -38,6 +38,14 @@
                 "issue": "BRIDGE-ISR-AI-GOV-001",
                 "rationale": "P1 polyphase gain characterization harness exercises the public publish entry point (requestRebuild -> rebuild dispatch) for the D167-5 M2 measurement",
                 "expiry": "2027-12-31"
+            },
+            {
+                "pathRegex": "^src/tests/AudioEngineHarness/Phase5Gate3CrossfadeTests\\.cpp$",
+                "lineRegex": "requestRebuild\\s*\\(",
+                "owner": "audio-runtime",
+                "issue": "BRIDGE-ISR-AI-GOV-001",
+                "rationale": "P0-A/B/C crossfade harness drives the engine rebuild path (requestRebuild -> rebuild dispatch) for idle-World publish and deferred wake checks",
+                "expiry": "2027-12-31"
             }
         ],
         "requiredAdmissionGatePatterns": [
