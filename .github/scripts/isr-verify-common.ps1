@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)][string]$ArtifactName,
-    [Parameter(Mandatory = $true)][string]$Schema,
+    [Parameter(Mandatory = $true)][string[]]$Schema,   # 複数値可: shutdown_trace のみ v1/v4。要素 1 なら比較もメッセージも従来と同一
     [string[]]$RequiredKeys = @()
 )
 
@@ -119,13 +119,13 @@ if ($requireRuntimeEvidence) {
 
 Assert-HasProperty -Object $data -Name 'schema'
 
-if ($data.schema -ne $Schema) {
-    throw "Schema mismatch for $ArtifactName. expected=$Schema actual=$($data.schema)"
+if ($Schema -notcontains [string]$data.schema) {
+    throw "Schema mismatch for $ArtifactName. expected=$($Schema -join '|') actual=$($data.schema)"
 }
 
 foreach ($key in $RequiredKeys) {
     Assert-HasProperty -Object $data -Name $key
 }
 
-Write-Host "[PASS] $ArtifactName schema=$Schema"
+Write-Host "[PASS] $ArtifactName schema=$($Schema -join '|')"
 return $data
