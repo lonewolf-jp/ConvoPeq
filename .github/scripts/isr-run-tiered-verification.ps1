@@ -218,6 +218,7 @@ $smokeScripts = @(
     '.github/scripts/test-isr-verify-v6.ps1',
     '.github/scripts/test-isr-finalize-runtime-evidence.ps1',
     '.github/scripts/test-isr-verify-evidence-consistency.ps1',
+    '.github/scripts/test-isr-verifier-arguments.ps1',
     '.github/scripts/isr-verify-workflow-dispatch-input-policy.ps1',
     '.github/scripts/isr-verify-gate-wiring.ps1'
 )

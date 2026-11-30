@@ -327,6 +327,19 @@ jobs:
           $failed = $false
           $env:PYTHONIOENCODING = 'utf-8'
 
+          # ★ 2026-12-01: 引数は「配列」として渡す。以前は
+          #   python $script $argsStr
+          # としており、PowerShell が $argsStr を 1 個の引数として渡していた。
+          # argparse には "--verify --repo-root ." という単一文字列が届き
+          #   error: unrecognized arguments: --verify --repo-root .
+          # で exit 2 になり、検証が一度も走っていなかった。
+          # 分割規則は .github/scripts/isr-verifier-arguments.ps1 に置き、
+          # test-isr-verifier-arguments.ps1 で固定する。
+          # この step は checkout 直下で走る。$PSScriptRoot は -Command 経由だと空に
+          # なるため、workflow が必ず設定する GITHUB_WORKSPACE を使う。
+          $isrRepoRoot = if ([string]::IsNullOrWhiteSpace($env:GITHUB_WORKSPACE)) { (Get-Location).Path } else { $env:GITHUB_WORKSPACE }
+          . (Join-Path $isrRepoRoot '.github/scripts/isr-verifier-arguments.ps1')
+
           # Each entry is a script path; arguments are separated by '|'
           $verifiers = @(
             'tools\coverage_verifier.py'
@@ -349,24 +362,17 @@ jobs:
           )
 
           foreach ($v in $verifiers) {
-            $parts = $v -split '\|', 2
-            $script = $parts[0]
-            $argsStr = if ($parts.Length -gt 1) { $parts[1] } else { '' }
+            $spec = Split-IsrVerifierSpec -Spec $v
+            $script = $spec.Script
             Write-Host "::group::Running $v"
             if (-not (Test-Path $script)) {
               Write-Host "::warning::$script not found — graceful skip (Practical Stable ISR)"
               Write-Host "::endgroup::"
               continue
             }
-            # An empty $argsStr must NOT be passed: PowerShell would forward it as a
-            # single empty argument, argparse then reports
-            # "unrecognized arguments: " and every verifier exits 2 (R-08).
-            if ([string]::IsNullOrWhiteSpace($argsStr)) {
-              python $script
-            }
-            else {
-              python $script $argsStr
-            }
+            # Arguments は配列。splat で 1 個ずつ渡す（空配列なら引数なし）。
+            # 空文字列を渡すと argparse が "unrecognized arguments: " で exit 2 になる（R-08）。
+            python $script @($spec.Arguments)
             if ($LASTEXITCODE -ne 0) {
               $failed = $true
               Write-Host "::warning::$v failed (exit=$LASTEXITCODE) — non-blocking in Practical Stable ISR"
