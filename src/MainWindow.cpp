@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include "InputInspection.h"   // ★ B-05/B-06: XML のサイズ・深さ検査
+#include "AppDataRoot.h"          // ★ Phase 4E: 設定ルートの単一解決点
 #include "AsioBlacklistSetup.h"   // ★ B-17: ブラックリストの用意と通知判断
 #include "audioengine/AtomicAccess.h"
 
@@ -307,8 +308,9 @@ MainWindow::MainWindow (const juce::String& name)
 
     // ── ASIO Blacklist 初期化 ──
     auto exeDir = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getParentDirectory();
-    const auto blacklistResolution = convo::asio::resolveBlacklistFile (
-        exeDir, juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory));
+    // ★ Phase 4E: 設定ルート経由（CONVOPEQ_APPDATA_DIR で隔離できる）。
+    const auto blacklistResolution = convo::asio::resolveBlacklistFileInRoot (
+        exeDir, convo::appDataRoot());
     auto blacklistFile = blacklistResolution.file;
 
     if (blacklistResolution.status == convo::asio::BlacklistFileStatus::readyInUserDirectory)

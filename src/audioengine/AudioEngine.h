@@ -128,6 +128,7 @@ class RetryScheduler; // ★ D101-24 Step 1: forward-declared (unique_ptr owners
 #include "ISRWorldRetirementTelemetry.h"   // ★ T1: World retirement observation telemetry（観測値のみ・D86）
 #include "ISRWorldRetirementReference.h"
 #include "RetireLatencyTeardownReporter.h"   // ★ W-2: postTeardown 段の捕捉   // ★ T1: reference observer（event-driven・measurement only・D94/D98）
+#include "CoordinatorRetireAdvanceGate.h"   // ★ Phase 3A (P0-A): CoordinatorLoop の epoch 前進ゲート
 #include "RuntimeHealthMonitor.h"
 #include "RuntimePublicationValidator.h"
 #include "WorldLifecycleAudit.h"
@@ -2324,6 +2325,9 @@ private:
     std::atomic<uint64_t> latencyDelayClampCount_ { 0 };
     int dspCrossfadeStartDelayBlocks_RT = 0;
     bool dspCrossfadeArmed_RT = false;
+    // ★ Phase 5 Gate 3: arm した crossfade の execution generation。
+    //   ramp 完了 ack に同じ値を載せる（stale な ack を Timer が受理しないため）。
+    uint64_t dspCrossfadeGenerationAtArm_RT = 0;
     // バッファリセット要求（MessageThread→AudioThread）
     std::atomic<bool> latencyResetPending { false };
     static constexpr int kMaxLatencySamples = 1536000; // 最大2秒@768kHz対応
@@ -2991,6 +2995,15 @@ public:
     [[nodiscard]] bool shouldRejectRebuildAdmissionForPressure() const noexcept;
     void handleAsyncUpdate() override;
 
+    // ★ P0-A/案C (2026-11-29): Deferred sequence-stale discard の再評価。
+    //   note: RebuildThread（Orchestrator の discard 分岐）から呼ぶ。最新 1 件の latch。
+    //   reevaluate: Message Thread で通知を消費し、現在の UI 状態と committed を比較して
+    //              必要なら **新しい** Structural rebuild 要求を発行する（payload は再利用しない）。
+    //   clear: shutdown / release で通知と再評価カウンタを破棄する。
+    void noteDeferredSequenceStaleDiscard(int generation, std::uint64_t structuralHash) noexcept;
+    void reevaluateDeferredDiscardNoticeNonRt() noexcept;
+    void clearDeferredDiscardNotice() noexcept;
+
     void createSnapshotFromCurrentState(uint64_t generation);
     void initWorkerThread();
 
@@ -3501,7 +3514,13 @@ public:
             return fallback;
         }
 
-        const bool crossfadePending = runtimeWorld->engine.dspCrossfadePending;
+        // ★ Phase 5 Gate 3: DSP crossfade の実行要求は「この World の transition が
+        //   SmoothOnly の fade を要求しているか」で決まる。前の World の値を引き継ぐと、
+        //   IR structural rebuild の World が fading を持っても false のままになり、
+        //   RT が ramp を Arm しない（Gate 3 の直接原因の一つ）。
+        const bool crossfadePending = (policy == convo::TransitionPolicy::SmoothOnly)
+            && ((active && next != nullptr)
+                || runtimeWorld->overlap.firstIrDryCrossfadePending);
         const bool crossfadeUseDryAsOld = runtimeWorld->overlap.useDryAsOld;
         const bool firstLoadDryPending = runtimeWorld->overlap.firstIrDryCrossfadePending;
         const double queuedFadeTime = runtimeWorld->overlap.fadeTimeSec;
@@ -3705,7 +3724,7 @@ public:
         //   loading first leaves the load→deref window unregistered (the exact window
         //   ScopedEpochReader documents). Fail-closed: no world pointer is exposed when
         //   the guard could not be established.
-        auto observed = m_coordinator.observeCurrentRuntime(ctx.reader);
+        auto observed = m_coordinator.observeCurrentRuntime(ctx.reader, ctx.tagId);
         const bool readerProtected = observed.guard.rootEnterSucceeded();
 
         const auto readToken = worldAuthority_.acquireReadToken();
@@ -4621,6 +4640,10 @@ private:
     };
     template <typename F> ScopeExit(F) -> ScopeExit<F>;
 
+    // ★ Phase 5 Gate 2B: 以下の 2 つの入れ子型は AudioEngine の内部実装だが、
+    //   Pin の所有権・寿命の契約試験（PendingPublishPinRegistryTests）が実物を直接検証できるよう
+    //   public に置く。製品 API としての利用は想定しない（engine 内部の状態機械）。
+public:
     // ★ B3/C2: per-receipt publish completion — Producer は自分の seqId の完了のみを待つ（キュー全体 drain ではない）。
     //   complete() は executePublish 成功時の onPublishCommitted から呼ばれる。waitFor() は B4 で Producer が使用。
     //   executePublish は intentQueue_ を FIFO で処理するため seqId は単調増加で完了する（順序性前提）。
@@ -4672,6 +4695,369 @@ private:
         convo::isr::PublicationSequenceId lastCompleted_ = 0;
     };
 
+    // ★ Phase 5 Gate 3 (2026-11-28): 個体単位の Pending DSP Retire Registry。
+    //   クロスフェード完了（AudioThread の明示 ack）から、公開 World が対象個体を参照しなくなり、
+    //   publication sequence が整合し、crossfade record も閉じるまでの間、退役を保留する。
+    //   - 主識別: DSPHandle(slot/generation) と runtimeUuid。DSPCore* は slot CAS の補助に限定。
+    //   - Non-RT 専用（Timer / shutdown のみ）。固定容量・動的確保なし。
+    //   - 同一個体の重複要求は 1 件へ coalesce（退役要求の非重複）。
+    //   - 満杯時は登録を拒否する（退役しない = 安全側。次 tick で再試行）。
+    //   - shutdown では本 registry から退役させない。既存の active/fading 明示 retire 経路が
+    //     所有権を持ち、本 registry は slot/handle を保持したまま破棄順に任せる（UAF を選ばない）。
+    class PendingDSPRetireRegistry
+    {
+    public:
+        static constexpr std::size_t kCapacity = 4;
+
+        struct Entry
+        {
+            DSPCore* dsp = nullptr;
+            convo::isr::DSPHandle handle {};
+            convo::isr::CrossfadeId crossfadeId {};
+            std::uint64_t runtimeUuid = 0;
+            convo::isr::PublicationSequenceId requiredSequence = 0;
+            std::uint32_t ticksWaiting = 0;
+        };
+
+        struct Counters
+        {
+            std::uint64_t inserted = 0;
+            std::uint64_t coalesced = 0;
+            std::uint64_t retired = 0;
+            std::uint64_t retiredByTimer = 0;
+            std::uint64_t rejectedFull = 0;
+            std::uint64_t registrationDeferred = 0;
+            std::uint64_t deferredNotReady = 0;
+            std::uint64_t retainedAtShutdown = 0;
+        };
+
+        // 登録元は MessageThread（Timer）と CoordinatorLoop（DSPTransition）の 2 本だが、
+        // どちらも NonRT である。固定容量の排他区間を mutex で保護する。
+        // AudioThread からは決して呼ばない（RT 制約に影響しない）。
+        [[nodiscard]] bool tryRegister(DSPCore* dsp,
+                                       convo::isr::DSPHandle handle,
+                                       convo::isr::CrossfadeId crossfadeId,
+                                       std::uint64_t runtimeUuid,
+                                       convo::isr::PublicationSequenceId requiredSequence) noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return tryRegisterLocked(dsp, handle, crossfadeId, runtimeUuid, requiredSequence);
+        }
+
+        [[nodiscard]] std::size_t pendingCount() const noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return pendingCountLocked();
+        }
+
+        [[nodiscard]] Counters counters() const noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return counters_;
+        }
+
+        // 反復用スナップショット（lock の外で外部関数を呼ぶため）。
+        std::size_t snapshot(Entry* out, std::size_t capacity) const noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            std::size_t count = 0;
+            for (const auto& entry : entries_)
+            {
+                if (entry.dsp == nullptr)
+                    continue;
+                if (count >= capacity)
+                    break;
+                out[count++] = entry;
+            }
+            return count;
+        }
+
+        // ticksWaiting を 1 進める（key 一致時のみ）。戻り値は更新後の値。
+        std::uint32_t bumpTicks(const Entry& key) noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (auto* entry = findLocked(key))
+                return ++entry->ticksWaiting;
+            return 0;
+        }
+
+        bool setRequiredSequence(const Entry& key, convo::isr::PublicationSequenceId seq) noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            // 識別は個体（dsp）を主とする。handle は補助で、null は「制約なし」として扱う。
+            //   coalesce は dsp 一致でも成立するため、findLocked（dsp && handle）だけでは
+            //   登録直後の entry に sequence を付与できない場合がある。
+            for (auto& entry : entries_)
+            {
+                if (entry.dsp == nullptr || entry.dsp != key.dsp)
+                    continue;
+                if (! key.handle.isNull() && ! entry.handle.isNull() && ! (entry.handle == key.handle))
+                    continue;
+                entry.requiredSequence = seq;
+                return true;
+            }
+            return false;
+        }
+
+        // key 一致時のみ entry を取り除く（退役要求の非重複）。
+        bool removeIfMatches(const Entry& key) noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (auto* entry = findLocked(key))
+            {
+                *entry = Entry {};
+                return true;
+            }
+            return false;
+        }
+
+        void noteDeferred() noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++counters_.deferredNotReady;
+        }
+        void noteRetired() noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++counters_.retired;
+        }
+        void noteRetiredByTimer() noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++counters_.retired;
+            ++counters_.retiredByTimer;
+        }
+        void noteRegistrationDeferred() noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++counters_.registrationDeferred;
+        }
+        void noteRetainedAtShutdown() noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++counters_.retainedAtShutdown;
+        }
+
+        // テスト専用（単一スレッド前提）。ロックを取らない。
+        [[nodiscard]] Entry& atForTest(std::size_t index) noexcept { return entries_[index]; }
+        // テスト専用: 登録失敗（満杯）を決定的に注入する。製品では常に false。
+        void setForceRegistrationFailureForTest(bool on) noexcept { forceRegistrationFailureForTest_ = on; }
+
+    private:
+        [[nodiscard]] bool tryRegisterLocked(DSPCore* dsp,
+                                             convo::isr::DSPHandle handle,
+                                             convo::isr::CrossfadeId crossfadeId,
+                                             std::uint64_t runtimeUuid,
+                                             convo::isr::PublicationSequenceId requiredSequence) noexcept
+        {
+            if (dsp == nullptr)
+                return false;
+
+            if (forceRegistrationFailureForTest_)
+            {
+                ++counters_.rejectedFull;
+                return false;
+            }
+
+            for (auto& entry : entries_)
+            {
+                if (entry.dsp == nullptr)
+                    continue;
+                if (entry.dsp == dsp || (! handle.isNull() && entry.handle == handle))
+                {
+                    entry.requiredSequence = std::max(entry.requiredSequence, requiredSequence);
+                    if (entry.runtimeUuid == 0)
+                        entry.runtimeUuid = runtimeUuid;
+                    if (entry.crossfadeId == convo::isr::CrossfadeId {} && crossfadeId != convo::isr::CrossfadeId {})
+                        entry.crossfadeId = crossfadeId;
+                    ++counters_.coalesced;
+                    return true;
+                }
+            }
+
+            for (auto& entry : entries_)
+            {
+                if (entry.dsp != nullptr)
+                    continue;
+                entry = Entry {};
+                entry.dsp = dsp;
+                entry.handle = handle;
+                entry.crossfadeId = crossfadeId;
+                entry.runtimeUuid = runtimeUuid;
+                entry.requiredSequence = requiredSequence;
+                ++counters_.inserted;
+                return true;
+            }
+
+            ++counters_.rejectedFull;
+            return false;
+        }
+
+        [[nodiscard]] std::size_t pendingCountLocked() const noexcept
+        {
+            std::size_t count = 0;
+            for (const auto& entry : entries_)
+                if (entry.dsp != nullptr)
+                    ++count;
+            return count;
+        }
+
+        [[nodiscard]] Entry* findLocked(const Entry& key) noexcept
+        {
+            for (auto& entry : entries_)
+            {
+                if (entry.dsp == nullptr)
+                    continue;
+                if (entry.dsp == key.dsp && entry.handle == key.handle)
+                    return &entry;
+            }
+            return nullptr;
+        }
+
+        mutable std::mutex mutex_;
+        Entry entries_[kCapacity] {};
+        Counters counters_ {};
+        bool forceRegistrationFailureForTest_ = false;
+    };
+
+    // ★ Phase 5 Gate 2B (2026-11-28): Pending Publish Pin Registry（方式B）。
+    //   idle World の enqueue から commit（Receipt watermark 到達）まで DSPCore の寿命を保持する。
+    //   Receipt timeout は解放条件にしない（timeout 後にも commit が起こり得るため）。
+    //   解放条件は (1) watermark 到達、(2) shutdownCoordinatorLoop の join 成功後の全件回収、の 2 つだけ。
+    //   Non-RT 専用（Timer と shutdown が競合するため mutex で排他する）。
+    //   ★ メンバ宣言は dspHandleRuntime_ より後（PIN-4: 破棄順で registry が先）。
+    class PendingPublishPinRegistry
+    {
+    public:
+        static constexpr std::size_t kCapacity = 8;
+
+        struct Counters
+        {
+            std::uint64_t inserted = 0;
+            std::uint64_t releasedByReceipt = 0;
+            std::uint64_t releasedByShutdown = 0;
+            std::uint64_t rejectedFull = 0;
+            std::uint64_t rejectedShutdown = 0;
+            std::uint64_t removedByEnqueueFailure = 0;
+            std::uint64_t maxPending = 0;
+        };
+
+        // 成功時だけ pin を move する。失敗時は pin を変更しない（呼び出し側が所有権を保つ）。
+        [[nodiscard]] bool tryInsert(convo::isr::PublicationSequenceId seqId,
+                                     convo::isr::DSPHandlePin& pin) noexcept
+        {
+            if (seqId == 0 || ! pin)
+                return false;
+
+            std::lock_guard<std::mutex> lock(mutex_);
+
+            if (shutdownDrained_)
+            {
+                ++counters_.rejectedShutdown;
+                return false;
+            }
+
+            if (count_ >= kCapacity)
+            {
+                ++counters_.rejectedFull;
+                return false;
+            }
+
+            entries_[count_].seqId = seqId;
+            entries_[count_].pin = std::move(pin);
+            ++count_;
+            ++counters_.inserted;
+            if (count_ > counters_.maxPending)
+                counters_.maxPending = count_;
+            return true;
+        }
+
+        void remove(convo::isr::PublicationSequenceId seqId) noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (std::size_t i = 0; i < count_; ++i)
+            {
+                if (entries_[i].seqId != seqId)
+                    continue;
+
+                entries_[i].pin = convo::isr::DSPHandlePin{};
+                if (i != count_ - 1)
+                    entries_[i] = std::move(entries_[count_ - 1]);
+                entries_[count_ - 1].seqId = 0;
+                --count_;
+                ++counters_.removedByEnqueueFailure;
+                return;
+            }
+        }
+
+        // 完了済み（isCompleted(seqId) == true）の Pin だけを解放する。
+        // isCompleted は Non-RT の述語（Timer から waitForPublishReceipt(seq, 0) を渡す）。
+        // ロック順: registry mutex → Receipt waiter mutex の一方向のみ。
+        template <typename IsCompleted>
+        std::size_t drainCompletedNonRt(IsCompleted&& isCompleted) noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            std::size_t removed = 0;
+            for (std::size_t i = 0; i < count_; )
+            {
+                if (! isCompleted(entries_[i].seqId))
+                {
+                    ++i;
+                    continue;
+                }
+
+                entries_[i].pin = convo::isr::DSPHandlePin{};
+                if (i != count_ - 1)
+                    entries_[i] = std::move(entries_[count_ - 1]);
+                entries_[count_ - 1].seqId = 0;
+                --count_;
+                ++counters_.releasedByReceipt;
+                ++removed;
+            }
+            return removed;
+        }
+
+        // Shutdown 専用。全件解放し、以後の登録を拒否する（冪等）。
+        void drainAllForShutdown() noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            shutdownDrained_ = true;
+            counters_.releasedByShutdown += count_;
+            for (std::size_t i = 0; i < count_; ++i)
+            {
+                entries_[i].pin = convo::isr::DSPHandlePin{};
+                entries_[i].seqId = 0;
+            }
+            count_ = 0;
+        }
+
+        [[nodiscard]] std::size_t pendingCount() const noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return count_;
+        }
+
+        [[nodiscard]] Counters counters() const noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return counters_;
+        }
+
+    private:
+        struct Entry
+        {
+            convo::isr::PublicationSequenceId seqId = 0;
+            convo::isr::DSPHandlePin pin;
+        };
+
+        mutable std::mutex mutex_;
+        std::array<Entry, kCapacity> entries_ {};
+        std::size_t count_ = 0;
+        bool shutdownDrained_ = false;
+        Counters counters_ {};
+    };
+
+private:
     PublishReceiptWaiter publishReceiptWaiter_;
 
     void notifyPublishReceipt(convo::isr::PublicationSequenceId seqId) noexcept { publishReceiptWaiter_.complete(seqId); }
@@ -4679,6 +5065,97 @@ private:
     [[nodiscard]] bool waitForPublishReceipt(convo::isr::PublicationSequenceId seqId, int timeoutMs) noexcept
     {
         return publishReceiptWaiter_.waitFor(seqId, timeoutMs);
+    }
+
+    // ★ Phase 5 Gate 2B: Guard A が 1 つの Reader 区間で写し取る Timer 用の値スナップショット。
+    //   World ポインタ・DSP ポインタを Reader 外へ持ち出さないため、アドレスは uintptr_t、
+    //   個数・世代・UUID は値で保持する。P2 / P5 / P7 の診断はこの view だけを読む。
+    struct TimerWorldView
+    {
+        bool worldPresent = false;
+        std::uintptr_t worldAddress = 0;
+        std::uint64_t generation = 0;
+        bool transitionActive = false;
+        bool snapshotPresent = false;
+        std::uint64_t snapshotEqHash = 0;
+        int transitionPolicy = 0;
+        double fadeTimeSec = 0.0;
+        int latencyCompensationSamples = 0;
+        std::uint64_t runtimeUuid = 0;
+        std::uint64_t fadingRuntimeUuid = 0;
+        std::uint32_t adaptiveCoeffGeneration = 0;
+        convo::isr::PublicationSequenceId publicationSequenceId = 0;
+        convo::isr::PublicationEpoch publicationEpoch = 0;
+        bool eqDriverRan = false;
+        std::uintptr_t activeDspAddress = 0;
+        std::uintptr_t fadingDspAddress = 0;
+        bool currentDspPresent = false;
+        bool fadingDspPresent = false;
+        std::uint64_t adaptiveBankSwitchCount = 0;
+        std::uint64_t activeDspUuid = 0;
+        bool crossfadePending = false;
+        bool useDryAsOld = false;
+    };
+
+    // ★ Phase 5 IRFix-R (2026-11-28): Registry 登録失敗時の所有権保持。
+    //   完了 ack は complete() で消えるため、登録失敗を「次 tick の完了処理」で拾い直すことは
+    //   できない。fading slot / handle はそのまま残るので、捕捉した識別子をここに保持し、
+    //   登録が成功するまで毎 tick 再試行する（即時退役はしない）。
+    struct PendingDspCompletionRetire
+    {
+        bool active = false;
+        DSPCore* dsp = nullptr;
+        convo::isr::DSPHandle handle {};
+        std::uint64_t runtimeUuid = 0;
+        convo::isr::PublicationSequenceId requiredSequence = 0;
+    };
+
+    // ★ Phase 5 IRFix-R: 完了時に観測した fading World の identity。
+    //   deferred wake は「この World より新しい World が公開され、対象の fading 参照が
+    //   消えている」ことを確認してから発火する（enqueue だけでは wake しない）。
+    struct DspCrossfadeIdlePublishBaseline
+    {
+        bool active = false;
+        std::uint64_t fadingRuntimeUuid = 0;
+        std::uintptr_t fadingDspAddress = 0;
+        convo::isr::PublicationSequenceId fadingWorldSequence = 0;
+        // ★ Phase 5 IRFix-R: この fading World に対して enqueue した idle World の sequence。
+        //   0 の間は「まだ deferred 解消のための publish を出していない」。
+        convo::isr::PublicationSequenceId idlePublishSequence = 0;
+    };
+
+    // ★ Phase 5 Gate 3: DSP クロスフェード完了と退役保留（Message Thread 専用）。
+    //   完了権威は CrossfadeRuntime の AudioThread ack（ramp 完了 / 安全中断）。
+    //   GlobalSnapshot の fade（m_coordinator.tryCompleteFade）とは独立に評価する。
+    [[nodiscard]] TimerWorldView sampleTimerWorldViewNonRt() noexcept;
+    void pollDspCrossfadeCompletionNonRt(const TimerWorldView& view) noexcept;
+    void finalizeDspCrossfadeCompletionNonRt(const TimerWorldView& view) noexcept;
+    void finalizePendingDspRetiresNonRt(const TimerWorldView& view) noexcept;
+    void retryPendingDspCompletionRegisterNonRt() noexcept;
+    void maybeWakeDeferredAfterIdleWorldNonRt() noexcept;
+    // ★ Phase 5 IRFix-R: deferred rebuild が実際に存在するときだけ idle World を publish する。
+    //   完了単独では publish しない（失敗した IR ロード中に publication sequence を進めると
+    //   STG-6-D1 の「失敗ロードは publish しない」契約を破るため）。戻り値は sequence（0 = 未実施）。
+    [[nodiscard]] convo::isr::PublicationSequenceId publishIdleWorldForDeferredNonRt(
+        const TimerWorldView& view) noexcept;
+    // ★ Phase 5 IRFix-R: Timer 1 tick 分をテストから駆動する（Harness には message loop が無く
+    //   JUCE Timer が発火しないため。呼出し内容は timerCallback の該当区間と同一）。
+    void driveDspCrossfadeTickForTestNonRt() noexcept;
+
+    // ★ Phase 5 Gate 3: idle World を fire-and-forget で publish する（Gate 2B の Pin 経路）。
+    //   Reader を保持したまま receipt を待たない。戻り値は enqueue した sequence（0 = skip/fail）。
+    [[nodiscard]] convo::isr::PublicationSequenceId tryPublishIdleWorldFireAndForget(
+        const TimerWorldView& view,
+        convo::ObserveChannel channel,
+        std::uint32_t tagId) noexcept;
+
+    // ★ Phase 5 Gate 3: DSPTransition / legacy 経路から退役要求を登録する（退役は行わない）。
+    void notePendingDspRetireNonRt(DSPCore* dsp,
+                                   convo::isr::DSPHandle handle,
+                                   convo::isr::CrossfadeId crossfadeId,
+                                   convo::isr::PublicationSequenceId requiredSequence) noexcept
+    {
+        (void) pendingDspRetires_.tryRegister(dsp, handle, crossfadeId, 0, requiredSequence);
     }
 
     // ★ work88 (X4-B §6.4 / X4-B-8): 旧一時生成 publish factory（make...PublishAuthority）を
@@ -4956,6 +5433,27 @@ public:
     //   updateFade は削除対象（呼び出し元なし）。
     //   必要時は Git 履歴から復元可能。
 
+    // ★ Phase 5 Gate 3: AudioThread の安全中断 ack。
+    //   Watchdog（RuntimeHealthMonitor の 30 秒）は時間経過で「完了」を宣言しない。
+    //   abort requested generation を観測した block で、fading DSP を使わない状態へ戻し
+    //   （gain を即時 1.0 = 非 smoothing）、その block で明示 ack を発行する。
+    //   以降の block は canCrossfade=false となり fading を参照しない。
+    //   RT 制約: atomic の read/write と LinearRamp の RT 専用書換のみ。確保・待機・ログなし。
+    inline bool acknowledgeCrossfadeAbortIfRequestedRT() noexcept
+    {
+        const auto generation = crossfadeRuntime_.getCrossfadeGeneration();
+        if (generation == 0 || ! crossfadeRuntime_.isAbortRequestedFor(generation))
+            return false;
+
+        crossfadeRuntime_.getGain().applyImmediateValueRT(1.0);
+        crossfadeRuntime_.getDryScaleGain().applyImmediateValueRT(1.0);
+        dspCrossfadeArmed_RT = false;
+        dspCrossfadeStartDelayBlocks_RT = 0;
+        dspCrossfadeGenerationAtArm_RT = 0;
+        crossfadeRuntime_.acknowledgeAbort(generation);
+        return true;
+    }
+
     inline void armCrossfadeIfPending(bool hasFading,
                                       bool& useDryAsOld,
                                       const CrossfadePreparedSnapshot& prepared) noexcept
@@ -4964,12 +5462,15 @@ public:
         //   呼ばれても、古いWorldスナップショットが pending=true を返すため毎回再Armされる。
         //   crossfadeRuntime_.isPending() のAND条件により「Worldは要求しているがRuntimeは既に完了」
         //   を検出し、Armを抑制する。
+        // ★ Phase 5 Gate 3: pending は World が明示的に運ぶ（RuntimeBuilder が
+        //   SmoothOnly の transition で true を立てる）。fading の有無だけでは判定しない。
         const bool hasPendingCrossfade = prepared.pending && crossfadeRuntime_.isPending();
 
         if (!hasPendingCrossfade)
         {
             dspCrossfadeArmed_RT = false;
             dspCrossfadeStartDelayBlocks_RT = 0;
+            dspCrossfadeGenerationAtArm_RT = 0;
             return;
         }
 
@@ -4980,6 +5481,7 @@ public:
         {
             dspCrossfadeArmed_RT = true;
             dspCrossfadeStartDelayBlocks_RT = prepared.startDelayBlocks;
+            dspCrossfadeGenerationAtArm_RT = crossfadeRuntime_.getCrossfadeGeneration();
 
             // ★ BUG-028 fix (work88 監査): start() から gain_.setCurrentAndTargetValue(0.0) を
             //   削除したため、新規クロスフェード arm 時に gain_.current を 0 へリセットする機構が
@@ -6248,17 +6750,49 @@ public:
         *worldRetirementReferenceOwner_ };
     // [work21] ISRRetireRouter — 唯一のretire/publication API入口(unique_ptr, forward-declared)
     std::unique_ptr<convo::isr::ISRRetireRouter> m_retireRouter;
+    // ★ Phase 4A (v3.2.2 §16.8.4): RCUReader のタグ ID。ctor で非 RT 解決する。
+    //   宣言順は RCUReader メンバより前（初期化順序）。
+    const std::uint32_t audioThreadReaderTagId_ { convo::readerTagTable().resolve ("AudioThread") };
+    const std::uint32_t messageThreadReaderTagId_ { convo::readerTagTable().resolve ("MessageThread") };
+    const std::uint32_t coordinatorReaderTagId_ { convo::readerTagTable().resolve ("CoordinatorLoop") };
+    const std::uint32_t publishDecisionTagId_ { convo::readerTagTable().resolve ("PublishDecision") };
+    const std::uint32_t eqResponseReadTagId_ { convo::readerTagTable().resolve ("EQResponse") };
+    const std::uint32_t rebuildDispatchReadTagId_ { convo::readerTagTable().resolve ("RebuildDispatch") };
+    // ★ Phase 4E (2026-11-28): MessageThread reader の箇所別タグ。
+    //   Step 5 で最長 EngineISR entry の待ちが MessageThread の保持終了と一致したが、
+    //   どの関数の保持かはタグが 1 種類しかなく特定できなかった。観測目的で分割する。
+    //   解決は ctor（非 RT）。計測時は文字列生成をしない。
+    const std::uint32_t mtTimerTagId_ { convo::readerTagTable().resolve ("MT:Timer") };
+    // ★ Phase 5 Gate 2B: Timer の Guard 別タグ（E-1b の enterFailures を Guard 単位で観測する）。
+    const std::uint32_t mtTimerFadeTagId_ { convo::readerTagTable().resolve ("MT:TimerFade") };
+    const std::uint32_t mtTimerCleanupTagId_ { convo::readerTagTable().resolve ("MT:TimerCleanup") };
+    const std::uint32_t mtTimerDiagTagId_ { convo::readerTagTable().resolve ("MT:TimerDiag") };
+    const std::uint32_t mtHealthTagId_ { convo::readerTagTable().resolve ("MT:Health") };
+    const std::uint32_t mtPrepareTagId_ { convo::readerTagTable().resolve ("MT:PrepareToPlay") };
+    const std::uint32_t mtReleaseTagId_ { convo::readerTagTable().resolve ("MT:ReleaseResources") };
+    const std::uint32_t mtSnapshotTagId_ { convo::readerTagTable().resolve ("MT:Snapshot") };
+    const std::uint32_t mtLearningTagId_ { convo::readerTagTable().resolve ("MT:Learning") };
+    const std::uint32_t mtCtorDtorTagId_ { convo::readerTagTable().resolve ("MT:CtorDtor") };
     // DSP_THREAD_STATE: AudioEngine process系で使うaudio-thread専用RCU reader。
     // ★ WORK113 (2026-11-18 Owner 指示): reader オブジェクト自体も shutdown の保持対象にする。
     //   固定アドレスとし、fail-closed 経路では所有権をプロセス寿命へ移す（reader の exit() が
     //   破棄後に走っても自分のメンバーに触れるため）。
     std::unique_ptr<convo::RCUReader> audioThreadRcuReaderOwner_ {
-        std::make_unique<convo::RCUReader> (m_epochDomain) };
+        std::make_unique<convo::RCUReader> (m_epochDomain, audioThreadReaderTagId_) };
     convo::RCUReader& audioThreadRcuReader { *audioThreadRcuReaderOwner_ };
     // Message Thread + JUCE Timer 専用 RCU reader。
     std::unique_ptr<convo::RCUReader> messageThreadRcuReaderOwner_ {
-        std::make_unique<convo::RCUReader> (m_epochDomain) };
+        std::make_unique<convo::RCUReader> (m_epochDomain, messageThreadReaderTagId_) };
     convo::RCUReader& messageThreadRcuReader { *messageThreadRcuReaderOwner_ };
+    // ★ Phase 3A (P0-A): CoordinatorLoop 専用 RCU reader。
+    //   slot の所有権は最初に enter したスレッドに固定されるため、Coordinator thread だけが使う。
+    //   登録は CoordinatorLoop の起動直後（closeReaderRegistration より前）に行う。
+    std::unique_ptr<convo::RCUReader> coordinatorThreadRcuReaderOwner_ {
+        std::make_unique<convo::RCUReader> (m_epochDomain, coordinatorReaderTagId_) };
+    convo::RCUReader& coordinatorThreadRcuReader { *coordinatorThreadRcuReaderOwner_ };
+    // CoordinatorLoop が最後に epoch を進めた head の識別情報（Coordinator thread 専用）。
+    // publishes_ ring（容量 128）を 1 ms 周期で消費しないためのゲート。
+    convo::isr::CoordinatorRetireAdvanceGate coordinatorRetireAdvanceGate_;
     RTLocalState rtLocalState_ {};
     RTAuxMutable rtAuxMutable_ {};
     convo::SnapshotCoordinator m_coordinator;
@@ -6277,6 +6811,9 @@ public:
     void startCoordinatorLoop() noexcept;
     void shutdownCoordinatorLoop() noexcept;
     void runCoordinatorPhase() noexcept;
+    // ★ Phase 3A (P0-A)
+    void primeCoordinatorReader() noexcept;              // Coordinator thread で reader slot を登録
+    void driveRetireReclaimFromCoordinator() noexcept;   // 保留があるときだけ epoch 前進 + reclaim
     // ★ E-1.9-B: Event-driven drain wake with fallback timeout.
     //   Delegates to ISRRetireRouter::waitForDrainSignalOrTimeout.
     //   Non-RT only (called from CoordinatorLoop::run).
@@ -6646,6 +7183,59 @@ public:
         // ISR Phase 2: DSPHandle Runtime（P0-A2）
         // ==================================================================
         convo::isr::DSPHandleRuntime dspHandleRuntime_;
+        // ★ Phase 5 Gate 2B: Pending Pin Registry（PIN-4: dspHandleRuntime_ より後に宣言する）。
+        //   破棄順は registry → dspHandleRuntime_ となり、Pin の release が生きた runtime に届く。
+        PendingPublishPinRegistry pendingPublishPins_;
+        // ★ Phase 5 Gate 3: 個体単位の Pending DSP Retire Registry（Timer / shutdown 専用）。
+        PendingDSPRetireRegistry pendingDspRetires_;
+        // ★ Phase 5 IRFix-R: Registry 登録失敗時の再試行ラッチ（MessageThread 専用）。
+        PendingDspCompletionRetire pendingDspCompletionRetire_;
+        // ★ Phase 5 IRFix-R: idle World publish の完了観測ベースライン（MessageThread 専用）。
+        DspCrossfadeIdlePublishBaseline dspCrossfadeIdlePublishBaseline_;
+        // ★ Phase 5 IRFix-R: baseline が無い経路でも、同一 World に対して二重 publish しないための印。
+        std::uint64_t idlePublishForDeferredAtWorldSequence_ = 0;
+        // ★ Phase 5 IRFix-R: 観測専用カウンタ（Crossfade 完了判定・退役判定・Admission 判定には使わない）。
+        std::atomic<std::uint64_t> dspCrossfadeCompletedCount_ { 0 };
+        std::atomic<std::uint64_t> idlePublishOnCompletionCount_ { 0 };
+        std::atomic<std::uint64_t> idlePublishObservedOnCompletionCount_ { 0 };
+        std::atomic<std::uint64_t> dspCrossfadeRegisterDeferredCount_ { 0 };
+        std::atomic<std::uint64_t> deferredWakeAfterIdlePublishCount_ { 0 };
+        std::atomic<std::uint64_t> deferredFadingActiveCount_ { 0 };
+        std::atomic<std::uint64_t> deferredStaleDiscardCount_ { 0 };
+        // ★ P0-A/案C (2026-11-29): SequenceStale discard の再評価通知（RebuildThread → Message）。
+        //   最新 1 件の latch。payload（handle / DSP）は保持しない（要求の再構築は Message 側で行う）。
+        struct DeferredDiscardNotice
+        {
+            bool valid = false;
+            int generation = 0;
+            std::uint64_t structuralHash = 0;
+            std::int64_t discardedAtUs = 0;
+        };
+        // 再評価の期限と上限（Admission の 30 秒 TTL とは独立の停止条件）。
+        static constexpr std::int64_t kDeferredDiscardReevalDeadlineUs = 30'000'000;
+        static constexpr int kDeferredDiscardMaxReevaluations = 2;
+        mutable std::mutex deferredDiscardNoticeMutex_;
+        DeferredDiscardNotice deferredDiscardNotice_ {};
+        std::atomic<bool> deferredDiscardNoticePending_ { false };
+        std::atomic<std::uint64_t> deferredDiscardNoticeCount_ { 0 };
+        std::atomic<std::uint64_t> deferredDiscardReevalCount_ { 0 };
+        std::atomic<std::uint64_t> deferredDiscardReevalLimitCount_ { 0 };
+        std::atomic<std::uint64_t> deferredDiscardReevalHash_ { 0 };
+        // ★ P0 (2026-11-29): 再評価キーの有効性。hash の 0 は「IR なし」と「未初期化」で
+        //   衝突するため、hash 単独ではなく (valid, hasIr, hash) で同一性を判定する。
+        std::atomic<bool> deferredDiscardReevalKeyValid_ { false };
+        std::atomic<bool> deferredDiscardReevalKeyHasIr_ { false };
+        std::atomic<int> deferredDiscardReevalAttempts_ { 0 };
+        // 直近に Timer 経路で退役させた個体の runtimeUuid（照合用・観測専用）。
+        std::atomic<std::uint64_t> lastTimerRetiredRuntimeUuid_ { 0 };
+        // ★ Phase 5 Gate 2B: idle publish の失敗計数（診断）。0 が正常。
+        std::atomic<std::uint64_t> idlePublishSkippedCount_ { 0 };
+        std::atomic<std::uint64_t> idlePublishPinFailureCount_ { 0 };
+        std::atomic<std::uint64_t> idlePublishBuildFailureCount_ { 0 };
+        std::atomic<std::uint64_t> idlePublishPinRegistryRejectedCount_ { 0 };
+        std::atomic<std::uint64_t> idlePublishEnqueueFailureCount_ { 0 };
+        // ★ Phase 5 Gate 3: Watchdog が AudioThread へ要求した安全中断の回数（診断）。
+        std::atomic<std::uint64_t> crossfadeAbortRequestCount_ { 0 };
         convo::isr::CrossfadeAuthorityRuntime crossfadeAuthorityRuntime_;
         mutable std::mutex runtimeDSPHandleMapMutex_;
         // ★ FUTURE-6 (work88): std::unordered_map → DSPHandleTable（固定容量 open addressing,
@@ -6656,6 +7246,135 @@ public:
         // ★ A3 Step 4: QuarantineIntentHandler sources DSPHandleRuntime / DSPQuarantineManager
         //   through HandlerContext.engine (Step-4-scoped boundary). Step 6 removes Engine dependency.
         convo::isr::DSPHandleRuntime& dspHandleRuntime() noexcept { return dspHandleRuntime_; }
+        // ★ Phase 5 Gate 2B: Pending Pin の観測（テスト・診断専用。状態は変更しない）。
+        [[nodiscard]] std::size_t pendingPublishPinCountForTest() const noexcept
+        {
+            return pendingPublishPins_.pendingCount();
+        }
+        [[nodiscard]] PendingPublishPinRegistry::Counters pendingPublishPinCountersForTest() const noexcept
+        {
+            return pendingPublishPins_.counters();
+        }
+        [[nodiscard]] std::uint64_t idlePublishSkippedCountForTest() const noexcept
+        {
+            return convo::consumeAtomic(idlePublishSkippedCount_, std::memory_order_acquire);
+        }
+        [[nodiscard]] std::uint64_t idlePublishPinFailureCountForTest() const noexcept
+        {
+            return convo::consumeAtomic(idlePublishPinFailureCount_, std::memory_order_acquire);
+        }
+        [[nodiscard]] std::uint64_t idlePublishBuildFailureCountForTest() const noexcept
+        {
+            return convo::consumeAtomic(idlePublishBuildFailureCount_, std::memory_order_acquire);
+        }
+        [[nodiscard]] std::uint64_t idlePublishPinRegistryRejectedCountForTest() const noexcept
+        {
+            return convo::consumeAtomic(idlePublishPinRegistryRejectedCount_, std::memory_order_acquire);
+        }
+        [[nodiscard]] std::uint64_t idlePublishEnqueueFailureCountForTest() const noexcept
+        {
+            return convo::consumeAtomic(idlePublishEnqueueFailureCount_, std::memory_order_acquire);
+        }
+        [[nodiscard]] std::uint64_t crossfadeAbortRequestCountForTest() const noexcept
+        {
+            return convo::consumeAtomic(crossfadeAbortRequestCount_, std::memory_order_acquire);
+        }
+        // ★ Phase 5 Gate 3: Pending DSP Retire の観測（テスト・診断専用。状態は変更しない）。
+        [[nodiscard]] std::size_t pendingDspRetireCountForTest() const noexcept
+        {
+            return pendingDspRetires_.pendingCount();
+        }
+        [[nodiscard]] PendingDSPRetireRegistry::Counters pendingDspRetireCountersForTest() const noexcept
+        {
+            return pendingDspRetires_.counters();
+        }
+        // ★ Phase 5 IRFix-R: DSP crossfade 完了・idle publish・退役・deferred の観測値。
+        //   観測専用（判定には使わない）。CLI サマリと Harness が同じ値を読む。
+        struct DspCrossfadeTelemetry
+        {
+            std::uint64_t dspCrossfadeCompleted = 0;
+            std::uint64_t idlePublishOnCompletion = 0;
+            std::uint64_t idlePublishObservedOnCompletion = 0;
+            std::uint64_t pendingRetiredByTimer = 0;
+            std::uint64_t pendingRetireRegistrationDeferred = 0;
+            std::uint64_t retainedAtShutdown = 0;
+            std::uint64_t deferredFadingActive = 0;
+            std::uint64_t staleDiscard = 0;
+            std::uint64_t deferredWakeAfterIdlePublish = 0;
+            // ★ P0-A/案C: SequenceStale discard の通知 / 再評価 / 上限停止（観測専用）。
+            std::uint64_t deferredSequenceStaleNotice = 0;
+            std::uint64_t deferredSequenceStaleReeval = 0;
+            std::uint64_t deferredSequenceStaleReevalLimited = 0;
+            std::uint64_t pendingDspRetire = 0;
+            std::uint64_t lastRetiredRuntimeUuid = 0;
+        };
+
+        [[nodiscard]] DspCrossfadeTelemetry dspCrossfadeTelemetry() const noexcept
+        {
+            const auto counters = pendingDspRetires_.counters();
+            DspCrossfadeTelemetry t {};
+            t.dspCrossfadeCompleted =
+                convo::consumeAtomic(dspCrossfadeCompletedCount_, std::memory_order_acquire);
+            t.idlePublishOnCompletion =
+                convo::consumeAtomic(idlePublishOnCompletionCount_, std::memory_order_acquire);
+            t.idlePublishObservedOnCompletion =
+                convo::consumeAtomic(idlePublishObservedOnCompletionCount_, std::memory_order_acquire);
+            t.pendingRetiredByTimer = counters.retiredByTimer;
+            t.pendingRetireRegistrationDeferred = counters.registrationDeferred;
+            t.retainedAtShutdown = counters.retainedAtShutdown;
+            t.deferredFadingActive =
+                convo::consumeAtomic(deferredFadingActiveCount_, std::memory_order_acquire);
+            t.staleDiscard =
+                convo::consumeAtomic(deferredStaleDiscardCount_, std::memory_order_acquire);
+            t.deferredWakeAfterIdlePublish =
+                convo::consumeAtomic(deferredWakeAfterIdlePublishCount_, std::memory_order_acquire);
+            t.deferredSequenceStaleNotice =
+                convo::consumeAtomic(deferredDiscardNoticeCount_, std::memory_order_acquire);
+            t.deferredSequenceStaleReeval =
+                convo::consumeAtomic(deferredDiscardReevalCount_, std::memory_order_acquire);
+            t.deferredSequenceStaleReevalLimited =
+                convo::consumeAtomic(deferredDiscardReevalLimitCount_, std::memory_order_acquire);
+            t.pendingDspRetire = pendingDspRetires_.pendingCount();
+            t.lastRetiredRuntimeUuid =
+                convo::consumeAtomic(lastTimerRetiredRuntimeUuid_, std::memory_order_acquire);
+            return t;
+        }
+
+        // サマリ 1 行（Logger）。shutdown 経路で 1 回だけ出力する。
+        void logDspCrossfadeTelemetry() const noexcept
+        {
+            const auto t = dspCrossfadeTelemetry();
+            juce::Logger::writeToLog(juce::String::formatted(
+                "[XFADE_SUMMARY] completed=%llu idlePublishOnCompletion=%llu "
+                "idlePublishObservedOnCompletion=%llu pendingRetireTimer=%llu "
+                "registerDeferred=%llu retainedAtShutdown=%llu deferredFadingActive=%llu "
+                "staleDiscard=%llu deferredWake=%llu pending=%llu lastRetiredUuid=%llu",
+                static_cast<unsigned long long>(t.dspCrossfadeCompleted),
+                static_cast<unsigned long long>(t.idlePublishOnCompletion),
+                static_cast<unsigned long long>(t.idlePublishObservedOnCompletion),
+                static_cast<unsigned long long>(t.pendingRetiredByTimer),
+                static_cast<unsigned long long>(t.pendingRetireRegistrationDeferred),
+                static_cast<unsigned long long>(t.retainedAtShutdown),
+                static_cast<unsigned long long>(t.deferredFadingActive),
+                static_cast<unsigned long long>(t.staleDiscard),
+                static_cast<unsigned long long>(t.deferredWakeAfterIdlePublish),
+                static_cast<unsigned long long>(t.pendingDspRetire),
+                static_cast<unsigned long long>(t.lastRetiredRuntimeUuid)));
+        }
+
+        // テスト専用: Registry 登録失敗の決定的注入。
+        void setPendingDspRetireForceRegistrationFailureForTest(bool on) noexcept
+        {
+            pendingDspRetires_.setForceRegistrationFailureForTest(on);
+        }
+        [[nodiscard]] bool pendingDspCompletionRetireActiveForTest() const noexcept
+        {
+            return pendingDspCompletionRetire_.active;
+        }
+        [[nodiscard]] const void* fadingDspAddressForTest() const noexcept
+        {
+            return convo::consumeAtomic(fadingRuntimeDSPSlot, std::memory_order_acquire);
+        }
         convo::isr::DSPQuarantineManager& dspQuarantineManager() noexcept { return dspQuarantineManager_; }
         // ★ A3 Step 5-2: PublishExecutor reaches the sole commit() Authority (HANDLER-1: no bypass).
         convo::isr::RuntimeWorldAuthority& worldAuthority() noexcept { return worldAuthority_; }

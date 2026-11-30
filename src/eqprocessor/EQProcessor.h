@@ -254,6 +254,18 @@ public:
 
     void driveRetireReclaimNonRt() noexcept;
 
+    // ★ Phase 3A (P0-A): CoordinatorLoop 専用の Non-RT 入口。
+    //   呼出し可能なスレッドは CoordinatorLoop（非 RT）だけ。Message Thread の assertion と
+    //   m_driverOffThreadRejects の計数は既存入口に残したまま、この入口では行わない。
+    //   前提: reader 保護区間内で呼ぶ（epoch 前進は reclaim の安全条件を弱めない）。
+    void driveRetireReclaimFromCoordinatorNonRt() noexcept;
+
+private:
+    // 両入口の共通本体（pending 時は epoch 前進 + reclaim、滞留時は reclaim のみ）。
+    void driveRetireReclaimCore() noexcept;
+
+public:
+
     // ドライバの診断スナップショット（読み取り専用・Message Thread 専用）。
     struct RetireDriverStats
     {
@@ -504,10 +516,18 @@ public:
     //   active()==false（shutdown 後・slot 枯渇）なら deref せず安全側に倒すこと。
     [[nodiscard]] convo::ScopedEpochReader acquireReadGuard(const char* tag = nullptr) const noexcept
     {
+        // ★ Phase 4A (v3.2.2 §16.8.3): 文字列入口は非 RT 専用。
+        ASSERT_NON_RT_THREAD();
         // The epoch domain is a synchronization primitive: entering a reader slot does not
         // mutate the observable EQ state. A const unique_ptr still yields a non-const T&,
         // so neither mutable (LINT-AE-011) nor const_cast (LINT-AE-013) is needed.
         return convo::ScopedEpochReader (*m_epochDomain, tag);
+    }
+
+    // ★ Phase 4A (v3.2.2 §16.8.4): RT 可の ID 入口。文字列・ハッシュ・テーブルに触らない。
+    [[nodiscard]] convo::ScopedEpochReader acquireReadGuardById(std::uint32_t tagId) const noexcept
+    {
+        return convo::ScopedEpochReader::fromTagId (*m_epochDomain, tagId);
     }
     bool getAndClearPendingAGCChange() noexcept
     {
@@ -647,7 +667,19 @@ private:
     // ★ Gate 1 (2026-11-11, Owner 承認): テスト専用アクセス（製品 API は追加しない）
     friend struct EQProcessorGate1TestAccess;
 
-    convo::RCUReader rcuReader { *m_epochDomain };
+    // ★ Phase 4A (v3.2.2 §16.8.4): ScopedEpochReader / RCUReader のタグ ID。
+    //   ctor 相当（メンバ初期化子）で非 RT 解決する。宣言順は reader より前。
+    const std::uint32_t resetReadTagId_ { convo::readerTagTable().resolve ("Core:301") };
+    const std::uint32_t getStateReadTagId_ { convo::readerTagTable().resolve ("Core:555") };
+    const std::uint32_t prepareReadTagId_ { convo::readerTagTable().resolve ("Core:707") };
+    const std::uint32_t getTotalGainReadTagId_ { convo::readerTagTable().resolve ("Core:825") };
+    const std::uint32_t getBandTypeReadTagId_ { convo::readerTagTable().resolve ("Core:837") };
+    const std::uint32_t getBandChannelModeReadTagId_ { convo::readerTagTable().resolve ("Core:849") };
+    const std::uint32_t getBandParamsReadTagId_ { convo::readerTagTable().resolve ("Core:867") };
+    const std::uint32_t coefficientsReadTagId_ { convo::readerTagTable().resolve ("Coefficients:70") };
+    const std::uint32_t eqRcuReaderTagId_ { convo::readerTagTable().resolve ("EQProcess") };
+
+    convo::RCUReader rcuReader { *m_epochDomain, eqRcuReaderTagId_ };
     std::atomic<std::uint32_t> unprotectedReadCount_ { 0 };   // ★ Gate 1 診断
     // ★ Gate 1: RT（Audio Thread）から fetch_add するため、lock-free であることを
     //   実行時ではなくコンパイル時に保証する（「atomic だから lock-free」とはみなさない）。

@@ -142,7 +142,7 @@ convo::isr::ClosureArtifactExpectation makeExpectation(std::uint64_t ticket,
     convo::isr::ClosureArtifactExpectation expected;
     expected.runId = convo::isr::runtimeEvidenceRunId();
     expected.runToken = convo::isr::evidenceRunTokenForScope(convo::isr::currentEvidenceScopeId());
-    expected.generatedAtNs = convo::isr::evidenceNowNs();
+    expected.generatedAtNs = convo::isr::evidenceWallClockNs();
     expected.publishTicket = ticket;
     expected.closureId = closureId;
     expected.nodeCount = 2u;

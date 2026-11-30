@@ -40,6 +40,7 @@ using Reason       = convo::isr::DiscardReason;
 using Metadata     = convo::isr::PublicationAdmission::DeferredPublishMetadata;
 using Snapshot     = convo::isr::PublicationAdmission::DeferredAdmissionSnapshot;
 using Result       = convo::isr::PublicationAdmission::DeferredAdmissionResult;
+using Cause        = convo::isr::PublicationAdmission::DeferredDiscardCause;
 using SeqId        = convo::isr::PublicationSequenceId;
 
 // ---- helpers ----
@@ -62,6 +63,7 @@ inline Snapshot snap(int currentGeneration, SeqId lastSequence, bool shutdown, u
         snap(1, SeqId{5}, /*shutdown*/true, 999'999'999u, 30'000'000u));
     CHECK_EQ(r.decision,        Decision::Discard,   "shutdown: decision");
     CHECK_EQ(r.discardReason,   Reason::ShutdownDiscard, "shutdown: reason");
+    CHECK_EQ(r.discardCause,    Cause::Shutdown,         "shutdown: cause");
     return true;
 }
 
@@ -71,6 +73,7 @@ inline Snapshot snap(int currentGeneration, SeqId lastSequence, bool shutdown, u
         md(1, SeqId{5}, 1'000u),                // enqueueUs 1ms ago
         snap(1, SeqId{5}, true, 31'000'000u, 30'000'000u));  // age 30s > ttl 30s だが shutdown 優先
     CHECK_EQ(r.discardReason, Reason::ShutdownDiscard, "shutdown>TTL: reason (shutdown priority)");
+    CHECK_EQ(r.discardCause,  Cause::Shutdown,         "shutdown>TTL: cause");
     return true;
 }
 
@@ -81,6 +84,7 @@ inline Snapshot snap(int currentGeneration, SeqId lastSequence, bool shutdown, u
         snap(1, SeqId{5}, false, 31'000'000u, 30'000'000u));  // age 30s > ttl
     CHECK_EQ(r.decision,      Decision::Discard,    "ttl: decision");
     CHECK_EQ(r.discardReason, Reason::StaleDiscard, "ttl: reason");
+    CHECK_EQ(r.discardCause,  Cause::TtlExpired,    "ttl: cause");
     return true;
 }
 
@@ -90,6 +94,7 @@ inline Snapshot snap(int currentGeneration, SeqId lastSequence, bool shutdown, u
         md(7, SeqId{5}, 1'000u),                       // enqueued in gen 7
         snap(9, SeqId{5}, false, 2'000u, 30'000'000u)); // current gen 9
     CHECK_EQ(r.discardReason, Reason::StaleDiscard, "generation: reason");
+    CHECK_EQ(r.discardCause,  Cause::GenerationSuperseded, "generation: cause");
     return true;
 }
 
@@ -99,6 +104,7 @@ inline Snapshot snap(int currentGeneration, SeqId lastSequence, bool shutdown, u
         md(1, SeqId{3}, 1'000u),                       // enqueued at seq 3
         snap(1, SeqId{8}, false, 2'000u, 30'000'000u)); // last committed seq 8
     CHECK_EQ(r.discardReason, Reason::StaleDiscard, "sequence: reason");
+    CHECK_EQ(r.discardCause,  Cause::SequenceStale, "sequence: cause (only this cause is re-evaluated)");
     return true;
 }
 
@@ -109,6 +115,7 @@ inline Snapshot snap(int currentGeneration, SeqId lastSequence, bool shutdown, u
         snap(1, SeqId{5}, false, 1'500u, 30'000'000u));  // gen ok, seq not older, age 0.5s < ttl
     CHECK_EQ(r.decision,      Decision::Ready,    "normal: decision");
     CHECK_EQ(r.discardReason, Reason::None,     "normal: reason");
+    CHECK_EQ(r.discardCause,  Cause::None,      "normal: cause");
     return true;
 }
 
@@ -118,6 +125,7 @@ inline Snapshot snap(int currentGeneration, SeqId lastSequence, bool shutdown, u
         md(1, SeqId{5}, 1'000u),
         snap(1, SeqId{5}, false, 30'000'001u, 30'000'000u)); // age exactly == ttl
     CHECK_EQ(r.decision, Decision::Ready, "ttl boundary: ==ttl → Ready");
+    CHECK_EQ(r.discardCause, Cause::None, "ttl boundary: cause None");
     return true;
 }
 
@@ -127,6 +135,7 @@ inline Snapshot snap(int currentGeneration, SeqId lastSequence, bool shutdown, u
         md(1, SeqId{8}, 1'000u),
         snap(1, SeqId{8}, false, 1'500u, 30'000'000u));
     CHECK_EQ(r.decision, Decision::Ready, "seq boundary: ==lastSequence → Ready");
+    CHECK_EQ(r.discardCause, Cause::None, "seq boundary: cause None");
     return true;
 }
 
@@ -139,6 +148,7 @@ inline Snapshot snap(int currentGeneration, SeqId lastSequence, bool shutdown, u
         snap(9, SeqId{8}, true, 31'000'000u, 30'000'000u)); // shutdown + ttl over
     CHECK_EQ(r.decision,      Decision::Discard,       "shutdown-over-all: decision");
     CHECK_EQ(r.discardReason,  Reason::ShutdownDiscard, "shutdown-over-all: reason (shutdown priority over TTL/Gen/Seq)");
+    CHECK_EQ(r.discardCause,   Cause::Shutdown,         "shutdown-over-all: cause");
     return true;
 }
 

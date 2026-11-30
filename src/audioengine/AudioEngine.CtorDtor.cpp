@@ -126,7 +126,7 @@ AudioEngine::AudioEngine()
         if (convo::consumeAtomic(m_lastHardResetGeneration_, std::memory_order_acquire)
             != convo::consumeAtomic(m_restoreGeneration_, std::memory_order_acquire)) {
             const convo::RuntimeReaderContext ctx{
-                messageThreadRcuReader, convo::ObserveChannel::Message };
+                messageThreadRcuReader, convo::ObserveChannel::Message, mtHealthTagId_ };
             const auto handle = makeRuntimeReadHandle(ctx);
             auto* dsp = resolveActiveRuntimeDSPFromRuntimeWorldOnly(handle);
             if (dsp != nullptr) {
@@ -218,7 +218,8 @@ AudioEngine::~AudioEngine()
     DSPCore* fadingToRelease = nullptr;
     {
         std::lock_guard<std::mutex> lock(rebuildMutex);
-        const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message };
+        const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message,
+                                                      mtCtorDtorTagId_ };
         const auto runtimeReadHandle = makeRuntimeReadHandle(messageCtx);
         validateDistinctRuntimeSlots("~AudioEngine.beforeClear",
                  getActiveRuntimeDSP(),
@@ -393,14 +394,17 @@ AudioEngine::~AudioEngine()
     const bool activeReadersIdle =
         (m_retireRouter != nullptr && m_retireRouter->activeReaderCount() == 0);
     const bool engineReadersIdle =
-        ! audioThreadRcuReader.isInside() && ! messageThreadRcuReader.isInside();
+        ! audioThreadRcuReader.isInside() && ! messageThreadRcuReader.isInside()
+        && ! coordinatorThreadRcuReader.isInside();
     if (! engineReadersIdle)
     {
         (void) convo::fetchAddAtomic(s_shutdownEngineReaderBusy_, 1, std::memory_order_acq_rel);
         diagLog("[FAULT] engine_reader_busy audioInside="
                 + juce::String(static_cast<int>(audioThreadRcuReader.isInside() ? 1 : 0))
                 + " messageInside="
-                + juce::String(static_cast<int>(messageThreadRcuReader.isInside() ? 1 : 0)));
+                + juce::String(static_cast<int>(messageThreadRcuReader.isInside() ? 1 : 0))
+                + " coordinatorInside="
+                + juce::String(static_cast<int>(coordinatorThreadRcuReader.isInside() ? 1 : 0)));
     }
 
     const bool shutdownSubstrateQuiescent =

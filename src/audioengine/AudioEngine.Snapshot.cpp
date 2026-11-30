@@ -130,7 +130,8 @@ void AudioEngine::createSnapshotFromCurrentState(uint64_t generation)
         DBG("Phase6: EQ fade triggered");
     }
 
-    const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message };
+    const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message,
+                                                  mtSnapshotTagId_ };
     const auto runtimeReadHandle = makeRuntimeReadHandle(messageCtx);
     const auto* observedSnapshot = getRuntimeSnapshotFromReadHandle(runtimeReadHandle);
 

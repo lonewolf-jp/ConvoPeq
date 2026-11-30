@@ -138,6 +138,8 @@ void AudioEngine::releaseResources()
     convo::publishAtomic(lastIssuedConvolverStructuralHash_, 0, std::memory_order_release);
     convo::publishAtomic(lastCommittedConvolverStructuralHash_, 0, std::memory_order_release);
     convo::publishAtomic(lastCommittedConvolverHasIr_, false, std::memory_order_release);
+    // ★ P0-A/案C: shutdown / release では再評価通知も破棄する（再投入禁止）。
+    clearDeferredDiscardNotice();
     convo::publishAtomic(currentSampleRate, 0.0, std::memory_order_release);
 
     convo::publishAtomic(inputLevelLinear, 0.0f, std::memory_order_release);
@@ -168,7 +170,8 @@ void AudioEngine::releaseResources()
 
     {
         std::lock_guard<std::mutex> lk(rebuildMutex);
-        const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message };
+        const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message,
+                                                      mtReleaseTagId_ };
         const auto runtimeReadHandle = makeRuntimeReadHandle(messageCtx);
         validateDistinctRuntimeSlots("releaseResources.beforeClear",
                  getActiveRuntimeDSP(),
@@ -590,6 +593,97 @@ void AudioEngine::releaseResources()
             diagLog("[DIAG] releaseResources: quiescence proof rejected reclaim (fading)");
         }
     }
+
+    // ★ Phase 5 IRFix-R: 完了時の Registry 登録に失敗した個体（再試行ラッチ）を回収する。
+    //   登録失敗時も fading slot と handle は保持しているため、同一の quiescence 証明区間で
+    //   handle 台帳経由に退役できる。handle が無い場合は退役しない（リークを選ぶ）。
+    if (pendingDspCompletionRetire_.active)
+    {
+        const auto pending = pendingDspCompletionRetire_;
+        pendingDspCompletionRetire_ = PendingDspCompletionRetire {};
+
+        if (pending.handle.isNull())
+        {
+            pendingDspRetires_.noteRetainedAtShutdown();
+            diagLog("[DIAG] releaseResources: completion retry retained (null handle)");
+        }
+        else if (pending.handle == activeHandle || pending.handle == fadingHandle)
+        {
+            // 上の active/fading 経路が所有権を持つ。
+        }
+        else
+        {
+            diagLog("[XFADE] shutdown retire (completion retry): slot="
+                    + juce::String(static_cast<int>(pending.handle.slot))
+                    + " generation=" + juce::String(static_cast<juce::int64>(pending.handle.generation))
+                    + " runtimeUuid=" + juce::String(static_cast<juce::int64>(pending.runtimeUuid)));
+
+            dspHandleRuntime_.retire(pending.handle);
+            const bool reclaimed = tryShutdownQuiescentReclaim(pending.handle);
+            if (! reclaimed)
+            {
+                shutdownRuntime_.noteReclaimProofFailure();
+                pendingDspRetires_.noteRetainedAtShutdown();
+                diagLog("[DIAG] releaseResources: quiescence proof rejected reclaim (completion retry)");
+            }
+            else
+            {
+                pendingDspRetires_.noteRetired();
+            }
+        }
+    }
+
+    // ★ Phase 5 Gate 3: Pending DSP Retire Registry の保留個体を shutdown で回収する。
+    //   quiescence（reader 登録 closed + activeReaderCount==0）を証明済みのこの時点でのみ、
+    //   handle 台帳経由で retire → reclaim する。失敗時は物理破棄しない（UAF を選ばずリークを選ぶ）。
+    {
+        PendingDSPRetireRegistry::Entry pendingEntries[PendingDSPRetireRegistry::kCapacity] {};
+        const auto pendingCount = pendingDspRetires_.snapshot(pendingEntries,
+                                                              PendingDSPRetireRegistry::kCapacity);
+        for (std::size_t i = 0; i < pendingCount; ++i)
+        {
+            const auto pending = pendingEntries[i];
+            if (pending.dsp == nullptr)
+                continue;
+
+            if (pending.handle.isNull())
+            {
+                // 識別子が無い個体は退役できない（破棄すると World 参照中なら UAF）。
+                pendingDspRetires_.noteRetainedAtShutdown();
+                diagLog("[DIAG] releaseResources: pending dsp retire retained (null handle)");
+                continue;
+            }
+
+            diagLog("[XFADE] shutdown retire: slot="
+                    + juce::String(static_cast<int>(pending.handle.slot))
+                    + " generation=" + juce::String(static_cast<juce::int64>(pending.handle.generation))
+                    + " runtimeUuid=" + juce::String(static_cast<juce::int64>(pending.runtimeUuid)));
+
+            if (! pendingDspRetires_.removeIfMatches(pending))
+                continue;
+
+            if (pending.handle == activeHandle || pending.handle == fadingHandle)
+            {
+                // 上の active/fading 経路が所有権を持つ。
+                continue;
+            }
+
+            dspHandleRuntime_.retire(pending.handle);
+            const bool reclaimed = tryShutdownQuiescentReclaim(pending.handle);
+            if (! reclaimed)
+            {
+                shutdownRuntime_.noteReclaimProofFailure();
+                pendingDspRetires_.noteRetainedAtShutdown();
+                diagLog("[DIAG] releaseResources: quiescence proof rejected reclaim (pending dsp retire)");
+                continue;
+            }
+
+            pendingDspRetires_.noteRetired();
+        }
+    }
+
+    // ★ Phase 5 IRFix-R: 観測専用サマリ（1 run 1 行）。判定には使わない。
+    logDspCrossfadeTelemetry();
 
     diagLog("[DIAG] releaseResources: before ui processor release");
     diagLog("[DIAG] releaseResources: before uiConvolverProcessor.releaseResources");

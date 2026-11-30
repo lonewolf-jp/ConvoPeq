@@ -1,4 +1,5 @@
 #include "NoiseShaperLearner.h"
+#include "AppDataRoot.h"       // ★ Phase 4E: 設定ルートの単一解決点
 #include "AudioEngine.h"
 #include "InputInspection.h"               // ★ B-05: XML のサイズ・深さ検査
 #include "learner/LearnedStateMigration.h"   // ★ B-15: 形式の世代
@@ -50,7 +51,8 @@ NoiseShaperLearner::NoiseShaperLearner(AudioEngine& engineRef,
     : engine(engineRef),
     // lastSaveTime の初期化（コンストラクタ本体で行う）
       captureQueue(captureQueueRef),
-      rcuReader(engineRef.getRetireRouter())
+      rcuReader(engineRef.getRetireRouter(),
+                convo::readerTagTable().resolve("NoiseShaperLearner"))
 {
     const size_t populationCount = static_cast<size_t>(CmaEsOptimizer::kPopulation * CmaEsOptimizer::kDim);
     const size_t fitnessCount = static_cast<size_t>(CmaEsOptimizer::kPopulation);
@@ -1232,7 +1234,8 @@ void NoiseShaperLearner::resetLearningSession(const SessionSignature& session, b
     configureEvaluationContexts(sessionSampleRateVal);
 
     // Try to load persistent state first
-    const auto appDataDir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("ConvoPeq");
+    // ★ Phase 4E: ルート解決は convo::appDataRoot() に一元化（CONVOPEQ_APPDATA_DIR 対応）。
+    const auto appDataDir = convo::appDataRoot();
     const auto stateFile = appDataDir.getChildFile("learned_state.xml");
     bool loaded = loadLearnedState(stateFile);
 
@@ -1689,13 +1692,7 @@ bool NoiseShaperLearner::publishGenerationResult(const double* parcor, double sc
     {
         lastSaveTime = now;
 
-        const auto appDataDir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("ConvoPeq");
-        if (!appDataDir.exists())
-        {
-            auto result = appDataDir.createDirectory();
-            if (!result.wasOk())
-                juce::Logger::writeToLog("Warning: Could not create noise shaper state directory");
-        }
+        const auto appDataDir = convo::appDataRoot();
         const auto stateFile = appDataDir.getChildFile("learned_state.xml");
         const auto filePath = stateFile.getFullPathName();
 

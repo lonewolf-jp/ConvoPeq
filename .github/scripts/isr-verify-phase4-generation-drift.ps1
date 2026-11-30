@@ -14,6 +14,7 @@ $requiredFiles = [ordered]@{
     dspTransition = (Join-Path $audioRoot 'DSPTransition.h')
     timerCpp      = (Join-Path $audioRoot 'AudioEngine.Timer.cpp')
     audioHeader   = (Join-Path $audioRoot 'AudioEngine.h')
+    crossfadeRuntime = (Join-Path $audioRoot 'CrossfadeRuntime.h')
 }
 
 $violations = New-Object System.Collections.Generic.List[string]
@@ -33,6 +34,7 @@ $dspHandleCpp = $fileContents['dspHandleCpp']
 $dspTransition = $fileContents['dspTransition']
 $timerCpp = $fileContents['timerCpp']
 $audioHeader = $fileContents['audioHeader']
+$crossfadeRuntime = $fileContents['crossfadeRuntime']
 
 # 1) stale generation handle は reject 必須
 if ($null -ne $dspHandleCpp) {
@@ -61,9 +63,14 @@ if ($null -ne $timerCpp) {
     if ($timerCpp -notmatch 'getActiveCrossfades\(\)') {
         $violations.Add('Crossfade gate: timer must use getActiveCrossfades() for completion.')
     }
-    # SPSC round-trip
-    if ($timerCpp -notmatch 'notifyFadeComplete\(') {
-        $violations.Add('Crossfade gate: timer must notifyFadeComplete to SPSC.')
+    # ★ Phase 5 IRFix-R (2026-11-30): 完了通知の producer は DSP/Runtime 側へ移った。
+    #   Timer は atomic ack を poll し、SPSC は診断用に drain するだけである。
+    #   Timer からの notifyFadeComplete 再導入は禁止する（二重 producer になる）。
+    if ($timerCpp -match 'notifyFadeComplete') {
+        $violations.Add('Crossfade gate: timer must not produce fade completion (DSP/Runtime is the producer).')
+    }
+    if ($timerCpp -notmatch 'pollDspCrossfadeCompletionNonRt\s*\(') {
+        $violations.Add('Crossfade gate: timer must poll DSP crossfade completion.')
     }
     if ($timerCpp -notmatch 'consumeCompletedFade\(') {
         $violations.Add('Crossfade gate: timer must consumeCompletedFade from SPSC.')
@@ -79,9 +86,14 @@ if ($null -ne $timerCpp) {
     if ($timerCpp -match 'activeCrossfadeId_') {
         $violations.Add('Crossfade gate: activeCrossfadeId_ must be removed from Timer.cpp.')
     }
-    # 単一前提表明（jassert）
-    if ($timerCpp -notmatch 'jassert\(records\.size\(\)') {
-        $violations.Add('Crossfade gate: timer must assert single-crossfade assumption.')
+    # 単一 producer: completedFadeQueue_ へ push する箇所が 1 つだけであること。
+    #   旧構成の jassert(records.size()) は Timer が完了 producer だった頃の前提であり、
+    #   完了権威が atomic ack へ移った後は CrossfadeRuntime 側の単一 push で担保する。
+    if ($null -ne $crossfadeRuntime) {
+        $pushCount = ([regex]::Matches($crossfadeRuntime, 'completedFadeQueue_\.push')).Count
+        if ($pushCount -ne 1) {
+            $violations.Add("Crossfade gate: completedFadeQueue_ must have exactly one producer (found $pushCount).")
+        }
     }
 }
 

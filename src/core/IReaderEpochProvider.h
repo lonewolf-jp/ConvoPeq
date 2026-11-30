@@ -32,6 +32,23 @@ public:
         return registerReaderThread();
     }
 
+    /** ★ Phase 4A (v3.2.2 §16.6): 事前解決済みのタグ ID で Reader を登録する。
+
+     *  RT 可（文字列・ハッシュ・テーブルを触らない）。
+     *  既定は無タグ登録へ委譲する（ID 未対応の Provider は安全側でタグなし）。
+     */
+    virtual int registerReaderThreadWithTagId(std::uint32_t /*tagId*/) noexcept
+    {
+        return registerReaderThread();
+    }
+
+    /** ★ Phase 4A (v3.2.2 §16.8.8): 呼出し元が現在所有している slot のタグを更新する。
+
+     *  RT 可。認可（tagOwnerThreadId と呼出し元の一致、slot が inactive でないこと）は
+     *  Provider が判定する。既定は no-op（ID 未対応の Provider はタグ更新を無視する）。
+     */
+    virtual void setReaderSlotOwnerTag(int /*readerIndex*/, std::uint32_t /*tagId*/) noexcept {}
+
     /** Try to reserve a specific reader slot. Returns true if successful.
      *
      *  V-11: this path refuses once reader registration has been closed, which is

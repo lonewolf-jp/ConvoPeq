@@ -878,7 +878,7 @@ void testT4 (const std::filesystem::path& base)
     convo::isr::ClosureArtifactExpectation expected;
     expected.runId = convo::isr::runtimeEvidenceRunId();
     expected.runToken = convo::isr::evidenceRunTokenForScope (convo::isr::currentEvidenceScopeId());
-    expected.generatedAtNs = convo::isr::evidenceNowNs();
+    expected.generatedAtNs = convo::isr::evidenceWallClockNs();
     expected.publishTicket = latest > 0 ? latest - 1 : 0;
     expected.closureId = 999u;
     expected.nodeCount = 2u;
@@ -1874,7 +1874,7 @@ void testT21k (const std::filesystem::path& base)
     convo::isr::ClosureArtifactExpectation expected;
     expected.runId = convo::isr::runtimeEvidenceRunId();
     expected.runToken = convo::isr::evidenceRunTokenForScope (convo::isr::currentEvidenceScopeId());
-    expected.generatedAtNs = convo::isr::evidenceNowNs();
+    expected.generatedAtNs = convo::isr::evidenceWallClockNs();
     expected.publishTicket = 99u;
     expected.closureId = 900u;
     expected.nodeCount = 2u;

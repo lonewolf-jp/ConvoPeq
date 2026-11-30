@@ -49,7 +49,8 @@ namespace
 //--------------------------------------------------------------
 SpectrumAnalyzerComponent::SpectrumAnalyzerComponent(AudioEngine& audioEngine)
     : engine(audioEngine),
-      rcuReader(audioEngine.getRetireRouter()),
+      rcuReader(audioEngine.getRetireRouter(),
+                convo::readerTagTable().resolve("SpectrumAnalyzer")),
     fftTimeDomainBuffer(convo::makeAlignedArray<float>(NUM_FFT_POINTS)),
     fftWorkBuffer(convo::makeAlignedArray<float>(NUM_FFT_POINTS * 2))
 {

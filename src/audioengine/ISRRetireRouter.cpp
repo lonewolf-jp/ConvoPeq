@@ -408,6 +408,32 @@ int ISRRetireRouter::registerReaderThread() noexcept
     return provider_->registerReaderThread();
 }
 
+// ★ Phase 4A (v3.2.2 §16.7): タグ付き登録・ID 登録・タグ更新の委譲。
+//   provider_ == nullptr は防御的（既存の register と同じく -1 / no-op）。
+int ISRRetireRouter::registerReaderThreadWithTag(const char* tag) noexcept
+{
+    assert(provider_ != nullptr);
+    if (provider_ == nullptr)
+        return -1;
+    return provider_->registerReaderThreadWithTag(tag);
+}
+
+int ISRRetireRouter::registerReaderThreadWithTagId(std::uint32_t tagId) noexcept
+{
+    assert(provider_ != nullptr);
+    if (provider_ == nullptr)
+        return -1;
+    return provider_->registerReaderThreadWithTagId(tagId);
+}
+
+void ISRRetireRouter::setReaderSlotOwnerTag(int readerIndex, std::uint32_t tagId) noexcept
+{
+    assert(provider_ != nullptr);
+    if (provider_ == nullptr)
+        return;
+    provider_->setReaderSlotOwnerTag(readerIndex, tagId);
+}
+
 bool ISRRetireRouter::reserveReaderThread(int readerIndex) noexcept
 {
     assert(provider_ != nullptr);

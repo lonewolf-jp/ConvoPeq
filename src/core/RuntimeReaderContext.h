@@ -3,6 +3,8 @@
 #include "RCUReader.h"
 #include "ObserveChannel.h"
 
+#include <cstdint>
+
 namespace convo {
 
 // RuntimeReaderContext: RCUReader と ObserveChannel を運用上束縛する軽量コンテキスト。
@@ -21,6 +23,9 @@ namespace convo {
 struct RuntimeReaderContext {
     RCUReader& reader;
     ObserveChannel channel;
+    // ★ Phase 4E: 呼出し箇所ごとの計測タグ（0 = reader の固定タグ）。
+    //   観測専用。slot 所有権・Reader 寿命には使わない。
+    std::uint32_t tagId = 0;
 };
 
 // ヘルパー構築関数（省略記法）

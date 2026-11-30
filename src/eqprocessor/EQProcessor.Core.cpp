@@ -132,6 +132,19 @@ void EQProcessor::driveRetireReclaimNonRt() noexcept
         return;
     }
 
+    driveRetireReclaimCore();
+}
+
+// ★ Phase 3A (P0-A): CoordinatorLoop 専用の Non-RT 入口。
+//   Message Thread 契約（jassert / m_driverOffThreadRejects）は既存入口に閉じ込めたまま、
+//   同じ core を呼ぶ。m_epochAdvancePending / reclaim の安全性条件は core と完全に同一。
+void EQProcessor::driveRetireReclaimFromCoordinatorNonRt() noexcept
+{
+    driveRetireReclaimCore();
+}
+
+void EQProcessor::driveRetireReclaimCore() noexcept
+{
     // (1) pending あり: epoch 前進 + reclaim（publish 理由 = timerPending）
     if (convo::exchangeAtomic(m_epochAdvancePending, false, std::memory_order_acq_rel))
     {
@@ -404,7 +417,7 @@ void EQProcessor::reset()
     //   （P-D2-1: 活性 Read 0 件 / DESIGN_R4_D2D3 §1.1・§1.6）。
 
     // A-closure (reader safety): reader slot held across the load + dereference.
-    const auto readGuard = acquireReadGuard("Core:301");
+    const auto readGuard = acquireReadGuardById(resetReadTagId_);
     if (readGuard.active())
     {
         auto state = loadCurrentState(std::memory_order_acquire); // acquire: exchangeCurrentState/publishCurrentState の release/acq_rel と HB
@@ -658,7 +671,7 @@ juce::ValueTree EQProcessor::getState() const
 {
     // A-closure (reader safety): hold an EBR reader slot BEFORE loading the published
     // state, so a concurrent unlink+retire+reclaim cannot free it mid-read.
-    const auto readGuard = acquireReadGuard("Core:555");
+    const auto readGuard = acquireReadGuardById(getStateReadTagId_);
     if (! readGuard.active())
         return juce::ValueTree ("EQ");   // fail-closed: no protection -> no dereference
 
@@ -810,87 +823,98 @@ void EQProcessor::prepareToPlay(double sampleRate, int newMaxInternalBlockSize)
 
     // A-closure (reader safety): the reader slot covers every state dereference below
     // (state->totalGainDb and createBandNode(i, *loopState)).
-    const auto readGuard = acquireReadGuard("Core:707");
-
-    auto state = loadCurrentState(std::memory_order_acquire); // acquire: exchangeCurrentState/publishCurrentState の release/acq_rel と HB
-
-    smoothTotalGain.reset(sampleRate, SMOOTHING_TIME_SEC);
-    bypassFadeGain.reset(sampleRate, BYPASS_FADE_TIME_SEC);
-
-    if (readGuard.active() && state)
+    // ★ Phase 3A′: この scope は flush の手前で閉じる。prepare 中に enqueue した retire を
+    //   同じ prepare の publish で safe-below にするには、publish が reader 保護の外で
+    //   行われる必要がある（保護中に publish すると minReaderEpoch が旧 epoch のままで、
+    //   解放後も誰も再走査しないため 42〜96 ms 残る）。
     {
-        storeTotalGainDb(state->totalGainDb);
-        smoothTotalGain.setCurrentAndTargetValue(
-            juce::Decibels::decibelsToGain<double>(static_cast<double>(state->totalGainDb)));
-    }
+        const auto readGuard = acquireReadGuardById(prepareReadTagId_);
 
-    std::memset(filterState.data(), 0, sizeof(filterState));
+        auto state = loadCurrentState(std::memory_order_acquire); // acquire: exchangeCurrentState/publishCurrentState の release/acq_rel と HB
 
-    const double sr = sampleRate;
-    convo::publishAtomic(agcAttackCoeff,  std::exp(-1.0 / (sr * AGC_ATTACK_TIME_SEC)),  std::memory_order_release); // release: Processing.cpp の agcAttackCoeff acquire と HB
-    convo::publishAtomic(agcReleaseCoeff, std::exp(-1.0 / (sr * AGC_RELEASE_TIME_SEC)), std::memory_order_release); // release: Processing.cpp の agcReleaseCoeff acquire と HB
-    convo::publishAtomic(agcSmoothCoeff,  std::exp(-1.0 / (sr * AGC_SMOOTH_TIME_SEC)),  std::memory_order_release); // release: Processing.cpp の agcSmoothCoeff acquire と HB
+        smoothTotalGain.reset(sampleRate, SMOOTHING_TIME_SEC);
+        bypassFadeGain.reset(sampleRate, BYPASS_FADE_TIME_SEC);
 
-    if (agcCoeffTableCapacity > 0 && agcAttackCoeffTable && agcReleaseCoeffTable && agcSmoothCoeffTable)
-    {
-        for (int i = 0; i < agcCoeffTableCapacity; ++i)
+        if (readGuard.active() && state)
         {
-            const double n = static_cast<double>(i);
-            agcAttackCoeffTable[i]  = 1.0 - std::exp(-n / (sr * AGC_ATTACK_TIME_SEC));
-            agcReleaseCoeffTable[i] = 1.0 - std::exp(-n / (sr * AGC_RELEASE_TIME_SEC));
-            agcSmoothCoeffTable[i]  = 1.0 - std::exp(-n / (sr * AGC_SMOOTH_TIME_SEC));
+            storeTotalGainDb(state->totalGainDb);
+            smoothTotalGain.setCurrentAndTargetValue(
+                juce::Decibels::decibelsToGain<double>(static_cast<double>(state->totalGainDb)));
         }
-    }
 
-    // ★ work89 R-4 (D-2): AGC atomic publish 削除 — 下記の fetchAdd(agcResetSerial) が
-    //   正常完了時に必ず serial を前進させるため（P-D2-2 ①）、Audio Thread 検知後の
-    //   shadow 自己更新が初期化を担う（DESIGN_R4_D2D3 §1.6）。fetchAdd は削除禁止。
+        std::memset(filterState.data(), 0, sizeof(filterState));
 
-    // ★ work92 B-7b: reset() と同一の CAS 統一（serial 前進 + mask=0）。
-    //   [work89 R-3b] 本 CAS は clobber し得る相手が構造的に存在しない: prepareToPlay の
-    //   呼出経路は DSPCore::prepare()（RuntimeBuilder.cpp:425 fresh DSPCore 生成 →
-    //   :430 prepare → :435 release 後に publish）に限定され、fresh instance の
-    //   bandResetPacked に並行 writer は存在しない（REMEDIATION_PLAN_R123_20260910
-    //   §1.6 P-B1〜P-B4）。live instance への再 prepare 経路は 0 件。
-    {
-        std::uint64_t packed = convo::consumeAtomic(bandResetPacked, std::memory_order_acquire);
-        for (;;)
+        const double sr = sampleRate;
+        convo::publishAtomic(agcAttackCoeff,  std::exp(-1.0 / (sr * AGC_ATTACK_TIME_SEC)),  std::memory_order_release); // release: Processing.cpp の agcAttackCoeff acquire と HB
+        convo::publishAtomic(agcReleaseCoeff, std::exp(-1.0 / (sr * AGC_RELEASE_TIME_SEC)), std::memory_order_release); // release: Processing.cpp の agcReleaseCoeff acquire と HB
+        convo::publishAtomic(agcSmoothCoeff,  std::exp(-1.0 / (sr * AGC_SMOOTH_TIME_SEC)),  std::memory_order_release); // release: Processing.cpp の agcSmoothCoeff acquire と HB
+
+        if (agcCoeffTableCapacity > 0 && agcAttackCoeffTable && agcReleaseCoeffTable && agcSmoothCoeffTable)
         {
-            const auto serial = static_cast<std::uint32_t>(bandResetSerialFromPacked(packed) + 1u);
-            const std::uint64_t desired = makeBandResetPacked(serial, 0u);
-            if (convo::compareExchangeAtomic(bandResetPacked, packed, desired,
-                                             std::memory_order_acq_rel,  // 成功: acq_rel
-                                             std::memory_order_acquire)) // 失敗: acquire — 再観測 retry
-                break;
-        }
-    }
-    convo::fetchAddAtomic(agcResetSerial, static_cast<std::uint64_t>(1), std::memory_order_acq_rel); // increment (not set to 0): so RT agcResetSerialNow != rtSeenAgcResetSerial triggers AGC reset (BUG-065)
-    // ★ work92 B-7a: rt シャドウの Non-RT 直接書込を削除（reset() 側と同一契約）。
-    convo::publishAtomic(activeStructure,
-                         convo::consumeAtomic(requestedStructure, std::memory_order_acquire), // acquire: setFilterStructure の release と HB
-                         std::memory_order_release); // release: Processing.cpp の activeStructure acquire と HB
-
-    const bool requestedBypass = convo::consumeAtomic(bypassRequested, std::memory_order_acquire); // acquire: setBypass の publishAtomic release と HB
-    convo::publishAtomic(bypassed, requestedBypass, std::memory_order_release);                    // release: Processing.cpp の bypassed acquire と HB
-    bypassFadeGain.setCurrentAndTargetValue(requestedBypass ? 0.0 : 1.0);
-
-    if (rateChanged && readGuard.active())
-    {
-        for (int i = 0; i < NUM_BANDS; ++i)
-        {
-            auto loopState = loadCurrentState(std::memory_order_acquire); // acquire: 直前の exchangeCurrentState acq_rel と HB
-            if (loopState)
+            for (int i = 0; i < agcCoeffTableCapacity; ++i)
             {
-                auto newNode = createBandNode(i, *loopState);
-                auto oldNode = exchangeBandNode(i, newNode, std::memory_order_acq_rel); // acq_rel: acquire で先行 load と HB; release で後続 loadBandNode acquire と HB
-                if (oldNode) {
-                    if (!retireBandNodeDeferred(oldNode))
-                        convo::fetchAddAtomic(m_retireDropCount, uint64_t{1}, std::memory_order_relaxed);
-                }
-                activeBandNodes[i] = newNode;
+                const double n = static_cast<double>(i);
+                agcAttackCoeffTable[i]  = 1.0 - std::exp(-n / (sr * AGC_ATTACK_TIME_SEC));
+                agcReleaseCoeffTable[i] = 1.0 - std::exp(-n / (sr * AGC_RELEASE_TIME_SEC));
+                agcSmoothCoeffTable[i]  = 1.0 - std::exp(-n / (sr * AGC_SMOOTH_TIME_SEC));
             }
         }
-    }
+
+        // ★ work89 R-4 (D-2): AGC atomic publish 削除 — 下記の fetchAdd(agcResetSerial) が
+        //   正常完了時に必ず serial を前進させるため（P-D2-2 ①）、Audio Thread 検知後の
+        //   shadow 自己更新が初期化を担う（DESIGN_R4_D2D3 §1.6）。fetchAdd は削除禁止。
+
+        // ★ work92 B-7b: reset() と同一の CAS 統一（serial 前進 + mask=0）。
+        //   [work89 R-3b] 本 CAS は clobber し得る相手が構造的に存在しない: prepareToPlay の
+        //   呼出経路は DSPCore::prepare()（RuntimeBuilder.cpp:425 fresh DSPCore 生成 →
+        //   :430 prepare → :435 release 後に publish）に限定され、fresh instance の
+        //   bandResetPacked に並行 writer は存在しない（REMEDIATION_PLAN_R123_20260910
+        //   §1.6 P-B1〜P-B4）。live instance への再 prepare 経路は 0 件。
+        {
+            std::uint64_t packed = convo::consumeAtomic(bandResetPacked, std::memory_order_acquire);
+            for (;;)
+            {
+                const auto serial = static_cast<std::uint32_t>(bandResetSerialFromPacked(packed) + 1u);
+                const std::uint64_t desired = makeBandResetPacked(serial, 0u);
+                if (convo::compareExchangeAtomic(bandResetPacked, packed, desired,
+                                                 std::memory_order_acq_rel,  // 成功: acq_rel
+                                                 std::memory_order_acquire)) // 失敗: acquire — 再観測 retry
+                    break;
+            }
+        }
+        convo::fetchAddAtomic(agcResetSerial, static_cast<std::uint64_t>(1), std::memory_order_acq_rel); // increment (not set to 0): so RT agcResetSerialNow != rtSeenAgcResetSerial triggers AGC reset (BUG-065)
+        // ★ work92 B-7a: rt シャドウの Non-RT 直接書込を削除（reset() 側と同一契約）。
+        convo::publishAtomic(activeStructure,
+                             convo::consumeAtomic(requestedStructure, std::memory_order_acquire), // acquire: setFilterStructure の release と HB
+                             std::memory_order_release); // release: Processing.cpp の activeStructure acquire と HB
+
+        const bool requestedBypass = convo::consumeAtomic(bypassRequested, std::memory_order_acquire); // acquire: setBypass の publishAtomic release と HB
+        convo::publishAtomic(bypassed, requestedBypass, std::memory_order_release);                    // release: Processing.cpp の bypassed acquire と HB
+        bypassFadeGain.setCurrentAndTargetValue(requestedBypass ? 0.0 : 1.0);
+
+        if (rateChanged && readGuard.active())
+        {
+            for (int i = 0; i < NUM_BANDS; ++i)
+            {
+                auto loopState = loadCurrentState(std::memory_order_acquire); // acquire: 直前の exchangeCurrentState acq_rel と HB
+                if (loopState)
+                {
+                    auto newNode = createBandNode(i, *loopState);
+                    auto oldNode = exchangeBandNode(i, newNode, std::memory_order_acq_rel); // acq_rel: acquire で先行 load と HB; release で後続 loadBandNode acquire と HB
+                    if (oldNode) {
+                        if (!retireBandNodeDeferred(oldNode))
+                            convo::fetchAddAtomic(m_retireDropCount, uint64_t{1}, std::memory_order_relaxed);
+                    }
+                    activeBandNodes[i] = newNode;
+                    // ★ Phase 3A′: prepare で旧 BandNode を retire したことを pending として
+                    //   記録する。これが無いと、rate change の prepare で enqueue した entry は
+                    //   pending=false のまま残り、flush が publish しないため回収されない。
+                    convo::publishAtomic(m_epochAdvancePending, true, std::memory_order_release);
+                }
+            }
+        }
+
+    }   // readGuard scope end（publish は保護の外）
 
     // [P1-14] 保留中の advanceEpoch を一括実行
     // ★ 段階① v2: publish 理由を引数で明示（prepareToPlay 経由）
@@ -929,7 +953,7 @@ EQProcessor::EQState* EQProcessor::getEQState() const
 float EQProcessor::getTotalGain() const
 {
     // A-closure (reader safety): reader slot held across load + dereference.
-    const auto readGuard = acquireReadGuard("Core:825");
+    const auto readGuard = acquireReadGuardById(getTotalGainReadTagId_);
     if (! readGuard.active()) return 0.0f;
 
     auto state = loadCurrentState(std::memory_order_acquire); // acquire: exchangeCurrentState/publishCurrentState の release/acq_rel と HB
@@ -941,7 +965,7 @@ EQBandType EQProcessor::getBandType(int band) const
 {
     if (band < 0 || band >= NUM_BANDS) return EQBandType::Peaking;
 
-    const auto readGuard = acquireReadGuard("Core:837");
+    const auto readGuard = acquireReadGuardById(getBandTypeReadTagId_);
     if (! readGuard.active()) return EQBandType::Peaking;
 
     auto state = loadCurrentState(std::memory_order_acquire); // acquire: exchangeCurrentState/publishCurrentState の release/acq_rel と HB
@@ -953,7 +977,7 @@ EQChannelMode EQProcessor::getBandChannelMode(int band) const
 {
     if (band < 0 || band >= NUM_BANDS) return EQChannelMode::Stereo;
 
-    const auto readGuard = acquireReadGuard("Core:849");
+    const auto readGuard = acquireReadGuardById(getBandChannelModeReadTagId_);
     if (! readGuard.active()) return EQChannelMode::Stereo;
 
     auto state = loadCurrentState(std::memory_order_acquire); // acquire: exchangeCurrentState/publishCurrentState の release/acq_rel と HB
@@ -971,7 +995,7 @@ EQBandParams EQProcessor::getBandParams(int band) const
     if (band < 0 || band >= NUM_BANDS) return {};
 
     // A-closure (reader safety): reader slot held across load + dereference.
-    const auto readGuard = acquireReadGuard("Core:867");
+    const auto readGuard = acquireReadGuardById(getBandParamsReadTagId_);
     if (! readGuard.active()) return {};
 
     auto state = loadCurrentState(std::memory_order_acquire); // acquire: exchangeCurrentState/publishCurrentState の release/acq_rel と HB

@@ -17,6 +17,7 @@
 //     IPP CPU ディスパッチテーブルの確定を保証する。
 //============================================================================
 #include "MainApplication.h"
+#include "AppDataRoot.h"       // ★ Phase 4E: 設定ルートの単一解決点
 #include "MainWindow.h"
 #include "MKLRealTimeSetup.h"
 #include "CpuFeatureCheck.h" // ★ [P0-1] AVX2 ランタイム検出
@@ -146,14 +147,37 @@ void MainApplication::initialise(const juce::String& commandLine)
         return;
     }
 
+    // ★ Phase 4E: 解決されたアプリケーションデータルートを表示するだけのモード。
+    //   ディレクトリを作らない（実 APPDATA に副作用を出さない）ため、隔離検証で使う。
+    if (commandLine.contains("--print-appdata-root"))
+    {
+        const auto root = convo::appDataRootWithoutCreate();
+        const juce::String line = juce::String("[print-appdata-root] ") + root.getFullPathName();
+        std::puts(line.toRawUTF8());
+        juce::Logger::writeToLog(line);
+
+        // GUI サブシステムでは stdout が無いことがあるため、任意でファイルにも書く。
+        const juce::String outKey("--print-appdata-root-out=");
+        const int outMarker = commandLine.indexOf(outKey);
+        if (outMarker >= 0)
+        {
+            auto value = commandLine.substring(outMarker + outKey.length())
+                             .upToFirstOccurrenceOf(" ", false, false)
+                             .unquoted();
+            if (value.isNotEmpty())
+                juce::File(value).replaceWithText(root.getFullPathName() + "\n");
+        }
+
+        juce::JUCEApplicationBase::quit();
+        return;
+    }
+
     // ★ B-15: 学習係数ファイルの明示移行。version 無しのファイルを atanh で
     //   旧形式から戻し、version=2 として保存する（バックアップ付き・原子的置換）。
     //   自動では行わない。ユーザー／管理者がこのフラグを明示したときだけ実行する。
     if (commandLine.contains("--migrate-learned-state"))
     {
-        const auto stateFile = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-                                   .getChildFile("ConvoPeq")
-                                   .getChildFile("learned_state.xml");
+        const auto stateFile = convo::appDataRoot().getChildFile("learned_state.xml");
         const auto result = convo::learnedstate::migrateFile(stateFile);
         const juce::String cliLine = juce::String("[migrate-learned-state] ")
             + (result.ok ? (result.changed ? "migrated" : "no-change") : "failed")

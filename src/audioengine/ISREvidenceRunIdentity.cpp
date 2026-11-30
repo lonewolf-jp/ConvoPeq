@@ -97,4 +97,18 @@ std::uint64_t evidenceNowNs() noexcept
             .count());
 }
 
+// ★ Phase 3A (P1-A): 証跡の生成時刻は Unix epoch。duration は evidenceNowNs()（steady）のまま。
+std::uint64_t evidenceWallClockNs() noexcept
+{
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+}
+
+const char* evidenceClockDomainName() noexcept
+{
+    return "unix-epoch-ns";
+}
+
 }  // namespace convo::isr

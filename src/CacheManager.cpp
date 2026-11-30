@@ -1,4 +1,5 @@
 #include "CacheManager.h"
+#include "AppDataRoot.h"       // ★ Phase 4E: 設定ルートの単一解決点
 
 #include <algorithm>
 #include <cmath>
@@ -120,9 +121,7 @@ juce::File CacheManager::getCacheDirectory() const
 {
     auto dir = (cacheDirectoryOverride != juce::File())
                    ? cacheDirectoryOverride
-                   : juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-                         .getChildFile("ConvoPeq")
-                         .getChildFile("IRCache");
+                   : convo::appDataRoot().getChildFile("IRCache");
     if (!dir.exists())
      {
          auto result = dir.createDirectory();

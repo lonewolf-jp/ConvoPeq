@@ -78,6 +78,7 @@ std::string ClosureGraphWalker::renderClosureArtifact (const PayloadClosureDescr
     json << "  \"buildMode\": \"" << buildModeName() << "\",\n";
     json << "  \"timestamp_ns\": " << metadata.generatedAtNs << ",\n";
     json << "  \"generatedAtNs\": " << metadata.generatedAtNs << ",\n";
+    json << "  \"clockDomain\": \"unix-epoch-ns\",\n";   // ★ P1-A
     std::string runIdEscaped;
     appendJsonEscaped (runIdEscaped, metadata.runId);
     json << "  \"runId\": \"" << runIdEscaped << "\",\n";

@@ -1540,7 +1540,9 @@ public: // Added for AudioEngine access
     // ★ domain tag (v2.9): reader 専用。退役キューは使わないため「意図的に未特定」。
     convo::EpochDomain m_epochDomain { convo::RetireDomainId::Unknown };
     // DSP_THREAD_STATE: Audio Thread process() で使用するRCU reader。
-    convo::RCUReader runtimeRcuReader { m_epochDomain };
+    // ★ Phase 4A (v3.2.2 §16.8.4): タグは "ConvolverRuntime" を ctor で解決する。
+    convo::RCUReader runtimeRcuReader { m_epochDomain,
+                                        convo::readerTagTable().resolve ("ConvolverRuntime") };
 
     void retireStereoConvolver(StereoConvolver* conv, uint64_t retireEpoch);
 

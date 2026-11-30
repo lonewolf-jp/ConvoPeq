@@ -25,6 +25,7 @@ namespace convo::isr {
 // ★ P1-C: AudioThread → Timer へ渡す完了イベント
 struct CompletedFadeEvent {
     CrossfadeId id;
+    uint64_t    crossfadeGeneration;
     uint64_t    completedTimestampUs;
 };
 static_assert(std::is_trivially_copyable_v<CompletedFadeEvent>,
@@ -34,8 +35,10 @@ class CrossfadeRuntime {
 public:
     CrossfadeRuntime() noexcept = default;
 
-    // start: DSPTransition::onPublishCompleted() から呼ばれる
-    void start(double fadeTimeSec, double sampleRate) noexcept
+    // start: DSPTransition::onPublishCompleted() から呼ばれる。
+    // 戻り値はこの crossfade の execution generation。RT は block 開始時に読み、
+    // ramp 完了 ack に同じ値を載せる（Timer はこの値で active record を照合する）。
+    uint64_t start(double fadeTimeSec, double sampleRate) noexcept
     {
         gain_.reset(sampleRate, std::max(0.001, fadeTimeSec));
         // ★ BUG-028 fix (work88): gain_.setCurrentAndTargetValue(0.0) を削除。
@@ -45,6 +48,9 @@ public:
         //   armCrossfadeIfPending（AudioEngine.h:3878）の setTargetValue(1.0) で駆動する。
         //   gain_.reset() のみ維持（totalSteps のみ設定 — prepareToPlay 相当）。
         convo::publishAtomic(pending_, true, std::memory_order_release);
+        convo::publishAtomic(rampCompletedGeneration_, uint64_t{0}, std::memory_order_release);
+        convo::publishAtomic(abortRequestedGeneration_, uint64_t{0}, std::memory_order_release);
+        convo::publishAtomic(abortAcknowledgedGeneration_, uint64_t{0}, std::memory_order_release);
         convo::publishAtomic(queuedFadeTimeSec_, fadeTimeSec, std::memory_order_release);
         convo::publishAtomic(useDryAsOld_, false, std::memory_order_release);
         convo::publishAtomic(firstIrDryPending_, false, std::memory_order_release);
@@ -55,23 +61,14 @@ public:
         // ★ P1 hardening (BUG-028 五次レビュー §8): block-boundary semantic consistency の anchor。
         //   start()/complete() の複数 atomic publish が「一貫した batch」として消費されることを
         //   generation の変化で検出可能にする。
-        bumpCrossfadeGeneration();
+        const auto generation = bumpCrossfadeGeneration();
         // activeCrossfadeId_ は触らない — CrossfadeAuthorityRuntime の権威
+        return generation;
     }
 
-    // ★ P1-C: AudioThread から呼ばれる完了通知
-    //   DSPTransition または fade advancement ロジック内で、
-    //   クロスフェード完了を検出したらこのメソッドを呼ぶ。
-    void notifyFadeComplete(CrossfadeId id) noexcept
-    {
-        CompletedFadeEvent ev{id, getCurrentTimeUs()};
-        if (!completedFadeQueue_.push(ev))
-        {
-            // ★ Queue full → drop count increment
-            convo::fetchAddAtomic(crossfadeEventDropCount_, uint64_t{1},
-                std::memory_order_release);
-        }
-    }
+    // ★ P1-C: Timer 側で完了イベントを消費（診断用。完了権威は atomic ack）。
+    //   Producer は AudioThread の notifyRampComplete() だけである。
+    //   Timer は push しない（SPSC の単一 Producer 契約を維持）。
 
     // ★ P1-C: Timer 側で完了イベントを消費
     [[nodiscard]] bool consumeCompletedFade(CompletedFadeEvent& ev) noexcept
@@ -80,16 +77,67 @@ public:
     }
 
     // ★ D132 (M2): RT 側 ramp 完了検出（LinearRamp remaining 1→0 エッジで exactly-once 呼び出し）。
-    //   identity 非携帯の純シグナル — Timer が fading slot CAS で DSPCore* を取得し、
-    //   receipt で交叉検証して retire する（D129-1/D129-2 契約: ramp 完了 ≠ retire 許可）。
-    void notifyRampComplete() noexcept
+    //   generation は RT が block 開始時に捕捉した値。atomic ack は Queue drop の影響を受けない。
+    //   Timer はこの ack と CrossfadeAuthority の active record を照合する。
+    void notifyRampComplete(uint64_t generation) noexcept
     {
-        CompletedFadeEvent ev{ CrossfadeId{0}, getCurrentTimeUs() };
+        if (generation != 0)
+            convo::publishAtomic(rampCompletedGeneration_, generation, std::memory_order_release);
+        CompletedFadeEvent ev{ CrossfadeId{0}, generation, getCurrentTimeUs() };
         if (!completedFadeQueue_.push(ev))
         {
             convo::fetchAddAtomic(crossfadeEventDropCount_, uint64_t{1},
                 std::memory_order_release);
         }
+    }
+
+    [[nodiscard]] uint64_t rampCompletedGeneration() const noexcept
+    {
+        return convo::consumeAtomic(rampCompletedGeneration_, std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool isRampCompleteAckFor(uint64_t generation) const noexcept
+    {
+        return generation != 0 && rampCompletedGeneration() == generation;
+    }
+
+    // ★ Watchdog は「時間経過で完了」ではなく、AudioThread に安全な中断を要求する。
+    //   AudioThread は fading DSP を使わない block の終端で generation を ack する。
+    void requestAbort(uint64_t generation) noexcept
+    {
+        if (generation != 0)
+            convo::publishAtomic(abortRequestedGeneration_, generation, std::memory_order_release);
+    }
+
+    [[nodiscard]] uint64_t abortRequestedGeneration() const noexcept
+    {
+        return convo::consumeAtomic(abortRequestedGeneration_, std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool isAbortRequestedFor(uint64_t generation) const noexcept
+    {
+        return generation != 0 && abortRequestedGeneration() == generation;
+    }
+
+    void acknowledgeAbort(uint64_t generation) noexcept
+    {
+        if (generation != 0)
+            convo::publishAtomic(abortAcknowledgedGeneration_, generation, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool isAbortAckFor(uint64_t generation) const noexcept
+    {
+        return generation != 0
+            && convo::consumeAtomic(abortAcknowledgedGeneration_, std::memory_order_acquire) == generation;
+    }
+
+    // ★ Phase 5 Gate 3: 完了権威の単一判定。
+    //   ramp 実走の完了 ack か、Watchdog 要求に対する安全中断 ack のどちらかだけを完了として扱う。
+    //   「時間が経過した」だけでは完了にしない（Timer はこの関数だけを見る）。
+    [[nodiscard]] bool isCompletionAcknowledgedFor(uint64_t generation) const noexcept
+    {
+        return isRampCompleteAckFor(generation)
+            || (isAbortRequestedFor(generation) && isAbortAckFor(generation));
     }
 
     // ★ Practical-2: 開始からの経過時間（Timeout 監視用）
@@ -129,6 +177,9 @@ public:
         convo::publishAtomic(firstIrDryDone_, false, std::memory_order_release);
         convo::publishAtomic(queuedFadeTimeSec_, 0.030, std::memory_order_release);
         convo::publishAtomic(fadeStartTimestampUs_, 0, std::memory_order_release);
+        convo::publishAtomic(rampCompletedGeneration_, uint64_t{0}, std::memory_order_release);
+        convo::publishAtomic(abortRequestedGeneration_, uint64_t{0}, std::memory_order_release);
+        convo::publishAtomic(abortAcknowledgedGeneration_, uint64_t{0}, std::memory_order_release);
         // ★ P1 hardening (BUG-028 五次レビュー §8): block-boundary consistency anchor。
         bumpCrossfadeGeneration();
         // ★ 五次レビュー §8: dryScaleGain_.setCurrentAndTargetValue(1.0) は追加しない
@@ -148,6 +199,9 @@ public:
         convo::publishAtomic(queuedFadeTimeSec_, 0.030, std::memory_order_release);
         convo::publishAtomic(dryScaleTarget_, 1.0, std::memory_order_release);
         convo::publishAtomic(fadeStartTimestampUs_, 0, std::memory_order_release);
+        convo::publishAtomic(rampCompletedGeneration_, uint64_t{0}, std::memory_order_release);
+        convo::publishAtomic(abortRequestedGeneration_, uint64_t{0}, std::memory_order_release);
+        convo::publishAtomic(abortAcknowledgedGeneration_, uint64_t{0}, std::memory_order_release);
         gain_.setCurrentAndTargetValue(1.0);
         dryScaleGain_.setCurrentAndTargetValue(1.0);
         // ★ SPSC キューを空に
@@ -203,10 +257,11 @@ public:
 private:
     // ★ P1 hardening (BUG-028 五次レビュー §8): crossfade batch 完了 anchor。
     //   start()/complete() の末尾で increment して publish（release）。
-    void bumpCrossfadeGeneration() noexcept
+    uint64_t bumpCrossfadeGeneration() noexcept
     {
         const auto next = convo::consumeAtomic(crossfadeGeneration_, std::memory_order_relaxed) + 1;
         convo::publishAtomic(crossfadeGeneration_, next, std::memory_order_release);
+        return next;
     }
 
     std::atomic<bool> pending_{ false };
@@ -220,6 +275,9 @@ private:
     // ★ P1 hardening (BUG-028 五次レビュー §8): block-boundary consistency anchor。
     //   start()/complete() の atomic batch publish の完了を表す単調増加カウンタ。
     std::atomic<uint64_t> crossfadeGeneration_{ 0 };
+    std::atomic<uint64_t> rampCompletedGeneration_{ 0 };
+    std::atomic<uint64_t> abortRequestedGeneration_{ 0 };
+    std::atomic<uint64_t> abortAcknowledgedGeneration_{ 0 };
     convo::LinearRamp gain_;
     convo::LinearRamp dryScaleGain_;
     // ★ P1-C: SPSC 完了イベントキュー（AudioThread → Timer）

@@ -3,6 +3,7 @@
 #include "IReaderEpochProvider.h"
 #include "IRetireProvider.h"
 #include "IPublicationProvider.h"
+#include "ReaderTagCell.h"
 
 //==============================================================================
 // IEpochProvider.h — Combined EBR (Epoch-Based Reclamation) abstract interface.
@@ -20,6 +21,14 @@ struct ReaderSlotDetail {
     uint32_t depth{0};
     uint64_t residencyTimeUs{0};
     bool active{false};
+    // ★ Phase 4A (v3.2.2 §16.5.1): タグ所有者とタグの解決結果。
+    //   ownerThreadId は EBR の所有権（reacquire の検証）、tagOwnerThreadId は
+    //   タグ更新の認可（診断専用）。既存 4 フィールドのオフセットは変えない。
+    uint64_t ownerThreadId{0};
+    uint64_t tagOwnerThreadId{0};
+    ReaderTagState ownerTagState{ReaderTagState::Unset};
+    uint64_t ownerTagSeq{0};
+    char ownerTag[32]{};
 };
 
 // ★ Practical-1/6/8: Reader Stuck 診断情報
@@ -37,6 +46,9 @@ struct StuckReaderInfo {
     uint64_t residencyTimeUs{0}; // ★ Practical-8: 実時間ベース滞留時間
     char ownerTag[32]{};         // ★ work37 9.42: Reader 所有者タグ（"AudioThread"等）
     uint64_t ownerThreadId{0};   // ★ work37 9.42: std::thread::id ハッシュ
+    // ★ Phase 4A (v3.2.2): 診断用のタグ解決状態。既存フィールドのオフセットは変えず末尾に追加する。
+    ReaderTagState ownerTagState{ReaderTagState::Unset};
+    uint64_t ownerTagSeq{0};
 };
 
 class IEpochProvider : public IReaderEpochProvider,

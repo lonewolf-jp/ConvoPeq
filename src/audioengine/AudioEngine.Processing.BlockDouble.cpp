@@ -341,6 +341,10 @@ void AudioEngine::processBlockDouble (juce::AudioBuffer<double>& buffer)
 
     // --- クロスフェード開始時: スナップショット取得・RT競合ゼロ設計 ---
     DSPCore* fading = resolveFadingRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandleRef);
+
+    // ★ Phase 5 Gate 3: 安全中断要求を delay gate より前に処理する（fading を参照しない block へ）。
+    (void) acknowledgeCrossfadeAbortIfRequestedRT();
+
     const auto& preparedCrossfade = authority.preparedCrossfade;
     bool useDryAsOld = preparedCrossfade.useDryAsOld || preparedCrossfade.firstIrDryCrossfadePending;
     if (fading != nullptr && fading == dsp)
@@ -380,8 +384,12 @@ void AudioEngine::processBlockDouble (juce::AudioBuffer<double>& buffer)
     t1_dspStartUs = convo::getCurrentTimeUs();
 #endif
 
+    // ★ Phase 5 Gate 3: ramp 完了エッジ検出用（block 開始時の smoothing 状態）。
+    //   float パスと同一の契約。従来の double パスは notifyRampComplete を呼んでおらず、
+    //   CLI（processBlockDouble）で crossfade 完了 ack が永久に発行されなかった。
+    const bool crossfadeWasSmoothing = crossfadeRuntime_.getGain().isSmoothing();
     const bool canCrossfade = (fading != nullptr || useDryAsOld)
-        && crossfadeRuntime_.getGain().isSmoothing()
+        && crossfadeWasSmoothing
         && dspCrossfadeDoubleBuffer.getNumChannels() >= 2
         && dspCrossfadeDoubleBuffer.getNumSamples() >= numSamples;
 
@@ -458,6 +466,10 @@ void AudioEngine::processBlockDouble (juce::AudioBuffer<double>& buffer)
         //   dryScaleGain_ を crossfade 完了後に 1.0 へリセットする（RT スレッド所有 LinearRamp —
         //   RT 安全）。未リセットだと次回 crossfade の getNextValue() が stale 値から開始し得る。
         finalizeCrossfadeMixPath(dsp, fading, true);
+
+        // ★ Phase 5 Gate 3: ramp 完了エッジ（remaining 1→0）で exactly-once ack。
+        if (crossfadeWasSmoothing && !crossfadeRuntime_.getGain().isSmoothing())
+            crossfadeRuntime_.notifyRampComplete(dspCrossfadeGenerationAtArm_RT);
     }
     else
     {

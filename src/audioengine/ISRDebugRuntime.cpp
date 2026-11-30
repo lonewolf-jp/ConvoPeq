@@ -158,7 +158,7 @@ bool DebugRuntime::emitRetireLatencyReport()
     input.runId = runtimeEvidenceRunId();
     // ★ 段階3修正 (Minor 1): 前回プロセスの artifact を今回 run の測定と誤認しないための識別子。
     input.processToken = evidenceProcessToken();
-    input.generatedAtNs = evidenceNowNs();
+    input.generatedAtNs = evidenceWallClockNs();   // ★ P1-A: epoch ns
 
     return writeRetireLatencyReportAtomic (evidenceRoot() / "retire_latency_report.json",
                                            buildRetireLatencyReportJson (input));
@@ -203,7 +203,7 @@ void DebugRuntime::emitFinalViolationReport()
         //   食い違う原因だった。同一 run でも書き直し前の値を引き継がない）。
         hbVerifier_.setTraceRuntime (&hbTraceRuntime_);
         hbVerifier_.emitViolationReport (hbPath);
-        convo::isr::reapplyRuntimeMetadata (hbPath, runtimeEvidenceRunId(), evidenceNowNs());
+        convo::isr::reapplyRuntimeMetadata (hbPath, runtimeEvidenceRunId(), evidenceWallClockNs());   // ★ P1-A: epoch ns
     }
 
     // ★ 段階3: 最終 drain 後の runtime stage で retire latency レポートも更新する。

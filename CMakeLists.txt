@@ -816,6 +816,35 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     add_test(NAME DomainTagTests
         COMMAND DomainTagTests)
 
+    # ★ Phase 3A (P0-A): CoordinatorLoop の retire epoch 前進ゲート（JUCE 非依存）。
+    #   同一 head への前進 1 回・tuple 変化での再前進・失敗時の再試行可能性を固定する。
+    add_executable(CoordinatorRetireAdvanceGateTests
+        src/tests/CoordinatorRetireAdvanceGateTests.cpp
+    )
+    target_compile_features(CoordinatorRetireAdvanceGateTests PRIVATE cxx_std_20)
+    target_include_directories(CoordinatorRetireAdvanceGateTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/audioengine
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    )
+    add_test(NAME CoordinatorRetireAdvanceGateTests
+        COMMAND CoordinatorRetireAdvanceGateTests)
+
+    # ★ Phase 3A (P0-A): Coordinator 専用 RCUReader の契約（reader grace / idle / join 競合）。
+    add_executable(CoordinatorReaderContractTests
+        src/tests/CoordinatorReaderContractTests.cpp
+    )
+    target_compile_features(CoordinatorReaderContractTests PRIVATE cxx_std_20)
+    target_include_directories(CoordinatorReaderContractTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/audioengine
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    )
+    add_test(NAME CoordinatorReaderContractTests
+        COMMAND CoordinatorReaderContractTests)
+
     # ★ work88 (FUTURE-10 前提 0): MpscBoundedRing 単体テスト（Vyukov bounded MPSC）
     #   1/N producers・queue full・FIFO・producer hole・cross-type FIFO を検証
     add_executable(MpscBoundedRingTests
@@ -939,6 +968,94 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     target_compile_features(Fix55ContractTests PRIVATE cxx_std_20)
     target_compile_options(Fix55ContractTests PRIVATE /EHsc /utf-8)
     add_test(NAME Fix55ContractTests COMMAND Fix55ContractTests)
+
+    # ★ Phase 4A (2026-11-28 Owner 承認: Phase 4 設計 v3.2.2 §16.10)
+    #   Reader 識別タグの不変テーブル契約（T61〜T65 / T73 / T74 / T87）。JUCE 非依存。
+    add_executable(ReaderTagTableTests
+        src/tests/ReaderTagTableTests.cpp
+    )
+    target_include_directories(ReaderTagTableTests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_compile_features(ReaderTagTableTests PRIVATE cxx_std_20)
+    target_compile_options(ReaderTagTableTests PRIVATE /EHsc /utf-8)
+    add_test(NAME ReaderTagTableTests COMMAND ReaderTagTableTests)
+
+    # ★ Phase 4A (2026-11-28 Owner 承認: Phase 4 設計 v3.2.2 §16.10)
+    #   計測レジストリ／witness の契約（T52〜T56 / T66〜T69 / T72）。JUCE 非依存。
+    add_executable(ReaderMeasureRegistryTests
+        src/tests/ReaderMeasureRegistryTests.cpp
+    )
+    target_include_directories(ReaderMeasureRegistryTests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_compile_features(ReaderMeasureRegistryTests PRIVATE cxx_std_20)
+    target_compile_options(ReaderMeasureRegistryTests PRIVATE /EHsc /utf-8)
+    # ★ 監査修正 2 (2026-11-28): readWitness の 2 巡目を決定的に作るテスト専用 seam。
+    #   製品ビルドには seam の変数も関数も存在しない。
+    target_compile_definitions(ReaderMeasureRegistryTests PRIVATE CONVOPEQ_READER_MEASURE_TEST_SEAMS=1)
+    add_test(NAME ReaderMeasureRegistryTests COMMAND ReaderMeasureRegistryTests)
+
+    # ★ Phase 4A (2026-11-28 Owner 承認: Phase 4 設計 v3.2.2 §16.10)
+    #   T70（Router の Fake Provider 委譲）/ T71（ScopedEpochReader のキャッシュ契約）/
+    #   T75（RCUReader の ID 入口）と、監査修正 5（キャッシュ全杯時の depth 1）。
+    #   ISRRetireRouter.cpp をコンパイルするため RetireGraceSemanticsTests と同じ最小リンク集合。
+    add_executable(ReaderTagEntryTests
+        src/tests/ReaderTagEntryTests.cpp
+        src/audioengine/ISRRetireRouter.cpp
+    )
+    target_include_directories(ReaderTagEntryTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/audioengine
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/ConvoPeq_artefacts/JuceLibraryCode
+        ${CMAKE_CURRENT_SOURCE_DIR}/JUCE/modules
+    )
+    target_link_libraries(ReaderTagEntryTests PRIVATE juce::juce_core juce::juce_gui_extra juce::juce_gui_basics r8brain)
+    add_dependencies(ReaderTagEntryTests ConvoPeq)
+    target_compile_definitions(ReaderTagEntryTests PRIVATE
+        JUCE_DSP_USE_INTEL_MKL=1
+        CONVOPEQ_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+        NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
+        _UNICODE UNICODE
+    )
+    target_include_directories(ReaderTagEntryTests SYSTEM PRIVATE "$ENV{MKLROOT}/include")
+    target_compile_features(ReaderTagEntryTests PRIVATE cxx_std_20)
+    target_compile_options(ReaderTagEntryTests PRIVATE /EHsc /utf-8)
+    add_test(NAME ReaderTagEntryTests COMMAND ReaderTagEntryTests)
+
+    # ★ Phase 5 Gate 2B (2026-11-28 Owner 承認): Pending Publish Pin の所有権・寿命契約。
+    #   Receipt timeout を解放条件にしないこと、Shutdown の join 成功だけが全件回収点であることを、
+    #   実物の PendingPublishPinRegistry / PublishReceiptWaiter とソース契約で固定する。
+    add_executable(PendingPublishPinRegistryTests
+        src/tests/PendingPublishPinRegistryTests.cpp
+        src/audioengine/ISRDSPHandle.cpp
+    )
+    target_include_directories(PendingPublishPinRegistryTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/audioengine
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/eqprocessor
+        ${CMAKE_CURRENT_SOURCE_DIR}/r8brain-free-src
+        ${CMAKE_BINARY_DIR}/ConvoPeq_artefacts/JuceLibraryCode
+        ${CMAKE_CURRENT_SOURCE_DIR}/JUCE/modules
+    )
+    target_link_libraries(PendingPublishPinRegistryTests PRIVATE juce::juce_core juce::juce_gui_extra juce::juce_gui_basics r8brain)
+    add_dependencies(PendingPublishPinRegistryTests ConvoPeq)
+    target_compile_definitions(PendingPublishPinRegistryTests PRIVATE
+        JUCE_DSP_USE_INTEL_MKL=1
+        CONVOPEQ_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+        NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
+        _UNICODE UNICODE
+    )
+    target_include_directories(PendingPublishPinRegistryTests SYSTEM PRIVATE "$ENV{MKLROOT}/include")
+    if(DEFINED ENV{IPPROOT})
+        target_include_directories(PendingPublishPinRegistryTests SYSTEM PRIVATE "$ENV{IPPROOT}/include")
+    endif()
+    if(TARGET IPP::ippcore)
+        target_link_libraries(PendingPublishPinRegistryTests PRIVATE IPP::ippcore IPP::ipps)
+    endif()
+    target_compile_features(PendingPublishPinRegistryTests PRIVATE cxx_std_20)
+    target_compile_options(PendingPublishPinRegistryTests PRIVATE /EHsc /utf-8)
+    add_test(NAME PendingPublishPinRegistryTests COMMAND PendingPublishPinRegistryTests)
 
     # ★ Week2: boundExcessDb 分布測定ベンチマーク
     #   JUCE/MKL に依存しない純粋数学ベンチマーク。
@@ -1254,6 +1371,7 @@ if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
         set_target_properties(RebuildAdmissionRegressionTests PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
         set_target_properties(BuildInputSemanticContractTests PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
         set_target_properties(D8_2_B_2_Tests PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+        set_target_properties(ReaderTagEntryTests PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
     endif()
 
     # テストターゲットに /EHsc を追加（例外処理を有効化）
@@ -2811,6 +2929,7 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     src/tests/AudioEngineHarness/V11EngineRetireProtectionTests.cpp
         src/tests/AudioEngineHarness/STG9ReclaimAccountingTests.cpp
         src/tests/AudioEngineHarness/STG11D18CrossfadeTests.cpp
+        src/tests/AudioEngineHarness/Phase5Gate3CrossfadeTests.cpp
         src/tests/AudioEngineHarness/STG11EQRetireTests.cpp
         src/tests/STG11D2SnapshotRetireTests.cpp
         src/tests/AudioEngineHarness/STG11D3AffinityFailureTests.cpp
@@ -3143,6 +3262,9 @@ if(ENABLE_ASAN)
         STG11EQRetireTests
         STG11D2SnapshotRetireTests
         TerminalTelemetryContractTests
+        ReaderTagTableTests
+        ReaderMeasureRegistryTests
+        ReaderTagEntryTests
         # ★ C-43: these four were the only test targets missing from the ASan list.
         AdmissionPackedStateTests
         DrainContractTests
