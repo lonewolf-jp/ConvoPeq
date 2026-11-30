@@ -696,16 +696,18 @@ public:
     //     identity = (slotIndex, sequence, epoch)。slotIndex と sequence は「同じ物理 entry か」の
     //     判定に使う（epoch だけでは同一性を保証できない）。**失敗時は out 引数を一切書かない**
     //     （推定値を返さない契約）。epoch/type/domain で identity を代用してはならない。
+    // ★ 2026-12-01: const ではない。consumer claim を取り、firstScanTsNs を atomic_ref で
+    //   読む（atomic_ref は const 参照を取れない）。以前は const にして const_cast で
+    //   const 性を落としていたが、契約が型に出ないため非 const にした。
     [[nodiscard]] bool peekHead(DeletionEntry& out,
                                 uint32_t& slotIndex,
-                                uint32_t& sequence) const noexcept
+                                uint32_t& sequence) noexcept
     {
         // ★ v6.7: 診断でも payload を読むため、consumer と同じ claim を取る。
         //   取れなければ「観測できなかった」として false を返す（推定値は出さない）。
-        auto& claimFlag = const_cast<std::atomic<bool>&> (consumerClaim_);
-        if (! tryClaimConsumer (claimFlag, ClaimUser::Peek))
+        if (! tryClaimConsumer (consumerClaim_, ClaimUser::Peek))
             return false;
-        ConsumerClaimGuard claim (claimFlag);
+        ConsumerClaimGuard claim (consumerClaim_);
 
         const uint32_t pos = convo::consumeAtomic(dequeuePos, std::memory_order_acquire);
         const uint32_t idx = pos & kMask;
@@ -714,7 +716,7 @@ public:
             return false;                       // 空、または未 publish
 
         // POD コピー（ポインタは辿らない）。firstScanTsNs だけは atomic_ref 経由で読む。
-        const DeletionEntry& src = ringBuffer[idx];
+        DeletionEntry& src = ringBuffer[idx];
         DeletionEntry snapshot {};
         snapshot.ptr = src.ptr;
         snapshot.deleter = src.deleter;
@@ -852,11 +854,12 @@ private:
     // ★ v6.7: firstScanTsNs の唯一のアクセス規則。
     //   全モード（計測の有効・無効・領域の確保失敗）で atomic_ref 経由にする。
     //   DeletionEntry 自体はトリビアルコピー可能のまま（atomic を埋め込まない）。
-    static std::atomic_ref<std::uint64_t> firstScanRef (const DeletionEntry& entry) noexcept
+    // 書き手（enqueue）も読み手（reclaim / peekHead）も同じ規則で触る。
+    // atomic_ref は const 参照を取れない（C++20 の仕様）ため、観測経路も非 const 参照で受ける。
+    // そのため peekHead は const ではなく、リング要素を const 化しない。
+    static std::atomic_ref<std::uint64_t> firstScanRef (DeletionEntry& entry) noexcept
     {
-        // atomic_ref は非 const 参照を要求するが、ここでの const は「呼出し側の読み取り専用」の意味で
-        // あり、実体は ringBuffer の可変要素である。
-        return std::atomic_ref<std::uint64_t> (const_cast<DeletionEntry&> (entry).firstScanTsNs);
+        return std::atomic_ref<std::uint64_t> (entry.firstScanTsNs);
     }
 
     static constexpr std::uint64_t captureStampOf (std::uint32_t seq) noexcept

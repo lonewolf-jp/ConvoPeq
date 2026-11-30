@@ -146,6 +146,8 @@ function Remove-CommentsFromLine {
 
     $result = ""
     $i = 0
+    $inString = $false
+    $stringQuote = [char]0
     while ($i -lt $Line.Length) {
         if ($InBlockComment.Value) {
             $end = $Line.IndexOf("*/", $i)
@@ -154,6 +156,49 @@ function Remove-CommentsFromLine {
             }
             $InBlockComment.Value = $false
             $i = $end + 2
+            continue
+        }
+
+        # ★ 2026-12-01: string / char リテラルの中身は「コード」ではない。
+        #   ここを素通しすると "external mutable" のような診断メッセージ文字列が
+        #   キーワードとして一致し、実際にはキーワードを使っていない行が違反になる。
+        #   リテラルは同じ長さの空白に置き換える（列位置を動かさず、内容を判定対象から外す）。
+        #   素の ' は C++ の digit separator（1'000）と衝突するため、
+        #   直前が識別子/数字でないときだけ char リテラルの開始とみなす。
+        if ($inString) {
+            $ch = $Line[$i]
+            if ($ch -eq [char]92) {                   # backslash: エスケープを 2 文字読み飛ばす
+                $result += " "
+                if ($i + 1 -lt $Line.Length) {
+                    $result += " "
+                }
+                $i += 2
+                continue
+            }
+            if ($ch -eq $stringQuote) {
+                $inString = $false
+            }
+            $result += " "
+            $i++
+            continue
+        }
+
+        $c = $Line[$i]
+        if ($c -eq [char]34) {                        # "
+            $inString = $true
+            $stringQuote = [char]34
+            $result += " "
+            $i++
+            continue
+        }
+        if ($c -eq [char]39) {                        # '
+            $isDigitSeparator = ($i -gt 0) -and ($Line[$i - 1] -match '[0-9A-Za-z_]')
+            if (-not $isDigitSeparator) {
+                $inString = $true
+                $stringQuote = [char]39
+            }
+            $result += " "
+            $i++
             continue
         }
 
