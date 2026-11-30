@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>  // ★ A-7: epoch_reclaim_audit.json 出力用
 #include <system_error>  // ★ A-7: std::error_code
+#include <thread>         // ★ 段階2: flush guard の timeout 待ち
 
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
 #include <windows.h>
@@ -167,7 +168,7 @@ inline void forceSemanticTransactionState(std::atomic<std::uint8_t>& state,
             forceSemanticTransactionState(semanticTransactionState_, convo::isr::SemanticTransactionState::Rejected);
         }
         convo::fetchAddAtomic(publicationRejectCount_, static_cast<std::uint64_t>(1), std::memory_order_acq_rel);
-        debugRuntime_.validateOwnershipClosure();
+        emitOwnershipClosureEvidenceNonRt();
         emitEvidenceTickNonRt(true);
         return false;
     };
@@ -254,56 +255,18 @@ inline void forceSemanticTransactionState(std::atomic<std::uint8_t>& state,
     const bool hasFading = (world.topology.fadingRuntimeUuid != 0);
 
     if (!hasActive && !hasFading && !hasTransitionNext)
+    {
+        // ★ 段階4: トポロジが無い publish は tier 評価の対象外。descriptor を作らず、
+        //   評価成功として数えない（skippedEmptyTopology だけを増やす）。
+        convo::isr::PayloadTierAggregateObservation emptyObservation;
+        emptyObservation.emptyTopology = true;
+        payloadTierRecorder_.recordAggregate (emptyObservation);
         return true;
-
-    convo::isr::PayloadClosureDescriptor closure{};
-    closure.closureId = static_cast<uint32_t>((world.generation != 0)
-        ? world.generation
-        : 1u);
-
-    std::uint32_t nextNodeId = 1;
-    std::uint32_t activeNodeId = 0;
-    std::uint32_t fadingNodeId = 0;
-    std::uint32_t transitionNodeId = 0;
-
-    const auto makeClosureNode = [](std::uint32_t nodeId, convo::isr::PayloadTier tier) {
-        convo::isr::ClosureNodeRef ref{};
-        ref.nodeId = nodeId;
-        ref.payloadTier = static_cast<std::uint32_t>(tier);
-        ref.kind = 1u;        // DSP node
-        ref.ownership = 2u;   // Engine-owned shared runtime object
-        ref.mutability = 1u;  // immutable payload
-        ref.lifetime = 2u;    // runtime publication lifetime
-        ref.hbDomain = 1u;    // publication HB domain
-        ref.authority = 1u;   // NonRT publication authority
-        ref.allocator = 1u;   // engine allocator domain
-        return ref;
-    };
-
-    if (hasActive) {
-        activeNodeId = nextNodeId++;
-        closure.nodes.push_back(makeClosureNode(activeNodeId, convo::isr::PayloadTier::InlineImmutable));
     }
 
-    if (hasFading && world.topology.fadingRuntimeUuid != world.topology.runtimeUuid) {
-        fadingNodeId = nextNodeId++;
-        closure.nodes.push_back(makeClosureNode(fadingNodeId, convo::isr::PayloadTier::ImmutableShared));
-    }
-
-    if (hasTransitionNext) {
-        transitionNodeId = nextNodeId++;
-        closure.nodes.push_back(makeClosureNode(transitionNodeId, convo::isr::PayloadTier::ImmutableShared));
-    }
-
-    if (activeNodeId != 0 && transitionNodeId != 0) {
-        closure.edges.push_back(activeNodeId);
-        closure.edges.push_back(transitionNodeId);
-    }
-
-    if (activeNodeId != 0 && fadingNodeId != 0) {
-        closure.edges.push_back(activeNodeId);
-        closure.edges.push_back(fadingNodeId);
-    }
+    // ★ 段階2: descriptor の構築は makeClosureDescriptorFromWorld に集約する
+    //   （precheck と publish 後の証跡が同じ関数を使う。内容は従来と同一）。
+    const convo::isr::PayloadClosureDescriptor closure = makeClosureDescriptorFromWorld (world);
 
     convo::isr::TieredPayloadDescriptor descriptor{};
     descriptor.tier = hasTransitionNext
@@ -314,7 +277,26 @@ inline void forceSemanticTransactionState(std::atomic<std::uint8_t>& state,
     descriptor.pinnedLifetime = true;
 
     const bool closureValid = closureGraphWalker_.validateGraph(closure);
-    const bool precheckValid = precheckRuntimePublication(closure, descriptor);
+
+    // ★ 段階4: aggregate precheck の内訳を受け取る（判定は 1 回だけ）。
+    convo::isr::RuntimeIntentCoordinator::PrecheckResult precheckResult;
+    const bool precheckValid = precheckRuntimePublicationDetailed (closure, descriptor, precheckResult);
+
+    // ★ 段階4: aggregate validator の実測を記録する。family 別の判定ではない。
+    convo::isr::PayloadTierAggregateObservation aggregateObservation;
+    aggregateObservation.descriptorBuilt = true;
+    aggregateObservation.closureValidated = precheckResult.closureValidated;
+    aggregateObservation.closureValid = precheckResult.closureValid;
+    aggregateObservation.tierEvaluated = precheckResult.tierEvaluated;
+    aggregateObservation.tierRejectReason = precheckResult.tierRejectReason;
+    aggregateObservation.allowed = precheckValid;
+    payloadTierRecorder_.recordAggregate (aggregateObservation);
+
+    // walker と precheck 内 ClosureValidator は同じ closure を同じ判定器に通す。
+    // 食い違ったら観測の前提が壊れているので、観測失敗として数える（設計 §4.2）。
+    if (closureValid != precheckResult.closureValid)
+        payloadTierRecorder_.recordObservationFailure();
+
     if (!closureValid || !precheckValid) {
         return rejectWithEvidence("closure_or_precheck_invalid");
     }
@@ -369,6 +351,8 @@ void AudioEngine::onRuntimePublishedNonRt(const RuntimePublishWorld& world) noex
     };
 
     debugRuntime_.recordShadowCompareObservation(world.publication.sequenceId, world.semanticHash);
+    // ★ 段階3修正2 (3-1): 記録は上で完了。出力は non RT のこの経路で、root を gate で守って行う。
+    flushShadowCompareCadenceNonRt();
 
     const bool observeRollbackRequested = convo::exchangeAtomic(observeMonotonicRollbackRequested_, false, std::memory_order_acq_rel);
     const bool shadowEscalated = debugRuntime_.escalationCount() > 0;
@@ -453,10 +437,16 @@ void AudioEngine::onRuntimePublishedNonRt(const RuntimePublishWorld& world) noex
     const bool diagTickDue = (diagLastTicks == 0 || (diagNowTicks - diagLastTicks) >= diagIntervalTicks);
     if (diagTickDue)
     {
-        debugRuntime_.emitCIArtifacts();
-        debugRuntime_.emitHBTrace();
+        // ★ 段階3修正 (Major 2C): root は evidenceRoot_。gate 保持中に DebugRuntime へ渡す。
+        emitDebugEvidenceArtifactsNonRt();
     }
+    // ★ 段階2: 証跡の登録は emit より前（emit の中の exporter が最新 ticket を見るため）。
+    const auto closureReg = noteClosurePublishBeginNonRt (world);
+
     emitEvidenceTickNonRt(false);
+
+    // ★ 段階2: descriptor の構築は emit の後（publish callback 内で I/O をしない）。
+    noteClosureEvidenceDescriptorNonRt (world, closureReg);
 }
 
 void AudioEngine::onRuntimeRetiredNonRt(const RuntimePublishWorld* world) noexcept
@@ -685,6 +675,801 @@ void AudioEngine::onRuntimeRetiredNonRt(const RuntimePublishWorld* world) noexce
     }
 }
 
+
+//=== 段階2: closure evidence（実測化）の実装 ===//
+
+void AudioEngine::bumpRootSwitchFailure() noexcept
+{
+    convo::fetchAddAtomic (closureEvidenceRootSwitchFailureCount_, std::uint64_t { 1 },
+                           std::memory_order_relaxed);
+}
+
+void AudioEngine::bumpSlotExhausted() noexcept
+{
+    convo::fetchAddAtomic (closureEvidenceSlotExhaustedCount_, std::uint64_t { 1 },
+                           std::memory_order_relaxed);
+}
+
+void AudioEngine::bumpReopenFailure() noexcept
+{
+    convo::fetchAddAtomic (closureEvidenceReopenFailureCount_, std::uint64_t { 1 },
+                           std::memory_order_relaxed);
+}
+
+void AudioEngine::bumpGateFailure() noexcept
+{
+    evidenceRootGate_.noteGateFailure();
+}
+
+convo::isr::PayloadClosureDescriptor
+AudioEngine::makeClosureDescriptorFromWorld (const RuntimePublishWorld& world) const
+{
+    // precheck（runPublicationPrecheckNonRt）と publish 後の証跡構築が共有する。
+    // 内容は従来の precheck 内構築と同一（node 順・edges 順・closureId の導出）。
+    convo::isr::PayloadClosureDescriptor closure {};
+    closure.closureId = static_cast<std::uint32_t>((world.generation != 0)
+        ? world.generation
+        : 1u);
+
+    const bool hasActive = (world.topology.runtimeUuid != 0);
+    const bool hasFading = (world.topology.fadingRuntimeUuid != 0);
+    const bool hasTransitionNext = (world.topology.fadingRuntimeUuid != 0);
+
+    std::uint32_t nextNodeId = 1;
+    std::uint32_t activeNodeId = 0;
+    std::uint32_t fadingNodeId = 0;
+    std::uint32_t transitionNodeId = 0;
+
+    const auto makeClosureNode = [](std::uint32_t nodeId, convo::isr::PayloadTier tier) {
+        convo::isr::ClosureNodeRef ref{};
+        ref.nodeId = nodeId;
+        ref.payloadTier = static_cast<std::uint32_t>(tier);
+        ref.kind = 1u;        // DSP node
+        ref.ownership = 2u;   // Engine-owned shared runtime object
+        ref.mutability = 1u;  // immutable payload
+        ref.lifetime = 2u;    // runtime publication lifetime
+        ref.hbDomain = 1u;    // publication HB domain
+        ref.authority = 1u;   // NonRT publication authority
+        ref.allocator = 1u;   // engine allocator domain
+        return ref;
+    };
+
+    if (hasActive) {
+        activeNodeId = nextNodeId++;
+        closure.nodes.push_back(makeClosureNode(activeNodeId, convo::isr::PayloadTier::InlineImmutable));
+    }
+
+    if (hasFading && world.topology.fadingRuntimeUuid != world.topology.runtimeUuid) {
+        fadingNodeId = nextNodeId++;
+        closure.nodes.push_back(makeClosureNode(fadingNodeId, convo::isr::PayloadTier::ImmutableShared));
+    }
+
+    if (hasTransitionNext) {
+        transitionNodeId = nextNodeId++;
+        closure.nodes.push_back(makeClosureNode(transitionNodeId, convo::isr::PayloadTier::ImmutableShared));
+    }
+
+    if (activeNodeId != 0 && transitionNodeId != 0) {
+        closure.edges.push_back(activeNodeId);
+        closure.edges.push_back(transitionNodeId);
+    }
+
+    if (activeNodeId != 0 && fadingNodeId != 0) {
+        closure.edges.push_back(activeNodeId);
+        closure.edges.push_back(fadingNodeId);
+    }
+
+    return closure;
+}
+
+AudioEngine::ClosurePublishRegistration
+AudioEngine::noteClosurePublishBeginNonRt (const RuntimePublishWorld& world) noexcept
+{
+    if (! convo::consumeAtomic (closureEvidenceEnabled_, std::memory_order_relaxed))
+        return {};
+
+    if (! evidenceRootGate_.enterPublish())
+        return {};
+
+    // 早期 return でも active_ を戻す。noteInFlight_ は登録を返すときだけ descriptor 側が戻す。
+    PublishGateLeave gateLeave { evidenceRootGate_ };
+
+    // closure topology が空の publish は登録しない（§7.11）。終了処理の idle publish が
+    // これに当たり、直前まで測れていた artifact を measured=false にしない。
+    const bool hasClosureTopology = (world.topology.runtimeUuid != 0u
+                                     || world.topology.fadingRuntimeUuid != 0u);
+    if (! hasClosureTopology)
+    {
+        convo::fetchAddAtomic (closureEvidenceEmptyTopologyPublishCount_, std::uint64_t { 1 },
+                               std::memory_order_relaxed);
+        evidenceRootGate_.noteEnd();               // 登録しないので noteInFlight も戻す
+        return {};
+    }
+
+    const std::uint64_t ticket = convo::isr::acquireEvidenceTicket();
+    convo::isr::ClosureArtifactStore::instance().notePublishedTicket (closureEvidenceSlot_, ticket);
+
+    waitAtPublishPausePoint (1);                   // テスト専用（マクロの内側）
+
+    ClosurePublishRegistration reg;
+    reg.ticket = ticket;
+    reg.scopeId = convo::isr::currentEvidenceScopeId();
+    reg.counted = true;
+    return reg;
+}
+
+void AudioEngine::noteClosureEvidenceDescriptorNonRt (const RuntimePublishWorld& world,
+                                                      ClosurePublishRegistration reg) noexcept
+{
+    // 早期 return でも例外でも noteInFlight を戻す。
+    NoteEnd noteEnd { *this, reg.counted };
+
+    if (reg.ticket == 0)
+    {
+        // ★ 段階4: closure evidence の登録が無かったトポロジ付き publish は、
+        //   payload tier の観測機会を失ったものとして数える（測定失敗にはしない）。
+        if (world.topology.runtimeUuid != 0u || world.topology.fadingRuntimeUuid != 0u)
+            payloadTierRecorder_.recordObservationSkipped();
+
+        return;
+    }
+
+    waitAtPublishPausePoint (2);                   // テスト専用（マクロの内側）
+
+    try
+    {
+        auto descriptor = makeClosureDescriptorFromWorld (world);
+        if (descriptor.nodes.empty())
+        {
+            convo::fetchAddAtomic (closureEvidenceEmptyDescriptorCount_, std::uint64_t { 1 },
+                                   std::memory_order_relaxed);
+            payloadTierRecorder_.recordObservationFailure();
+            return;
+        }
+
+        // ★ 段階4: family role と node tier は descriptor 構築直後に 1 回だけ記録する。
+        //   pending slot は単一で後続 publish に上書きされるため、flush 時に集計しない。
+        payloadTierRecorder_.recordPublishedClosure (
+            makePayloadTierPublishedObservation (world, descriptor));
+
+        const std::uint32_t closureId = descriptor.closureId;
+
+        if (! lockClosureEvidence())
+        {
+            convo::fetchAddAtomic (closureEvidenceLockFailureCount_, std::uint64_t { 1 },
+                                   std::memory_order_relaxed);
+            return;
+        }
+
+        // lock 保持中の例外でも unlock する。
+        struct UnlockOnExit
+        {
+            std::mutex& mutex;
+            ~UnlockOnExit() noexcept { mutex.unlock(); }
+        } unlockOnExit { closureEvidenceMutex_ };
+
+        if (closureEvidencePending_.present)
+            convo::isr::ClosureArtifactStore::instance().recordPendingOverwrite();
+
+        closureEvidencePending_.descriptor = std::move (descriptor);
+        closureEvidencePending_.generation = world.generation;
+        closureEvidencePending_.sequenceId = world.publication.sequenceId;
+        closureEvidencePending_.closureId = closureId;
+        closureEvidencePending_.ticket = reg.ticket;
+        closureEvidencePending_.scopeId = reg.scopeId;
+        closureEvidencePending_.present = true;
+    }
+    catch (...)
+    {
+        convo::fetchAddAtomic (closureEvidenceBuildFailureCount_, std::uint64_t { 1 },
+                               std::memory_order_relaxed);
+        payloadTierRecorder_.recordObservationFailure();
+    }
+}
+
+convo::isr::PayloadTierPublishedObservation
+AudioEngine::makePayloadTierPublishedObservation (const RuntimePublishWorld& world,
+                                                  const convo::isr::PayloadClosureDescriptor& descriptor) const noexcept
+{
+    convo::isr::PayloadTierPublishedObservation observation;
+
+    observation.hasActive = (world.topology.runtimeUuid != 0u);
+    observation.hasFading = (world.topology.fadingRuntimeUuid != 0u
+                             && world.topology.fadingRuntimeUuid != world.topology.runtimeUuid);
+    observation.hasTransitionNext = (world.topology.fadingRuntimeUuid != 0u);
+    observation.fadingAndTransitionNextShareRuntimeUuid =
+        observation.hasFading && observation.hasTransitionNext;
+
+    const std::size_t expectedNodes = (observation.hasActive ? 1u : 0u)
+                                      + (observation.hasFading ? 1u : 0u)
+                                      + (observation.hasTransitionNext ? 1u : 0u);
+    observation.rolesResolved = (descriptor.nodes.size() == expectedNodes);
+
+    for (const auto& node : descriptor.nodes)
+    {
+        ++observation.nodeCount;
+
+        switch (convo::isr::payloadTierFromValue (node.payloadTier))
+        {
+            case convo::isr::PayloadTier::ExternalPinned: ++observation.externalPinnedCount; break;
+            case convo::isr::PayloadTier::RTLocalOnly:    ++observation.rtLocalOnlyCount;    break;
+            case convo::isr::PayloadTier::Forbidden:      ++observation.forbiddenCount;      break;
+            case convo::isr::PayloadTier::Invalid:        ++observation.invalidCount;        break;
+            case convo::isr::PayloadTier::InlineImmutable:
+            case convo::isr::PayloadTier::ImmutableShared:
+                break;
+        }
+    }
+
+    if (! observation.rolesResolved)
+        return observation;   // role が確定できない。tier を推測して割り当てない。
+
+    // builder の append 順（active → fading → transitionNext）に対応させる。
+    std::size_t nodeIndex = 0;
+
+    if (observation.hasActive)
+        observation.activeTier =
+            convo::isr::payloadTierFromValue (descriptor.nodes[nodeIndex++].payloadTier);
+
+    if (observation.hasFading)
+        observation.fadingTier =
+            convo::isr::payloadTierFromValue (descriptor.nodes[nodeIndex++].payloadTier);
+
+    if (observation.hasTransitionNext)
+        observation.transitionNextTier =
+            convo::isr::payloadTierFromValue (descriptor.nodes[nodeIndex++].payloadTier);
+
+    return observation;
+}
+
+bool AudioEngine::lockClosureEvidence() noexcept
+{
+    try
+    {
+        closureEvidenceMutex_.lock();
+        return true;
+    }
+    catch (...)
+    {
+        return false;                              // std::system_error を含む
+    }
+}
+
+bool AudioEngine::tryAcquireClosureFlushGuard (std::chrono::milliseconds timeout) noexcept
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+
+    for (;;)
+    {
+        bool expected = false;
+        if (convo::compareExchangeAtomic (closureEvidenceFlushGuard_, expected, true,
+                                          std::memory_order_acq_rel,
+                                          std::memory_order_acquire))
+            return true;
+
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+
+        std::this_thread::sleep_for (std::chrono::milliseconds (1));
+    }
+}
+
+void AudioEngine::flushClosureEvidenceNonRt (bool force) noexcept
+{
+    // 通常の tick / dtor は非待機。root 切り替えだけが timeout 付きで待つ。
+    if (! tryAcquireClosureFlushGuard (std::chrono::milliseconds (0)))
+        return;                                    // 別スレッドが flush 中
+
+    FlushGuardRelease guardRelease { *this };
+    flushClosureEvidenceLocked (force);
+}
+
+void AudioEngine::flushClosureEvidenceLocked (bool force) noexcept
+{
+    // (1) 1 回目の lock。失敗しても pending / inFlight は無傷。
+    if (! lockClosureEvidence())
+    {
+        convo::fetchAddAtomic (closureEvidenceLockFailureCount_, std::uint64_t { 1 },
+                               std::memory_order_relaxed);
+        return;
+    }
+
+    // (2) 前回の inFlight を回収する（2 回目の lock が失敗した場合の保険）。
+    if (closureEvidenceInFlightActive_)
+    {
+        if (! closureEvidencePending_.present
+            || closureEvidencePending_.sequenceId <= closureEvidenceInFlight_.sequenceId)
+        {
+            std::swap (closureEvidencePending_, closureEvidenceInFlight_);
+            closureEvidencePending_.present = true;
+        }
+
+        closureEvidenceInFlight_ = PendingClosureEvidence {};
+        closureEvidenceInFlightActive_ = false;
+    }
+
+    if (! closureEvidencePending_.present)
+    {
+        closureEvidenceMutex_.unlock();
+        return;
+    }
+
+    if (! force)
+    {
+        const auto now = juce::Time::getHighResolutionTicks();
+        if (closureEvidenceLastFlushTicks_ != 0
+            && (now - closureEvidenceLastFlushTicks_)
+                   < juce::Time::secondsToHighResolutionTicks (1.0))
+        {
+            closureEvidenceMutex_.unlock();
+            return;                                // 1 秒間引き。pending は保持する
+        }
+
+        closureEvidenceLastFlushTicks_ = now;
+    }
+    else
+    {
+        closureEvidenceLastFlushTicks_ = juce::Time::getHighResolutionTicks();
+    }
+
+    std::swap (closureEvidenceInFlight_, closureEvidencePending_);
+    closureEvidenceInFlightActive_ = true;
+    closureEvidenceMutex_.unlock();
+
+    // (3) lock 無し。inFlight_ は flush guard が守る。出力先は guard 保持中に読む。
+    const std::filesystem::path outputPathCopy = closureEvidenceOutputPath_;
+    convo::isr::ClosureWriteOutcome outcome = convo::isr::ClosureWriteOutcome::Failed;
+    const auto validation = convo::isr::validateClosureGraphNoAlloc (closureEvidenceInFlight_.descriptor);
+
+    if (validation.status == convo::isr::ClosureValidationStatus::Valid
+        || validation.status == convo::isr::ClosureValidationStatus::Invalid)
+    {
+        outcome = writeClosureEvidence (closureEvidenceInFlight_, validation, outputPathCopy);
+    }
+    else
+    {
+        // 上限超過は「検証していない」ため、invalid と偽らずに書かない（§5.5）。
+        convo::fetchAddAtomic (closureEvidenceValidationUnsupportedCount_, std::uint64_t { 1 },
+                               std::memory_order_relaxed);
+    }
+
+    // (4) 2 回目の lock。失敗しても inFlight は残り、次回の (2) が回収する。
+    if (! lockClosureEvidence())
+    {
+        convo::fetchAddAtomic (closureEvidenceLockFailureCount_, std::uint64_t { 1 },
+                               std::memory_order_relaxed);
+        return;
+    }
+
+    if (outcome == convo::isr::ClosureWriteOutcome::Written
+        || outcome == convo::isr::ClosureWriteOutcome::SkippedByNewerTicket)
+    {
+        closureEvidenceInFlight_ = PendingClosureEvidence {};
+        closureEvidenceInFlightActive_ = false;
+    }
+    else
+    {
+        const bool newerPendingExists = closureEvidencePending_.present
+                                     && closureEvidencePending_.sequenceId
+                                            > closureEvidenceInFlight_.sequenceId;
+        if (newerPendingExists)
+        {
+            closureEvidenceInFlight_ = PendingClosureEvidence {};
+            closureEvidenceInFlightActive_ = false;
+            convo::fetchAddAtomic (closureEvidenceRestoreSkippedCount_, std::uint64_t { 1 },
+                                   std::memory_order_relaxed);
+        }
+        else
+        {
+            std::swap (closureEvidencePending_, closureEvidenceInFlight_);
+            closureEvidencePending_.present = true;
+            closureEvidenceInFlight_ = PendingClosureEvidence {};
+            closureEvidenceInFlightActive_ = false;
+            convo::fetchAddAtomic (closureEvidenceRestoreCount_, std::uint64_t { 1 },
+                                   std::memory_order_relaxed);
+        }
+    }
+
+    closureEvidenceMutex_.unlock();
+}
+
+convo::isr::ClosureWriteOutcome
+AudioEngine::writeClosureEvidence (const PendingClosureEvidence& pending,
+                                   const convo::isr::ClosureValidationResult& validation,
+                                   const std::filesystem::path& outputPath) noexcept
+{
+    try
+    {
+        convo::isr::ClosureArtifactMetadata metadata;      // 所有文字列（§10.3）
+        metadata.runId = convo::isr::runtimeEvidenceRunId();
+        metadata.runToken = convo::isr::evidenceRunTokenForScope (pending.scopeId);
+        metadata.generatedAtNs = convo::isr::evidenceNowNs();
+        metadata.publishTicket = pending.ticket;
+
+        const bool valid = (validation.status == convo::isr::ClosureValidationStatus::Valid);
+        const std::string json = closureGraphWalker_.renderClosureArtifact (
+            pending.descriptor, valid, validation.reason, metadata);
+
+        convo::isr::ClosureArtifactExpectation expected;
+        expected.runId = metadata.runId;
+        expected.runToken = metadata.runToken;
+        expected.generatedAtNs = metadata.generatedAtNs;
+        expected.publishTicket = metadata.publishTicket;
+        expected.closureId = pending.descriptor.closureId;
+        expected.nodeCount = static_cast<std::uint32_t> (pending.descriptor.nodes.size());
+        expected.edgeCount = static_cast<std::uint32_t> (pending.descriptor.edges.size() / 2u);
+        expected.externalMutableDependencies = pending.descriptor.externalMutableDependencies;
+        expected.valid = valid;
+
+        return convo::isr::ClosureArtifactStore::instance()
+                   .writeMeasured (json, expected, closureEvidenceSlot_, outputPath);
+    }
+    catch (...)
+    {
+        return convo::isr::ClosureWriteOutcome::Failed;
+    }
+}
+
+bool AudioEngine::setEvidenceRootForTest (const std::filesystem::path& root,
+                                          std::chrono::milliseconds timeout)
+{
+    // (1) flush を排除する（既存の guard）
+    if (! tryAcquireClosureFlushGuard (timeout))
+    {
+        bumpRootSwitchFailure();
+        return false;
+    }
+    FlushGuardRelease guardRelease { *this };
+
+    // gate は閉じたまま本体を実行し、最後に 1 回だけ開く。
+    const bool switched = [&]() -> bool
+    {
+        // (2) 新規受付を閉じ、emit と publish 証跡登録が 0 になるまで待つ
+        if (! evidenceRootGate_.closeAndDrain (timeout))
+        {
+            bumpRootSwitchFailure();
+            return false;
+        }
+
+        // (3) begin 済みの publish 証跡を旧 root へ書き切る（guard 保持前提の flush 本体）
+        flushClosureEvidenceLocked (true);
+
+        // (4) pending と inFlight が空でなければ中止（root は変えない）
+        if (! lockClosureEvidence())
+        {
+            bumpRootSwitchFailure();
+            return false;
+        }
+
+        const bool empty = ! closureEvidencePending_.present && ! closureEvidenceInFlightActive_;
+        closureEvidenceMutex_.unlock();
+
+        if (! empty)
+        {
+            bumpRootSwitchFailure();
+            return false;
+        }
+
+        // (5) 新 root・新 path・新 slot をローカルで作る。ここで失敗しても状態は不変。
+        std::filesystem::path newRoot;
+        std::filesystem::path newOutputPath;
+        std::uint32_t newSlot = convo::isr::kNoClosureSlot;
+
+        try
+        {
+            newRoot = root;
+            newOutputPath = root / "closure_graph.json";
+            newSlot = convo::isr::ClosureArtifactStore::instance().registerPath (newOutputPath);
+        }
+        catch (...)
+        {
+            bumpRootSwitchFailure();
+            return false;                          // 3 つとも変更しない
+        }
+
+        if (newSlot == convo::isr::kNoClosureSlot) // slot 容量超過も失敗として扱う
+        {
+            bumpSlotExhausted();
+            bumpRootSwitchFailure();
+            return false;                          // 3 つとも変更しない
+        }
+
+        // (6) 例外を投げない一括更新（path の swap は noexcept）
+        evidenceRoot_.swap (newRoot);
+        closureEvidenceOutputPath_.swap (newOutputPath);
+        closureEvidenceSlot_ = newSlot;
+        // ★ 段階3修正2 (Critical 1): DebugRuntime の root も同じ区間で追随させる。
+        //   gate は閉じているので writer は存在しない。
+        (void) debugRuntime_.setEvidenceRoot (evidenceRoot_);
+        return true;
+    }();
+
+    // (7) 再開は 1 回だけ。失敗したら 2 つのカウンタへ 1 回ずつ計上する（open は数えない）。
+    if (! evidenceRootGate_.open())
+    {
+        bumpGateFailure();
+        bumpReopenFailure();
+    }
+
+    return switched;                               // 「3 メンバを差し替えたか」
+}
+
+void AudioEngine::waitAtPublishPausePoint (int stage) noexcept
+{
+#if defined(CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS)
+    if (! convo::consumeAtomic (pausePublishRequested_, std::memory_order_acquire))
+        return;
+
+    if (convo::consumeAtomic (pausePublishStage_, std::memory_order_acquire) != stage)
+        return;
+
+    convo::publishAtomic (pausePublishReached_, true, std::memory_order_release);
+
+    while (! convo::consumeAtomic (pausePublishRelease_, std::memory_order_acquire))
+        std::this_thread::sleep_for (std::chrono::milliseconds (1));
+
+    convo::publishAtomic (pausePublishRequested_, false, std::memory_order_release);
+    convo::publishAtomic (pausePublishReached_, false, std::memory_order_release);
+#else
+    juce::ignoreUnused (stage);
+#endif
+}
+
+void AudioEngine::waitAtEmitPausePoint() noexcept
+{
+#if defined(CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS)
+    if (! convo::consumeAtomic (pauseEmitRequested_, std::memory_order_acquire))
+        return;
+
+    convo::publishAtomic (pauseEmitReached_, true, std::memory_order_release);
+
+    while (! convo::consumeAtomic (pauseEmitRelease_, std::memory_order_acquire))
+        std::this_thread::sleep_for (std::chrono::milliseconds (1));
+
+    convo::publishAtomic (pauseEmitRequested_, false, std::memory_order_release);
+    convo::publishAtomic (pauseEmitReached_, false, std::memory_order_release);
+#endif
+}
+
+//=== テスト専用 seam（production からは呼ばない） ===//
+
+std::filesystem::path AudioEngine::closureEvidenceOutputPathForTest()
+{
+    if (! evidenceRootGate_.enter())
+        return closureEvidenceOutputPath_;
+
+    GateLeave gateLeave { evidenceRootGate_ };
+    return closureEvidenceOutputPath_;
+}
+
+std::filesystem::path AudioEngine::evidenceRootSnapshotForTest()
+{
+    if (! evidenceRootGate_.enter())
+        return evidenceRoot_;
+
+    GateLeave gateLeave { evidenceRootGate_ };
+    return evidenceRoot_;
+}
+
+void AudioEngine::resetEvidenceEmitThrottleForTest() noexcept
+{
+    convo::publishAtomic (rtAuxMutable_.lastEvidenceEmitHighResTicks, std::int64_t { 0 },
+                          std::memory_order_release);
+}
+
+void AudioEngine::timerCallbackForTest()
+{
+    timerCallback();
+}
+
+void AudioEngine::noteWorldForTest (const RuntimePublishWorld& world) noexcept
+{
+    const auto reg = noteClosurePublishBeginNonRt (world);
+    noteClosureEvidenceDescriptorNonRt (world, reg);
+}
+
+convo::isr::PayloadClosureDescriptor
+AudioEngine::makeDescriptorForTest (const RuntimePublishWorld& world) const
+{
+    return makeClosureDescriptorFromWorld (world);
+}
+
+AudioEngine::ClosurePublishRegistration
+AudioEngine::notePublishBeginForTest (const RuntimePublishWorld& world) noexcept
+{
+    return noteClosurePublishBeginNonRt (world);
+}
+
+void AudioEngine::notePublishDescriptorForTest (const RuntimePublishWorld& world,
+                                                ClosurePublishRegistration reg) noexcept
+{
+    noteClosureEvidenceDescriptorNonRt (world, reg);
+}
+
+#if defined(CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS)
+std::uint64_t AudioEngine::latestIssuedTicketForTest() const noexcept
+{
+    return convo::isr::ClosureArtifactStore::instance()
+        .latestIssuedForTest (closureEvidenceSlot_);
+}
+#endif
+
+void AudioEngine::gateCycleForTest() noexcept
+{
+    if (! evidenceRootGate_.enterPublish())
+        return;
+
+    PublishGateLeave gateLeave { evidenceRootGate_ };
+    evidenceRootGate_.noteEnd();
+}
+
+void AudioEngine::dumpWorldLifecycleAuditForTest() noexcept
+{
+    // 60 秒間引きを待たずに、root 隔離の対象経路（world_lifecycle_audit.json）を 1 回書く。
+    if (! evidenceRootGate_.enter())
+        return;
+
+    GateLeave gateLeave { evidenceRootGate_ };
+    worldLifecycleAudit_.emitSnapshot (evidenceRoot_);
+}
+
+std::uint64_t AudioEngine::injectPendingForTest (const convo::isr::PayloadClosureDescriptor& descriptor,
+                                                 std::uint64_t generation,
+                                                 std::uint64_t sequenceId) noexcept
+{
+    const auto ticket = convo::isr::acquireEvidenceTicket();
+    convo::isr::ClosureArtifactStore::instance().notePublishedTicket (closureEvidenceSlot_, ticket);
+
+    if (! lockClosureEvidence())
+        return ticket;
+
+    closureEvidencePending_ = PendingClosureEvidence {};
+    closureEvidencePending_.descriptor = descriptor;
+    closureEvidencePending_.generation = generation;
+    closureEvidencePending_.sequenceId = sequenceId;
+    closureEvidencePending_.closureId = descriptor.closureId;
+    closureEvidencePending_.ticket = ticket;
+    closureEvidencePending_.scopeId = convo::isr::currentEvidenceScopeId();
+    closureEvidencePending_.present = true;
+
+    closureEvidenceMutex_.unlock();
+    return ticket;
+}
+
+bool AudioEngine::hasPendingForTest() const noexcept
+{
+    if (! const_cast<AudioEngine*> (this)->lockClosureEvidence())
+        return false;
+
+    const bool present = closureEvidencePending_.present || closureEvidenceInFlightActive_;
+    const_cast<AudioEngine*> (this)->closureEvidenceMutex_.unlock();
+    return present;
+}
+
+void AudioEngine::setEnabledForTest (bool enabled) noexcept
+{
+    convo::publishAtomic (closureEvidenceEnabled_, enabled, std::memory_order_release);
+}
+
+void AudioEngine::throttleTimerFlushForTest() noexcept
+{
+    // テスト専用: 次の timer 経路の flush を 1 秒止める（flush guard 保持中に呼ぶ）。
+    closureEvidenceLastFlushTicks_ = juce::Time::getHighResolutionTicks();
+}
+
+void AudioEngine::resetTimerFlushThrottleForTest() noexcept
+{
+    // テスト専用: 1 秒間引きを解除し、次の timer 経路で flush を必ず走らせる（M6 の測定用）。
+    closureEvidenceLastFlushTicks_ = 0;
+}
+
+bool AudioEngine::runPrecheckForTest (const RuntimePublishWorld& world) noexcept
+{
+    return runPublicationPrecheckNonRt (world);
+}
+
+void AudioEngine::holdFlushGuardForTest() noexcept
+{
+    for (;;)
+    {
+        bool expected = false;
+        if (convo::compareExchangeAtomic (closureEvidenceFlushGuard_, expected, true,
+                                          std::memory_order_acq_rel,
+                                          std::memory_order_acquire))
+            return;
+
+        std::this_thread::sleep_for (std::chrono::milliseconds (1));
+    }
+}
+
+void AudioEngine::releaseFlushGuardForTest() noexcept
+{
+    convo::publishAtomic (closureEvidenceFlushGuard_, false, std::memory_order_release);
+}
+
+std::uint64_t AudioEngine::rootSwitchFailureCountForTest() const noexcept
+{
+    return convo::consumeAtomic (closureEvidenceRootSwitchFailureCount_, std::memory_order_relaxed);
+}
+
+std::uint64_t AudioEngine::slotExhaustedCountForTest() const noexcept
+{
+    return convo::consumeAtomic (closureEvidenceSlotExhaustedCount_, std::memory_order_relaxed);
+}
+
+std::uint64_t AudioEngine::reopenFailureCountForTest() const noexcept
+{
+    return convo::consumeAtomic (closureEvidenceReopenFailureCount_, std::memory_order_relaxed);
+}
+
+std::uint64_t AudioEngine::gateFailureCountForTest() const noexcept
+{
+    return evidenceRootGate_.gateFailureCount();
+}
+
+AudioEngine::ClosureEvidenceCountersForTest AudioEngine::countersForTest() const noexcept
+{
+    ClosureEvidenceCountersForTest out;
+    out.rootSwitchFailure = convo::consumeAtomic (closureEvidenceRootSwitchFailureCount_, std::memory_order_relaxed);
+    out.slotExhausted = convo::consumeAtomic (closureEvidenceSlotExhaustedCount_, std::memory_order_relaxed);
+    out.reopenFailure = convo::consumeAtomic (closureEvidenceReopenFailureCount_, std::memory_order_relaxed);
+    out.gateFailure = evidenceRootGate_.gateFailureCount();
+    out.lockFailure = convo::consumeAtomic (closureEvidenceLockFailureCount_, std::memory_order_relaxed);
+    out.buildFailure = convo::consumeAtomic (closureEvidenceBuildFailureCount_, std::memory_order_relaxed);
+    out.emptyDescriptor = convo::consumeAtomic (closureEvidenceEmptyDescriptorCount_, std::memory_order_relaxed);
+    out.emptyTopologyPublish = convo::consumeAtomic (closureEvidenceEmptyTopologyPublishCount_, std::memory_order_relaxed);
+    out.validationUnsupported = convo::consumeAtomic (closureEvidenceValidationUnsupportedCount_, std::memory_order_relaxed);
+    out.restore = convo::consumeAtomic (closureEvidenceRestoreCount_, std::memory_order_relaxed);
+    out.restoreSkipped = convo::consumeAtomic (closureEvidenceRestoreSkippedCount_, std::memory_order_relaxed);
+    out.store = convo::isr::ClosureArtifactStore::instance().counters();
+    return out;
+}
+
+#if defined(CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS)
+void AudioEngine::pauseEmitInsideIoForTest() noexcept
+{
+    convo::publishAtomic (pauseEmitRelease_, false, std::memory_order_release);
+    convo::publishAtomic (pauseEmitReached_, false, std::memory_order_release);
+    convo::publishAtomic (pauseEmitRequested_, true, std::memory_order_release);
+}
+
+void AudioEngine::resumeEmitInsideIoForTest() noexcept
+{
+    convo::publishAtomic (pauseEmitRelease_, true, std::memory_order_release);
+}
+
+bool AudioEngine::pauseEmitReachedForTest() const noexcept
+{
+    return convo::consumeAtomic (pauseEmitReached_, std::memory_order_acquire);
+}
+
+void AudioEngine::pausePublishBetweenBeginAndDescriptorForTest() noexcept
+{
+    convo::publishAtomic (pausePublishRelease_, false, std::memory_order_release);
+    convo::publishAtomic (pausePublishReached_, false, std::memory_order_release);
+    convo::publishAtomic (pausePublishStage_, 2, std::memory_order_release);
+    convo::publishAtomic (pausePublishRequested_, true, std::memory_order_release);
+}
+
+void AudioEngine::pausePublishAfterTicketRegistrationForTest() noexcept
+{
+    convo::publishAtomic (pausePublishRelease_, false, std::memory_order_release);
+    convo::publishAtomic (pausePublishReached_, false, std::memory_order_release);
+    convo::publishAtomic (pausePublishStage_, 1, std::memory_order_release);
+    convo::publishAtomic (pausePublishRequested_, true, std::memory_order_release);
+}
+
+void AudioEngine::resumePublishEvidenceForTest() noexcept
+{
+    convo::publishAtomic (pausePublishRelease_, true, std::memory_order_release);
+}
+
+bool AudioEngine::pausePublishReachedForTest() const noexcept
+{
+    return convo::consumeAtomic (pausePublishReached_, std::memory_order_acquire);
+}
+#endif
+
 void AudioEngine::emitEvidenceTickNonRt(bool force) noexcept
 {
     const std::int64_t nowTicks = juce::Time::getHighResolutionTicks();
@@ -696,7 +1481,17 @@ void AudioEngine::emitEvidenceTickNonRt(bool force) noexcept
 
     convo::publishAtomic(rtAuxMutable_.lastEvidenceEmitHighResTicks, nowTicks, std::memory_order_release);
 
-    const auto evidenceRoot = std::filesystem::current_path() / "evidence";
+    // 切り替え中は tick ごと行わない（新規受付を閉じている）。
+    if (! evidenceRootGate_.enter())
+        return;
+
+    // gate を保持したまま全 writer の完了まで待たせる。root を読む区間ずっと保持する。
+    GateLeave gateLeave { evidenceRootGate_ };
+
+    // gate が排他するので直接読める（切り替えは gate を閉じて 0 を待ってから swap する）。
+    const std::filesystem::path& evidenceRoot = evidenceRoot_;
+
+    waitAtEmitPausePoint();                        // テスト専用（マクロの内側）
 
     // ★ C-4: Orchestrator 健全性スナップショット (1秒周期)
     if (runtimeOrchestrator_) {
@@ -730,8 +1525,21 @@ void AudioEngine::emitEvidenceTickNonRt(bool force) noexcept
     }
 
     worldAuthority_.lifetime().emitRetireTimeline(evidenceRoot / "retire_timeline.json");
-    evidenceExporter_.exportEvidence();
-    worldLifecycleAudit_.tryDumpPeriodic();
+
+    // ★ B-11 A-4: テレメトリ snapshot を非 RT の証跡 tick（1 秒周期）で取り、Exporter へ渡す。
+    //   RT 経路にはロックも確保も追加しない。Snapshot が取れない構成では nullptr を渡し、
+    //   Exporter が「未測定（理由つき）」を書く。
+    convo::isr::TelemetryRecorder::TelemetrySnapshot telemetrySnapshot {};
+    const convo::isr::TelemetryRecorder::TelemetrySnapshot* telemetryPtr = nullptr;
+    if (runtimeOrchestrator_ != nullptr)
+    {
+        telemetrySnapshot = runtimeOrchestrator_->telemetryRecorder().captureSnapshot();
+        telemetryPtr = &telemetrySnapshot;
+    }
+
+    // ★ B-11 A-3: 強制証跡モードでは Release でも全 artifact を書く（live 検証の run だけ）。
+    evidenceExporter_.exportEvidence(telemetryPtr, 0, convo::isr::isForceEvidenceEmission(), evidenceRoot);
+    worldLifecycleAudit_.tryDumpPeriodic(evidenceRoot);
 
     // ★ T1 (D86): World retirement observation telemetry の export（window-tagged・1 秒周期）。
     //   observedOutstandingEstimate / Max / window tag を evidence に書き出す（観測値のみ・authority 非依存・D83 #7）。
@@ -797,6 +1605,182 @@ void AudioEngine::emitEvidenceTickNonRt(bool force) noexcept
         }
         std::filesystem::remove(tmpPath, ec);
     }
+}
+
+// ★ 段階3修正2 (Critical 1 / 3-1): DebugRuntime の証跡書込みを evidenceRoot_ に揃え、
+//   root 切替（setEvidenceRootForTest）との競合を gate で排他する。
+//   root はインスタンスが保持する（proof-scope の引数なし契約を守るため）。
+void AudioEngine::emitDebugEvidenceArtifactsNonRt() noexcept
+{
+    if (! evidenceRootGate_.enter())
+        return;
+
+    GateLeave gateLeave { evidenceRootGate_ };
+
+    // 既存挙動の維持: atomic dot-call scan は証跡モードに関係なく毎秒 1 ファイル書く。
+    // 証跡モードでは emitCIArtifacts が同じ処理を含むため、二重に書かない。
+    if (convo::isr::isEvidenceEmissionEnabledNow())
+    {
+        debugRuntime_.emitCIArtifacts();
+        // ★ 段階4: payload tier report の定期出力（証跡モードのときだけ）。
+        writePayloadTierEvidenceNonRt();
+    }
+    else
+    {
+        debugRuntime_.runAtomicDotCallScan();
+    }
+}
+
+// ★ 段階3修正2 (3-1): Shadow Compare の累積カウンタを publish ごとに書く。
+//   記録（recordShadowCompareObservation）と出力を分離し、出力だけを gate の内側で行う。
+void AudioEngine::flushShadowCompareCadenceNonRt() noexcept
+{
+    if (! evidenceRootGate_.enter())
+        return;
+
+    GateLeave gateLeave { evidenceRootGate_ };
+    debugRuntime_.emitShadowCompareCadenceReport();
+}
+
+// ★ 段階3修正 (Major 2C): 最終 retire report を engine の root に書き、
+//   HB report の有無に依存させない。書込みは gate で排他する。
+void AudioEngine::emitFinalRetireEvidenceNonRt() noexcept
+{
+    if (! convo::isr::isEvidenceEmissionEnabledNow())
+        return;
+
+    if (! evidenceRootGate_.enter())
+        return;
+
+    GateLeave gateLeave { evidenceRootGate_ };
+    debugRuntime_.emitFinalViolationReport();
+}
+
+// ★ 段階4: payload tier report の実測出力。gate 保持中に、累積カウンタから report を
+//   組み立てて atomic write する。通常 Release では述語で早期 return する。
+void AudioEngine::writePayloadTierEvidenceNonRt() noexcept
+{
+    if (! convo::isr::isEvidenceEmissionEnabledNow())
+        return;
+
+    try
+    {
+        convo::isr::PayloadTierReportInput input;
+        input.snapshot = payloadTierRecorder_.snapshot();
+        input.runId = convo::isr::runtimeEvidenceRunId();
+        input.processToken = convo::isr::evidenceProcessToken();
+        input.generatedAtNs = convo::isr::evidenceNowNs();
+
+        const auto json = convo::isr::buildPayloadTierReportJson (input);
+        (void) convo::isr::writePayloadTierReportAtomic (
+            evidenceRoot_ / "payload_tier_report.json", json);
+    }
+    catch (...)
+    {
+        // 生成・書込みに失敗した report は残さない（manifest 側で measured=false になる）。
+    }
+}
+
+// ★ 段階4: 最終 payload tier report を engine の root に書き、最終 manifest より前に
+//   確定させる（retire report と同じ形。gate はこの関数が取る）。
+void AudioEngine::emitFinalPayloadTierEvidenceNonRt() noexcept
+{
+    if (! convo::isr::isEvidenceEmissionEnabledNow())
+        return;
+
+    if (! evidenceRootGate_.enter())
+        return;
+
+    GateLeave gateLeave { evidenceRootGate_ };
+    writePayloadTierEvidenceNonRt();
+}
+
+// ★ 段階3修正 (Major 2C): reject 経路の ownership closure も evidenceRoot_ に書く。
+//   既存挙動どおり証跡モードに依存せず 1 ファイル書き、gate を取れないときは何もしない
+//   （current_path へ逃げない）。
+void AudioEngine::emitOwnershipClosureEvidenceNonRt() noexcept
+{
+    if (! evidenceRootGate_.enter())
+        return;
+
+    GateLeave gateLeave { evidenceRootGate_ };
+    debugRuntime_.validateOwnershipClosure();
+}
+
+// ★ 段階3修正2 (Major 4): 最終状態の manifest を 1 エンジン 1 回だけ出力する。
+//   retire report（emitFinalRetireEvidenceNonRt）と、その後の終了処理で書かれた
+//   artifact を同じ root で評価する。通常 Release では呼ばれない（述語で早期 return）。
+//   成否は exporter の戻り値で判定し、成功したときだけ成功状態にする。
+void AudioEngine::exportFinalEvidenceManifestNonRt() noexcept
+{
+    if (! convo::isr::isEvidenceEmissionEnabledNow())
+        return;
+
+    if (! evidenceRootGate_.enter())
+    {
+        // ★ 段階3修正3 (Major 2): gate を取得できなかったことを「未試行・失敗」として
+        //   記録する。root は読まない（gate 無しで evidenceRoot_ を触ると同期契約を破る）。
+        //   エンジン ID で記録するので、別エンジンの成功結果には触れない。
+        convo::isr::FinalManifestOutcome outcome;
+        outcome.engineInstanceId = engineInstanceId_;
+        outcome.attempted = false;
+        outcome.written = false;
+        outcome.failure = "gate_unavailable";
+
+        try
+        {
+            outcome.runId = convo::isr::runtimeEvidenceRunId();
+        }
+        catch (...)
+        {
+            outcome.runId.clear();
+        }
+
+        convo::publishAtomic (finalEvidenceManifestWritten_, false, std::memory_order_release);
+        convo::isr::recordFinalManifestOutcome (outcome);
+        return;
+    }
+
+    GateLeave gateLeave { evidenceRootGate_ };
+
+    convo::isr::TelemetryRecorder::TelemetrySnapshot telemetrySnapshot {};
+    const convo::isr::TelemetryRecorder::TelemetrySnapshot* telemetryPtr = nullptr;
+
+    if (runtimeOrchestrator_ != nullptr)
+    {
+        telemetrySnapshot = runtimeOrchestrator_->telemetryRecorder().captureSnapshot();
+        telemetryPtr = &telemetrySnapshot;
+    }
+
+    evidenceExporter_.exportEvidence (telemetryPtr, 0,
+                                      convo::isr::isForceEvidenceEmission(),
+                                      evidenceRoot_);
+
+    // ★ 段階3修正2 (Major 4): 成否は exporter が記録した manifest 書込み結果で判定する
+    //   （temp 書込み・サイズ検査・rename・最終サイズのすべてが成功したときだけ true）。
+    const bool written = evidenceExporter_.lastManifestWriteSucceeded();
+
+    convo::publishAtomic (finalEvidenceManifestWritten_, written, std::memory_order_release);
+
+    // ★ 段階3修正3 (Major 1): エンジン識別子・runId・root に結び付けて記録する。
+    //   参照は MainApplication が「終了させたエンジン」の ID を指定して行う。
+    convo::isr::FinalManifestOutcome outcome;
+    outcome.engineInstanceId = engineInstanceId_;
+    outcome.root = evidenceRoot_;
+
+    try
+    {
+        outcome.runId = convo::isr::runtimeEvidenceRunId();
+    }
+    catch (...)
+    {
+        outcome.runId.clear();   // runId を取れない結果は成功扱いにしない（照合で落ちる）
+    }
+
+    outcome.attempted = true;
+    outcome.written = written;
+    outcome.failure = written ? std::string {} : std::string ("write_failed");
+    convo::isr::recordFinalManifestOutcome (outcome);
 }
 
 // [PR-3/3A] Orchestrator 経路のみ。Deferred は submitPublishRequest が自動 enqueue する。

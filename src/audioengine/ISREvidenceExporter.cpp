@@ -1,7 +1,14 @@
 #include "ISREvidenceExporter.h"
+#include "ISRClosureArtifactStore.h"
 #include "ISRSealedObject.h"
+#include "ISREvidenceRunIdentity.h"   // ★ 段階3修正: processToken / runId の同一性判定
+#include "AtomicAccess.h"             // ★ 段階3修正: 最終 manifest フラグ（atomic dot-call 回避）
 
 #include <array>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -13,15 +20,19 @@
 #include <utility>
 
 namespace convo::isr {
-namespace {
-
-// R3: escapeJson の前方宣言（定義は匿名名前空間末尾）
-std::string escapeJson(std::string_view s);
 
 std::filesystem::path artifactRoot()
 {
     return std::filesystem::current_path() / "evidence";
 }
+
+namespace {
+
+// R3: escapeJson の前方宣言（定義は匿名名前空間末尾）
+std::string escapeJson(std::string_view s);
+
+// ★ B-11 A-1: assessArtifact から使う JSON フィールド抽出（定義は匿名名前空間末尾）。
+std::string jsonFieldToken(std::string_view json, std::string_view key);
 
 bool writeTextFile(const std::filesystem::path& path, std::string_view content)
 {
@@ -34,6 +45,56 @@ bool writeTextFile(const std::filesystem::path& path, std::string_view content)
 
     file << content;
     return file.good();
+}
+
+// ★ 段階3修正2 (Major 4): manifest の atomic 置換。
+//   一時ファイル → サイズ検査 → rename（MSVC は MoveFileExW(REPLACE_EXISTING)）。
+//   失敗時は一時ファイルと既存 target の両方を消す（古い manifest を「今回の成功」に
+//   見せない）。成功判定は置換後のファイルサイズ一致まで含める。
+bool writeTextFileAtomic(const std::filesystem::path& path, std::string_view content)
+{
+    auto tmp = path;
+    tmp += ".tmp";
+
+    const auto fail = [&path, &tmp]() noexcept
+    {
+        std::error_code ignored;
+        std::filesystem::remove(tmp, ignored);
+        std::filesystem::remove(path, ignored);
+        return false;
+    };
+
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+
+    {
+        std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
+        if (!file.is_open())
+            return fail();
+
+        file.write(content.data(), static_cast<std::streamsize>(content.size()));
+        file.flush();
+        const bool ok = file.good();
+        file.close();
+
+        if (!ok || file.fail())
+            return fail();
+    }
+
+    {
+        std::error_code sizeEc;
+        const auto written = std::filesystem::file_size(tmp, sizeEc);
+        if (sizeEc || written != static_cast<std::uintmax_t>(content.size()))
+            return fail();
+    }
+
+    std::filesystem::rename(tmp, path, ec);
+    if (ec)
+        return fail();
+
+    std::error_code finalEc;
+    const auto finalSize = std::filesystem::file_size(path, finalEc);
+    return !finalEc && finalSize == static_cast<std::uintmax_t>(content.size());
 }
 
 std::string readTextFile(const std::filesystem::path& path)
@@ -75,8 +136,15 @@ std::string buildModeName() noexcept
 #endif
 }
 
-std::string proofLevelForBuildMode(const std::string& mode)
+std::string proofLevelForBuildMode(const std::string& mode, bool evidenceForced)
 {
+    // ★ B-11 A-3/A-5: 強制証跡モードでは Release でも実測 artifact を書くため、
+    //   その run は full proof として自己申告する。通常の Release は off のまま。
+    //   判定材料は呼出側が渡す（エクスポータは DebugRuntime に依存しない）。
+    if (evidenceForced) {
+        return "full";
+    }
+
     if (mode == "Release") {
         return "off";
     }
@@ -99,7 +167,8 @@ std::string runtimeRunId()
 
 std::string withRuntimeMetadata(std::string_view rawJson,
                                 std::string_view runId,
-                                std::uint64_t generatedAtNs)
+                                std::uint64_t generatedAtNs,
+                                bool authoredByExporter)
 {
     std::string json(rawJson);
     if (json.empty()) {
@@ -120,7 +189,11 @@ std::string withRuntimeMetadata(std::string_view rawJson,
 
     std::string metadata;
     if (!hasProvenance) {
-        metadata += ",\"provenance\":\"runtime\"";
+        // ★ B-11 A-1: provenance は「誰が測ったか」の主張であり、エクスポータが
+        //   既存ファイルへ勝手に付けてはいけない。自分で書いた placeholder だけを
+        //   runtime と名乗り、他所から来たファイルは unattributed（＝未測定）にする。
+        metadata += authoredByExporter ? ",\"provenance\":\"runtime\""
+                                       : ",\"provenance\":\"unattributed\"";
     }
     if (!hasRunId) {
         metadata += ",\"runId\":\"" + escapeJson(runId) + "\"";
@@ -146,10 +219,162 @@ void ensureArtifactRuntimeMetadata(const std::filesystem::path& path,
         return;
     }
 
-    const auto enriched = withRuntimeMetadata(existing, runId, generatedAtNs);
+    // ★ B-11 A-1: 既存 artifact には runId / generatedAtNs だけを補う。provenance は
+    //   生成主体（各 emitter）が名乗るものなので、ここでは unattributed として残し、
+    //   実測判定（assessArtifact）で fail-closed に落とす。
+    const auto enriched = withRuntimeMetadata(existing, runId, generatedAtNs, /*authoredByExporter=*/false);
     if (enriched != existing) {
         writeTextFile(path, enriched);
     }
+}
+
+// ★ B-11 A-1: artifactDetail[].measured の根拠。
+//   「ファイルが存在する」と「実測由来である」を分離し、provenance / status と
+//   必須メタデータの有無から判定する。判定に迷う入力はすべて未測定へ倒す（fail-closed）。
+struct ArtifactAssessment
+{
+    bool exists = false;
+    bool measured = false;
+    std::string provenance = "missing";
+    std::string status = "missing";
+    std::string reason = "not_written_in_this_run";
+};
+
+bool looksLikeJsonObject(std::string_view text)
+{
+    std::size_t first = 0;
+    while (first < text.size() && (text[first] == ' ' || text[first] == '\t'
+                                   || text[first] == '\r' || text[first] == '\n'))
+        ++first;
+    std::size_t last = text.size();
+    while (last > first && (text[last - 1] == ' ' || text[last - 1] == '\t'
+                            || text[last - 1] == '\r' || text[last - 1] == '\n'))
+        --last;
+    if (last <= first || text[first] != '{' || text[last - 1] != '}')
+        return false;
+
+    // 括弧の対応だけを見る（文字列リテラル内の括弧は数えない）。
+    int depth = 0;
+    bool inString = false;
+    bool escaped = false;
+    for (std::size_t i = first; i < last; ++i) {
+        const char c = text[i];
+        if (inString) {
+            if (escaped) { escaped = false; }
+            else if (c == '\\') { escaped = true; }
+            else if (c == '"') { inString = false; }
+            continue;
+        }
+        if (c == '"') { inString = true; }
+        else if (c == '{') { ++depth; }
+        else if (c == '}') { if (--depth < 0) return false; }
+    }
+    return depth == 0 && !inString;
+}
+
+bool parsesAsPositiveInteger(std::string_view token)
+{
+    if (token.empty())
+        return false;
+    for (char c : token)
+        if (c < '0' || c > '9')
+            return false;
+    return token != std::string(static_cast<std::size_t>(token.size()), '0');
+}
+
+ArtifactAssessment assessArtifact(const std::filesystem::path& path, bool existedBeforeExport)
+{
+    // exists は「エクスポート前から存在したか」を表す。実測判定は、エクスポータが
+    // この run で書いた placeholder も含めて、いま置かれている内容で行う
+    // （mutation_fault_trace のように、エクスポータ自身が実測値を書く artifact がある）。
+    ArtifactAssessment result;
+    result.exists = existedBeforeExport;
+
+    const auto text = readTextFile(path);
+    if (text.empty()) {
+        result.reason = existedBeforeExport ? "empty_file" : "not_written_in_this_run";
+        return result;
+    }
+
+    if (!looksLikeJsonObject(text)) {
+        result.reason = "malformed_json";
+        return result;
+    }
+
+    result.provenance = jsonFieldToken(text, "provenance");
+    result.status = jsonFieldToken(text, "status");
+    const auto runId = jsonFieldToken(text, "runId");
+    const auto generatedAtNs = jsonFieldToken(text, "generatedAtNs");
+
+    if (result.provenance.empty()) {
+        result.provenance = "missing";
+        result.reason = "provenance_missing";
+        return result;
+    }
+
+    if (result.provenance != "runtime") {
+        result.reason = "provenance_" + result.provenance;
+        return result;
+    }
+
+    if (runId.empty() || generatedAtNs.empty() || !parsesAsPositiveInteger(generatedAtNs)) {
+        result.reason = "runtime_metadata_missing";
+        return result;
+    }
+
+    if (result.status == "not_measured") {
+        result.reason = "status_not_measured";
+        return result;
+    }
+
+    result.measured = true;
+    result.reason.clear();
+    return result;
+}
+
+// ★ 段階3修正 (Minor 1): cross-run stale の判定。
+//   producer は processToken を書く。別プロセスの artifact は今回 run の測定ではない。
+//   processToken を持たない旧 artifact は runId の一致で判定し、runId も無いものは
+//   fail-closed（未測定）にする。runId が既定値 runtime-local 同士の旧 artifact だけは
+//   判別材料が無いため許容する（限界として報告に明記する）。
+// ★ 段階4: payload_tier_report.json も同じ producer 所有契約なので、この判定を共有する。
+ArtifactAssessment assessProducerOwnedArtifact (const std::filesystem::path& path,
+                                                bool existedBeforeExport,
+                                                std::string_view expectedRunId,
+                                                std::string_view expectedProcessToken)
+{
+    auto result = assessArtifact (path, existedBeforeExport);
+    if (! result.measured)
+        return result;
+
+    const auto text = readTextFile (path);
+    const auto processToken = jsonFieldToken (text, "processToken");
+    const auto runId = jsonFieldToken (text, "runId");
+
+    // ★ 段階3修正2 (Major 5): processToken だけで判定しない。同一プロセスでも runId が
+    //   違えば別 run の測定である。token / runId の両方を独立に検査する。
+    //   token 欠落は旧世代 artifact として runId だけで判定し、runId 欠落は fail-closed。
+    if (! processToken.empty() && processToken != expectedProcessToken)
+    {
+        result.measured = false;
+        result.reason = "stale_process_token";
+        return result;
+    }
+
+    if (runId.empty())
+    {
+        result.measured = false;
+        result.reason = "run_id_missing";
+        return result;
+    }
+
+    if (runId != expectedRunId)
+    {
+        result.measured = false;
+        result.reason = "run_id_mismatch";
+    }
+
+    return result;
 }
 
 // ── テレメトリJSON生成ヘルパー (P1-5) ──
@@ -159,6 +384,7 @@ std::string buildFailureLogJson(const TelemetryRecorder::TelemetrySnapshot& snap
     std::ostringstream oss;
     oss << "{\n";
     oss << "  \"artifact\": \"publication_failure_log.json\",\n";
+    oss << "  \"status\": \"measured\",\n";
     oss << "  \"failureRecordCount\": " << snap.failureRecordCount << ",\n";
     oss << "  \"failureSnapshotCount\": " << snap.failureSnapshotCount << ",\n";
 
@@ -199,6 +425,7 @@ std::string buildProgressLogJson(const TelemetryRecorder::TelemetrySnapshot& sna
     std::ostringstream oss;
     oss << "{\n";
     oss << "  \"artifact\": \"publication_progress_log.json\",\n";
+    oss << "  \"status\": \"measured\",\n";
     oss << "  \"progressRecordCount\": " << snap.progressRecordCount << ",\n";
     oss << "  \"progressOverwriteCount\": " << snap.progressOverwriteCount << ",\n";
 
@@ -234,6 +461,7 @@ std::string buildDeferredHealthJson(const TelemetryRecorder::TelemetrySnapshot& 
     std::ostringstream oss;
     oss << "{\n";
     oss << "  \"artifact\": \"deferred_health.json\",\n";
+    oss << "  \"status\": \"measured\",\n";
     oss << "  \"deferredCount\": " << dh.deferredCount << ",\n";
     oss << "  \"oldestDeferredAgeMs\": " << dh.oldestDeferredAgeMs << ",\n";
     oss << "  \"overwriteCount\": " << dh.overwriteCount << ",\n";
@@ -284,8 +512,8 @@ const char* artifactSource(const char* name) noexcept
         {"publication_failure_log.json", "runtime"},
         {"publication_progress_log.json", "runtime"},
         {"deferred_health.json", "runtime"},
-        {"payload_tier_report.json", "ci"},
-        {"retire_latency_report.json", "ci"},
+        {"payload_tier_report.json", "runtime"},
+        {"retire_latency_report.json", "runtime"},
     };
 
     for (const auto& e : table)
@@ -319,20 +547,47 @@ std::string jsonFieldToken(std::string_view json, std::string_view key)
     return std::string(json.substr(pos, (endToken == std::string_view::npos ? json.size() : endToken) - pos));
 }
 
+// ★ 段階3修正 (Minor 2): Debug ビルドで manifest に収録する artifact の一覧。
+//   retire_latency_report.json は app が測る artifact なので、Debug でも
+//   measured / not_measured の状態を manifest に出す（測定契機は変えない）。
+bool debugEvidenceArtifactListed (const char* name) noexcept
+{
+    static constexpr const char* kDebugArtifacts[] = {
+        "closure_graph.json",
+        "mutation_fault_trace.json",
+        "hb_graph_trace.json",
+        "shutdown_trace.json",
+        "retire_timeline.json",
+        "retire_latency_report.json",
+        // ★ 段階4: payload tier report も engine producer が測る artifact。
+        "payload_tier_report.json",
+        "publication_failure_log.json",
+        "publication_progress_log.json",
+        "deferred_health.json"
+    };
+
+    for (const auto* allowed : kDebugArtifacts)
+        if (std::string_view (allowed) == std::string_view (name))
+            return true;
+
+    return false;
+}
+
 
 } // namespace
 
 void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot* snapshot,
                                       uint64_t monotonicViolationCount,
-                                      bool forceFullEvidence)
+                                      bool forceFullEvidence,
+                                      const std::filesystem::path& root)
 {
-    const auto root = artifactRoot();
     const auto buildMode = buildModeName();
-    const auto proofLevel = proofLevelForBuildMode(buildMode);
+    // ★ B-11 A-3: 強制証跡モード（CI / live 検証）では Release の最小化を解除する。
+    const bool evidenceForced = forceFullEvidence;
+    const auto proofLevel = proofLevelForBuildMode(buildMode, evidenceForced);
     const auto runId = runtimeRunId();
     const auto generatedAtNs = nowNs();
-
-    const bool isRelease = (buildMode == "Release") && ! forceFullEvidence;
+    const bool isRelease = (buildMode == "Release") && ! evidenceForced;
     const bool isDebug = (buildMode == "Debug");
 
     // ★ P1-9: monotonic violation count を Evidence に含める
@@ -342,9 +597,18 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         + "}";
 
     // ★ P1-5: テレメトリエビデンスデータ
-    const auto failureLogJson = snapshot ? buildFailureLogJson(*snapshot) : std::string{};
-    const auto progressLogJson = snapshot ? buildProgressLogJson(*snapshot) : std::string{};
-    const auto deferredHealthJson = snapshot ? buildDeferredHealthJson(*snapshot) : std::string{};
+    // ★ B-11 A-4: snapshot が無い run は「空の実測」ではなく「未測定（理由つき）」を書く。
+    const auto notMeasuredTelemetry = [](const char* name) -> std::string
+    {
+        return std::string("{\"artifact\":\"") + name
+             + "\",\"status\":\"not_measured\",\"reason\":\"no telemetry snapshot was provided to the exporter\"}";
+    };
+    const auto failureLogJson = snapshot ? buildFailureLogJson(*snapshot)
+                                         : notMeasuredTelemetry("publication_failure_log.json");
+    const auto progressLogJson = snapshot ? buildProgressLogJson(*snapshot)
+                                          : notMeasuredTelemetry("publication_progress_log.json");
+    const auto deferredHealthJson = snapshot ? buildDeferredHealthJson(*snapshot)
+                                             : notMeasuredTelemetry("deferred_health.json");
 
     const std::array<std::pair<const char*, const char*>, 11> artifacts{{
         {"closure_graph.json", "{\"artifact\":\"closure_graph.json\",\"schema\":\"closure_graph_v1\",\"status\":\"not_measured\",\"nodeCount\":0,\"edgeCount\":0,\"descriptorCoverageComplete\":false,\"externalMutableDependencies\":0,\"reason\":\"closure walker produced no report in this run\"}"},
@@ -356,22 +620,13 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         //   v2 追加フィールド（laneCounters / lifecycleCounters / lifecycleSample）は runtime 初期値 0。
         {"retire_timeline.json", "{\"artifact\":\"retire_timeline.json\",\"schema\":\"retire_timeline_v2\",\"status\":\"not_measured\",\"epochMode\":\"shared\",\"rollbackMode\":\"shared\",\"rollbackReady\":false,\"rollbackFlags\":{\"global\":true,\"publicationOnly\":false,\"crossfadeOnly\":false,\"retirePathOnly\":true},\"totalTransitions\":0,\"laneCounters\":{\"rtIntent\":0,\"coordination\":0,\"epoch\":0,\"reclaim\":0,\"quarantine\":0},\"lifecycleCounters\":{\"visible\":0,\"compareEligible\":0,\"telemetryRetained\":0,\"replayRetainedOptional\":0,\"reclaimEligible\":0,\"reclaimed\":0},\"lifecycleSample\":[],\"reason\":\"retire timeline was not emitted in this run\"}"},
         {"shutdown_trace.json", "{\"artifact\":\"shutdown_trace.json\",\"schema\":\"shutdown_trace_v1\",\"status\":\"not_measured\",\"phase\":0,\"verified\":false,\"sh1_callbackCount\":0,\"sh2_activeCrossfade\":0,\"sh3_pendingRetire\":0,\"sh4_observerCount\":0,\"sh5_lateCallbackCount\":0,\"sh6_postStopEnqueueCount\":0,\"reason\":\"shutdown FSM produced no trace in this run\"}"},
-        {"retire_latency_report.json", "{\"artifact\":\"retire_latency_report.json\",\"schema\":\"retire_latency_report_v1\",\"status\":\"not_measured\",\"withinThreshold\":false,\"reason\":\"retire latency is measured by the CI scenario runner, not by the app\"}"},
-        {"payload_tier_report.json", "{\"artifact\":\"payload_tier_report.json\",\"schema\":\"payload_tier_report_v1\",\"status\":\"not_measured\",\"violations\":0,\"reason\":\"payload-tier violations are measured by the CI scenario runner, not by the app\",\"families\":[{\"name\":\"activeNode\",\"tier\":\"InlineImmutable\"},{\"name\":\"fadingNode\",\"tier\":\"ImmutableShared\"},{\"name\":\"transitionNext\",\"tier\":\"ImmutableShared\"},{\"name\":\"retireSlot\",\"tier\":\"MutableAuthority\"}]}"},
+        {"retire_latency_report.json", "{\"artifact\":\"retire_latency_report.json\",\"schema\":\"retire_latency_report_v1\",\"status\":\"not_measured\",\"thresholdNs\":50000000,\"requiredObservations\":59,\"observations\":0,\"maxLatencyNs\":0,\"withinThreshold\":false,\"passed\":false,\"paths\":[],\"completeness\":{\"stage\":{\"valid\":false,\"source\":\"unavailable\"}},\"reason\":\"the runtime produced no retire latency report in this run\"}"},
+        // ★ 段階4: payload tier report は engine の producer が所有する。exporter は
+        //   実測値を生成せず、未測定の placeholder（新 schema）だけを置く。
+        {"payload_tier_report.json", "{\"artifact\":\"payload_tier_report.json\",\"schema\":\"payload_tier_report_v1\",\"status\":\"not_measured\",\"provenance\":\"runtime\",\"transitionObserved\":false,\"topologyPublishCount\":0,\"measurementComplete\":false,\"reason\":\"the engine producer wrote no payload tier report in this run\",\"families\":[],\"familyObservations\":{\"activeNode\":0,\"fadingNode\":0,\"transitionNext\":0,\"fadingAndTransitionNextShareRuntimeUuid\":false},\"aggregateValidation\":{\"descriptorCount\":0,\"evaluated\":0,\"notEvaluated\":0,\"accepted\":0,\"rejected\":0,\"skippedEmptyTopology\":0,\"rejectedInvalidTier\":0,\"rejectedForbiddenTier\":0,\"rejectedRtLocalLeak\":0,\"rejectedExternalPinnedWithoutLifetime\":0,\"rejectedInlineImmutableWithExternalResource\":0},\"nodeTierScan\":{\"nodeCount\":0,\"rtLocalOnlyCount\":0,\"forbiddenCount\":0,\"invalidCount\":0,\"externalPinnedCount\":0},\"historyOverflowCount\":0,\"historyRetained\":0,\"violations\":0,\"rtLocalLeaks\":0}"},
         {"publication_failure_log.json", failureLogJson.c_str()},
         {"publication_progress_log.json", progressLogJson.c_str()},
         {"deferred_health.json", deferredHealthJson.c_str()}
-    }};
-
-    const std::array<const char*, 8> debugArtifacts{{
-        "closure_graph.json",
-        "mutation_fault_trace.json",
-        "hb_graph_trace.json",
-        "shutdown_trace.json",
-        "retire_timeline.json",
-        "publication_failure_log.json",
-        "publication_progress_log.json",
-        "deferred_health.json"
     }};
 
     std::string manifest = "{\n";
@@ -389,18 +644,9 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         manifest += "  \"minimalEvidence\": true\n";
         manifest += "}\n";
 
-        writeTextFile(root / "evidence_manifest.json", manifest);
+        lastManifestWriteSucceeded_ = writeTextFileAtomic (root / "evidence_manifest.json", manifest);
         return;
     }
-
-    const auto shouldEmitInDebug = [&debugArtifacts](const char* artifactName) noexcept {
-        for (const auto* allowed : debugArtifacts) {
-            if (std::string_view(allowed) == std::string_view(artifactName)) {
-                return true;
-            }
-        }
-        return false;
-    };
 
     bool first = true;
     std::string detail;
@@ -409,18 +655,58 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
     for (std::size_t i = 0; i < artifacts.size(); ++i) {
         const auto& [name, content] = artifacts[i];
 
-        if (isDebug && !shouldEmitInDebug(name)) {
+        if (isDebug && !debugEvidenceArtifactListed (name)) {
             continue;
         }
 
         const auto path = root / name;
+
+        // ★ 段階2: closure_graph.json は ClosureArtifactStore が単独で所有する。
+        //   実測 artifact を placeholder に戻さず、metadata も補完しない（§11.4）。
+        if (std::string_view (name) == "closure_graph.json")
+        {
+            const auto placeholder = withRuntimeMetadata (content, runId, generatedAtNs,
+                                                          /*authoredByExporter=*/true);
+            const auto snapshot = ClosureArtifactStore::instance()
+                                      .inspectAndEnsurePlaceholder (path, placeholder);
+
+            if (!first)
+                manifest += ",\n";
+
+            manifest += "    \"";
+            manifest += name;
+            manifest += "\"";
+            first = false;
+
+            if (!firstDetail)
+                detail += ",\n";
+
+            detail += std::string ("    {\"name\":\"") + name + "\",\"source\":\""
+                    + artifactSource (name) + "\",\"exists\":"
+                    + (snapshot.exists ? "true" : "false")
+                    + ",\"measured\":" + (snapshot.measured ? "true" : "false")
+                    + ",\"provenance\":\"" + escapeJson (snapshot.provenance) + "\""
+                    + ",\"status\":\"" + escapeJson (snapshot.status) + "\""
+                    + ",\"reason\":\"" + escapeJson (snapshot.reason) + "\"}";
+            firstDetail = false;
+            continue;
+        }
+
         const bool exists = fileExistsAndNonEmpty(path);
+        // ★ 段階4: producer 所有 artifact。exporter は既存ファイルの metadata を補わない。
+        const bool isProducerOwned = (std::string_view (name) == "retire_latency_report.json"
+                                      || std::string_view (name) == "payload_tier_report.json");
+
         if (!exists) {
-            const auto contentWithMetadata = withRuntimeMetadata(content, runId, generatedAtNs);
+            const auto contentWithMetadata = withRuntimeMetadata(content, runId, generatedAtNs,
+                                                                 /*authoredByExporter=*/true);
             writeTextFile(path, contentWithMetadata);
-        } else {
+        } else if (!isProducerOwned) {
             ensureArtifactRuntimeMetadata(path, runId, generatedAtNs);
         }
+        // ★ 段階3修正 (Minor 1) / 段階4: retire report と payload tier report は producer が
+        //   所有する。exporter が runId / generatedAtNs / provenance を補うと、前回 run の
+        //   stale artifact を今回 run のものに見せてしまうため、既存ファイルには触れない。
 
         if (!first) {
             manifest += ",\n";
@@ -431,13 +717,23 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
         manifest += "\"";
         first = false;
 
-        // ★ B-11: 各 artifact が実測か placeholder かを明示する
+        // ★ B-11 A-1: 各 artifact が実測か placeholder かを明示する
         //   （生成が成功したことは ISR 安全性の一般保証ではない）。
+        //   measured は「ファイルが存在する」ではなく「実測由来である」を意味する。
+        // ★ 段階3修正 (Minor 1) / 段階4: producer 所有 artifact は processToken / runId の
+        //   一致も要求する（別プロセス・別 run の証跡を今回の実測として見せない）。
+        const auto assessment = isProducerOwned
+            ? assessProducerOwnedArtifact (path, exists, runId, convo::isr::evidenceProcessToken())
+            : assessArtifact(path, exists);
         if (!firstDetail) {
             detail += ",\n";
         }
         detail += std::string("    {\"name\":\"") + name + "\",\"source\":\""
-                + artifactSource(name) + "\",\"measured\":" + (exists ? "true" : "false") + "}";
+                + artifactSource(name) + "\",\"exists\":" + (assessment.exists ? "true" : "false")
+                + ",\"measured\":" + (assessment.measured ? "true" : "false")
+                + ",\"provenance\":\"" + escapeJson(assessment.provenance) + "\""
+                + ",\"status\":\"" + escapeJson(assessment.status) + "\""
+                + ",\"reason\":\"" + escapeJson(assessment.reason) + "\"}";
         firstDetail = false;
     }
 
@@ -447,18 +743,19 @@ void EvidenceExporter::exportEvidence(const TelemetryRecorder::TelemetrySnapshot
     manifest += "\n  ]\n";
     manifest += "}\n";
 
-    writeTextFile(root / "evidence_manifest.json", manifest);
+    lastManifestWriteSucceeded_ = writeTextFileAtomic (root / "evidence_manifest.json", manifest);
 
+    // ★ 段階3修正2 (3-2): 補助 artifact も呼出し側が指定した root に書く。
+    //   従来は artifactRoot() 固定で、Engine の evidenceRoot_ と食い違っていた。
     if (!isDebug) {
-        BudgetManager{}.budgetCheck();
-        FailureHandler{}.handleFailure();
-        IntrospectionConsole{}.introspect();
+        BudgetManager{}.budgetCheck(root);
+        FailureHandler{}.handleFailure(root);
+        IntrospectionConsole{}.introspect(root);
     }
 }
 
-void BudgetManager::budgetCheck()
+void BudgetManager::budgetCheck(const std::filesystem::path& root)
 {
-    const auto root = artifactRoot();
     std::uint64_t totalBytes = 0;
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
@@ -492,9 +789,8 @@ void BudgetManager::budgetCheck()
     writeTextFile(root / "runtime_budget_report.json", oss.str());
 }
 
-void FailureHandler::handleFailure()
+void FailureHandler::handleFailure(const std::filesystem::path& root)
 {
-    const auto root = artifactRoot();
     // ★ B-11: 存在ではなく内容（status / verified）で判断する。従来はファイルの
     //   存在だけで Quarantine を選ぶため、同じ run で "status":"ok" と Quarantine が
     //   併存していた。不明な内容は安全側（violation 扱い）に倒す。
@@ -540,9 +836,8 @@ void FailureHandler::handleFailure()
     writeTextFile(root / "recovery_trace.json", oss.str());
 }
 
-void IntrospectionConsole::introspect()
+void IntrospectionConsole::introspect(const std::filesystem::path& root)
 {
-    const auto root = artifactRoot();
     std::ostringstream oss;
     oss << "{\n"
         << "  \"artifact\": \"runtime_snapshot.json\",\n"
@@ -568,9 +863,91 @@ void reapplyRuntimeMetadata(const std::filesystem::path& path,
     ensureArtifactRuntimeMetadata(path, runId, generatedAtNs);
 }
 
+// ★ 段階3修正 (Minor 2): Debug フィルタの述語（テスト可能にするため公開）。
+bool isDebugEvidenceArtifact (const char* name) noexcept
+{
+    return debugEvidenceArtifactListed (name);
+}
+
+// ★ 段階3修正3 (Major 1): 最終 manifest の結果は engineInstanceId 単位で保持する。
+//   プロセスの「直近の結果」を Engine 固有の結果として扱わない。並行終了でも 1 エンジン
+//   1 エントリなので上書き・誤取得が起きない。参照も消去も ID 指定の 1 件だけを対象にする。
+namespace
+{
+std::mutex g_finalManifestMutex;
+std::map<std::uint64_t, FinalManifestOutcome> g_finalManifestOutcomes;
+} // namespace
+
+void recordFinalManifestOutcome (const FinalManifestOutcome& outcome) noexcept
+{
+    if (outcome.engineInstanceId == 0)
+        return;   // 未採番のエンジンは記録しない（ID で照合できないため）
+
+    try
+    {
+        std::lock_guard<std::mutex> lock (g_finalManifestMutex);
+        g_finalManifestOutcomes[outcome.engineInstanceId] = outcome;
+    }
+    catch (...)
+    {
+        // 記録できないときは何もしない（成功を主張しない）。
+    }
+}
+
+std::optional<FinalManifestOutcome> peekFinalManifestOutcome (std::uint64_t engineInstanceId)
+{
+    try
+    {
+        std::lock_guard<std::mutex> lock (g_finalManifestMutex);
+        const auto it = g_finalManifestOutcomes.find (engineInstanceId);
+
+        if (it == g_finalManifestOutcomes.end())
+            return std::nullopt;
+
+        return it->second;
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
+
+std::optional<FinalManifestOutcome> takeFinalManifestOutcome (std::uint64_t engineInstanceId) noexcept
+{
+    try
+    {
+        std::lock_guard<std::mutex> lock (g_finalManifestMutex);
+        const auto it = g_finalManifestOutcomes.find (engineInstanceId);
+
+        if (it == g_finalManifestOutcomes.end())
+            return std::nullopt;
+
+        const auto outcome = it->second;
+        g_finalManifestOutcomes.erase (it);
+        return outcome;
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
+
+void clearFinalManifestOutcomesForTest() noexcept
+{
+    try
+    {
+        std::lock_guard<std::mutex> lock (g_finalManifestMutex);
+        g_finalManifestOutcomes.clear();
+    }
+    catch (...)
+    {
+    }
+}
+
 // ★ Live Runtime 証拠: 実行中のプロセスが観測した値を書く（値の生成はしない）。
 bool writeLiveRuntimeEvidence(const LiveRuntimeObservation& observation,
-                              std::string* errorOut)
+                              std::string* errorOut,
+                              const std::filesystem::path& root)
 {
     const auto fail = [errorOut](const std::string& reason) noexcept
     {
@@ -585,7 +962,6 @@ bool writeLiveRuntimeEvidence(const LiveRuntimeObservation& observation,
     if (observation.startedAtNs == 0 || observation.emittedAtNs < observation.startedAtNs)
         return fail("invalid steady-clock timestamps (startedAtNs/emittedAtNs)");
 
-    const auto root = artifactRoot();
     std::error_code ec;
     std::filesystem::create_directories(root, ec);
     if (ec)
@@ -610,6 +986,11 @@ bool writeLiveRuntimeEvidence(const LiveRuntimeObservation& observation,
     oss << "  \"schema\": \"live_runtime_evidence_v1\",\n";
     oss << "  \"generationMode\": \"runtime-live\",\n";
     oss << "  \"evidenceSource\": \"process\",\n";
+    // ★ B-11 A-1/A-2: manifest の assessed 判定と検証器が同じ語彙で読めるようにする。
+    //   このファイルは実行中プロセスの観測値そのものなので provenance=runtime。
+    oss << "  \"provenance\": \"runtime\",\n";
+    oss << "  \"status\": \"measured\",\n";
+    oss << "  \"generatedAtNs\": " << observation.emittedAtNs << ",\n";
     oss << "  \"runId\": \"" << escapeJson(observation.runId) << "\",\n";
     oss << "  \"processId\": " << observation.processId << ",\n";
     oss << "  \"startedAtNs\": " << observation.startedAtNs << ",\n";

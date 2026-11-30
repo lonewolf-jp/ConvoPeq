@@ -1,0 +1,19 @@
+{
+  "scenario": "B_publish_harness",
+  "note": "公開駆動（ハーネス・20 秒・publish 170ms / driver 5ms / producer 140ms。1 publish 窓に 1 entry 以下にして、初回評価が publish より先になる状況を作る）",
+  "command": [
+    "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\publish_harness.exe",
+    "20000",
+    "170",
+    "5",
+    "140",
+    "retire_entries.jsonl"
+  ],
+  "cwd": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\phase2_B",
+  "start": "2026-11-25T15:22:19",
+  "end": "2026-11-25T15:22:40",
+  "elapsed_s": 20.23,
+  "rc": 0,
+  "stdout": "harness: ms=20000 publishMs=170 driverMs=5 producerMs=140 enqueued=143 publishes=118 driverCalls=3471 freed=143 busy=0 dump=1\n",
+  "stderr": ""
+}

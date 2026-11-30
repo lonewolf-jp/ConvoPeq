@@ -1514,6 +1514,39 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     # ★ B-1: AudioSegmentBuffer::create() の例外安全（RAII）
     #   確保関数が例外を投げたときに確保済みバッファが解放されることを固定する。
     #------------------------------------------------------------
+    #------------------------------------------------------------
+    # ★ B-11 A-1: evidence_manifest の measured 判定（provenance / status）
+    #------------------------------------------------------------
+    juce_add_console_app(ISREvidenceExporterTests)
+    target_sources(ISREvidenceExporterTests PRIVATE
+        src/tests/ISREvidenceExporterTests.cpp
+        src/audioengine/ISREvidenceExporter.cpp
+        src/audioengine/ISRClosureArtifactStore.cpp
+        src/audioengine/ISREvidenceRunIdentity.cpp
+    )
+    target_include_directories(ISREvidenceExporterTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/audioengine
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    )
+    target_include_directories(ISREvidenceExporterTests SYSTEM PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/JUCE/modules
+    )
+    target_compile_definitions(ISREvidenceExporterTests PRIVATE
+        JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1
+        JUCE_USE_SIMD=1
+        _UNICODE UNICODE NOMINMAX _CRT_SECURE_NO_WARNINGS
+        # ★ 段階2: Store のテスト専用 seam（slotForPathForTest / failNextRegisterPathForTest）
+        CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS=1
+    )
+    target_compile_options(ISREvidenceExporterTests PRIVATE /utf-8 /EHsc)
+    add_test(NAME ISREvidenceExporterTests COMMAND ISREvidenceExporterTests)
+    juce_generate_juce_header(ISREvidenceExporterTests)
+    target_link_libraries(ISREvidenceExporterTests PRIVATE
+        juce::juce_core juce::juce_events
+    )
+
     juce_add_console_app(AudioSegmentBufferTests)
     target_sources(AudioSegmentBufferTests PRIVATE
         src/tests/AudioSegmentBufferTests.cpp
@@ -1964,6 +1997,8 @@ set(CONVOPEQ_ALL_SOURCES
         src/audioengine/ISRRTExecution.cpp
             src/audioengine/ISRDSPHandle.cpp
                 src/audioengine/ISRClosure.cpp
+                src/audioengine/ISRClosureArtifactStore.cpp
+                src/audioengine/ISREvidenceRunIdentity.cpp
                 src/audioengine/ISRPayloadTier.cpp
                 src/audioengine/ISRHB.cpp
                 src/audioengine/ISRRetire.cpp
@@ -1982,9 +2017,12 @@ set(CONVOPEQ_ALL_SOURCES
                 src/audioengine/ISRDSPQuarantine.cpp
                 src/audioengine/ISRClosureGraphWalker.cpp
                 src/audioengine/ISRDebugRuntime.cpp
+                src/audioengine/ISRRetireLatencyReport.cpp   # ★ 段階3: retire latency レポート producer
+                src/audioengine/ISRPayloadTierEvidence.cpp   # ★ 段階4: payload tier レポート producer
                 src/audioengine/ISRRetireRuntimeEx.cpp
                 src/audioengine/FrozenRuntimeWorld.cpp          # ★ Phase4
                 src/audioengine/ISREvidenceExporter.cpp
+                src/audioengine/RetirePerEntryDump.cpp   # ★ v6.6: per-entry 計測の出力
                 src/audioengine/RuntimeHealthMonitor.cpp
                 src/audioengine/RuntimePolicyEngine.cpp    # ★ work37 Phase 0
                 src/audioengine/RetryScheduler.cpp       # ★ D-5-2 Step 4-A: Delayed intent scheduler
@@ -2760,6 +2798,12 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         src/tests/AudioEngineHarness/N1BypassAudioAnalysis.cpp
         src/tests/AudioEngineHarness/STG8RecoveryObligationTests.cpp
         src/tests/AudioEngineHarness/EngineInstanceCountTests.cpp
+        # ★ 段階2: closure evidence の実測化（T1〜T21。--closure-evidence で実行）
+        src/tests/AudioEngineHarness/ClosureEvidenceTests.cpp
+        # ★ 段階3: retire_latency_report の実測 producer（R3-01〜R3-12。--retire-latency-report で実行）
+        src/tests/AudioEngineHarness/RetireLatencyReportTests.cpp
+        # ★ 段階4: payload_tier_report の実測 producer（P1〜P10。--payload-tier-evidence で実行）
+        src/tests/AudioEngineHarness/PayloadTierEvidenceTests.cpp
     src/tests/AudioEngineHarness/B2DiagSinkTests.cpp
     src/tests/AudioEngineHarness/A2A3aQuarantineTests.cpp
         src/tests/AudioEngineHarness/RtMeasureRingTests.cpp
@@ -2808,6 +2852,8 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     target_compile_definitions(AudioEngineHarness PRIVATE
         CONVOPEQ_STANDALONE_ONLY=1
         CONVOPEQ_UNIT_TESTS=1
+        # ★ 段階2: closure evidence のテスト専用 seam（pause hook / open 失敗注入）
+        CONVOPEQ_CLOSURE_EVIDENCE_TEST_SEAMS=1
         # ★ WORK113 (2026-11-19): exitReader の interleaving 検証 seam（DQ-W1）を使う。
         #   このマクロは本ターゲット（テスト）だけに定義する。製品ビルドには入らない。
         CONVOPEQ_ENABLE_DRAIN_TEST_FACTORY=1
@@ -2894,6 +2940,13 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     #   setter は従来どおり rebuild することを固定する（既定スイートとは別実行）。
     add_test(NAME BulkParameterRestoreContract COMMAND AudioEngineHarness --bulk-restore-contract)
     set_tests_properties(BulkParameterRestoreContract PROPERTIES TIMEOUT 180)
+    # ★ 段階3: retire_latency_report の実測 producer（R3-01〜R3-12）。
+    #   エンジンを起動しない軽量テスト。recorder は専用プロセスなので singleton を占有できる。
+    add_test(NAME RetireLatencyReport COMMAND AudioEngineHarness --retire-latency-report)
+    set_tests_properties(RetireLatencyReport PROPERTIES TIMEOUT 180)
+    # ★ 段階4: payload_tier_report の実測 producer（P1〜P10。engine を起動しない軽量テスト）。
+    add_test(NAME PayloadTierEvidence COMMAND AudioEngineHarness --payload-tier-evidence)
+    set_tests_properties(PayloadTierEvidence PROPERTIES TIMEOUT 180)
     # V-08: structural checks must inspect THIS worktree, explicitly.
     set_tests_properties(AudioEngineHarness PROPERTIES ENVIRONMENT "CONVOPEQ_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}")
 
@@ -3015,6 +3068,39 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     endif()
     add_dependencies(PolyphaseGainMetrics ConvoPeq)
     add_test(NAME PolyphaseGainMetrics COMMAND PolyphaseGainMetrics)
+
+    # ★ v6.6: 退役遅延の per-entry 計測（リング・TLS・reset・出力）の単体検証。
+    add_executable(RetirePerEntryRecorderTests
+        src/tests/RetirePerEntryRecorderTests.cpp
+        src/audioengine/RetirePerEntryDump.cpp
+    )
+    target_include_directories(RetirePerEntryRecorderTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/audioengine
+    )
+    target_compile_features(RetirePerEntryRecorderTests PRIVATE cxx_std_20)
+    target_compile_options(RetirePerEntryRecorderTests PRIVATE /EHsc /utf-8)
+    # テスト専用の継ぎ目（製品ビルドには存在しない）。
+    target_compile_definitions(RetirePerEntryRecorderTests PRIVATE CONVOPEQ_PER_ENTRY_TEST_SEAMS=1)
+    add_test(NAME RetirePerEntryRecorderTests COMMAND RetirePerEntryRecorderTests)
+
+    # ★ v6.6: publishEpoch の戻り値契約と並行 publisher の記録（EpochDomain を直接使う）。
+    add_executable(RetirePerEntryPublishEpochTests
+        src/tests/RetirePerEntryPublishEpochTests.cpp
+        src/audioengine/RetirePerEntryDump.cpp
+    )
+    target_include_directories(RetirePerEntryPublishEpochTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/audioengine
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    )
+    target_compile_features(RetirePerEntryPublishEpochTests PRIVATE cxx_std_20)
+    target_compile_options(RetirePerEntryPublishEpochTests PRIVATE /EHsc /utf-8)
+    # テスト専用の継ぎ目（製品ビルドには存在しない）。
+    target_compile_definitions(RetirePerEntryPublishEpochTests PRIVATE CONVOPEQ_PER_ENTRY_TEST_SEAMS=1)
+    add_test(NAME RetirePerEntryPublishEpochTests COMMAND RetirePerEntryPublishEpochTests)
 
     # ★ RES2-07: test-only overhead measurement of the U5 instrument (env-selected mode).
     add_executable(RtMeasureOverheadTests

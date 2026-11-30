@@ -87,6 +87,27 @@ inline bool compareExchangeAtomic(std::atomic<T>& dst,
                                                         failure);
 }
 
+// atomic_ref wrappers (C++20). std::atomic_ref has no free-function form, so the
+// member call stays inside these two functions; the caller's memory order is passed
+// through unchanged. The NOLINT is scoped to the single member-call line, with the
+// reason recorded there (detector: .github/scripts/check-src-atomic-dotcall.ps1).
+template <typename T>
+inline T consumeAtomicRef(const std::atomic_ref<T>& src,
+                          std::memory_order order = std::memory_order_acquire) noexcept
+{
+    return src.load(order); // NOLINT(atomic-dot-call) atomic_ref has no free-function form; order passed through unchanged
+}
+
+template <typename T>
+inline bool compareExchangeAtomicRef(std::atomic_ref<T>& dst,
+                                     T& expected,
+                                     T desired,
+                                     std::memory_order success = std::memory_order_acq_rel,
+                                     std::memory_order failure = std::memory_order_acquire) noexcept
+{
+    return dst.compare_exchange_strong(expected, desired, success, failure); // NOLINT(atomic-dot-call) atomic_ref has no free-function form; success/failure passed through unchanged
+}
+
 template <typename T, typename U,
           typename = std::enable_if_t<std::is_integral_v<T> && std::is_convertible_v<U, T>>>
 inline T fetchAddAtomic(std::atomic<T>& dst,

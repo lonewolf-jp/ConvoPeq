@@ -340,6 +340,8 @@ void EpochControl::emitRetireTimeline(const std::filesystem::path& outputPath) c
 
     file << "{\n";
     file << "  \"schema\": \"retire_timeline_v2\",\n";
+    // ★ B-11 A-1: 実行中のカウンタから書いた timeline であることを生成主体が名乗る。
+    file << "  \"provenance\": \"runtime\",\n";
     file << "  \"epochMode\": \"" << epochModeName(strategy.activeMode) << "\",\n";
     file << "  \"rollbackMode\": \"" << epochModeName(strategy.rollbackMode) << "\",\n";
     file << "  \"rollbackReady\": " << (strategy.rollbackReady ? "true" : "false") << ",\n";

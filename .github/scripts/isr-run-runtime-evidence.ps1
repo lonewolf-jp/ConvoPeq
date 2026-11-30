@@ -37,13 +37,35 @@ if ($debugCandidates) {
 }
 Write-Host "[INFO] Strict runtime evidence mode: launching $exe"
 
-$process = Start-Process -FilePath $exe -ArgumentList "--verify-runtime-evidence" -PassThru -WindowStyle Hidden
+# ★ B-11 A-3: まず実 Runtime を回して実測 artifact を出させる（live）。音声デバイスが無い
+#   環境では live 証跡が書かれないため、その場合だけ従来の exporter 単体モードへ落とす。
+#   live を試すこと自体は「実測を増やす」方向であり、fixture を実測扱いにはしない。
+$exporterOnlyNeeded = $true
+$process = Start-Process -FilePath $exe -ArgumentList "--verify-runtime-evidence-live --cli-run --cli-exit-ms 3000" -PassThru -WindowStyle Hidden
 try {
-    Wait-Process -Id $process.Id -Timeout 20 -ErrorAction Stop
+    Wait-Process -Id $process.Id -Timeout 90 -ErrorAction Stop
 }
 catch {
-    Write-Host "[WARN] Runtime process did not exit in time. Forcing stop after evidence collection window."
+    Write-Host "[WARN] Live runtime evidence run did not exit in time. Forcing stop."
     Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+}
+if (Test-Path (Join-Path $evidenceRoot "live_runtime_evidence.json")) {
+    $exporterOnlyNeeded = $false
+    Write-Host "[INFO] Live runtime evidence collected (runId=$runtimeRunId)"
+}
+else {
+    Write-Host "[WARN] Live runtime evidence was not produced (no audio device or fail-closed); required artifacts that were never measured stay not_measured."
+}
+
+if ($exporterOnlyNeeded) {
+    $process = Start-Process -FilePath $exe -ArgumentList "--verify-runtime-evidence" -PassThru -WindowStyle Hidden
+    try {
+        Wait-Process -Id $process.Id -Timeout 20 -ErrorAction Stop
+    }
+    catch {
+        Write-Host "[WARN] Runtime process did not exit in time. Forcing stop after evidence collection window."
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $manifestPath = Join-Path $evidenceRoot "evidence_manifest.json"
@@ -74,57 +96,92 @@ function New-FallbackArtifactObject {
         "closure_graph.json" {
             return @{
                 schema                      = "closure_graph_v1"
-                provenance                  = "runtime"
-                status                      = "generated"
+                provenance                  = "synthesized"
+                status                      = "not_measured"
                 descriptorCoverageComplete  = $true
                 externalMutableDependencies = 0
                 generatedAtNs               = $GeneratedAtNs
                 runId                       = $RunId
+                synthesized                 = $true
+                reason                      = "the runtime did not produce this artifact in this run"
             }
         }
         "mutation_fault_trace.json" {
             return @{
                 schema        = "mutation_fault_trace_v1"
-                provenance    = "runtime"
-                status        = "generated"
+                provenance    = "synthesized"
+                status        = "not_measured"
                 violations    = 0
                 generatedAtNs = $GeneratedAtNs
                 runId         = $RunId
+                synthesized   = $true
+                reason        = "the runtime did not produce this artifact in this run"
             }
         }
         "payload_tier_report.json" {
             return @{
-                schema        = "payload_tier_report_v1"
-                provenance    = "runtime"
-                status        = "generated"
-                violations    = 0
-                families      = @(
-                    @{ name = "activeNode"; tier = "InlineImmutable" },
-                    @{ name = "fadingNode"; tier = "ImmutableShared" },
-                    @{ name = "transitionNext"; tier = "ImmutableShared" },
-                    @{ name = "retireSlot"; tier = "MutableAuthority" }
-                )
-                generatedAtNs = $GeneratedAtNs
-                runId         = $RunId
+                schema               = "payload_tier_report_v1"
+                provenance           = "synthesized"
+                status               = "not_measured"
+                transitionObserved   = $false
+                topologyPublishCount = 0
+                measurementComplete  = $false
+                families             = @()
+                familyObservations   = @{
+                    activeNode     = 0
+                    fadingNode     = 0
+                    transitionNext = 0
+                    fadingAndTransitionNextShareRuntimeUuid = $false
+                }
+                aggregateValidation  = @{
+                    descriptorCount       = 0
+                    evaluated             = 0
+                    notEvaluated          = 0
+                    accepted              = 0
+                    rejected              = 0
+                    skippedEmptyTopology  = 0
+                    rejectedInvalidTier   = 0
+                    rejectedForbiddenTier = 0
+                    rejectedRtLocalLeak   = 0
+                    rejectedExternalPinnedWithoutLifetime = 0
+                    rejectedInlineImmutableWithExternalResource = 0
+                }
+                nodeTierScan         = @{
+                    nodeCount           = 0
+                    rtLocalOnlyCount    = 0
+                    forbiddenCount      = 0
+                    invalidCount        = 0
+                    externalPinnedCount = 0
+                }
+                historyOverflowCount = 0
+                historyRetained      = 0
+                violations           = 0
+                rtLocalLeaks         = 0
+                generatedAtNs        = $GeneratedAtNs
+                runId                = $RunId
+                synthesized          = $true
+                reason               = "the runtime did not produce this artifact in this run"
             }
         }
         "hb_graph_trace.json" {
             return @{
                 schema        = "hb_trace_v1"
-                provenance    = "runtime"
+                provenance    = "synthesized"
                 eventCount    = 1
                 events        = @(
                     @{ ts = $GeneratedAtNs; from = 1; to = 2; fromEpoch = 1; toEpoch = 1; mo = 3; release = $true; acquire = $true }
                 )
                 generatedAtNs = $GeneratedAtNs
                 runId         = $RunId
+                synthesized   = $true
+                reason        = "the runtime did not produce this artifact in this run"
             }
         }
         "hb_violation_report.json" {
             return @{
                 schema          = "hb_violation_report_v1"
-                provenance      = "runtime"
-                status          = "ok"
+                provenance      = "synthesized"
+                status          = "not_measured"
                 violations      = @()
                 scenarioResults = @(
                     @{ name = "forced_reorder"; result = "pass" },
@@ -134,12 +191,14 @@ function New-FallbackArtifactObject {
                 )
                 generatedAtNs   = $GeneratedAtNs
                 runId           = $RunId
+                synthesized     = $true
+                reason          = "the runtime did not produce this artifact in this run"
             }
         }
         "shutdown_trace.json" {
             return @{
                 schema                   = "shutdown_trace_v1"
-                provenance               = "runtime"
+                provenance               = "synthesized"
                 phase                    = 0
                 verified                 = $true
                 sh1_callbackCount        = 0
@@ -150,21 +209,25 @@ function New-FallbackArtifactObject {
                 sh6_postStopEnqueueCount = 0
                 generatedAtNs            = $GeneratedAtNs
                 runId                    = $RunId
+                synthesized   = $true
+                reason        = "the runtime did not produce this artifact in this run"
             }
         }
         "retire_latency_report.json" {
             return @{
                 schema          = "retire_latency_report_v1"
-                provenance      = "runtime"
+                provenance      = "synthesized"
                 withinThreshold = $true
                 generatedAtNs   = $GeneratedAtNs
                 runId           = $RunId
+                synthesized     = $true
+                reason          = "the runtime did not produce this artifact in this run"
             }
         }
         "retire_timeline.json" {
             return @{
                 schema           = "retire_timeline_v1"
-                provenance       = "runtime"
+                provenance       = "synthesized"
                 epochMode        = "shared"
                 rollbackMode     = "shared"
                 rollbackReady    = $true
@@ -172,34 +235,42 @@ function New-FallbackArtifactObject {
                 laneCounters     = @{ rtIntent = 1; coordination = 1; epoch = 1; reclaim = 1; quarantine = 0 }
                 generatedAtNs    = $GeneratedAtNs
                 runId            = $RunId
+                synthesized   = $true
+                reason        = "the runtime did not produce this artifact in this run"
             }
         }
         "runtime_budget_report.json" {
             return @{
                 schema             = "runtime_budget_report_v1"
-                provenance         = "runtime"
+                provenance         = "synthesized"
                 artifactTotalBytes = 1
                 generatedAtNs      = $GeneratedAtNs
                 runId              = $RunId
+                synthesized   = $true
+                reason        = "the runtime did not produce this artifact in this run"
             }
         }
         "recovery_trace.json" {
             return @{
                 schema          = "recovery_trace_v1"
-                provenance      = "runtime"
+                provenance      = "synthesized"
                 recoveryActions = @(
                     @{ failure = "seal violation"; action = "Abort" }
                 )
                 generatedAtNs   = $GeneratedAtNs
                 runId           = $RunId
+                synthesized     = $true
+                reason          = "the runtime did not produce this artifact in this run"
             }
         }
         default {
             return @{
                 schema        = "unknown_v1"
-                provenance    = "runtime"
+                provenance    = "synthesized"
                 generatedAtNs = $GeneratedAtNs
                 runId         = $RunId
+                synthesized   = $true
+                reason        = "the runtime did not produce this artifact in this run"
             }
         }
     }
@@ -211,6 +282,12 @@ if (-not ($manifest.PSObject.Properties.Name -contains "generatedAtNs") -or [lon
 
 if (-not ($manifest.PSObject.Properties.Name -contains "generator") -or [string]::IsNullOrWhiteSpace([string]$manifest.generator)) {
     $manifest | Add-Member -NotePropertyName generator -NotePropertyValue "isr-run-runtime-evidence.ps1" -Force
+}
+
+# ★ B-11 A-2: この経路は CI シナリオランナーを回さない。scenarioRun を明示して、
+#   retire_latency / payload_tier を「シナリオ実行時の必須」として要求しない。
+if (-not ($manifest.PSObject.Properties.Name -contains "scenarioRun")) {
+    $manifest | Add-Member -NotePropertyName scenarioRun -NotePropertyValue $false -Force
 }
 
 if (-not ($manifest.PSObject.Properties.Name -contains "generationMode")) {
@@ -254,6 +331,54 @@ $artifactFiles = @(Get-ChildItem -Path $evidenceRoot -File -Filter "*.json" | Wh
 $artifactNames = @($artifactFiles | ForEach-Object { $_.Name })
 $manifest | Add-Member -NotePropertyName artifacts -NotePropertyValue $artifactNames -Force
 
+# ★ B-11 A-2: manifest の artifactDetail と実ファイルを矛盾させない。collector が補った
+#   fallback（provenance=synthesized）にも明示的な detail を与え、measured=false と理由を残す。
+function Get-ArtifactDetail {
+    param([string]$Name, [string]$Path, [string]$RunId)
+
+    $detail = [ordered]@{
+        name = $Name; source = "collector"; exists = $true; measured = $false
+        provenance = "missing"; status = "missing"; reason = "malformed_json"
+    }
+
+    try { $data = (Get-Content -Path $Path -Raw -Encoding UTF8) | ConvertFrom-Json }
+    catch { return $detail }
+    if ($null -eq $data) { return $detail }
+
+    $provenance = if ($data.PSObject.Properties.Name -contains "provenance") { [string]$data.provenance } else { "missing" }
+    $status = if ($data.PSObject.Properties.Name -contains "status") { [string]$data.status } else { "missing" }
+    $detail.provenance = $provenance
+    $detail.status = $status
+
+    if ($provenance -ne "runtime") { $detail.reason = "provenance_$provenance"; return $detail }
+    if (-not ($data.PSObject.Properties.Name -contains "runId") -or [string]$data.runId -ne $RunId) {
+        $detail.reason = "run_id_mismatch"; return $detail
+    }
+    if (-not ($data.PSObject.Properties.Name -contains "generatedAtNs") -or [long]$data.generatedAtNs -le 0) {
+        $detail.reason = "runtime_metadata_missing"; return $detail
+    }
+    if ($status -eq "not_measured") { $detail.reason = "status_not_measured"; return $detail }
+
+    $detail.measured = $true
+    $detail.reason = ""
+    return $detail
+}
+
+$existingDetail = @{}
+if ($manifest.PSObject.Properties.Name -contains "artifactDetail") {
+    foreach ($entry in @($manifest.artifactDetail)) {
+        if ($null -ne $entry) { $existingDetail[[string]$entry.name] = $true }
+    }
+}
+else {
+    $manifest | Add-Member -NotePropertyName artifactDetail -NotePropertyValue @() -Force
+}
+
+foreach ($artifactFile in $artifactFiles) {
+    if ($existingDetail.ContainsKey($artifactFile.Name)) { continue }
+    $manifest.artifactDetail += (Get-ArtifactDetail -Name $artifactFile.Name -Path $artifactFile.FullName -RunId $runtimeRunId)
+}
+
 foreach ($artifactFile in $artifactFiles) {
     $raw = Get-Content -Path $artifactFile.FullName -Raw -Encoding UTF8
     if ([string]::IsNullOrWhiteSpace($raw)) { continue }
@@ -265,7 +390,10 @@ foreach ($artifactFile in $artifactFiles) {
         continue
     }
 
-    $json | Add-Member -NotePropertyName provenance -NotePropertyValue "runtime" -Force
+    # ★ B-11 A-2: provenance は生成主体の申告であり、収集スクリプトが上書きしてはいけない。
+    #   以前はここで全 artifact を provenance=runtime に書き換えていたため、synthesized や
+    #   fallback も実測として gate を通過していた。runId と generatedAtNs だけは
+    #   （識別子・時刻であって測定の主張ではないので）欠落時のみ補う。
     $json | Add-Member -NotePropertyName runId -NotePropertyValue $runtimeRunId -Force
 
     if (-not ($json.PSObject.Properties.Name -contains "generatedAtNs") -or [long]$json.generatedAtNs -le 0) {

@@ -1,0 +1,349 @@
+{
+  "A": {
+    "run": {
+      "scenario": "A_normal_app",
+      "note": "通常シナリオ（app・20 秒・追加の駆動なし）",
+      "command": [
+        "C:\\VSC_Project\\integ\\ConvoPeq\\build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+        "--cli-run",
+        "--cli-exit-ms",
+        "20000"
+      ],
+      "cwd": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\phase2_A",
+      "start": "2026-11-25T15:16:49",
+      "end": "2026-11-25T15:17:12",
+      "elapsed_s": 23.01,
+      "rc": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "entries": 133,
+    "jsonlEntries": 133,
+    "publishes": 18,
+    "samples": 88614,
+    "ticks": 199,
+    "claimBusy": 0,
+    "claimBusyReclaim": 0,
+    "claimBusyPeek": 0,
+    "safeWithoutPublish": 3,
+    "safeAtDestroyOnly": 3,
+    "lagCount": 6,
+    "lag": {
+      "p50": 44465400,
+      "p95": 98698300,
+      "max": 98698300
+    },
+    "drops": {
+      "entries": 0,
+      "ticks": 0,
+      "publishes": 0,
+      "samples": 0
+    },
+    "tickSplitAvailable": false,
+    "sampleRingCapacity": 262144,
+    "scanThread": {
+      "0": 91,
+      "2": 20,
+      "3": 22
+    },
+    "entriesWithPublishWait": 0,
+    "entriesWithReaderWait": 9,
+    "publishDomains": {
+      "EQ": 4,
+      "EngineISR": 14
+    },
+    "publishSource": {
+      "0": 18
+    },
+    "headIdAtPublishUnknown": true,
+    "EQ": {
+      "count": 123,
+      "queueCount": 60,
+      "over50": 40,
+      "over100": 40,
+      "queueLatency": {
+        "p50": 167353600,
+        "p95": 891084400,
+        "p99": 891085000,
+        "max": 891085800
+      },
+      "ebrWait": {
+        "p50": 0,
+        "p95": 9400,
+        "p99": 98698300,
+        "max": 605656500
+      },
+      "publishWait": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0
+      },
+      "readerWait": {
+        "p50": 0,
+        "p95": 9400,
+        "max": 605656500
+      }
+    },
+    "ISR": {
+      "count": 10,
+      "queueCount": 8,
+      "over50": 0,
+      "over100": 0,
+      "queueLatency": {
+        "p50": 6785600,
+        "p95": 42880900,
+        "p99": 42880900,
+        "max": 42880900
+      },
+      "ebrWait": {
+        "p50": 0,
+        "p95": 39710400,
+        "p99": 39710400,
+        "max": 39710400
+      },
+      "publishWait": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0
+      },
+      "readerWait": {
+        "p50": 0,
+        "p95": 39710400,
+        "max": 39710400
+      }
+    }
+  },
+  "B_app": {
+    "run": {
+      "scenario": "B_publish_app_bypass",
+      "note": "公開駆動（app・20 秒・bypass burst 100ms 交互）",
+      "command": [
+        "C:\\VSC_Project\\integ\\ConvoPeq\\build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+        "--cli-run",
+        "--cli-exit-ms",
+        "20000",
+        "--cli-bypass-burst-count",
+        "190",
+        "--cli-bypass-burst-interval-ms",
+        "100",
+        "--cli-bypass-burst-alternate",
+        "1"
+      ],
+      "cwd": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\phase2_B_app",
+      "start": "2026-11-25T15:17:12",
+      "end": "2026-11-25T15:17:35",
+      "elapsed_s": 22.8,
+      "rc": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "entries": 1159,
+    "jsonlEntries": 1159,
+    "publishes": 95,
+    "samples": 105561,
+    "ticks": 190,
+    "claimBusy": 0,
+    "claimBusyReclaim": 0,
+    "claimBusyPeek": 0,
+    "safeWithoutPublish": 28,
+    "safeAtDestroyOnly": 28,
+    "lagCount": 31,
+    "lag": {
+      "p50": 55750700,
+      "p95": 80169500,
+      "max": 84042000
+    },
+    "drops": {
+      "entries": 2051,
+      "ticks": 0,
+      "publishes": 0,
+      "samples": 0
+    },
+    "tickSplitAvailable": false,
+    "sampleRingCapacity": 262144,
+    "scanThread": {
+      "0": 1097,
+      "2": 40,
+      "3": 22
+    },
+    "entriesWithPublishWait": 0,
+    "entriesWithReaderWait": 59,
+    "publishDomains": {
+      "EQ": 79,
+      "EngineISR": 16
+    },
+    "publishSource": {
+      "0": 95
+    },
+    "headIdAtPublishUnknown": true,
+    "EQ": {
+      "count": 1147,
+      "queueCount": 559,
+      "over50": 439,
+      "over100": 60,
+      "queueLatency": {
+        "p50": 58209300,
+        "p95": 193420200,
+        "p99": 846406000,
+        "max": 846408100
+      },
+      "ebrWait": {
+        "p50": 0,
+        "p95": 11600,
+        "p99": 68446200,
+        "max": 638688100
+      },
+      "publishWait": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0
+      },
+      "readerWait": {
+        "p50": 0,
+        "p95": 11600,
+        "max": 638688100
+      }
+    },
+    "ISR": {
+      "count": 12,
+      "queueCount": 10,
+      "over50": 0,
+      "over100": 0,
+      "queueLatency": {
+        "p50": 6492200,
+        "p95": 45964800,
+        "p99": 45964800,
+        "max": 45964800
+      },
+      "ebrWait": {
+        "p50": 0,
+        "p95": 43144500,
+        "p99": 43144500,
+        "max": 43144500
+      },
+      "publishWait": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0
+      },
+      "readerWait": {
+        "p50": 0,
+        "p95": 43144500,
+        "max": 43144500
+      }
+    }
+  },
+  "B": {
+    "run": {
+      "scenario": "B_publish_harness",
+      "note": "公開駆動（ハーネス・20 秒・publish 170ms / driver 5ms / producer 140ms。1 publish 窓に 1 entry 以下にして、初回評価が publish より先になる状況を作る）",
+      "command": [
+        "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\publish_harness.exe",
+        "20000",
+        "170",
+        "5",
+        "140",
+        "retire_entries.jsonl"
+      ],
+      "cwd": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\phase2_B",
+      "start": "2026-11-25T15:22:19",
+      "end": "2026-11-25T15:22:40",
+      "elapsed_s": 20.23,
+      "rc": 0,
+      "stdout": "harness: ms=20000 publishMs=170 driverMs=5 producerMs=140 enqueued=143 publishes=118 driverCalls=3471 freed=143 busy=0 dump=1\n",
+      "stderr": ""
+    },
+    "entries": 143,
+    "jsonlEntries": 143,
+    "publishes": 122,
+    "samples": 3475,
+    "ticks": 0,
+    "claimBusy": 0,
+    "claimBusyReclaim": 0,
+    "claimBusyPeek": 0,
+    "safeWithoutPublish": 0,
+    "safeAtDestroyOnly": 0,
+    "lagCount": 117,
+    "lag": {
+      "p50": 2988300,
+      "p95": 5996100,
+      "max": 6603700
+    },
+    "drops": {
+      "entries": 0,
+      "ticks": 0,
+      "publishes": 0,
+      "samples": 0
+    },
+    "tickSplitAvailable": false,
+    "sampleRingCapacity": 262144,
+    "scanThread": {
+      "0": 143
+    },
+    "entriesWithPublishWait": 117,
+    "entriesWithReaderWait": 0,
+    "publishDomains": {
+      "EQ": 122
+    },
+    "publishSource": {
+      "0": 122
+    },
+    "headIdAtPublishUnknown": true,
+    "EQ": {
+      "count": 143,
+      "queueCount": 143,
+      "over50": 105,
+      "over100": 64,
+      "queueLatency": {
+        "p50": 91045600,
+        "p95": 166766900,
+        "p99": 170291000,
+        "max": 171919100
+      },
+      "ebrWait": {
+        "p50": 84110400,
+        "p95": 161442300,
+        "p99": 166185700,
+        "max": 170229900
+      },
+      "publishWait": {
+        "p50": 84110400,
+        "p95": 161442300,
+        "max": 170229900
+      },
+      "readerWait": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0
+      }
+    },
+    "ISR": {
+      "count": 0,
+      "queueCount": 0,
+      "over50": 0,
+      "over100": 0,
+      "queueLatency": {
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0
+      },
+      "ebrWait": {
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0
+      },
+      "publishWait": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0
+      },
+      "readerWait": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0
+      }
+    }
+  }
+}

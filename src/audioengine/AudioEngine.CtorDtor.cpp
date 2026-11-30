@@ -77,6 +77,14 @@ AudioEngine::AudioEngine()
     // ★ engineInstanceId 初期化 (全局一意)
     engineInstanceId_ = s_nextEngineInstanceId_.fetch_add(1, std::memory_order_relaxed) + 1; // NOLINT(atomic-dot-call): relaxed counter
 
+    // ★ 段階2: この Engine の evidence root と closure の出力先・slot を確定する。
+    //   以後の書き換えは setEvidenceRootForTest の swap だけ（root の所有者は Engine 1 つ）。
+    evidenceRoot_ = convo::isr::artifactRoot();
+    closureEvidenceOutputPath_ = evidenceRoot_ / "closure_graph.json";
+    closureEvidenceSlot_ = convo::isr::ClosureArtifactStore::instance().registerPath (closureEvidenceOutputPath_);
+    // ★ 段階3修正2 (Critical 1): DebugRuntime に同じ root を設定する（以後 swap 時も追随）。
+    (void) debugRuntime_.setEvidenceRoot (evidenceRoot_);
+
     // [work21] ISRRetireRouter初期化
     // ★ T1 (D100.4): reference observer に telemetry を配線（onRelease → releaseObserved 転送・
     //   sampler の outstanding 推定 acquireObserved - releaseObserved を正しくする）。
@@ -197,6 +205,9 @@ AudioEngine::~AudioEngine()
     // releaseResources が未実行の異常系でも worker 終了を保証する。
     shutdownCoordinatorLoop();  // ★ FUTURE-9: join Coordinator Worker (defensive)
     stopRebuildThread();
+
+    // ★ 段階2: publish は 198 で止まっているため、ここで pending を取り切れる。
+    flushClosureEvidenceNonRt(true);
 
     // まず rebuild thread 側へ終了を通知し、pending task を破棄して
     // 終了時に重い再構築へ入る経路を閉じる。
@@ -478,7 +489,13 @@ AudioEngine::~AudioEngine()
     }
 
     // ★ A(D1): 最終 drain 後の状態を違反レポートへ反映する（runtime 段階は保持される）
-    debugRuntime_.emitFinalViolationReport();
+    // ★ 段階3修正 (Major 2A/2C): retire report は HB report の有無に関係なく、
+    //   engine の evidenceRoot_ へ最終評価を書く（gate で root 切替と排他）。
+    emitFinalRetireEvidenceNonRt();
+
+    // ★ 段階4: payload tier report を最終 manifest より前に確定させる
+    //   （manifest は確定済み report の provenance / status / runId を評価する）。
+    emitFinalPayloadTierEvidenceNonRt();
 
     // ★ F1'-b (2026-10-25) 監査対応（欠陥 C）: 延期リストの最終 drain。
     //   EBR store を全部 drain した後でも、pin 残留で延期された DSPCore は
@@ -650,6 +667,17 @@ AudioEngine::~AudioEngine()
                                      static_cast<AudioEngine*>(nullptr),
                                      std::memory_order_acq_rel, std::memory_order_acquire);
     }
+
+    // ★ v6.6 4: per-entry 計測の書き出しは shutdown の最後（最終 drainAll の後）に 1 回だけ。
+    //   非 RT。計測が無効なら instance() が nullptr を返すため何もしない。
+    if (auto* perEntry = convo::isr::RetirePerEntryRecorder::instance())
+        (void) perEntry->dumpAll();
+
+    // ★ 段階3修正 (Major 2B): 最終 retire report と、その後の終了処理で書かれた artifact を
+    //   同じ root で評価し、manifest を 1 回だけ統合出力する。これにより、定期 tick の
+    //   manifest が最終 retire report より古い状態で残らない。通常 Release では述語で
+    //   早期 return するため、新たな書込みは発生しない。
+    exportFinalEvidenceManifestNonRt();
 
     diagLog("[DIAG] ~AudioEngine: shutdown sequence complete exit");
 

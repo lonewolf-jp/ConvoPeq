@@ -1,0 +1,17 @@
+{
+  "scenario": "A_normal_app",
+  "note": "通常シナリオ（app・20 秒・追加の駆動なし）",
+  "command": [
+    "C:\\VSC_Project\\integ\\ConvoPeq\\build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+    "--cli-run",
+    "--cli-exit-ms",
+    "20000"
+  ],
+  "cwd": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\phase2_A",
+  "start": "2026-11-25T15:16:49",
+  "end": "2026-11-25T15:17:12",
+  "elapsed_s": 23.01,
+  "rc": 0,
+  "stdout": "",
+  "stderr": ""
+}

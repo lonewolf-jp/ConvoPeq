@@ -85,7 +85,23 @@ void EQProcessor::flushPendingEpochAdvance(PublishReason reason) noexcept
 
     if (convo::exchangeAtomic(m_epochAdvancePending, false, std::memory_order_acq_rel))
     {
+        // ★ v6.6 2.3: publish の理由を per-entry 計測へ渡す（EQ ドメイン）。
+        if (auto* perEntry = convo::isr::RetirePerEntryRecorder::instance())
+        {
+            auto mapped = convo::isr::PerEntryPublishReason::Explicit;
+            switch (reason)
+            {
+                case PublishReason::Prepare:      mapped = convo::isr::PerEntryPublishReason::Prepare; break;
+                case PublishReason::Release:      mapped = convo::isr::PerEntryPublishReason::Release; break;
+                case PublishReason::TimerPending: mapped = convo::isr::PerEntryPublishReason::TimerPending; break;
+                default:                          mapped = convo::isr::PerEntryPublishReason::Explicit; break;
+            }
+            convo::isr::RetirePerEntryRecorder::setPublishHint (
+                mapped, convo::isr::PerEntryPublishSource::Unknown);
+            (void) perEntry;
+        }
         m_epochDomain->publishEpoch();
+        convo::isr::RetirePerEntryRecorder::clearPublishHint();
         // ★ 段階①: publish 理由別カウント（診断のみ。挙動は従来どおり）
         countPublishReason(reason);
         // ★ STG-11-D1: 定期的 reclaim driver（NonRT 専用）。
@@ -119,7 +135,12 @@ void EQProcessor::driveRetireReclaimNonRt() noexcept
     // (1) pending あり: epoch 前進 + reclaim（publish 理由 = timerPending）
     if (convo::exchangeAtomic(m_epochAdvancePending, false, std::memory_order_acq_rel))
     {
+        if (convo::isr::RetirePerEntryRecorder::instance() != nullptr)
+            convo::isr::RetirePerEntryRecorder::setPublishHint (
+                convo::isr::PerEntryPublishReason::TimerPending,
+                convo::isr::PerEntryPublishSource::Unknown);
         m_epochDomain->publishEpoch();
+        convo::isr::RetirePerEntryRecorder::clearPublishHint();
         countPublishReason(PublishReason::TimerPending);
         m_ownedRetireRouter.tryReclaim();
         return;

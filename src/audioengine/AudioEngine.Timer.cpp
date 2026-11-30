@@ -594,10 +594,48 @@ void AudioEngine::timerCallback()
     //   - 対象は published RuntimeWorld の current DSP が持つ EQProcessor。
     //     legacy activeRuntimeDSPSlot は placeholder 専用の非所有 mirror のため使わない。
     //   - 周期は既存の startTimer(100) をそのまま使う（新規 timer / thread は追加しない）。
+    // ★ v6.6 2.2: tick リング（Message Thread の単一書き手）。
+    //   入口時刻を先に取り、EQ ドライバを呼んだかを domain として記録する。
+    //   走査の詳細（stopReason / headId / entriesScanned）は、tryReclaim が
+    //   結果を返さないため現状は NotRun / 0 のままにする（Phase 1 の報告に記載）。
+    auto* perEntryTick = convo::isr::RetirePerEntryRecorder::instance();
+    const std::uint64_t tickEnterTs = (perEntryTick != nullptr)
+                                          ? convo::isr::RetirePerEntryRecorder::steadyNowNs()
+                                          : 0u;
+    bool eqDriverRan = false;
+
     if (! isShutdownInProgress())
     {
         if (auto* eqDriverDsp = resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle))
+        {
+            convo::isr::RetirePerEntryRecorder::setScanThread (
+                convo::isr::PerEntryScanThread::EngineTimerCallback);
             eqDriverDsp->eqRt().driveRetireReclaimNonRt();
+            convo::isr::RetirePerEntryRecorder::setScanThread (
+                convo::isr::PerEntryScanThread::Unknown);
+            eqDriverRan = true;
+        }
+    }
+
+    if (perEntryTick != nullptr)
+    {
+        static thread_local std::uint64_t s_tickIndex = 0;
+        static thread_local std::uint64_t s_prevTickTs = 0;
+
+        ++s_tickIndex;
+        convo::isr::PerTickRecord tick;
+        tick.tickIndex = s_tickIndex;
+        tick.tsNs = tickEnterTs;
+        tick.prevTsNs = s_prevTickTs;
+        tick.intervalNs = (s_prevTickTs != 0u && tickEnterTs >= s_prevTickTs)
+                              ? (tickEnterTs - s_prevTickTs) : 0u;
+        tick.domain = eqDriverRan
+                          ? static_cast<std::uint8_t> (convo::isr::PerEntryDomain::EQ)
+                          : static_cast<std::uint8_t> (convo::isr::PerEntryDomain::EngineISR);
+        tick.stopReason = static_cast<std::uint8_t> (convo::isr::PerEntryStopReason::NotRun);
+        tick.headId = 0u;   // 停止なし
+        perEntryTick->recordTick (tick);
+        s_prevTickTs = tickEnterTs;
     }
 
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
@@ -665,6 +703,8 @@ void AudioEngine::timerCallback()
     //     proof obligation の未充足（B）。D101 実装 + sustained observation 後に再監査。
     //   evidence: evidence/phase-i-t2-r-observation-and-derivation-audit.md
 
+    // ★ 段階2: flush を emit より先に置く。同じ tick の実測が manifest に載る。
+    flushClosureEvidenceNonRt(false);
     emitEvidenceTickNonRt(false);
 
     {
@@ -1884,7 +1924,12 @@ void AudioEngine::onHealthEvent(const convo::HealthEvent& event) noexcept
 
         // 強制診断ダンプ
         emitEvidenceTickNonRt(true);
-        worldLifecycleAudit_.tryDumpPeriodic();
+        // ★ 段階2: root は Engine の evidenceRoot_。切り替えと排他するため gate を保持して読む。
+        if (evidenceRootGate_.enter())
+        {
+            GateLeave gateLeave { evidenceRootGate_ };
+            worldLifecycleAudit_.tryDumpPeriodic(evidenceRoot_);
+        }
         return;
     }
 

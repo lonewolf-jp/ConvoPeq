@@ -237,6 +237,9 @@ void AudioEngine::releaseResources()
     shutdownCoordinatorLoop();  // ★ FUTURE-9: join Coordinator Worker before drains
     stopRebuildThread();
 
+    // ★ 段階2: publish が止まった後に残った closure 証跡を書き切る（以降の emit が実測を見る）。
+    flushClosureEvidenceNonRt(true);
+
     // ★★★ Phase 9-A: Q1/Q7 Admission Closure ★★★
     //   ★ D101-33-C: closeAdmission() は上段（requestShutdown 直後）へ移動済み
     //     （Early Close Convergence）。本位置では Closing 状態で producer join 待ちのみ行う。

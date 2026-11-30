@@ -127,6 +127,9 @@ void MainApplication::initialise(const juce::String& commandLine)
 
         liveRuntimeEvidenceRequested = true;
         liveStartedAtNs = steadyNowNs();
+        // ★ B-11 A-3: 実測証跡モード。このプロセスだけ HB 証跡・違反レポート・全 artifact を
+        //   Release でも出力する（通常の Release 起動では有効化しない）。終了時に解除する。
+        convo::isr::setForceEvidenceEmission(true);
         juce::Logger::writeToLog("[verify-runtime-evidence-live] armed: runId="
                                  + juce::String(runtimeRunIdFromEnv())
                                  + " startedAtNs="
@@ -296,10 +299,16 @@ void MainApplication::shutdown()
     //   consume-once: 以後の最初の releaseResources pass が terminal pipeline を実行する。
     //   shutdown() を経由しない異常系では ~AudioEngine の独立 terminal 経路
     //   （dtor は releaseResources を呼ばない・CtorDtor.cpp 自前 teardown）が後始末を担う。
+    // ★ 段階3修正3 (Major 1): 終了させるエンジンの識別子を、破棄より前に控える。
+    //   破棄後の manifest 結果はこの ID で引く（別エンジンの結果を流用しない）。
+    std::uint64_t shuttingDownEngineId = 0;
     if (mainWindow != nullptr)
     {
         if (auto* engine = mainWindow->getAudioEngine())
+        {
             engine->requestTerminalRelease();
+            shuttingDownEngineId = engine->evidenceEngineInstanceId();
+        }
         juce::Logger::writeToLog("[D167] terminal-release intent set (app shutdown)");
     }
     // unique_ptr のデストラクタで MainWindow が閉じられる
@@ -313,6 +322,66 @@ void MainApplication::shutdown()
     //   ことを明示。クラッシュ時はこの行が出ない = crash phase が mainWindow.reset() 内と
     //   特定できる（D119-BLOCKER-2 診断）。
     juce::Logger::writeToLog("[D123] SHUTDOWN: mainWindow.reset() completed");
+
+    // ★ B-11 A-3: 証跡モードでは、エンジンの終了処理（shutdown_trace を含む）が終わった
+    //   この時点で manifest を書き直す。Commit 時点の評価では shutdown_trace がまだ
+    //   placeholder であり、実測値と manifest が食い違うため。
+    // ★ 段階3修正2 (Major 4): エンジンが記録した「直近の終了試行の結果」を見る。
+    //   成功していれば二重出力しない。失敗していれば（未試行なら）fallback を実行する。
+    //   プロセス全体のラッチではないので、別エンジンの過去の成功で抑止されない。
+    if (liveRuntimeEvidenceRequested)
+    {
+        // ★ 段階3修正3 (Major 1/3): 終了させたエンジンの outcome だけを参照する。
+        //   別エンジンの成功で抑止せず、別 run / 別 root の結果も流用しない。
+        const auto runId = convo::isr::runtimeEvidenceRunId();
+        const auto defaultRoot = convo::isr::artifactRoot();
+        const auto outcome = convo::isr::takeFinalManifestOutcome (shuttingDownEngineId);
+
+        const bool identityMatches = outcome.has_value()
+                                     && shuttingDownEngineId != 0
+                                     && outcome->engineInstanceId == shuttingDownEngineId
+                                     && outcome->runId == runId;
+        const bool rootMatches = outcome.has_value()
+                                 && ! outcome->root.empty()
+                                 && outcome->root == defaultRoot;
+        const bool engineWrote = identityMatches && rootMatches && outcome->written;
+
+        if (! engineWrote)
+        {
+            // fallback の出力先は、その run の evidenceRoot に合わせる。
+            //   engine が root を記録していればそれを使い、無ければ既定 root。
+            const auto fallbackRoot = (outcome.has_value() && ! outcome->root.empty())
+                                          ? outcome->root
+                                          : defaultRoot;
+
+            convo::isr::EvidenceExporter finalExporter;
+            finalExporter.exportEvidence(nullptr, 0, /*forceFullEvidence=*/true, fallbackRoot);
+            const bool fallbackOk = finalExporter.lastManifestWriteSucceeded();
+            // ★ 是正 (Major): fallback の manifest 書込みに失敗した場合も fail-closed。
+            //   先に設定した evidenceOk（callback 0 等）を成功へ戻さないため、失敗時だけ更新する。
+            if (! fallbackOk)
+            {
+                juce::JUCEApplicationBase::setApplicationReturnValue (kLiveExitEvidenceFailed);
+            }
+
+            std::string detail = "[verify-runtime-evidence-live] final manifest written by fallback";
+            detail += fallbackOk ? " (ok)" : " (FAILED)";
+            detail += " engineId=" + std::to_string(shuttingDownEngineId);
+            detail += " outcome=" + std::string(outcome.has_value() ? "present" : "absent");
+            detail += " engineWritten=" + std::string(engineWrote ? "true" : "false");
+            detail += " runIdMatch=" + std::string(identityMatches ? "true" : "false");
+            detail += " rootMatch=" + std::string(rootMatches ? "true" : "false");
+            detail += " failure=" + std::string(outcome.has_value() ? outcome->failure : std::string ("no_outcome"));
+            detail += " root=" + fallbackRoot.string();
+            juce::Logger::writeToLog (detail.c_str());
+        }
+        else
+        {
+            juce::Logger::writeToLog(
+                ("[verify-runtime-evidence-live] final manifest written by engine teardown engineId="
+                 + std::to_string (shuttingDownEngineId)).c_str());
+        }
+    }
 
     juce::Logger::writeToLog("MainApplication shutting down.");
     juce::Logger::writeToLog("[D123] LOGGER_DETACH / SHUTDOWN_END");
@@ -330,6 +399,9 @@ void MainApplication::shutdown()
 #ifdef _WIN32
     timeEndPeriod(1);
 #endif
+
+    // ★ B-11 A-3: ここで強制モードを解除する。通常の Release 起動では一度も有効化しない。
+    convo::isr::setForceEvidenceEmission(false);
 }
 
 // ★ Live evidence: 実行中 engine の観測値を収集し、証拠として書き出す。

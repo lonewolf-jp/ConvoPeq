@@ -126,9 +126,24 @@ public:
         Faulted
     };
 
+    // ★ 段階4: aggregate precheck の詳細結果。closure validation と tier validation を
+    //   区別して返す（family 別の validator 結果ではない。1 publish 1 descriptor）。
+    struct PrecheckResult
+    {
+        bool closureValidated = false;   // ClosureValidator を実行した
+        bool closureValid = false;       // その結果（walker の結果ではない）
+        bool tierEvaluated = false;      // tier validator まで到達した
+        TierRejectReason tierRejectReason = TierRejectReason::None;
+        bool allowed = false;            // aggregate precheck 全体の許可
+    };
+
     RuntimeIntentCoordinator();
     bool precheckPublish(const PayloadClosureDescriptor& closure,
                          const TieredPayloadDescriptor& descriptor) noexcept;
+    // 同じ判定を 1 回だけ実行し、内訳を返す（既存 precheckPublish は互換 wrapper）。
+    bool precheckPublishDetailed(const PayloadClosureDescriptor& closure,
+                                 const TieredPayloadDescriptor& descriptor,
+                                 PrecheckResult& result) noexcept;
     const char* lastRejectReason() const noexcept;
     void commit(PublishAuthority, RuntimeBoundary boundary, const void* newWorld, std::uint64_t version);
     void commit(PublishAuthority,
