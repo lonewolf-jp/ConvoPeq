@@ -104,7 +104,9 @@ $c4CommitAuthority = Count-RegexMatches -Files $files -Pattern 'coordinator_\.co
 $c4BridgeRetire = Count-RegexMatches -Files $files -Pattern 'runtimePublicationBridge_\.retire\s*\('
 $c4ForbiddenAudioEngineOps = Count-RegexMatches -Files $files -Pattern '\bAudioEngine::(?:commit|publish|retire|build|activate)\w*\s*\('
 # ISR Bridge 正規関数を除外（commitOrRollbackProbe, publishIdleWorldOnly, retirePublishedDSP）
-$c4IsrBridgeOps = Count-RegexMatches -Files $files -Pattern '\bAudioEngine::(?:commitOrRollbackProbe|publishIdleWorldOnly|retirePublishedDSP)\s*\('
+# ★ P0-A (2026-11-30): publishIdleWorldForDeferredNonRt は deferred rebuild 待ちのときだけ
+#   tryPublishIdleWorldFireAndForget で idle World を出す正規の ISR Bridge 経路である。
+$c4IsrBridgeOps = Count-RegexMatches -Files $files -Pattern '\bAudioEngine::(?:commitOrRollbackProbe|publishIdleWorldOnly|retirePublishedDSP|publishIdleWorldForDeferredNonRt)\s*\('
 $c4ForbiddenAudioEngineOps = [Math]::Max(0, $c4ForbiddenAudioEngineOps - $c4IsrBridgeOps)
 $c4Status = if ($c4LegacyCommit -eq 0 -and $c4LegacyExecute -eq 0 -and $c4LegacyCommitNewDsp -eq 0 -and $c4CommitAuthority -ge 1 -and $c4BridgeRetire -ge 1 -and $c4ForbiddenAudioEngineOps -eq 0) { 'pass' } else { 'fail' }
 $c4Evidence = "legacyPrepareCommit=$c4LegacyCommit legacyExecuteCommit=$c4LegacyExecute legacyCommitNewDSP=$c4LegacyCommitNewDsp commitAuthorityPath=$c4CommitAuthority bridgeRetire=$c4BridgeRetire forbiddenAudioEngineOps=$c4ForbiddenAudioEngineOps"
