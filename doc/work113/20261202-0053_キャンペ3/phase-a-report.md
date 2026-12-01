@@ -1,4 +1,4 @@
-# Issue #252 キャンペーン 3 — Phase A 再確定報告（第 4 回レビュー対応版）
+# Issue #252 キャンペーン 3 — Phase A 追加監査対応報告（B-01〜B-13）
 
 作業日時: 2026-12-02 / 作業名称: キャンペ3
 作業環境: `C:\VSC_Project\integ\ConvoPeq`（ブランチ `impl/p0-20261129`）
@@ -26,7 +26,8 @@
 | `.tmp` / `.incomplete` の保全 | 修正済み（変更なし） |
 | `--judge-only` の入力検証 | 追加済み（変更なし） |
 | `verify_provenance.py` の行構造 | 修正済み（変更なし） |
-| テスト総数 | **215 ケース、成功 215、失敗 0** |
+| 追加監査 B-01〜B-13 | **修正済み**（B-14 以降は監査レポート未提供のため未確認） |
+| テスト総数 | **288 ケース、成功 288、失敗 0** |
 | 測定条件・判定基準 | **未変更** |
 
 ---
@@ -35,13 +36,13 @@
 
 | 項目 | 値 |
 |---|---|
-| 作業開始時 HEAD | `5e066db0279d34cc97fae40008b793bce822640e` |
+| 作業開始時 HEAD | `a181fffa255c` |
 | ブランチ | `impl/p0-20261129` |
 | upstream | `gh/impl/p0-20261129` @ `27f838cf` |
-| ahead / behind | 13 / 0（push なし） |
+| ahead / behind | 15 / 0（push なし） |
 | 既存の `.tmp` / `.incomplete` / 完成 CSV / trace | **なし**（保全対象なし） |
-| 既存のテストログ | 7 ファイル。`%TEMP%\c3-test-logs-r3-before\` に退避し、SHA-256 を状態記録に保存 |
-| 記録ファイル | `phase-a-state-before-r3.json` |
+| 既存のテストログ | 215 ケース分の 7 ファイル。`%TEMP%\c3-test-logs-a181fffa\` に退避 |
+| 記録ファイル | `phase-a-state-before-r3.json`、`phase-a-state-before-r5.json` |
 
 作業開始時の全ファイル SHA-256 は `phase-a-state-before-r3.json` に保存した。
 前回の `phase-a-state-before.json` もそのまま残している。
@@ -140,9 +141,17 @@ ResumeThread                        ← ここから実行開始
 次の順で確実に終了させる。
 
 ```
-TerminateProcess
-  → WaitForSingleObject（最大 30 秒）
-  → GetExitCodeProcess（記録用。戻り値も検査）
+自分が作った Job:
+  TerminateJobObject
+  → QueryInformationJobObject で ActiveProcesses = 0（最大 30 秒）
+  → root の WaitForSingleObject
+
+外部から渡された Job:
+  TerminateProcess（root のみ）
+  → 外部 Job は終了しない（子孫は所有者の責任）
+
+共通:
+  → GetExitCodeProcess（戻り値も検査。失敗は成功扱いにしない）
   → CloseHandle（process / thread / NUL / job）
 ```
 
@@ -175,7 +184,7 @@ TerminateProcess
 
 ### 2-3. Job Object 単独の検証
 
-`test_job_object.py`（36 ケース）で確認した。`taskkill` は使用していない。
+`test_job_object.py`（61 ケース）で確認した。`taskkill` は使用していない。
 
 | 確認項目 | 結果 |
 |---|---|
@@ -198,13 +207,26 @@ TerminateProcess
 | 二重 Close | 2 回目は `True` を返し、カウンタは増えない |
 | 呼び出し側所有の Job（`owns_job=False`） | 使用するが閉じない。呼び出し側で閉じられる |
 | 実行前に所属していること | `IsProcessInJob` が 1 |
-| 子の stdout が親へ漏れないこと | `C3_STDIO_LEAK` が親の stdout に現れない |
+| `on_spawned` が例外を投げても子を終了 | `KeyboardInterrupt` を含め `children_terminated=1` |
+| `WAIT_FAILED` を `WAIT_TIMEOUT` と区別 | `JobError`。`wait_failures` に記録 |
+| `GetExitCodeProcess` 失敗を成功扱いしない | `children_terminated` を増やさず `JobError` |
+| 外部 Job を終了しない | `external_job_untouched=1`、Job は開いたまま |
+| 子孫一覧の null / 空 / 破損 / PowerShell 失敗 | すべて `JobError`（「子孫なし」にしない） |
+| PID 再利用・循環・root 自己参照 | 作成時刻で除外、循環は 1 回だけ、root は返さない |
+| 子の stdout / stderr / stdin | 3 本とも NUL。親のパイプへ漏れない |
+| 無関係な継承可能ハンドル | 対照では継承、HANDLE_LIST 経由では `FAILED:6` |
 
 子孫の判定は、**runner の PID から `ParentProcessId` をたどる**方式にした。
 システム全体の `PING.EXE` を差分で数える方式は、無関係な `ping` を巻き込むため採用しない。
 `TerminateJobObject` は非同期なので、スナップショット 1 回では終了途中のプロセスを見る。
-テストは消えるまで再確認し、残った場合だけ失敗にする。プロセス一覧の取得に失敗した
-場合は「子孫なし」ではなく `JobError` にする（誤って PASS にしない）。
+テストは消えるまで再確認する。プロセス一覧の取得に失敗した場合は「子孫なし」ではなく
+`JobError` にする（誤って PASS にしない）。
+
+中間プロセスが終了した場合に備え、呼び出し側は観測済みメンバーの `known`
+（PID → 作成時刻）を次の呼び出しへ渡す。子の作成時刻が親より前なら PID 再利用として
+除外する。この方式でも、生存中に一度も観測できなかった中間プロセスはたどれない。
+その限界は `find_descendants` の docstring に明記し、本番の終了保証は Job の
+`ActiveProcesses` が 0 になること（`wait_empty`）で確認する。
 
 `kill_fallbacks` は `taskkill` を呼んだ回数のカウンタである。0 であることは、
 タイムアウト時の終了が Job Object だけで完結したことの証拠になる。
@@ -474,18 +496,18 @@ Job Object については、旧 `spawn_in_job` の `except` に子を終了す�
 
 | ファイル | ケース | 対象 |
 |---|---:|---|
-| `test_campaign3.py` | 50 | 設定・48 時間規則・入力・出力・CLI・CSV 書式 |
-| `test_csv_and_judge.py` | 36 | CSV 検証 21 + 判定 15 |
-| `test_verify_provenance.py` | 27 | 必須列・来歴・値・行構造・設定型 |
-| `test_process_failures.py` | 30 | プロセス異常・CPU 異常・部分データ保持 |
-| `test_job_object.py` | 36 | Job Object 単独・失敗時の終了・stdio |
-| `test_success_path.py` | 20 | 80 行完成 CSV と判定 |
-| `test_abnormal_exit.py` | 16 | 異常終了・`--judge-only` |
-| **合計** | **215** | |
+| `test_campaign3.py` | 63 | 設定・48 時間規則・入力・出力・CLI・trace 解析・fixture 集合・QPC・公開 |
+| `test_csv_and_judge.py` | 46 | CSV 検証 28 + 判定 18 |
+| `test_verify_provenance.py` | 36 | 必須列・来歴・値・行構造・設定型・fixture 実ファイル |
+| `test_process_failures.py` | 31 | プロセス異常・CPU 異常・部分データ保持・生成確認 |
+| `test_job_object.py` | 61 | Job Object・失敗時の終了・WAIT_FAILED・Close 状態・子孫検出・stdio |
+| `test_success_path.py` | 28 | 80 行完成 CSV・judge PASS・`do_run` 実経路 |
+| `test_abnormal_exit.py` | 23 | 異常終了・`--judge-only`・想定外例外・stale tmp |
+| **合計** | **288** | |
 
 | 項目 | 数 |
 |---|---:|
-| 成功 | 215 |
+| 成功 | 288 |
 | 失敗 | 0 |
 | スキップ | 0 |
 
@@ -493,63 +515,17 @@ Job Object については、旧 `spawn_in_job` の `except` に子を終了す�
 実行日時: 2026-12-02
 ログ: `doc/work113/20261202-0053_キャンペ3/test-logs/` に各スイートの全出力を保存
 各ログの先頭に実行コマンド・cwd・開始時刻・経過・終了コードを記録し、
-`test-logs/summary.json` に 7 スイート分を集約した
+`test-logs/summary.json` に 7 スイート分を集約した。
 
-### 9-2. 分類ごとの件数
+`test-logs/` は **コミットされていない**。`environment.json` の
+`git.test_logs_committed` は `false` で、`generated_artifacts` に
+`?? …/test-logs/` を記録した。本報告が証拠として採用するのは、ログの内容・件数・
+SHA-256 であり、「コミット済みの証拠」であることではない。第三者による再実行結果でも
+ない。
 
-分類は各テストの名前から機械的に付け直し、合計を実テスト数と照合した。
-
-| 分類 | 件数 | 該当スイート |
-|---|---:|---|
-| 設定の欠落・不正 | 10 | `test_campaign3` |
-| 入力ファイル | 14 | `test_campaign3` |
-| 出力先 | 6 | `test_campaign3` |
-| 48 時間規則 | 4 | `test_campaign3` |
-| 正常系（設定・ドライラン） | 2 | `test_campaign3` |
-| CLI | 2 | `test_campaign3` |
-| CSV の数値書式 | 12 | `test_campaign3` |
-| CSV の形状 | 7 | `test_csv_and_judge` |
-| CSV の値 | 8 | `test_csv_and_judge` |
-| CSV の構造 | 4 | `test_csv_and_judge` |
-| CSV の来歴 | 4 | `test_csv_and_judge` |
-| 判定の正常系 | 3 | `test_csv_and_judge` |
-| 判定の来歴 | 8 | `test_csv_and_judge` |
-| 判定の fixture 列 | 1 | `test_csv_and_judge` |
-| 判定の入力 | 1 | `test_csv_and_judge` |
-| 来歴検証の正常系 | 1 | `test_verify_provenance` |
-| 来歴の矛盾 | 6 | `test_verify_provenance` |
-| 必須列 | 4 | `test_verify_provenance` |
-| 値 | 2 | `test_verify_provenance` |
-| 構造 | 3 | `test_verify_provenance` |
-| 行構造 | 2 | `test_verify_provenance` |
-| 設定の型 | 8 | `test_verify_provenance` |
-| 入力不能 | 1 | `test_verify_provenance` |
-| 非ゼロ終了 | 6 | `test_process_failures` |
-| タイムアウト | 6 | `test_process_failures` |
-| トレース異常 | 6 | `test_process_failures` |
-| 部分データ保持 | 7 | `test_process_failures` |
-| CPU 計測値 | 3 | `test_process_failures` |
-| トレース削除 | 2 | `test_process_failures` |
-| Job Object 正常系 | 5 | `test_job_object` |
-| Job Object 終了 | 7 | `test_job_object` |
-| Job Object API 失敗 | 4 | `test_job_object` |
-| 割り当て・再開失敗 | 4 | `test_job_object` |
-| 終了 API 失敗 | 2 | `test_job_object` |
-| ハンドル解放 | 6 | `test_job_object` |
-| ハンドル二重解放 | 1 | `test_job_object` |
-| 呼び出し側所有 Job | 3 | `test_job_object` |
-| 起動前所属 | 2 | `test_job_object` |
-| 標準入出力 | 2 | `test_job_object` |
-| 完成 CSV の形状 | 4 | `test_success_path` |
-| 数値の往復 | 1 | `test_success_path` |
-| 精度と 0 の扱い | 6 | `test_success_path` |
-| 検証と判定 | 6 | `test_success_path` |
-| 不正変種の拒否 | 3 | `test_success_path` |
-| judge-only 入力 | 6 | `test_abnormal_exit` |
-| 異常終了の保全 | 10 | `test_abnormal_exit` |
-| **合計** | **215** | |
-
-スイート別の合計（50 + 36 + 27 + 30 + 36 + 20 + 16 = 215）と一致する。
+前回の 215 件に対する分類別の内訳は、今回の 288 件には適用しない。スイート別の
+件数を正本とする。追加分は Job Object 25、campaign3 13、CSV 10、verify 9、
+success 8、abnormal 7、process 1 の合計 73 件である。
 
 ## 10. 環境と成果物
 
@@ -557,17 +533,21 @@ Job Object については、旧 `spawn_in_job` の `except` に子を終了す�
 
 | 項目 | 値 |
 |---|---|
-| 作業開始時 HEAD | `5e066db0279d34cc97fae40008b793bce822640e` |
-| 本修正（コード）のコミット | `2b94b35d8b84f10bbea17a5e9121364be3ff7841` |
+| 作業開始時 HEAD | `a181fffa255c` |
+| 本修正（コード）のコミット | `0942abbc4912` |
 | ブランチ | `impl/p0-20261129` |
-| 作業ツリー | 本作業のファイルは clean（他の作業の変更は残る） |
+| 作業ツリー | 追跡ファイルは clean。`test-logs/` は未コミット（§9） |
 | 本作業の変更 | `doc/work113/20261202-0053_キャンペ3/` のみ |
 | GitHub への push | **本作業のコミットは未 push** |
 
 上流は `gh/impl/p0-20261129`（`https://github.com/lonewolf-jp/ConvoPeq.git`）で、
 その HEAD は `27f838cf` のまま。本報告のドキュメントコミットを含め、本作業の
-15 コミットはローカルにのみ存在し、remote 側には反映されていない。
+17 コミットはローカルにのみ存在し、remote 側には反映されていない。
 push していないため、本作業に対応する remote 側の commit SHA は存在しない。
+
+`campaign_files_dirty` が空でも、`test-logs/` がコミット済みという意味ではない。
+`environment.json` の `git.test_logs_committed` は `false`、`generated_artifacts` は
+`?? …/test-logs/` を記録している。
 
 ### 10-1a. コミット一覧
 
@@ -580,16 +560,18 @@ push していないため、本作業に対応する remote 側の commit SHA �
 | `0eb5eab9` | 2 回目のレビュー対応 | 112 |
 | `53f46d0d` | 環境記録の再生成 | 112 |
 | `2afb575d` | 3 回目のレビュー対応（Job Object・CSV 精度・異常経路） | 178 |
-| `2b94b35d` | **本修正**（失敗時終了・CSV 書式・D-02・stdio） | **215** |
+| `2b94b35d` | 4 回目のレビュー対応（失敗時終了・CSV 書式・D-02・stdio） | 215 |
+| `a181fffa` | 4 回目の報告・環境記録 | 215 |
+| `0942abbc` | **本修正**（追加監査 B-01〜B-13） | **288** |
 
 `66a49448` の時点ではタイムアウトとトレース未生成のテストは存在しない。
 それらは `c6d66044` で追加した。
 
-`environment.json` の `git.commit` は `2b94b35d` である。これは
+`environment.json` の `git.commit` は `0942abbc` である。これは
 **スクリプトの内容を作ったコミット**を指す。環境記録と本報告書はその後に
 更新するドキュメントであり、それ自体はコードを変えない。したがって
 
-- コードの基準: `2b94b35d`
+- コードの基準: `0942abbc`
 - そのコードに対する環境記録: 同コミットを記録した `environment.json`
 - 報告書と `environment.json` の更新: 最後のドキュメントコミット
 
@@ -620,23 +602,25 @@ push していないため、本作業に対応する remote 側の commit SHA �
 
 | ファイル | サイズ | SHA-256 |
 |---|---:|---|
-| `campaign3.py` | 34,074 | `3f81b9c81a7756eea3ac4ab2867e38ca3a08c71cda319a046fee6d1fbdd66f2f` |
-| `win_job.py` | 23,599 | `03671bb7cecdf6f5c852ea3ca11c37f2f4babf7f36b678a2dc71e3f34025b31d` |
+| `campaign3.py` | 44,757 | `48d67140e24c16fa496d68646c69f05938180353502bdbc6f37a7c0ccf83d0ec` |
+| `win_job.py` | 36,992 | `c7093eb8b070e2866f8ea4c45872575f4bd714abc53d9bfb603f3541dbb32161` |
 | `judge_campaign3.py` | 15,793 | `98a652e35722a5789a22a580961268c5fce488f83c7c509fa8239ca9604979cc` |
-| `verify_provenance.py` | 9,468 | `e42a84e3487edc926c2917e2cacac23b7cde0e274b079bd37996e1117e7d9fab` |
+| `verify_provenance.py` | 12,371 | `cd216f0bc6744dc2026a93800e9819fc0b2ffdb2267587c8ec16285e063ce439` |
 | `instrument_c3.py` | 10,857 | `310f4519c395b7f38a2e575f29543c89e99d1e0d7ffbfbb5138e41e5d7706665` |
 | `build_instrumented.bat` | 955 | `ca209cd282ebffbb9c6ca3809383c795beadc9dc7c0d703100533d3d0025ea44` |
 | `settings.json` | 1,062 | `02078ff6c59594af8be1792fd312df0e1501383169ef8747ca26f6e95f5c56e6` |
-| `record_environment.py` | 6,387 | `c61b96d135145e4e6e3e926519102bff9a63cedc4f8b77cf666bf2d8f04d7cea` |
-| `test_campaign3.py` | 11,091 | `f4b8c7262457e7c3987721e20ea2c739ee0ef7ef26107d478a899f70989c28b2` |
-| `test_csv_and_judge.py` | 12,245 | `4265cf657bff13af13f1bc6b0b61ffe08ade517b117c0860f261e21c3f318bc0` |
-| `test_verify_provenance.py` | 9,263 | `1ff70f9a225fe51da47e2fb5aeb7f9033efc0669f44da81aea4a1439e42b36ba` |
-| `test_process_failures.py` | 16,086 | `77116e32fc319292760ed574833e941e7461ce2e1a087a43281ade82fd9afefa` |
-| `test_job_object.py` | 12,640 | `1eca36304d12aaa40b9d11d51aff4b24cafa8472c961348a4ece4aff3b6f9049` |
-| `test_success_path.py` | 11,909 | `8b569b2ee9b35bc2a7821187a3c161b4299387ab66f9ee6ba499e0d32b5af65c` |
-| `test_abnormal_exit.py` | 10,198 | `2bcb74df7417b678d83a354429f57c95664eb6b586b2ae6f4dd7a576a0c0b7ea` |
-| `environment.json` | 4,714 | `4964e543876df9c92dbfc2d59cd3b09e83f19e4a0bfcad8cd99e010b841d68c7` |
+| `record_environment.py` | 7,485 | `a43af6188a41df3ea93c6282036898a6a8fd8e164afa3f5a13e24e827989cf16` |
+| `test_campaign3.py` | 15,740 | `292dc91ff6bba64644e6b727feef6c071d786d78123a12aad6dcef95f74aaa77` |
+| `test_csv_and_judge.py` | 16,328 | `38a4e455984fcd812395a0b99e5d67b43c1a2bf8f666e9f8eb39d4eb4ffa384e` |
+| `test_verify_provenance.py` | 12,473 | `ece7771f60e221cfa7ae2f70cb079da655908c03b09cc8cd52f98da0d5c0c9ff` |
+| `test_process_failures.py` | 15,997 | `928f5b6f9cd5069d85f0c800ff15e31c0ebc56eb47335511d6f6370a4970213b` |
+| `test_job_object.py` | 25,817 | `815f11dfa315f4b0eeb79e16239f6001b2057c68933bf1dd435e7fd69490538f` |
+| `test_success_path.py` | 15,399 | `c5aa347b4b202e20135ece23ec56454688e1f10f5f6a4e0a0b37968f92064f7c` |
+| `test_abnormal_exit.py` | 13,208 | `663fd57e304cdb682146d12b9401d1028cb589bb9b66594b7eafe865215d8b39` |
+| `environment.json` | 5,963 | `5dd50ee7ece30bb01364a8d6a91ffb8c99e769ecd3afda9c461d481563cd75f2` |
 | `phase-a-state-before-r3.json` | 10,581 | `eef8c2565524e995594b80f5f8da9ce47c534925a78936e16d2eac702b6c113f` |
+| `phase-a-state-before-r5.json` | 10,905 | `c3c85dce51c5cd0f636b163adfd4817d9e034319c9732af306ab371702ab58ad` |
+| `additional-audit-response.md` | 12,494 | `f27168e0facbe6440656960878858af0e0a33ab983b5730975fe63a76a10c93c` |
 
 `environment.json` 自身のハッシュは上表にだけ記録する。ファイル内に自分自身の
 ハッシュを書くと循環するため、`environment.json` は `scripts{}` から除外し、
@@ -649,6 +633,9 @@ push していないため、本作業に対応する remote 側の commit SHA �
 ハッシュも、上表と一致する。`expectations_passed` は
 `["exe_sha", "fixtures_sha", "run_id", "rows"]` の 4 項目で、`do_judge` が実際に
 渡す `--expect-*` と一致する。
+
+`environment.json` の `test_logs{}` には `test-logs/` の 8 ファイルの SHA-256 と
+サイズを記録した。`git.test_logs_committed` は `false` である。
 
 ---
 
@@ -690,24 +677,33 @@ push していないため、本作業に対応する remote 側の commit SHA �
 
 ## 13. 未解決事項
 
-1. **Phase B（実測）。** 本報告の独立レビュー待ち。
+1. **Phase B（実測）。** 追加監査 B-01〜B-13 は修正したが、B-14 以降が未確認のため
+   Phase A は未承認。Phase B は開始しない。
 2. **S2 の +29 ms 共通オフセットの原因。** 未分離。増分には影響しない。
    マーク無しビルドでは S2 を測れないため、対照実験は成立しない。
 3. **S4 の +19 ms。** 共通オフセットでは説明できない。原因不明。
 4. **GitHub への push。** 未実施。ローカルのみ。
 5. **旧実装での回帰確認の範囲。** `test_campaign3.py` は旧実装でも通過した（偽陽性）。
-   修正後は対象実行の出力を検査するが、旧実装で失敗しないことの理由は
-   §4-3 に記録した。
+   修正後は対象実行の出力を検査する。今回の追加分は、旧実装で trace の CPU 列欠損・
+   必須 fixture 欠落・Close 失敗の再 close・空ヘッダ・改ざん fixture を受理することを
+   実測した（`additional-audit-response.md` §5）。
 6. **予備測定と計測用バイナリ。** 第 4 回で RT callback のマークを外して再ビルドした。
    旧バイナリ（`574b1f46`）で取った予備測定値は公式記録に使わない。公式 80 回は
    `fd908309` で取る。
 7. **CPU 列の意味。** `S2_cpu` / `init_cpu` は `GetThreadTimes` のスレッド単位値である。
    マーク間でスレッドが変わると負になり得るため、負は測定失敗として停止する。
    現在のマークはすべて Non-RT 経路にあり、RT callback からは呼ばれない。
+8. **B-14 以降。** 監査レポート全文が未提供。B-14 の全文と B-15 以降の有無を確認できて
+   いない。解消済みとして扱わない。
+9. **`test-logs/` の扱い。** 288 ケースのログは未コミットである。証拠として採用するのは
+   ログの内容・件数・SHA-256 であり、コミット済みであることや第三者の再実行ではない。
+10. **第三者の再実行。** 今回の 288 件は作者環境での実行である。独立再実行は未実施。
+11. **外部 Job の子孫。** `owns_job=False` では root だけを終了し、外部 Job の子孫は
+    所有者に委ねる。これは契約であり、呼び出し側が Job を閉じる責任を負う。
 
 ---
 
-## 14. 第 4 回レビューの指摘への対応
+## 14. 前回（第 4 回）レビューの指摘への対応（履歴）
 
 | # | 指摘 | 対応 | 根拠 |
 |---:|---|---|---|
@@ -728,11 +724,39 @@ push していないため、本作業に対応する remote 側の commit SHA �
 
 | 観点 | 評価 | 理由 |
 |---|---|---|
-| 指摘への網羅性 | 10 / 10 | すべてコードまたは文書で対応し、根拠を §14 に紐付けた |
-| 異常経路の実証 | 十分 | 失敗注入で子の終了・ハンドル・stdio を実測。旧実装では新テストが失敗することを確認 |
+| 指摘への網羅性 | 13 / 13 | B-01〜B-13 をコードとテストで対応。B-14 以降は未提供として分離 |
+| 異常経路の実証 | 十分 | 失敗注入・旧実装・強制失敗で、子の終了・Close 状態・WAIT_FAILED・stdio を実測 |
 | 測定条件の不変性 | 維持 | 80 回・閾値・48 時間・比較対象・`exit_ms` を変更していない |
-| 未解決事項の分離 | 十分 | +29 ms、S4 +19 ms、予備測定の扱いを §13 に残した |
-| 残るリスク | 中 | Phase B の実測値そのものは未取得。D-02 により CPU の原因帰属は外部トレース待ち |
+| 未解決事項の分離 | 十分 | B-14 以降、+29 ms、S4 +19 ms、外部 Job の契約を §13 に残した |
+| 残るリスク | 中 | B-14 以降が不明。Phase B の実測値は未取得。第三者再実行も未実施 |
+
+---
+
+## 16. 追加監査 B-01〜B-13 の対応
+
+詳細は `additional-audit-response.md` に記録した。要点だけを再掲する。
+
+| ID | 修正 | 主なテスト |
+|---|---|---|
+| B-01 | CreateProcess 成功後の全例外で子を終了。`KeyboardInterrupt` も対象 | `on_spawned` 例外、`KeyboardInterrupt` |
+| B-02 | Job の所有権契約。自分の Job は tree 終了、外部 Job は root のみ | 外部 Job、Terminate 失敗、WAIT_FAILED |
+| B-03 | trace は 3 列必須。CPU 欠損・不正・重複タグを拒否 | 6 ケース |
+| B-04 | 空ヘッダ・重複ヘッダを拒否 | 3 ケース |
+| B-05 | 曖昧な rc 判定を廃止。VERDICT と対象ゲート行を検証。`do_run` 実経路、stdio、HANDLE_LIST を実測 | 全 288 ケース |
+| B-06 | 作成時刻で PID 再利用を判定。null/空/破損/rc≠0 を `JobError` | 7 ケース |
+| B-07 | Close 状態を `open`/`closed`/`failed` で管理。失敗後の再 close を成功扱いにしない | 2 ケース |
+| B-08 | WAIT_FAILED を分離。GetExitCode 失敗・Close 失敗を成功扱いにしない | 5 ケース |
+| B-09 | `time.monotonic()`。`wall_s` の範囲検査 | `do_run` 実経路 |
+| B-10 | 必須 fixture 集合を定義し、欠落・未知を拒否 | 2 ケース |
+| B-11 | `--check`/`--dry-run` を読み取り専用に。dry-run は hash より先に検証 | 3 ケース |
+| B-12 | `BaseException` cleanup、stale tmp、上書き拒否、QPC 検査、csv モジュール、厳密な round/pos、行間 provenance、per-row fixture | 複数 |
+| B-13 | settings の型、fixtures_dir の実ファイル、per-row fixture、完全一致の重複判定 | 9 ケース |
+
+## 17. B-14 以降
+
+監査レポート全文がこの作業環境に存在しないため、B-14 の全文と B-15 以降を確認できて
+いない。B-14 以降を解消済みとして扱わない。全文の提供を受けた後に、
+`additional-audit-response.md` の同じ表へ追記する。
 
 ---
 
@@ -744,6 +768,8 @@ push していないため、本作業に対応する remote 側の commit SHA �
 - `doc/work113/20261201-2150_最終確認/report.md`（Phase 1 測定）
 - `doc/work113/20261202-0053_キャンペ3/test-logs/`（テスト全出力）
 - `doc/work113/20261202-0053_キャンペ3/phase-a-state-before-r3.json`（第 4 回開始時の状態）
+- `doc/work113/20261202-0053_キャンペ3/phase-a-state-before-r5.json`（追加監査開始時の状態）
+- `doc/work113/20261202-0053_キャンペ3/additional-audit-response.md`（B-01〜B-13 の詳細）
 - `doc/residual-20261101/D02-MEASUREMENT-DESIGN-20261101.md`（D-02: RT callback 内 API の不採用）
 - Microsoft Learn, Create processes（2026-12-02 参照）:
   <https://learn.microsoft.com/windows/win32/procthread/creating-processes>
