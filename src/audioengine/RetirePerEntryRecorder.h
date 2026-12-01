@@ -286,16 +286,27 @@ private:
         }
     };
 
-    inline static thread_local EntryTls tlsEntry_ {};
-    inline static thread_local TickTls tlsTick_ {};
-    inline static thread_local PublishTls tlsPublish_ {};
-    inline static thread_local SampleTls tlsSample_ {};
-    inline static thread_local std::uint8_t scanThreadTls_ = 0;
-    inline static thread_local std::uint8_t publishReasonTls_ = 0;
-    inline static thread_local std::uint8_t publishSourceTls_ = 0;
-    inline static thread_local std::uint64_t sampleMinReaderTls_ = 0;
-    inline static thread_local std::uint64_t sampleCurrentEpochTls_ = 0;
-    inline static thread_local std::uint8_t sampleValidTls_ = 0;
+    // ★ 2026-12-01 (LINT-AE-011): ここは per-entry 計測（診断）専用の TLS で、
+    //   書き込むのは NonRT の 3 経路だけである。Audio Thread からは到達しない。
+    //     - recordTick   ← AudioEngine::timerCallback（Message Thread の 100 ms timer）
+    //     - recordSample ← DeferredDeletionQueue::reclaim（coordinator / timer / drain から呼ぶ）
+    //     - recordEntry  ← RetireLatencyRecorder::recordComplete（reclaim / drain 経路）
+    //     - recordPublish← EpochDomain::publishEpoch（EQ flush・coordinator・release・dtor）
+    //   RT 経路（retireRT → enqueueRetireRt → DeferredDeletionQueue::enqueue）は
+    //   record* を一切呼ばず、キュー満杯時も同期 reclaim を行わない（enqueueWithRetry は
+    //   NonRT 専用で、その jassert が境界を明示している）。
+    //   4 つの TlsHandle はスレッド終了時にリングを返す（デストラクタ）。破棄はスレッド終了時で
+    //   あって RT 区間ではない。残り 6 つはスカラ POD でデストラクタを持たない。
+    inline static thread_local EntryTls tlsEntry_ {};      // NOLINT(thread-local) RT-SAFE: NonRT only (recordEntry via reclaim/drain), released at thread exit
+    inline static thread_local TickTls tlsTick_ {};        // NOLINT(thread-local) RT-SAFE: NonRT only (recordTick from Message Thread timer), released at thread exit
+    inline static thread_local PublishTls tlsPublish_ {};  // NOLINT(thread-local) RT-SAFE: NonRT only (recordPublish from publishEpoch), released at thread exit
+    inline static thread_local SampleTls tlsSample_ {};    // NOLINT(thread-local) RT-SAFE: NonRT only (recordSample from reclaim), released at thread exit
+    inline static thread_local std::uint8_t scanThreadTls_ = 0;      // NOLINT(thread-local) RT-SAFE: NonRT only, scalar POD, no destructor
+    inline static thread_local std::uint8_t publishReasonTls_ = 0;   // NOLINT(thread-local) RT-SAFE: NonRT only, scalar POD, no destructor
+    inline static thread_local std::uint8_t publishSourceTls_ = 0;   // NOLINT(thread-local) RT-SAFE: NonRT only, scalar POD, no destructor
+    inline static thread_local std::uint64_t sampleMinReaderTls_ = 0;    // NOLINT(thread-local) RT-SAFE: NonRT only, scalar POD, no destructor
+    inline static thread_local std::uint64_t sampleCurrentEpochTls_ = 0; // NOLINT(thread-local) RT-SAFE: NonRT only, scalar POD, no destructor
+    inline static thread_local std::uint8_t sampleValidTls_ = 0;     // NOLINT(thread-local) RT-SAFE: NonRT only, scalar POD, no destructor
 
     template <typename Payload, std::size_t Rings, std::size_t Cap>
     struct RingSet
@@ -305,7 +316,7 @@ private:
         std::atomic<std::uint32_t> inflight { 0 };
         std::atomic<std::uint64_t> totalWrites[Rings];
         std::atomic<std::uint64_t> overflow { 0 };
-        mutable std::atomic<std::uint64_t> skippedAtDump { 0 };
+        std::atomic<std::uint64_t> skippedAtDump { 0 };   // dump がリングを諦めた回数（RingSet ごと）
         Payload payload[Rings][Cap];
 
         RingSet() noexcept
@@ -456,7 +467,6 @@ private:
     std::atomic<std::uint64_t> publishIndex_ { 0 };
     std::atomic<std::uint64_t> publishIndexExhausted_ { 0 };
     std::atomic<std::uint64_t> allocFailed_ { 0 };
-    std::atomic<std::uint64_t> skippedAtDump_ { 0 };
     std::atomic<std::uint64_t> dumpedRuns_ { 0 };
 
 public:
@@ -480,22 +490,22 @@ public:
 
     // dump 用のアクセサ（.cpp からのみ使う）
     template <typename Fn>
-    void forEachEntry (Fn&& fn) const
+    void forEachEntry (Fn&& fn)
     {
         forEach_ (entries_, fn);
     }
     template <typename Fn>
-    void forEachTick (Fn&& fn) const
+    void forEachTick (Fn&& fn)
     {
         forEach_ (ticks_, fn);
     }
     template <typename Fn>
-    void forEachPublish (Fn&& fn) const
+    void forEachPublish (Fn&& fn)
     {
         forEach_ (publishes_, fn);
     }
     template <typename Fn>
-    void forEachSample (Fn&& fn) const
+    void forEachSample (Fn&& fn)
     {
         forEach_ (samples_, fn);
     }
@@ -624,7 +634,7 @@ private:
     }
 
     template <typename Payload, std::size_t Rings, std::size_t Cap, typename Fn>
-    static void forEach_ (const RingSet<Payload, Rings, Cap>& set, Fn&& fn)
+    static void forEach_ (RingSet<Payload, Rings, Cap>& set, Fn&& fn)
     {
         for (std::size_t ring = 0; ring < Rings; ++ring)
         {
@@ -785,7 +795,13 @@ inline RetirePerEntryRecorder::Counters RetirePerEntryRecorder::counters() const
     c.droppedTicks = droppedOf (ticks_);
     c.droppedPublishes = droppedOf (publishes_);
     c.droppedSamples = droppedOf (samples_);
-    c.skippedAtDump = skippedAtDump_.load (std::memory_order_relaxed);
+    // ★ 2026-12-01: 実際に加算しているのは RingSet 側（forEach_ がリングを諦めた回数）。
+    //   以前はここで skippedAtDump_ を読んでいたが、その変数は誰も加算しておらず
+    //   常に 0 を報告していた（診断値が嘘になっていた）。
+    c.skippedAtDump = entries_.skippedAtDump.load (std::memory_order_relaxed)
+                      + ticks_.skippedAtDump.load (std::memory_order_relaxed)
+                      + publishes_.skippedAtDump.load (std::memory_order_relaxed)
+                      + samples_.skippedAtDump.load (std::memory_order_relaxed);
     c.dumpedRuns = dumpedRuns_.load (std::memory_order_relaxed);
     return c;
 }
