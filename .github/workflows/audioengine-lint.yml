@@ -1,36 +1,184 @@
+# AudioEngine lint（LINT-AE-001〜014）を必須品質ゲートとして運用する。
+#
+# 旧構成の問題（2 点。どちらも「緑だが検査していない」状態を作れた）:
+#   1. スクリプトが見つからないとき `::warning::` を出して `exit 0` していた（fail-open）。
+#   2. トップレベル `paths` フィルタがあったため、src/** を触らない PR では workflow 自体が
+#      起動しなかった。必須チェックにすると check が作られず Pending のまま残る。
+#
+# 設計（codeql.yml / windows-msvc-build.yml と同じ理由と形）:
+#   - workflow は常時起動する。`paths` は使わない。
+#   - 判定ジョブ（Detect changed files）が変更種別を分類する。判定に失敗したときは
+#     検査する側（run=true）へ倒す（安全側）。
+#   - lint ジョブは「run=true のとき必ず実行」し、スクリプト不在・セットアップ異常・
+#     実行失敗のいずれも失敗にする（fail-closed）。
+#   - 集約ジョブ（AudioEngine lint gate）が単一の安定した check 名になり、対象外 PR でも
+#     必ず success を報告する。必須チェックにはこの 1 本を登録する。
 name: audioengine-lint
 
 on:
   pull_request:
-    paths:
-      - src/**
-      - .github/scripts/check-audioengine-lint.ps1
-      - .github/workflows/audioengine-lint.yml
+    branches: [main]
   push:
-    branches:
-      - main
-    paths:
-      - src/**
-      - .github/scripts/check-audioengine-lint.ps1
-      - .github/workflows/audioengine-lint.yml
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-jobs:
-  lint-audioengine:
-    runs-on: windows-latest
+concurrency:
+  group: audioengine-lint-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+jobs:
+  # ---------------------------------------------------------------------------
+  # 0) 変更種別の判定
+  #
+  #    lint の対象は src/** と lint 機構そのもの（スクリプト / この workflow）。
+  #    それ以外（doc のみ等）は lint を省略してよいが、判定ジョブと集約ジョブは
+  #    常に走らせて success を報告する（必須チェックを Pending にしない）。
+  #    判定に失敗したら run=true（検査する側）へ倒す。
+  # ---------------------------------------------------------------------------
+  changes:
+    name: Detect changed files
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+
+      - name: Classify the change
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          scan() { echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; }
+
+          event="${{ github.event_name }}"
+          if [ "$event" = "pull_request" ]; then
+            if ! git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"; then
+              scan
+            fi
+            range="origin/${{ github.base_ref }}..HEAD"
+          elif [ "$event" = "push" ]; then
+            before="${{ github.event.before }}"
+            case "$before" in
+              ''|0000000000000000000000000000000000000000) scan ;;
+            esac
+            if ! git cat-file -e "$before^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$before" || scan
+            fi
+            range="$before..${{ github.sha }}"
+          else
+            # workflow_dispatch は常に検査する。
+            scan
+          fi
+
+          # -z は非 ASCII のパスを引用しない。tr で NUL 区切りを 1 行 1 パスに戻す。
+          if ! files=$(git -c core.quotepath=false diff --name-only -z "$range" | tr '\0' '\n'); then
+            scan
+          fi
+          if [ -z "$files" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          elif printf '%s\n' "$files" | grep -qE '^(src/|\.github/scripts/check-audioengine-lint\.ps1$|\.github/workflows/audioengine-lint\.yml$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ---------------------------------------------------------------------------
+  # 1) lint 本体
+  #
+  #    fail-closed:
+  #      - スクリプト不在 -> 失敗（旧実装は warning + exit 0 だった）
+  #      - PowerShell のパース失敗 -> 失敗
+  #      - 対象ディレクトリ不在 -> 失敗
+  #      - スクリプトの非 0 終了 -> 失敗
+  #    対象ファイル数の下限も検査し、走査対象が空になった状態を成功にしない。
+  # ---------------------------------------------------------------------------
+  lint:
+    name: lint-audioengine
+    needs: changes
+    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.run == 'true')
+    runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
+      - name: Verify the lint script is present and parses
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script = '.github/scripts/check-audioengine-lint.ps1'
+
+          if (-not (Test-Path -LiteralPath $script)) {
+            throw "$script not found - the lint gate cannot run, so this job must fail."
+          }
+
+          # パースだけを先に検査する。構文エラーを「実行時エラー」と混同しない。
+          $parseErrors = $null
+          $tokens = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path -LiteralPath $script).Path, [ref]$tokens, [ref]$parseErrors) | Out-Null
+          if ($parseErrors -and $parseErrors.Count -gt 0) {
+            $parseErrors | ForEach-Object { Write-Host "::error::$($_.Message) at line $($_.Extent.StartLineNumber)" }
+            throw "$script has $($parseErrors.Count) parse error(s)."
+          }
+          Write-Host "lint script present and parses: $script"
+
+      - name: Verify the target tree is present and non-empty
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targetDir = 'src/audioengine'
+          if (-not (Test-Path -LiteralPath $targetDir)) {
+            throw "Target directory not found: $targetDir"
+          }
+          $count = @(Get-ChildItem -LiteralPath $targetDir -File -Recurse -Include *.cpp, *.h).Count
+          if ($count -lt 50) {
+            throw "Only $count source file(s) under $targetDir - the tree looks incomplete or the checkout is shallow."
+          }
+          Write-Host "lint target files: $count under $targetDir"
+
       - name: Run AudioEngine lint rules 001-014
         shell: pwsh
         run: |
-          $script = ".github/scripts/check-audioengine-lint.ps1"
-          if (-not (Test-Path $script)) {
-            Write-Host "::warning::$script not found — skipping lint (Practical Stable ISR)"
-            exit 0
+          $ErrorActionPreference = 'Stop'
+          & .github/scripts/check-audioengine-lint.ps1
+          if ($LASTEXITCODE -ne 0) {
+            throw "check-audioengine-lint.ps1 exited with $LASTEXITCODE"
           }
-          & $script
+
+  # ---------------------------------------------------------------------------
+  # 2) 集約: 単一の安定した check 名を作る
+  #
+  #    - 対象外（run=false）: lint は意図的スキップなので成功
+  #    - 対象（run=true）   : lint が成功していなければ失敗
+  #    必須チェックには "AudioEngine lint gate" を 1 本だけ登録する。
+  # ---------------------------------------------------------------------------
+  gate:
+    name: AudioEngine lint gate
+    needs: [changes, lint]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Decide
+        shell: bash
+        run: |
+          set -euo pipefail
+          run="${{ needs.changes.outputs.run }}"
+          echo "changes.result=${{ needs.changes.result }} changes.run=${run:-unknown} lint.result=${{ needs.lint.result }}"
+
+          if [ "$run" = "true" ] || [ "${{ needs.changes.result }}" != "success" ]; then
+            if [ "${{ needs.lint.result }}" != "success" ]; then
+              echo "::error::the change needed lint but it did not succeed (${{ needs.lint.result }})"
+              exit 1
+            fi
+            echo "linted"
+          else
+            echo "no lint-relevant change: lint skipped on purpose"
+          fi
