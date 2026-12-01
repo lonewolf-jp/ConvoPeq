@@ -77,8 +77,18 @@ def main():
     # only the files this campaign owns count as its own dirt; the worktree has
     # unrelated changes from other work and they must not be attributed here
     own_prefixes = ("doc/work113/20261202-0053_",)
-    own_dirty = [line for line in status.splitlines()
+    # Generated test output is not source dirt, but it is not committed either.
+    # It is listed separately and hashed, so the record cannot imply that the
+    # logs are part of the commit.
+    artifact_markers = ("/test-", "/raw/", "/appdata/", "/__pycache__/")
+
+    def is_artifact(line):
+        return any(marker in line for marker in artifact_markers)
+
+    own_lines = [line for line in status.splitlines()
                  if any(prefix in line for prefix in own_prefixes)]
+    own_dirty = [line for line in own_lines if not is_artifact(line)]
+    artifacts = [line for line in own_lines if is_artifact(line)]
 
     env = {
         "recorded_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -106,6 +116,10 @@ def main():
             "branch": sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], args.repo),
             "worktree_dirty": bool(status),
             "campaign_files_dirty": own_dirty,
+            "generated_artifacts": artifacts,
+            "test_logs_committed": bool(sh(
+                ["git", "ls-files", "--",
+                 "doc/work113/20261202-0053_キャンペ3/test-logs"], args.repo)),
         },
         "judging": {
             "script": "judge_campaign3.py",
@@ -115,6 +129,7 @@ def main():
         },
         "scripts": {},
         "tests": {},
+        "test_logs": {},
         "environment_variables": {
             "CONVOPEQ_APPDATA_DIR": s["appdata_dir"],
             "CONVOPEQ_M236_TRACE": "<per-run trace file>",
@@ -157,6 +172,16 @@ def main():
             "sha256": sha256(p) if os.path.isfile(p) else None,
             "bytes": os.path.getsize(p) if os.path.isfile(p) else None,
         }
+
+    logs_dir = os.path.join(HERE, "test-logs")
+    if os.path.isdir(logs_dir):
+        for name in sorted(os.listdir(logs_dir)):
+            p = os.path.join(logs_dir, name)
+            if os.path.isfile(p):
+                env["test_logs"][name] = {
+                    "sha256": sha256(p),
+                    "bytes": os.path.getsize(p),
+                }
 
     with io.open(args.out, "w", encoding="utf-8", newline="\n") as fh:
         json.dump(env, fh, ensure_ascii=False, indent=1)

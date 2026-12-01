@@ -146,6 +146,9 @@ def main():
     expect_stop("missing binary",
                 ["--settings", fresh_settings(exe=os.path.join(SANDBOX, "no-such.exe")),
                  "--check"], "measurement binary not found")
+    expect_stop("dry run reports a missing binary as input, not a traceback",
+                ["--settings", fresh_settings(exe=os.path.join(SANDBOX, "no-such.exe")),
+                 "--dry-run"], "measurement binary not found")
     expect_stop("missing fixtures dir",
                 ["--settings", fresh_settings(fixtures_dir=os.path.join(SANDBOX, "no-fx")),
                  "--check"], "fixtures directory not found")
@@ -189,15 +192,28 @@ def main():
                                               out_csv=os.path.join(SANDBOX, "ok-out.csv")),
                  "--check"], "cannot create")
 
-    # an output directory that does not exist yet must be created, not crash
+    # --check is read-only: a missing output directory must not be created
     newdir = os.path.join(SANDBOX, "fresh-out", "nested")
+    fresh_work = os.path.join(SANDBOX, "work-fresh")
+    fresh_app = os.path.join(SANDBOX, "appdata-fresh")
     p = fresh_settings(out_csv=os.path.join(newdir, "c3.csv"),
                        log_file=os.path.join(newdir, "cli.log"),
-                       work_dir=os.path.join(SANDBOX, "work-fresh"),
-                       appdata_dir=os.path.join(SANDBOX, "appdata-fresh"))
+                       work_dir=fresh_work,
+                       appdata_dir=fresh_app)
     rc, out, err = run(["--settings", p, "--check"])
-    record("a missing output directory is created", rc == 0 and os.path.isdir(newdir),
-           "rc=%d exists=%s" % (rc, os.path.isdir(newdir)))
+    record("--check does not create the output directory",
+           rc == 0 and not os.path.exists(newdir)
+           and not os.path.exists(fresh_work) and not os.path.exists(fresh_app),
+           "rc=%d out=%s work=%s app=%s"
+           % (rc, os.path.exists(newdir), os.path.exists(fresh_work),
+              os.path.exists(fresh_app)))
+    rc, out, err = run(["--settings", p, "--dry-run"])
+    record("--dry-run does not create the output directory",
+           rc == 0 and not os.path.exists(newdir)
+           and not os.path.exists(fresh_work) and not os.path.exists(fresh_app),
+           "rc=%d out=%s work=%s app=%s"
+           % (rc, os.path.exists(newdir), os.path.exists(fresh_work),
+              os.path.exists(fresh_app)))
 
     # an output path whose parent is a file is an input error, not a traceback
     p = fresh_settings(out_csv=os.path.join(blocker, "c3.csv"))
@@ -236,7 +252,81 @@ def main():
             ok, detail = True, str(exc)[:50]
         record("_fmt_ms refuses %r" % bad, ok, detail)
 
+    # ---- G. trace parsing: the CPU column is part of the contract
+    tags = ["app_init_start", "app_init_end", "s2_begin", "noise_begin",
+            "noise_end", "close_begin", "close_end", "file_begin", "file_end",
+            "parse_begin", "parse_end", "init_begin", "init_end", "prep_begin",
+            "prep_end", "channel_begin", "channel_end", "restore_begin",
+            "restore_end", "s2_end", "shutdown_start", "shutdown_end",
+            "s4_begin", "s4_end"]
+    good_trace = "\n".join("%s %d %d" % (tag, 1000 + i * 100, 0)
+                           for i, tag in enumerate(tags)) + "\n"
+
+    def trace_case(name, text, needle=None, cpu_tag=None, cpu_value=None):
+        path = os.path.join(SANDBOX, "trace-" + name + ".txt")
+        io.open(path, "w", encoding="utf-8", newline="\n").write(text)
+        try:
+            marks, cpu = campaign3.parse_trace(path)
+        except campaign3.MeasurementError as exc:
+            record(name, needle is not None and needle in str(exc), str(exc)[:70])
+        else:
+            if cpu_tag is not None:
+                record(name, cpu.get(cpu_tag) == cpu_value,
+                       "%s=%r" % (cpu_tag, cpu.get(cpu_tag)))
+            else:
+                record(name, needle is None, "accepted %d marks" % len(marks))
+
+    trace_case("a normal trace parses", good_trace,
+               cpu_tag="s2_begin", cpu_value=0)
+    trace_case("a missing CPU column is rejected",
+               "s2_begin 100\n", "expected 3")
+    trace_case("a non-numeric CPU value is rejected",
+               "s2_begin 100 abc\n", "not numeric")
+    trace_case("the -1 CPU sentinel parses",
+               "s2_begin 100 -1\n", cpu_tag="s2_begin", cpu_value=-1)
+    trace_case("a duplicate mark is rejected",
+               "s2_begin 100 0\ns2_begin 200 0\n", "repeats")
+    path = os.path.join(SANDBOX, "trace-missing.txt")
+    io.open(path, "w", encoding="utf-8", newline="\n").write(
+        "app_init_start 100 0\napp_init_end 200 0\n")
+    marks, _ = campaign3.parse_trace(path)
+    absent = campaign3.missing_marks(marks)
+    record("a missing required mark is reported",
+           "s2_begin" in absent and "s4_end" in absent, str(absent[:6]))
+
+    # ---- H. the required fixture set is defined, not inferred from the file
+    base_fixtures = dict(base["fixtures"])
+    partial = dict(base_fixtures)
+    del partial["learned_state.xml"]
+    expect_stop("a missing required fixture is rejected",
+                ["--settings", fresh_settings(fixtures=partial), "--check"],
+                "missing required file")
+    extra = dict(base_fixtures)
+    extra["unknown.xml"] = "0123456789abcdef"
+    expect_stop("an unknown fixture is rejected",
+                ["--settings", fresh_settings(fixtures=extra), "--check"],
+                "unknown fixture")
+
+    # ---- I. QPC and exclusive publication
+    qpc = campaign3._qpc_per_ms()
+    record("QPC ticks per ms is a positive finite number",
+           isinstance(qpc, float) and qpc > 0.0, repr(qpc))
+    tmp = os.path.join(SANDBOX, "publish.tmp")
+    out = os.path.join(SANDBOX, "publish.csv")
+    io.open(tmp, "w", encoding="utf-8").write("new")
+    io.open(out, "w", encoding="utf-8").write("existing")
+    try:
+        campaign3._publish_exclusive(tmp, out)
+        record("publishing refuses to overwrite an existing CSV", False, "overwrote")
+    except campaign3.SettingsError as exc:
+        record("publishing refuses to overwrite an existing CSV",
+               "appeared while" in str(exc) and io.open(out).read() == "existing",
+               str(exc)[:70])
+    record("a refused publish leaves the temporary rows in place",
+           os.path.exists(tmp) and io.open(tmp).read() == "new", "")
+
     # ---- report
+    failures = [r for r in results if not r[1]]    # ---- report
     failures = [r for r in results if not r[1]]
     print("=" * 78)
     for name, ok, detail in results:

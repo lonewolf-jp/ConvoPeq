@@ -36,15 +36,20 @@ def sha16(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]
 
 
+FIXTURE_MAP = {}
+
+
 def build_rows(run_id, exe_sha, fx_sha, rounds=20):
     lines = [",".join(COLS)]
     n = 0
-    for r in range(1, rounds + 1):
-        for pos, cond in enumerate(CONDS, 1):
+    for r in range(rounds):
+        order = campaign3.SQUARE[campaign3.ROW_ORDER[r]]
+        for pos, idx in enumerate(order, 1):
+            cond = CONDS[idx]
             n += 1
             vals = {c: "0" for c in COLS}
             vals.update({
-                "round": str(r), "pos": str(pos), "cond": cond,
+                "round": str(r + 1), "pos": str(pos), "cond": cond,
                 "S1": "1700.0", "S2": "%.1f" % (550.0 + n * 0.7),
                 "S3": "400.0", "S4": "30.0",
                 "S2_noise": "3.9", "S2_close": "0.0", "S2_file": "0.1",
@@ -52,10 +57,16 @@ def build_rows(run_id, exe_sha, fx_sha, rounds=20):
                 "S2_channel": "0.0", "S2_restore": "15.0",
                 "S2_final_rebuild": "30.0", "S2_cpu": "300.0", "init_cpu": "280.0",
                 "nsl": "0", "nsl_sha": "", "ls": "0", "ls_sha": "",
-                "ds_sha": "a101915f8ae34a1b",
+                "ds_sha": FIXTURE_MAP["device_settings.xml"],
                 "run_id": run_id, "exe_sha": exe_sha, "fixtures_sha": fx_sha,
                 "wall_s": "2.10",
             })
+            if cond in ("E2", "E3"):
+                vals["nsl"] = "278394"
+                vals["nsl_sha"] = FIXTURE_MAP["noise_shaper_learn.xml"]
+            if cond in ("E1", "E3"):
+                vals["ls"] = "850"
+                vals["ls_sha"] = FIXTURE_MAP["learned_state.xml"]
             lines.append(",".join(vals[c] for c in COLS))
     return lines
 
@@ -113,6 +124,7 @@ def main():
 
     with io.open(SETTINGS, encoding="utf-8") as fh:
         s = json.load(fh)
+    FIXTURE_MAP.update(s["fixtures"])
     exe_sha = sha16(s["exe"])
     fx = ";".join("%s=%s" % (k, s["fixtures"][k]) for k in sorted(s["fixtures"]))
 
@@ -160,15 +172,77 @@ def main():
     expect("duplicate slot rejected", write_csv("dup.csv", doubled), 1,
            "duplicate measurement slot")
 
-    one_repeat = patch(good, 2, "S2", good[1].split(",")[COLS.index("S2")])
-    one_repeat = patch(one_repeat, 2, "S4", good[1].split(",")[COLS.index("S4")])
-    one_repeat = patch(one_repeat, 2, "cond", good[1].split(",")[COLS.index("cond")])
+    # copy every value except the slot: the whole-row signature must catch it
+    row1 = good[1].split(",")
+    parts = good[2].split(",")
+    for i, column in enumerate(COLS):
+        if column not in ("round", "pos"):
+            parts[i] = row1[i]
+    one_repeat = list(good)
+    one_repeat[2] = ",".join(parts)
     expect("a repeated measurement rejected", write_csv("repeat.csv", one_repeat), 1,
-           "repeated S2/S4")
+           "repeats every timing")
 
     expect("short file rejected",
            write_csv("short.csv", build_rows(s["campaign_id"], exe_sha, fx, rounds=5)),
            1, "expected 20")
+
+    # ---- header names: empty and duplicate are input errors
+    header = good[0].split(",")
+    empty_header = list(header)
+    empty_header[0] = ""
+    expect("an empty header name is rejected",
+           write_csv("empty-header.csv", [",".join(empty_header)] + good[1:]),
+           3, "empty column name")
+
+    duplicate_header = list(header)
+    duplicate_header[1] = duplicate_header[0]
+    expect("a duplicate header name is rejected",
+           write_csv("dup-header.csv", [",".join(duplicate_header)] + good[1:]),
+           3, "repeats a column name")
+
+    expect("a missing fixture column is an input error",
+           write_csv("no-ls_sha.csv", drop_column(good, "ls_sha")),
+           3, "missing required column")
+
+    # ---- per-row fixture columns are checked against the files
+    expect("a row with the wrong device hash is rejected",
+           write_csv("row-ds.csv", patch(good, 1, "ds_sha", "ffffffffffffffff")),
+           1, "ds_sha")
+
+    # ---- settings must be an object, not null/list/string
+    for label, text in (("null", "null"), ("array", "[]"), ("string", '"x"')):
+        path = os.path.join(SANDBOX, "settings-%s.json" % label)
+        io.open(path, "w", encoding="utf-8", newline="\n").write(text)
+        rc, out, err = verify(p, settings=path)
+        record("settings that are %s are an input error" % label,
+               rc == 3 and "must be a JSON object" in err and "Traceback" not in err,
+               "rc=%d" % rc)
+
+    # ---- fixtures_dir is used: a tampered file is a contradiction
+    bad_fx_dir = os.path.join(SANDBOX, "fx-bad")
+    if os.path.isdir(bad_fx_dir):
+        shutil.rmtree(bad_fx_dir)
+    shutil.copytree(s["fixtures_dir"], bad_fx_dir)
+    with io.open(os.path.join(bad_fx_dir, "learned_state.xml"), "a",
+                 encoding="utf-8") as fh:
+        fh.write("\n<!-- tampered -->\n")
+    bad_settings = dict(s)
+    bad_settings["fixtures_dir"] = bad_fx_dir
+    bad_path = os.path.join(SANDBOX, "settings-badfx.json")
+    io.open(bad_path, "w", encoding="utf-8", newline="\n").write(
+        json.dumps(bad_settings, ensure_ascii=False, indent=1))
+    rc, out, err = verify(p, settings=bad_path)
+    record("a tampered fixture is a contradiction",
+           rc == 1 and "does not match the settings" in (out + err),
+           "rc=%d" % rc)
+
+    # ---- two rows may share S2/S4; only a whole-row duplicate is a copy
+    tie = patch(good, 8, "S2", good[1].split(",")[COLS.index("S2")])
+    tie = patch(tie, 8, "S4", good[1].split(",")[COLS.index("S4")])
+    tie = patch(tie, 8, "S1", "1701.0")
+    expect("equal S2/S4 with other differences is accepted",
+           write_csv("tie.csv", tie), 0, "provenance   : OK")
 
     # ---- unreadable inputs
     rc, out, err = verify(os.path.join(SANDBOX, "nope.csv"))

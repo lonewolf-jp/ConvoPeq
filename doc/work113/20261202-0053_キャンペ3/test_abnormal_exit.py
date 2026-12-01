@@ -86,13 +86,23 @@ def judge_only_cases():
         s = json.load(fh)
 
     import csv as _csv
+    import statistics
     ref = s["reference_csv"]
     rows = list(_csv.DictReader(io.open(ref, encoding="utf-8")))
+    med = {}
+    for cond in campaign3.CONDITIONS:
+        for column in ("S2", "S4"):
+            med[(cond, column)] = statistics.median(
+                float(r[column]) for r in rows if r["cond"] == cond)
     exe_sha = campaign3.sha16(s["exe"])
     fx = campaign3.fixtures_fingerprint(s)
     with io.open(csv_path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(",".join(campaign3.COLUMNS) + "\n")
         for r in rows:
+            # constant per condition: the copied reference rows contain their
+            # own drift, which would make the gate UNDECIDED rather than PASS.
+            r["S2"] = "%.1f" % med[(r["cond"], "S2")]
+            r["S4"] = "%.1f" % med[(r["cond"], "S4")]
             r["run_id"] = s["campaign_id"]
             r["exe_sha"] = exe_sha
             r["fixtures_sha"] = fx
@@ -101,8 +111,9 @@ def judge_only_cases():
 
     sp, _ = settings_copy("ok", out_csv=csv_path)
     rc, out, err = run_runner(["--settings", sp, "--judge-only"])
-    record("judge-only runs on a judgeable CSV", rc in (0, 1, 2),
-           "rc=%d" % rc)
+    record("judge-only runs on a judgeable CSV", rc == 0, "rc=%d" % rc)
+    record("judge-only reports VERDICT: PASS", "VERDICT: PASS" in err,
+           (err or "").strip()[-50:])
     record("judge-only printed no traceback", "Traceback" not in (out + err), "")
 
     # each required input removed in turn
@@ -257,6 +268,58 @@ def abnormal_cases():
                             if l.strip()]) - 1)
     record("the rows written before the failure are preserved", lines == 1,
            "%d row(s)" % lines)
+
+
+    # ---- an unexpected exception (not OSError) also closes and preserves
+    s3 = {k: v for k, v in s2.items() if not k.endswith("_dt")}
+    s3["out_csv"] = os.path.join(SANDBOX, "unexpected.csv")
+    s3["rounds"] = 1
+    sp3 = os.path.join(SANDBOX, "unexpected-settings.json")
+    io.open(sp3, "w", encoding="utf-8", newline="\n").write(
+        json.dumps(s3, ensure_ascii=False, indent=1))
+    s3 = campaign3.load_settings(sp3)
+
+    def exploding_write_row(fh, row):
+        raise ValueError("injected unexpected failure")
+
+    campaign3._write_row = exploding_write_row
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                campaign3.do_run(s3)
+                unexpected = None
+            except BaseException as exc:
+                unexpected = exc
+    finally:
+        campaign3._write_row = original_write_row
+
+    record("an unexpected exception propagates",
+           isinstance(unexpected, ValueError), type(unexpected).__name__)
+    record("an unexpected exception leaves no .tmp",
+           not os.path.exists(s3["out_csv"] + ".tmp"), "")
+    record("an unexpected exception preserves a .incomplete",
+           os.path.exists(s3["out_csv"] + ".incomplete"), "")
+
+    # ---- a stale .tmp is kept aside, not mistaken for this run's partial data
+    stale = {k: v for k, v in s3.items() if not k.endswith("_dt")}
+    stale["out_csv"] = os.path.join(SANDBOX, "stale.csv")
+    stale["exe"] = quick
+    sp_stale = os.path.join(SANDBOX, "stale-settings.json")
+    io.open(sp_stale, "w", encoding="utf-8", newline="\n").write(
+        json.dumps(stale, ensure_ascii=False, indent=1))
+    stale = campaign3.load_settings(sp_stale)
+    io.open(stale["out_csv"] + ".tmp", "w", encoding="utf-8").write("stale rows")
+    with contextlib.redirect_stdout(io.StringIO()), \
+            contextlib.redirect_stderr(io.StringIO()):
+        rc_stale = campaign3.do_run(stale)
+    import glob
+    kept = glob.glob(stale["out_csv"] + ".tmp.previous*")
+    record("a stale .tmp is kept aside", bool(kept) and "stale rows" in io.open(kept[0]).read(),
+           "kept=%s" % bool(kept))
+    record("a stale .tmp does not block the new CSV", rc_stale == 0
+           and os.path.exists(stale["out_csv"]), "rc=%s" % rc_stale)
+    record("no .tmp remains after publishing", not os.path.exists(stale["out_csv"] + ".tmp"), "")
 
 
 def main():

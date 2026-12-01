@@ -96,52 +96,27 @@ def run(settings_path, timeout=180):
     return p.returncode, (p.stdout or ""), (p.stderr or "")
 
 
-def descendants_of(pid):
-    """Every process still alive that descends from pid, by ParentProcessId.
-
-    Matching on a command-line fragment is not enough: other tools on this
-    machine carry 127.0.0.1 in their command lines. The process tree is the
-    property under test, so it is walked directly.
-    """
-    ps = (
-        "Get-CimInstance Win32_Process | "
-        "Select-Object ProcessId, ParentProcessId, Name | ConvertTo-Json -Depth 2"
-    )
-    p = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                       capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=120)
-    try:
-        procs = json.loads(p.stdout or "[]")
-    except ValueError:
-        return []
-    if isinstance(procs, dict):
-        procs = [procs]
-
-    children = {}
-    for proc in procs:
-        children.setdefault(proc.get("ParentProcessId"), []).append(proc)
-
-    found = []
-    stack = [pid]
-    while stack:
-        parent = stack.pop()
-        for child in children.get(parent, []):
-            found.append((child.get("ProcessId"), child.get("Name")))
-            stack.append(child.get("ProcessId"))
-    return found
-
-
 def find_runner_pid(fragment):
-    """Still-alive campaign3.py runs started by a test."""
+    """Still-alive campaign3.py runs started by a test.
+
+    Returns (pids, error). A failed or unreadable PowerShell query is an error,
+    never "no runner survives": a verification that did not run must not pass.
+    """
     ps = (
         "Get-CimInstance Win32_Process | "
         "Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*%s*' } | "
         "Select-Object -ExpandProperty ProcessId" % fragment
     )
-    p = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                       capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=120)
-    return [l for l in (p.stdout or "").split() if l.strip().isdigit()]
+    try:
+        p = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [], "process query failed: %s" % exc
+    if p.returncode != 0:
+        return [], "process query rc=%d: %s" % (p.returncode, (p.stderr or "")[:120])
+    pids = [l for l in (p.stdout or "").split() if l.strip().isdigit()]
+    return pids, None
 
 
 def main():
@@ -175,33 +150,47 @@ def main():
     shutil.copyfile(
         os.path.join(os.environ["SystemRoot"], "System32", "PING.EXE"),
         unique_ping)
+    hang_marker = os.path.join(os.environ["TEMP"], "c3-hang-started.txt")
+    if os.path.exists(hang_marker):
+        os.remove(hang_marker)
     hang = make_exe(
         "hang.bat",
+        'echo started>"%%C3_HANG_MARKER%%"\r\n'
         'start /b "" "%s" -n 60 127.0.0.1 >nul\r\n'
         '"%s" -n 60 127.0.0.1 >nul\r\n' % (unique_ping, unique_ping))
     sp, s = settings_for(hang, "hang", timeout=3)
-    rc, out, err = run(sp)
+    os.environ["C3_HANG_MARKER"] = hang_marker
+    try:
+        rc, out, err = run(sp)
+    finally:
+        os.environ.pop("C3_HANG_MARKER", None)
     combined = out + err
     record("timeout is detected", rc == 2 and "timed out" in combined, "rc=%d" % rc)
     record("timeout leaves no finished CSV", not os.path.exists(s["out_csv"]), "")
     record("timeout keeps a .incomplete file",
            os.path.exists(s["out_csv"] + ".incomplete"), "")
     record("timeout leaves no .tmp", not os.path.exists(s["out_csv"] + ".tmp"), "")
+    record("the hung measurement actually ran",
+           os.path.exists(hang_marker)
+           and "started" in io.open(hang_marker, encoding="ascii").read(),
+           "marker=%s" % os.path.exists(hang_marker))
 
     # the measurement binary is cmd.exe running hang.bat; its ping children must
     # be gone. Nothing of the tree may outlive the timeout.
     # Only a runner carrying this case's settings name is this run's runner.
-    leftovers = find_runner_pid(os.path.basename(sp))
-    record("no measurement runner survives the timeout", not leftovers,
-           "pids=%s" % leftovers[:5])
-    stray_ping = subprocess.run(
+    leftovers, leftover_error = find_runner_pid(os.path.basename(sp))
+    record("no measurement runner survives the timeout",
+           leftover_error is None and not leftovers,
+           leftover_error or ("pids=%s" % leftovers[:5]))
+    stray = subprocess.run(
         ["powershell", "-NoProfile", "-Command",
          "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'c3ping.exe' } | "
          "Select-Object -ExpandProperty ProcessId"],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
-    pings = [l for l in (stray_ping.stdout or "").split() if l.strip().isdigit()]
-    record("no child of the hung measurement survives the timeout", not pings,
-           "pids=%s" % pings[:5])
+    pings = [l for l in (stray.stdout or "").split() if l.strip().isdigit()]
+    record("no child of the hung measurement survives the timeout",
+           stray.returncode == 0 and not pings,
+           "rc=%d pids=%s" % (stray.returncode, pings[:5]))
 
     # ---- exits 0 but writes no trace
     silent = make_exe("silent.bat", "exit /b 0\r\n")
@@ -342,7 +331,7 @@ def main():
     import campaign3
     if os.path.exists(partial_path):
         try:
-            campaign3.validate_csv(partial_path, 2)
+            campaign3.validate_csv(partial_path, 2, s["fixtures"])
             record("validate_csv rejects the .incomplete file", False, "accepted it")
         except campaign3.SettingsError as exc:
             record("validate_csv rejects the .incomplete file", True, str(exc)[:70])

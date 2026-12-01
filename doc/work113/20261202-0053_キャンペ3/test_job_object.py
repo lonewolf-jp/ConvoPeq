@@ -1,26 +1,23 @@
 """Windows Job Object behaviour, tested on its own.
 
-The reviewer's requirement: prove that a timeout terminates the tree through the
-job object alone, with taskkill not involved, and that a failure during setup
-leaves no process behind. These tests therefore
+The reviewer's requirements:
 
-  * drive win_job directly, not through campaign3.py,
-  * learn the runner's PID from on_spawned and walk ParentProcessId to find its
-    descendants, instead of diffing every PING.EXE on the machine (which would
-    mix in unrelated processes),
-  * poll that walk for a short while, because TerminateJobObject is asynchronous
-    and a snapshot taken immediately can still see a process that is exiting,
-  * assert win_job.stats()["kill_fallbacks"] == 0, which is zero only because
-    taskkill is never called,
-  * force each Win32 call to fail and check that the failure is raised and the
-    child is gone,
-  * prove that the child's standard streams are NUL and that no other
-    inheritable handle reaches it.
+  * a timeout terminates the tree through the job object alone (no taskkill),
+  * a failure after CreateProcessW succeeds leaves no child behind, including
+    on_spawned raising and Resume failing,
+  * the tree is found from the runner's own PID, not by scanning a process name,
+  * a failed CloseHandle is reported and is not turned into success by a later
+    close,
+  * WAIT_FAILED is not WAIT_TIMEOUT,
+  * an externally owned job is never terminated,
+  * only the handles on PROC_THREAD_ATTRIBUTE_HANDLE_LIST reach the child, and
+    stdin/stdout/stderr each behave as NUL.
 
 Usage:  python test_job_object.py
 Exit:   0 every case behaved as required, 1 otherwise
 """
 import ctypes
+import io
 import os
 import subprocess
 import sys
@@ -30,6 +27,7 @@ from ctypes import wintypes
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import win_job  # noqa: E402
+import campaign3  # noqa: E402
 
 SANDBOX = os.path.join(os.environ["TEMP"], "c3-jobtests")
 results = []
@@ -57,14 +55,16 @@ def wait_gone(pid, seconds=10):
     return False
 
 
-def descendants_gone(root_pid, seconds=10):
+def descendants_gone(root_pid, root_created=None, seconds=10):
     """Descendants of root_pid, polled until none remain or the wait expires.
 
-    Returns the last non-empty list, so a failure names what survived.
+    `known` accumulates membership across polls, so a grandchild whose parent
+    exited between two snapshots is still attributed.
     """
+    known = {root_pid: root_created} if root_created is not None else {}
     deadline = time.time() + seconds
     while True:
-        found = win_job.find_descendants(root_pid)
+        found = win_job.find_descendants(root_pid, root_created, known)
         if not found:
             return []
         if time.time() >= deadline:
@@ -72,19 +72,30 @@ def descendants_gone(root_pid, seconds=10):
         time.sleep(0.25)
 
 
-def spawn_expecting_failure(cmd, timeout, label, mode):
-    """Force `mode`, spawn, and return (exception, pids, stats)."""
-    seen = []
+def record_pid(seen, created):
+    def track(pid):
+        seen.append(pid)
+        try:
+            created.append(win_job.process_creation_time(pid))
+        except Exception as exc:  # noqa: BLE001 - reported as a failure below
+            created.append(None)
+            print("WARNING: creation time for %d unavailable: %s" % (pid, exc))
+    return track
+
+
+def spawn_expecting_failure(cmd, timeout, mode):
+    seen, created = [], []
     win_job.reset_stats()
     win_job._FORCE_WIN32_FAILURE = mode
     raised = None
     try:
-        win_job.spawn_in_job(cmd, dict(os.environ), timeout, on_spawned=seen.append)
+        win_job.spawn_in_job(cmd, dict(os.environ), timeout,
+                             on_spawned=record_pid(seen, created))
     except BaseException as exc:  # noqa: BLE001 - the type is part of the check
         raised = exc
     finally:
         win_job._FORCE_WIN32_FAILURE = None
-    return raised, seen, win_job.stats()
+    return raised, seen, created, win_job.stats()
 
 
 def main():
@@ -111,13 +122,13 @@ def main():
         "start /b ping -n 60 127.0.0.1 >nul\n"
         "ping -n 60 127.0.0.1 >nul\n")
 
-    seen = []
+    seen, created = [], []
     win_job.reset_stats()
     started = time.time()
     raised = None
     try:
         win_job.spawn_in_job(["cmd.exe", "/c", bat], dict(os.environ), 3,
-                             on_spawned=seen.append)
+                             on_spawned=record_pid(seen, created))
     except TimeoutError as exc:
         raised = exc
     elapsed = time.time() - started
@@ -134,9 +145,10 @@ def main():
            "closed=%d close_failures=%s" % (s["handles_closed"], s["close_failures"]))
 
     # ---- the tree is located by parent pid, never by process name
-    record("the runner pid was reported", len(seen) == 1, str(seen))
+    record("the runner pid and creation time were reported",
+           len(seen) == 1 and created[0] is not None, str(created))
     if seen:
-        left = descendants_gone(seen[0])
+        left = descendants_gone(seen[0], created[0])
         record("no descendant of the runner survives", not left,
                "survivors=%s" % (left,))
         record("the runner itself is gone", wait_gone(seen[0]), "pid=%d" % seen[0])
@@ -144,19 +156,59 @@ def main():
         record("no descendant of the runner survives", False, "no runner pid")
         record("the runner itself is gone", False, "no runner pid")
 
-    # ---- every Win32 failure is raised, not swallowed
+    # ---- find_descendants refuses to turn a broken listing into "no children"
+    class Reply:
+        def __init__(self, stdout="", returncode=0, stderr=""):
+            self.stdout = stdout
+            self.returncode = returncode
+            self.stderr = stderr
+
+    def listing_error(payload, needle):
+        try:
+            win_job.find_descendants(1, runner=lambda: payload)
+        except win_job.JobError as exc:
+            return needle in str(exc)
+        return False
+
+    record("a null process listing is an error",
+           listing_error(Reply("null"), "JSON null"))
+    record("an empty process listing is an error",
+           listing_error(Reply("[]"), "empty"))
+    record("a non-JSON process listing is an error",
+           listing_error(Reply("{oops"), "not JSON"))
+    record("a failed process listing is an error",
+           listing_error(Reply("", returncode=1, stderr="boom"), "failed"))
+
+    root_only = Reply('[{"ProcessId":1,"ParentProcessId":1,"Name":"self",'
+                      '"CreationDate":"/Date(100)/"}]')
+    record("the root is never its own descendant",
+           win_job.find_descendants(1, 100, runner=lambda: root_only) == [])
+
+    cycle = Reply('[{"ProcessId":4,"ParentProcessId":1,"Name":"a","CreationDate":"/Date(110)/"},'
+                  '{"ProcessId":2,"ParentProcessId":4,"Name":"c","CreationDate":"/Date(120)/"},'
+                  '{"ProcessId":3,"ParentProcessId":2,"Name":"b","CreationDate":"/Date(130)/"}]')
+    found = win_job.find_descendants(1, 100, runner=lambda: cycle)
+    record("a parent cycle terminates and is walked once",
+           sorted(item["pid"] for item in found) == [2, 3, 4], str(found))
+
+    reuse = Reply('[{"ProcessId":2,"ParentProcessId":1,"Name":"old","CreationDate":"/Date(900)/"},'
+                  '{"ProcessId":3,"ParentProcessId":1,"Name":"new","CreationDate":"/Date(1100)/"}]')
+    found = win_job.find_descendants(1, 1000, runner=lambda: reuse)
+    record("a child created before its claimed parent is not attributed",
+           [item["pid"] for item in found] == [3], str(found))
+
+    # ---- every Win32 failure before CreateProcess is raised, no child starts
     for mode, label in (("create", "CreateJobObjectW"),
                         ("setinfo", "SetInformationJobObject")):
-        raised, seen, _ = spawn_expecting_failure(
-            ["cmd.exe", "/c", "exit 0"], 15, label, mode)
+        raised, seen, _, _ = spawn_expecting_failure(["cmd.exe", "/c", "exit 0"],
+                                                     15, mode)
         ok = isinstance(raised, win_job.JobError) and label in str(raised)
         record("%s failure is raised" % label, ok, str(raised)[:80])
         record("%s failure starts no child" % label, not seen, str(seen))
 
     # ---- assignment failure: the child exists, then is killed
-    raised, seen, s = spawn_expecting_failure(
-        ["cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul"], 15,
-        "AssignProcessToJobObject", "assign")
+    raised, seen, created, s = spawn_expecting_failure(
+        ["cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul"], 15, "assign")
     record("an assignment failure is raised",
            isinstance(raised, win_job.JobError) and "AssignProcessToJobObject" in str(raised),
            str(raised)[:80])
@@ -165,9 +217,8 @@ def main():
            "seen=%s terminated=%s" % (seen, s["children_terminated"]))
 
     # ---- resume failure: assigned but not started, still killed
-    raised, seen, s = spawn_expecting_failure(
-        ["cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul"], 15,
-        "ResumeThread", "resume")
+    raised, seen, created, s = spawn_expecting_failure(
+        ["cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul"], 15, "resume")
     record("a resume failure is raised",
            isinstance(raised, win_job.JobError) and "ResumeThread" in str(raised),
            str(raised)[:80])
@@ -175,14 +226,65 @@ def main():
            len(seen) == 1 and not alive(seen[0]) and s["children_terminated"] == 1,
            "seen=%s terminated=%s" % (seen, s["children_terminated"]))
 
-    # ---- terminate failure: the direct child is still killed, and closing the
-    #      job kills the rest of the tree
-    raised, seen, s = spawn_expecting_failure(
-        ["cmd.exe", "/c", bat], 2, "TerminateJobObject", "terminate")
-    record("a terminate failure is raised",
-           isinstance(raised, win_job.JobError) and "TerminateJobObject" in str(raised),
-           str(raised)[:80])
-    left = descendants_gone(seen[0]) if seen else ["<no pid>"]
+    # ---- on_spawned raises: the child must still be terminated
+    def boom(pid):
+        raise RuntimeError("callback boom")
+
+    seen, created = [], []
+    win_job.reset_stats()
+    raised = None
+    try:
+        win_job.spawn_in_job(["cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul"],
+                             dict(os.environ), 15, on_spawned=boom)
+    except RuntimeError as exc:
+        raised = exc
+    record("an on_spawned failure propagates", isinstance(raised, RuntimeError),
+           type(raised).__name__)
+    # the callback raised before it could record the pid; the process is gone
+    # because cleanup ran. Check the job accounting, not a remembered pid.
+    record("an on_spawned failure terminates the child",
+           win_job.stats()["children_terminated"] == 1,
+           str(win_job.stats()["children_terminated"]))
+
+    # ---- KeyboardInterrupt during on_spawned still terminates the child
+    def interrupt(pid):
+        raise KeyboardInterrupt("injected during spawn")
+
+    win_job.reset_stats()
+    interrupted = None
+    try:
+        win_job.spawn_in_job(["cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul"],
+                             dict(os.environ), 15, on_spawned=interrupt)
+    except KeyboardInterrupt as exc:
+        interrupted = exc
+    record("KeyboardInterrupt during spawn propagates",
+           isinstance(interrupted, KeyboardInterrupt), type(interrupted).__name__)
+    record("KeyboardInterrupt during spawn still terminates the child",
+           win_job.stats()["children_terminated"] == 1,
+           str(win_job.stats()["children_terminated"]))
+
+    # ---- WAIT_FAILED is not a timeout
+    raised, seen, created, s = spawn_expecting_failure(
+        ["cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul"], 30, "wait_failed")
+    record("WAIT_FAILED is raised, not treated as a timeout",
+           isinstance(raised, win_job.JobError)
+           and "WaitForSingleObject failed" in str(raised)
+           and not isinstance(raised, TimeoutError),
+           type(raised).__name__ + ": " + str(raised)[:70])
+    record("WAIT_FAILED is recorded separately",
+           bool(s["wait_failures"]) and s["wait_failures"][-1].get("forced"),
+           str(s["wait_failures"][-1:]))
+    record("the child is gone after WAIT_FAILED",
+           len(seen) == 1 and not alive(seen[0]), str(seen))
+
+    # ---- terminate failure during a timeout: root dies, the tree does not
+    raised, seen, created, s = spawn_expecting_failure(
+        ["cmd.exe", "/c", bat], 2, "terminate")
+    notes = " ".join(getattr(raised, "__notes__", []) or [])
+    record("a terminate failure during a timeout is reported",
+           isinstance(raised, TimeoutError) and "TerminateJobObject" in notes,
+           type(raised).__name__ + ": " + notes[:90])
+    left = descendants_gone(seen[0], created[0]) if seen else ["<no pid>"]
     record("no process survives a failed TerminateJobObject", not left,
            "survivors=%s" % (left,))
 
@@ -192,10 +294,10 @@ def main():
                        ("close_job", "job")):
         win_job.reset_stats()
         win_job._FORCE_WIN32_FAILURE = mode
+        raised = None
         try:
             rc = win_job.spawn_in_job(["cmd.exe", "/c", "exit 3"],
                                       dict(os.environ), 20)
-            raised = None
         except BaseException as exc:  # noqa: BLE001
             rc, raised = None, exc
         finally:
@@ -204,25 +306,115 @@ def main():
         record("a failed close of the %s is recorded" % what,
                [f["what"] for f in s["close_failures"]] == [what],
                str(s["close_failures"]))
-        record("a failed close of the %s is not counted" % what,
-               s["handles_closed"] == 5 and rc == 3 and raised is None,
+        record("a failed close of the %s is not hidden" % what,
+               s["handles_closed"] == 5 and rc is None
+               and isinstance(raised, win_job.JobError)
+               and "could not be closed" in str(raised),
                "closed=%d rc=%s raised=%s"
-               % (s["handles_closed"], rc, raised))
+               % (s["handles_closed"], rc, type(raised).__name__))
 
-    # ---- the job handle is cleared on close, so a second close is a no-op
+    # ---- the campaign runner does not overlook a close failure
+    win_job.reset_stats()
+    win_job._FORCE_WIN32_FAILURE = "close_process"
+    raised = None
+    try:
+        campaign3.run_measured(["cmd.exe", "/c", "exit 0"], dict(os.environ),
+                               20, "E0", 0, 0)
+    except BaseException as exc:  # noqa: BLE001
+        raised = exc
+    finally:
+        win_job._FORCE_WIN32_FAILURE = None
+    record("the campaign runner reports a close failure",
+           isinstance(raised, campaign3.MeasurementError)
+           and ("failed to close" in str(raised)
+                or "could not be closed" in str(raised)),
+           str(raised)[:90])
+
+    # ---- a failed close leaves an explicit state; a second close is not success
+    class FakeKernel:
+        def __init__(self):
+            self.calls = 0
+
+        def CloseHandle(self, handle):
+            self.calls += 1
+            ctypes.set_last_error(6)
+            return 0
+
+    fake = FakeKernel()
+    job = win_job.JobObject.__new__(win_job.JobObject)
+    job._kernel32 = fake
+    job.handle = 1234
+    job.close_state = "open"
+    job.closed = False
+    job.close_error = None
+    first = job.close()
+    second = job.close()
+    record("a failed close is not retried on the same handle",
+           first is False and second is False and fake.calls == 1
+           and job.close_state == "failed" and job.handle == 1234,
+           "first=%s second=%s calls=%d state=%s"
+           % (first, second, fake.calls, job.close_state))
+
+    # ---- the job handle is cleared on a successful close
     win_job.reset_stats()
     job = win_job.JobObject()
     first = job.close()
     after_first = win_job.stats()["handles_closed"]
     second = job.close()
     after_second = win_job.stats()["handles_closed"]
-    record("closing a job twice is safe",
+    record("closing a job twice after success is safe",
            first and second and after_first == 1 and after_second == 1,
            "first=%s second=%s closed=%d->%d"
            % (first, second, after_first, after_second))
 
-    # ---- a caller-owned job is used but not closed by spawn_in_job
-    # (owns_job=False): the caller decides when the job goes away
+    # ---- GetExitCodeProcess failure is not a successful termination
+    class ExitCodeFails:
+        def __init__(self):
+            self.waits = 0
+
+        def WaitForSingleObject(self, handle, ms):
+            self.waits += 1
+            return win_job.WAIT_TIMEOUT if self.waits == 1 else win_job.WAIT_OBJECT_0
+
+        def TerminateProcess(self, handle, code):
+            return 1
+
+        def GetExitCodeProcess(self, handle, out):
+            ctypes.set_last_error(5)
+            return 0
+
+    win_job.reset_stats()
+    fake = ExitCodeFails()
+    raised = None
+    try:
+        win_job._ensure_exit(fake, 4242, 1, "test")
+    except win_job.JobError as exc:
+        raised = exc
+    record("a failed exit-code read is not counted as terminated",
+           isinstance(raised, win_job.JobError)
+           and "GetExitCodeProcess failed" in str(raised)
+           and win_job.stats()["children_terminated"] == 0,
+           str(raised)[:80])
+
+    # ---- WAIT_FAILED during cleanup is an error, not "gone"
+    class WaitFails:
+        def WaitForSingleObject(self, handle, ms):
+            ctypes.set_last_error(6)
+            return win_job.WAIT_FAILED
+
+    win_job.reset_stats()
+    raised = None
+    try:
+        win_job._ensure_exit(WaitFails(), 4243, 1, "test")
+    except win_job.JobError as exc:
+        raised = exc
+    record("WAIT_FAILED during cleanup is an error",
+           isinstance(raised, win_job.JobError)
+           and "WaitForSingleObject failed" in str(raised)
+           and win_job.stats()["children_terminated"] == 0,
+           str(raised)[:80])
+
+    # ---- a caller-owned job is used but not closed or terminated
     win_job.reset_stats()
     caller_job = win_job.JobObject()
     rc = win_job.spawn_in_job(["cmd.exe", "/c", "exit 5"], dict(os.environ),
@@ -237,6 +429,30 @@ def main():
     record("the caller can close its own job",
            caller_job.handle is None and caller_job.closed,
            "closed=%s" % caller_job.closed)
+
+    # ---- an external job is never terminated on a failure
+    caller_job = win_job.JobObject()
+    seen, created = [], []
+    win_job.reset_stats()
+    win_job._FORCE_WIN32_FAILURE = "assign"
+    raised = None
+    try:
+        win_job.spawn_in_job(["cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul"],
+                             dict(os.environ), 15, job=caller_job,
+                             on_spawned=record_pid(seen, created))
+    except win_job.JobError as exc:
+        raised = exc
+    finally:
+        win_job._FORCE_WIN32_FAILURE = None
+    notes = " ".join(getattr(raised, "__notes__", []) or [])
+    record("an external job is not terminated",
+           raised is not None and "external job" in notes
+           and win_job.stats()["external_job_untouched"] == 1,
+           notes[:100])
+    record("the root is still killed under an external job",
+           len(seen) == 1 and not alive(seen[0]), str(seen))
+    record("the external job is left open", caller_job.handle is not None, "")
+    caller_job.close()
 
     # ---- the child is in the job before it runs a single instruction
     k32 = win_job._bind_kernel32()
@@ -265,22 +481,92 @@ def main():
     finally:
         job.close()
 
-    # ---- the child's stdio is NUL, and no other inheritable handle reaches it
-    probe = os.path.join(SANDBOX, "stdio_probe.py")
-    open(probe, "w", encoding="utf-8", newline="\n").write(
-        "import os, sys\n"
-        "sys.path.insert(0, %r)\n"
+    # ---- stdio: NUL for all three, and no unrelated inheritable handle
+    child = os.path.join(SANDBOX, "stdio_child.py")
+    open(child, "w", encoding="utf-8", newline="\n").write(
+        "import ctypes, os, sys\n"
+        "from ctypes import wintypes\n"
+        "mode = sys.argv[1]\n"
+        "if mode == 'stdin':\n"
+        "    data = sys.stdin.buffer.read()\n"
+        "    open(sys.argv[2], 'w', encoding='utf-8').write(repr(data))\n"
+        "elif mode == 'fd':\n"
+        "    handle = int(sys.argv[2]); out = sys.argv[3]\n"
+        "    k = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+        "    k.WriteFile.argtypes = [wintypes.HANDLE, ctypes.c_char_p,\n"
+        "        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]\n"
+        "    k.WriteFile.restype = wintypes.BOOL\n"
+        "    n = wintypes.DWORD(); data = b'C3_FD_LEAK\\n'\n"
+        "    ok = k.WriteFile(handle, data, len(data), ctypes.byref(n), None)\n"
+        "    open(out, 'w', encoding='utf-8').write(\n"
+        "        'OK' if ok else 'FAILED:%d' % ctypes.get_last_error())\n")
+
+    helper = os.path.join(SANDBOX, "stdio_probe.py")
+    open(helper, "w", encoding="utf-8", newline="\n").write(
+        "import ctypes, msvcrt, os, subprocess, sys\n"
+        "sys.path.insert(0, __HERE__)\n"
         "import win_job\n"
-        "win_job.spawn_in_job(['cmd.exe', '/c', 'echo C3_STDIO_LEAK'],\n"
-        "                     dict(os.environ), 30)\n"
-        "sys.stderr.write('PROBE_DONE\\n')\n" % HERE)
-    p = subprocess.run([sys.executable, probe], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=120)
+        "child = os.environ['C3_CHILD']\n"
+        "env = dict(os.environ)\n"
+        "# stdin: the child must see EOF, not this process's pipe\n"
+        "win_job.spawn_in_job([sys.executable, child, 'stdin',\n"
+        "                     os.environ['C3_STDIN_RESULT']], env, 30)\n"
+        "# fd control: without a handle list the inheritable handle IS inherited\n"
+        "fh = open(os.environ['C3_FD_LEAK_CTRL'], 'wb')\n"
+        "handle = msvcrt.get_osfhandle(fh.fileno())\n"
+        "ctypes.windll.kernel32.SetHandleInformation(handle, 1, 1)\n"
+        "subprocess.run([sys.executable, child, 'fd', str(handle),\n"
+        "                os.environ['C3_FD_CONTROL']], close_fds=False)\n"
+        "fh.close()\n"
+        "fh = open(os.environ['C3_FD_LEAK_GUARD'], 'wb')\n"
+        "handle = msvcrt.get_osfhandle(fh.fileno())\n"
+        "ctypes.windll.kernel32.SetHandleInformation(handle, 1, 1)\n"
+        "win_job.spawn_in_job([sys.executable, child, 'fd', str(handle),\n"
+        "                     os.environ['C3_FD_GUARDED']], env, 30)\n"
+        "fh.close()\n"
+        "# stdout/stderr: both are NUL\n"
+        "win_job.spawn_in_job(['cmd.exe', '/c',\n"
+        "                     'echo C3_STDIO_OUT & echo C3_STDIO_ERR 1>&2'], env, 30)\n"
+        "sys.stderr.write('PROBE_DONE\\n')\n".replace("__HERE__", repr(HERE)))
+
+    marker = os.path.join(os.environ["TEMP"], "c3-stdin-result.txt")
+    leak_ctrl = os.path.join(os.environ["TEMP"], "c3-fd3-leak-ctrl.txt")
+    leak_guard = os.path.join(os.environ["TEMP"], "c3-fd3-leak-guard.txt")
+    ctrl = os.path.join(os.environ["TEMP"], "c3-fd3-control.txt")
+    guarded = os.path.join(os.environ["TEMP"], "c3-fd3-guarded.txt")
+    for path in (marker, leak_ctrl, leak_guard, ctrl, guarded):
+        if os.path.exists(path):
+            os.remove(path)
+    env = dict(os.environ)
+    env.update({"C3_CHILD": child, "C3_STDIN_RESULT": marker,
+                "C3_FD_LEAK_CTRL": leak_ctrl,
+                "C3_FD_LEAK_GUARD": leak_guard,
+                "C3_FD_CONTROL": ctrl, "C3_FD_GUARDED": guarded})
+    p = subprocess.run([sys.executable, helper], input="C3_STDIN_LEAK\n",
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=180, env=env)
     record("the stdio probe ran", "PROBE_DONE" in (p.stderr or ""),
            "rc=%d stderr=%r" % (p.returncode, (p.stderr or "")[-60:]))
     record("the child cannot write into the parent's stdout",
-           "C3_STDIO_LEAK" not in (p.stdout or ""),
+           "C3_STDIO_OUT" not in (p.stdout or ""),
            "stdout=%r" % (p.stdout or "")[:80])
+    record("the child cannot write into the parent's stderr",
+           "C3_STDIO_ERR" not in (p.stderr or ""),
+           "stderr=%r" % (p.stderr or "")[:80])
+    stdin_text = io.open(marker, encoding="utf-8").read() if os.path.exists(marker) else ""
+    record("the child's stdin is NUL, not the parent's pipe",
+           "C3_STDIN_LEAK" not in stdin_text and stdin_text.strip() == "b''",
+           repr(stdin_text[:60]))
+    ctrl_text = io.open(ctrl, encoding="utf-8").read() if os.path.exists(ctrl) else ""
+    ctrl_leak = io.open(leak_ctrl, encoding="utf-8").read() if os.path.exists(leak_ctrl) else ""
+    guarded_text = io.open(guarded, encoding="utf-8").read() if os.path.exists(guarded) else ""
+    guard_leak = io.open(leak_guard, encoding="utf-8").read() if os.path.exists(leak_guard) else ""
+    record("the inheritable fd 3 reaches a plain child",
+           ctrl_text == "OK" and "C3_FD_LEAK" in ctrl_leak,
+           "control=%r leak=%r" % (ctrl_text, ctrl_leak[:40]))
+    record("the child does not inherit the unrelated handle",
+           guarded_text.startswith("FAILED") and "C3_FD_LEAK" not in guard_leak,
+           "guarded=%r leak=%r" % (guarded_text, guard_leak[:40]))
 
     failures = [r for r in results if not r[1]]
     print("=" * 78)

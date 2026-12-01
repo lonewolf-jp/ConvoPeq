@@ -37,7 +37,14 @@ CONDITIONS = ("E0", "E1", "E2", "E3")
 REQUIRED_COLUMNS = (
     "round", "pos", "cond",
     "S1", "S2", "S3", "S4",
+    "nsl", "nsl_sha", "ls", "ls_sha", "ds_sha",
     "run_id", "exe_sha", "fixtures_sha",
+)
+FIXTURE_COLUMNS = ("nsl_sha", "ls_sha", "ds_sha")
+SIGNATURE_COLUMNS = (
+    "S1", "S2", "S3", "S4", "S2_noise", "S2_close", "S2_file", "S2_parse",
+    "S2_init", "S2_prep", "S2_channel", "S2_restore", "S2_final_rebuild",
+    "S2_cpu", "init_cpu", "nsl", "ls",
 )
 PROVENANCE_COLUMNS = ("run_id", "exe_sha", "fixtures_sha")
 TIMING_COLUMNS = ("S1", "S2", "S3", "S4")
@@ -99,6 +106,8 @@ def main():
             s = json.load(fh)
     except ValueError as exc:
         unusable("settings is not valid JSON: %s" % exc)
+    if not isinstance(s, dict):
+        unusable("settings must be a JSON object, got %s" % type(s).__name__)
     for key in ("campaign_id", "exe", "fixtures", "rounds", "fixtures_dir"):
         if key not in s:
             unusable("settings has no %r" % key)
@@ -118,8 +127,24 @@ def main():
 
     if not os.path.isfile(s["exe"]):
         unusable("measurement binary is gone: %s" % s["exe"])
+    if not os.path.isdir(s["fixtures_dir"]):
+        unusable("fixtures directory is gone: %s" % s["fixtures_dir"])
     expected_exe = sha16(s["exe"])
     expected_fx = ";".join("%s=%s" % (k, s["fixtures"][k]) for k in sorted(s["fixtures"]))
+
+    # The settings fingerprint is only a claim until the files are hashed. The
+    # fixtures_dir argument exists for this check; without it the script would
+    # certify a CSV against a remembered value.
+    pre_problems = []
+    for name, digest in sorted(s["fixtures"].items()):
+        p = os.path.join(s["fixtures_dir"], name)
+        if not os.path.isfile(p):
+            unusable("fixture is gone: %s" % p)
+        actual = sha16(p)
+        if actual != digest:
+            pre_problems.append(
+                "fixture %s does not match the settings: expected %s, found %s"
+                % (name, digest, actual))
 
     try:
         with io.open(args.csv, encoding="utf-8") as fh:
@@ -146,8 +171,10 @@ def main():
     if not rows:
         unusable("CSV has no data rows")
 
-    if None in columns:
+    if None in columns or "" in columns:
         unusable("the CSV header has an empty column name")
+    if len(set(columns)) != len(columns):
+        unusable("the CSV header repeats a column name")
 
     missing = [c for c in REQUIRED_COLUMNS if c not in columns]
     if missing:
@@ -159,7 +186,7 @@ def main():
         if any(v is None for v in r.values()):
             unusable("row %d has fewer fields than the header" % n)
 
-    problems = []
+    problems = list(pre_problems)
 
     # 1. provenance: one value per column, never empty
     for column in PROVENANCE_COLUMNS:
@@ -213,11 +240,42 @@ def main():
         if slot in slots:
             problems.append("duplicate measurement slot round=%s pos=%s" % slot)
         slots.add(slot)
-        # two measurements rarely agree to 0.1 ms; an exact pair is a copy
-        signature = (cond, (r.get("S2") or "").strip(), (r.get("S4") or "").strip())
+
+        # A repeated measurement is a duplicate only when the whole row agrees.
+        # Comparing S2/S4 alone can flag two honest rows that round to the same
+        # 0.1 ms values; the full timing and fixture signature cannot.
+        signature = tuple((r.get(c) or "").strip()
+                          for c in SIGNATURE_COLUMNS + FIXTURE_COLUMNS + ("cond",))
         if signature in signatures:
-            problems.append("repeated S2/S4 pair in %s: %s / %s" % signature)
+            problems.append(
+                "row %d repeats every timing and fixture value of an earlier row"
+                % n)
         signatures.add(signature)
+
+        if (r.get("ds_sha") or "").strip() != s["fixtures"]["device_settings.xml"]:
+            problems.append("row %d ds_sha does not match device_settings.xml" % n)
+        for column, name, present in (
+                ("ls_sha", "learned_state.xml", cond in ("E1", "E3")),
+                ("nsl_sha", "noise_shaper_learn.xml", cond in ("E2", "E3"))):
+            got = (r.get(column) or "").strip()
+            if present and got != s["fixtures"][name]:
+                problems.append("row %d (%s) %s does not match %s"
+                                % (n, cond, column, name))
+            if not present and got:
+                problems.append("row %d (%s) carries %s but the condition does not"
+                                % (n, cond, name))
+        try:
+            nsl = float((r.get("nsl") or "").strip())
+            ls = float((r.get("ls") or "").strip())
+        except ValueError:
+            problems.append("row %d has a non-numeric fixture size" % n)
+        else:
+            if (cond in ("E2", "E3")) != (nsl > 0.0):
+                problems.append("row %d (%s) nsl does not match the fixture set"
+                                % (n, cond))
+            if (cond in ("E1", "E3")) != (ls > 0.0):
+                problems.append("row %d (%s) ls does not match the fixture set"
+                                % (n, cond))
 
     rounds = s["rounds"]
     for cond, count in counts.items():

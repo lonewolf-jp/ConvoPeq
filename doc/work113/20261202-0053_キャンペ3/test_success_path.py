@@ -41,6 +41,19 @@ results = []
 # A realistic mark set: S2 ~545 ms, S4 ~33 ms, and one interval deliberately
 # below 0.1 ms to prove the writer does not flatten it to 0.0.
 QPC = 10_000_000.0 / 1000.0  # ticks per ms on a 10 MHz counter
+REF_S2 = {}
+
+
+def reference_medians():
+    import csv
+    import statistics
+    with io.open(REFERENCE, encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    out = {}
+    for cond in campaign3.CONDITIONS:
+        out[cond] = statistics.median(
+            float(r["S2"]) for r in rows if r["cond"] == cond)
+    return out
 
 
 def record(name, ok, detail=""):
@@ -57,10 +70,10 @@ def marks_for(cond, n):
     #   s2_begin <= noise/close/file/parse/init/prep/channel <= restore_begin
     #   <= restore_end <= s2_end
     # S2_final_rebuild is restore_end -> s2_end, so restore_end has to come
-    # before s2_end or that interval is negative.
-    # restore_end is at t0+552; s2_end must come after it for a positive
-    # S2_final_rebuild, so S2 stays in 555..563 ms.
-    s2_ms = 555.0 + (n % 7) * 1.3
+    # before s2_end or that interval is negative. The internal spans total
+    # about 515 ms; each condition's S2 is the reference median, which is
+    # larger, so the final rebuild stays positive.
+    s2_ms = REF_S2[cond]
     t0 = 1690.0
     return {
         "app_init_start": at(0.0), "app_init_end": at(t0),
@@ -69,10 +82,10 @@ def marks_for(cond, n):
         "close_begin": at(t0 + 4.0), "close_end": at(t0 + 4.0),
         "file_begin": at(t0 + 4.0), "file_end": at(t0 + 4.1),
         "parse_begin": at(t0 + 4.1), "parse_end": at(t0 + 4.5),
-        "init_begin": at(t0 + 4.5), "init_end": at(t0 + 492.0),
-        "prep_begin": at(t0 + 492.0), "prep_end": at(t0 + 542.0),
-        "channel_begin": at(t0 + 542.0), "channel_end": at(t0 + 542.0),
-        "restore_begin": at(t0 + 542.0), "restore_end": at(t0 + 552.0),
+        "init_begin": at(t0 + 4.5), "init_end": at(t0 + 455.0),
+        "prep_begin": at(t0 + 455.0), "prep_end": at(t0 + 505.0),
+        "channel_begin": at(t0 + 505.0), "channel_end": at(t0 + 505.0),
+        "restore_begin": at(t0 + 505.0), "restore_end": at(t0 + 515.0),
         "s2_end": at(t0 + s2_ms),
         "shutdown_start": at(t0 + s2_ms + 60.0), "shutdown_end": at(t0 + s2_ms + 330.0),
         "s4_begin": at(t0 + s2_ms + 40.0), "s4_end": at(t0 + s2_ms + 73.0),
@@ -88,7 +101,7 @@ def write_marks(path, marks):
     io.open(path, "w", encoding="utf-8", newline="\n").write("\n".join(lines) + "\n")
 
 
-def build_finished_csv(path, settings, *, s2_shift=0.0):
+def build_finished_csv(path, settings):
     """Write a complete 80-row CSV through the real writer."""
     exe_sha = campaign3.sha16(settings["exe"])
     fx_sha = campaign3.fixtures_fingerprint(settings)
@@ -105,8 +118,6 @@ def build_finished_csv(path, settings, *, s2_shift=0.0):
                 cond = campaign3.CONDITIONS[idx]
                 n += 1
                 marks = marks_for(cond, n)
-                for tag in marks:
-                    marks[tag] += int(s2_shift * QPC)
                 trace = os.path.join(fake_dir, "t_%02d_%d.txt" % (r, pos))
                 write_marks(trace, marks)
 
@@ -168,6 +179,7 @@ def main():
 
     with io.open(SETTINGS, encoding="utf-8") as fh:
         settings = json.load(fh)
+    REF_S2.update(reference_medians())
 
     out = os.path.join(SANDBOX, "finished.csv")
     build_finished_csv(out, settings)
@@ -220,22 +232,33 @@ def main():
 
     # ---- 5. validate_csv accepts it
     try:
-        n = campaign3.validate_csv(out, settings["rounds"])
+        n = campaign3.validate_csv(out, settings["rounds"], settings["fixtures"])
         record("validate_csv accepts the finished CSV", n == 80, "rows=%d" % n)
     except campaign3.SettingsError as exc:
         record("validate_csv accepts the finished CSV", False, str(exc)[:100])
 
     # ---- 6. the judge runs on it
     rc, out_text, err = judge(out, settings)
-    record("the judge produces a verdict", rc in (0, 1, 2), "rc=%d" % rc)
-    record("the judge read 80 rows per condition",
-           "S2 E2 median" in out_text and "PASS" in out_text, "")
-    record("provenance passes for the finished CSV",
-           "provenance exe_sha matches" in out_text and
-           "provenance fixtures_sha matches" in out_text, "")
+    record("the judge produces PASS", rc == 0, "rc=%d" % rc)
+    record("the verdict is PASS", "VERDICT: PASS" in err, (err or "").strip()[-60:])
+
+    def gate_is_pass(text, label):
+        for line in text.splitlines():
+            if label in line:
+                rest = line.split(label, 1)[1]
+                return "PASS" in rest and "FAIL" not in rest and "UNDECIDED" not in rest
+        return False
+
+    record("the S2 E2 median gate is PASS",
+           gate_is_pass(out_text, "S2 E2 median <= 600 (campaign 3)"), "")
+    record("the cross-campaign median gate is PASS",
+           gate_is_pass(out_text, "campaign medians differ <= 10%"), "")
+    record("provenance exe_sha passes",
+           gate_is_pass(out_text, "provenance exe_sha matches"), "")
+    record("provenance fixtures_sha passes",
+           gate_is_pass(out_text, "provenance fixtures_sha matches"), "")
     record("the per-row fixture check passes",
-           "each row used the declared fixtures" in out_text and
-           "PASS" in out_text, "")
+           gate_is_pass(out_text, "each row used the declared fixtures"), "")
 
     # ---- 7. broken variants of the finished file are still refused
     def refuse(name, mutate, needle):
@@ -244,7 +267,7 @@ def main():
         path = os.path.join(SANDBOX, name + ".csv")
         io.open(path, "w", encoding="utf-8", newline="\n").write("\n".join(bad_lines) + "\n")
         try:
-            campaign3.validate_csv(path, settings["rounds"])
+            campaign3.validate_csv(path, settings["rounds"], settings["fixtures"])
             record("rejects " + name, False, "accepted it")
         except campaign3.SettingsError as exc:
             ok = needle in str(exc)
@@ -276,6 +299,59 @@ def main():
     refuse("S2 of zero", zero_s2, "missing mark")
     refuse("non-numeric S3", nan_s3, "non-numeric")
     refuse("empty exe_sha", blank_exe, "empty exe_sha")
+
+    # ---- 8. the real run_once/do_run path, with a fake measurement binary
+    # build_finished_csv() proves the writer; this proves the loop that feeds it
+    # (fixture restore, job object, trace parse, row assembly, validation).
+    run_dir = os.path.join(SANDBOX, "realrun")
+    os.makedirs(run_dir, exist_ok=True)
+    fake_exe = os.path.join(run_dir, "fake_measure.bat")
+    marks = [
+        ("app_init_start", 1000), ("app_init_end", 2000),
+        ("s2_begin", 3000), ("noise_begin", 3100), ("noise_end", 3200),
+        ("close_begin", 3300), ("close_end", 3400),
+        ("file_begin", 3500), ("file_end", 3600),
+        ("parse_begin", 3700), ("parse_end", 3800),
+        ("init_begin", 3900), ("init_end", 4900),
+        ("prep_begin", 5000), ("prep_end", 5100),
+        ("channel_begin", 5200), ("channel_end", 5300),
+        ("restore_begin", 5400), ("restore_end", 5500),
+        ("s2_end", 6000),
+        ("shutdown_start", 7000), ("shutdown_end", 8000),
+        ("s4_begin", 9000), ("s4_end", 9500),
+    ]
+    body = ["@echo off", "("]
+    body.extend("echo %s %d 0" % (tag, qpc) for tag, qpc in marks)
+    body.append(') > "%CONVOPEQ_M236_TRACE%"')
+    body.append("exit /b 0")
+    io.open(fake_exe, "w", encoding="ascii", newline="\n").write("\r\n".join(body))
+
+    real = dict(settings)
+    real.update({
+        "exe": fake_exe,
+        "work_dir": os.path.join(run_dir, "work"),
+        "appdata_dir": os.path.join(run_dir, "appdata"),
+        "log_file": os.path.join(run_dir, "cli.log"),
+        "out_csv": os.path.join(run_dir, "real.csv"),
+        "rounds": 1,
+    })
+    real_path = os.path.join(run_dir, "settings.json")
+    io.open(real_path, "w", encoding="utf-8", newline="\n").write(
+        json.dumps(real, ensure_ascii=False, indent=1))
+    real_settings = campaign3.load_settings(real_path)
+    run_rc = campaign3.do_run(real_settings)
+    record("do_run completes on the real code path", run_rc == 0, "rc=%s" % run_rc)
+    record("do_run publishes the CSV", os.path.exists(real["out_csv"]), "")
+    real_rows = read_rows(real["out_csv"]) if os.path.exists(real["out_csv"]) else []
+    record("do_run wrote 4 rows for rounds=1", len(real_rows) == 4,
+           "%d rows" % len(real_rows))
+    record("do_run rows carry a positive wall time",
+           bool(real_rows) and all(float(r["wall_s"]) > 0 for r in real_rows), "")
+    try:
+        n_real = campaign3.validate_csv(real["out_csv"], 1, real_settings["fixtures"])
+        record("do_run output passes validate_csv", n_real == 4, "rows=%d" % n_real)
+    except campaign3.SettingsError as exc:
+        record("do_run output passes validate_csv", False, str(exc)[:100])
 
     failures = [r for r in results if not r[1]]
     print("=" * 78)

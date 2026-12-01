@@ -38,9 +38,11 @@ import io
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import time
 
 import win_job
 
@@ -94,6 +96,12 @@ INTERVALS = {
 # the channel selection is already usable, so both spans are a pair of adjacent
 # QPC reads. Campaign 2 records 0.0 for both in all 80 rows. Every other interval
 # must be strictly positive; zero there means the marks did not bracket any work.
+# The fixture set the measurement depends on. A settings file that omits one
+# of these is rejected before anything runs: the fingerprint in the CSV would
+# otherwise claim a set the run never had.
+REQUIRED_FIXTURES = ("device_settings.xml", "learned_state.xml",
+                     "noise_shaper_learn.xml")
+
 ZERO_ALLOWED = frozenset(("S2_close", "S2_channel"))
 
 # CPU intervals are thread-time, not wall time. A thread that does almost no
@@ -191,13 +199,24 @@ def load_settings(path):
 
     if not isinstance(s["fixtures"], dict) or not s["fixtures"]:
         raise SettingsError("fixtures must be a non-empty object of name -> sha16")
+    missing_fixtures = [n for n in REQUIRED_FIXTURES if n not in s["fixtures"]]
+    if missing_fixtures:
+        raise SettingsError(
+            "the fixture definition is missing required file(s): %s"
+            % ", ".join(missing_fixtures))
+    unknown_fixtures = [n for n in s["fixtures"] if n not in REQUIRED_FIXTURES]
+    if unknown_fixtures:
+        raise SettingsError(
+            "unknown fixture name(s) in the definition: %s"
+            % ", ".join(sorted(unknown_fixtures)))
     for name, digest in s["fixtures"].items():
         if not isinstance(name, str) or not name:
             raise SettingsError("fixture names must be non-empty strings")
-        if not isinstance(digest, str) or len(digest) != 16:
+        if not isinstance(digest, str) or len(digest) != 16 \
+                or any(c not in "0123456789abcdef" for c in digest):
             raise SettingsError(
-                "fixture %s must map to a 16-character sha256 prefix, got %r"
-                % (name, digest))
+                "fixture %s must map to a 16-character lowercase sha256 prefix, "
+                "got %r" % (name, digest))
 
     for key in ("campaign_id", "exe", "fixtures_dir", "work_dir", "out_csv",
                 "log_file", "appdata_dir", "reference_csv"):
@@ -228,6 +247,13 @@ def sha16(path):
         return hashlib.sha256(fh.read()).hexdigest()[:16]
 
 
+def _sha16_checked(path, what):
+    try:
+        return sha16(path)
+    except OSError as exc:
+        raise SettingsError("cannot read the %s (%s): %s" % (what, path, exc))
+
+
 def fixtures_fingerprint(s):
     """The provenance string recorded in every CSV row."""
     return ";".join("%s=%s" % (k, s["fixtures"][k]) for k in sorted(s["fixtures"]))
@@ -246,8 +272,45 @@ def ensure_parent_dir(path, what):
     return parent
 
 
-def verify_inputs(s, *, require_output_absent):
-    """Every precondition, checked before a single measurement runs."""
+def _existing_ancestor(path):
+    """The nearest existing path at or above `path`, or None."""
+    p = os.path.abspath(path)
+    while True:
+        if os.path.exists(p):
+            return p
+        parent = os.path.dirname(p)
+        if parent == p:
+            return None
+        p = parent
+
+
+def _require_writable_location(path, what):
+    """A directory that exists or whose nearest ancestor is writable.
+
+    Read-only modes use this instead of creating the directory and writing a
+    probe file: `--check` and `--dry-run` must leave the filesystem alone.
+    """
+    if os.path.exists(path):
+        if not os.path.isdir(path):
+            raise SettingsError("cannot create the %s path: %s is not a "
+                                "directory" % (what, path))
+        return
+    ancestor = _existing_ancestor(os.path.dirname(os.path.abspath(path)) or ".")
+    if ancestor is None or not os.path.isdir(ancestor):
+        raise SettingsError("cannot create the %s path: no directory holds %s"
+                            % (what, path))
+    if not os.access(ancestor, os.W_OK):
+        raise SettingsError("the %s path is not writable: %s (nearest existing "
+                            "directory %s)" % (what, path, ancestor))
+
+
+def verify_inputs(s, *, require_output_absent, create_dirs=False):
+    """Every precondition, checked before a single measurement runs.
+
+    create_dirs=False is the read-only contract for --check and --dry-run: no
+    directory, no probe file, no trace is created. create_dirs=True is used by
+    do_run, which is about to write there anyway.
+    """
     if not os.path.isfile(s["exe"]):
         raise SettingsError("measurement binary not found: %s" % s["exe"])
     if not os.path.isdir(s["fixtures_dir"]):
@@ -257,7 +320,7 @@ def verify_inputs(s, *, require_output_absent):
         p = os.path.join(s["fixtures_dir"], name)
         if not os.path.isfile(p):
             raise SettingsError("fixture not found: %s" % p)
-        actual = sha16(p)
+        actual = _sha16_checked(p, "fixture %s" % name)
         if actual != expected:
             raise SettingsError(
                 "fixture %s does not match the campaign definition: "
@@ -275,21 +338,31 @@ def verify_inputs(s, *, require_output_absent):
             "The independent record is never appended to or overwritten. "
             "Point out_csv at a new name." % out)
 
-    try:
-        os.makedirs(s["work_dir"], exist_ok=True)
-        os.makedirs(s["appdata_dir"], exist_ok=True)
-    except OSError as exc:
-        raise SettingsError("cannot create the working directories: %s" % exc)
-
-    # the output parents are created here; a probe write proves they are usable
-    for path, what in ((out, "output"), (s["log_file"], "log")):
-        parent = ensure_parent_dir(path, what)
+    if create_dirs:
         try:
-            probe = tempfile.NamedTemporaryFile(dir=parent, delete=True)
-            probe.close()
+            os.makedirs(s["work_dir"], exist_ok=True)
+            os.makedirs(s["appdata_dir"], exist_ok=True)
         except OSError as exc:
-            raise SettingsError("the %s directory %s is not writable: %s"
-                                % (what, parent, exc))
+            raise SettingsError("cannot create the working directories: %s" % exc)
+        for path, what in ((out, "output"), (s["log_file"], "log")):
+            parent = ensure_parent_dir(path, what)
+            try:
+                probe = tempfile.NamedTemporaryFile(dir=parent, delete=True)
+                probe.close()
+            except OSError as exc:
+                raise SettingsError("the %s directory %s is not writable: %s"
+                                    % (what, parent, exc))
+        return
+
+    # read-only path: verify without creating anything
+    for path, what in ((s["work_dir"], "work"), (s["appdata_dir"], "appdata")):
+        _require_writable_location(path, what)
+    _require_writable_location(os.path.dirname(os.path.abspath(out)) or ".", "output")
+    _require_writable_location(os.path.dirname(os.path.abspath(s["log_file"])) or ".", "log")
+    if os.path.exists(out) and os.path.isdir(out):
+        raise SettingsError("the output CSV path is a directory: %s" % out)
+    if os.path.exists(s["log_file"]) and os.path.isdir(s["log_file"]):
+        raise SettingsError("the log path is a directory: %s" % s["log_file"])
 
 
 def check_interval(s, now=None):
@@ -328,8 +401,8 @@ def prepare_fixtures(s, cond):
                   os.path.join(appdata, "noise_shaper_learn.xml"))
     except OSError as exc:
         raise MeasurementError(
-            "could not restore the fixtures for %s (cond=%s): %s"
-            % (cond, cond, exc))
+            "could not restore the fixtures (cond=%s): %s"
+            % (cond, exc))
 
 
 def _copy(src, dst):
@@ -340,7 +413,17 @@ def _copy(src, dst):
 
 
 def parse_trace(path):
-    """Read a trace file, turning every malformed line into a clean error."""
+    """Read a trace file, turning every malformed line into a clean error.
+
+    The contract with the instrumentation is exactly three columns:
+
+        tag  qpc_ticks  cpu_100ns
+
+    A missing CPU column is not "zero": the instrumentation writes -1 when
+    GetThreadTimes failed, and a trace that drops the column cannot be told
+    apart from a real zero. Missing columns, non-integer values, values below
+    -1 and duplicate tags are all MeasurementError.
+    """
     if not os.path.isfile(path):
         raise MeasurementError("trace file was not written: %s" % path)
 
@@ -351,17 +434,32 @@ def parse_trace(path):
                 parts = line.split()
                 if not parts:
                     continue
-                if len(parts) < 2:
+                if len(parts) != 3:
                     raise MeasurementError(
-                        "trace line %d has no timestamp: %r" % (line_no, line[:80]))
+                        "trace line %d has %d columns, expected 3 "
+                        "(tag qpc cpu): %r"
+                        % (line_no, len(parts), line[:80]))
+                tag = parts[0]
+                if tag in marks:
+                    raise MeasurementError(
+                        "trace line %d repeats the mark %r; a tag may appear "
+                        "only once" % (line_no, tag))
                 try:
                     stamp = int(parts[1])
-                    cycles = int(parts[2]) if len(parts) > 2 else 0
+                    cycles = int(parts[2])
                 except ValueError:
                     raise MeasurementError(
                         "trace line %d is not numeric: %r" % (line_no, line[:80]))
-                marks[parts[0]] = stamp
-                cpu[parts[0]] = cycles
+                if stamp < 0:
+                    raise MeasurementError(
+                        "trace line %d has a negative timestamp (%d)"
+                        % (line_no, stamp))
+                if cycles < -1:
+                    raise MeasurementError(
+                        "trace line %d has an invalid CPU value %d; the only "
+                        "negative value is the -1 sentinel" % (line_no, cycles))
+                marks[tag] = stamp
+                cpu[tag] = cycles
     except OSError as exc:
         raise MeasurementError("trace file could not be read (%s): %s" % (path, exc))
     return marks, cpu
@@ -411,9 +509,15 @@ def run_once(s, cond, round_idx, pos, qpc_per_ms):
 
     cmd = [s["exe"], "--cli-run", "--cli-exit-ms", str(s["exit_ms"]),
            "--cli-log-file", s["log_file"]]
-    started = datetime.datetime.now()
+    started = time.monotonic()
     returncode = run_measured(cmd, env, s["timeout_seconds"], cond, round_idx, pos)
-    ended = datetime.datetime.now()
+    ended = time.monotonic()
+    wall_s = ended - started
+    if not (0.0 < wall_s < s["timeout_seconds"] + 60.0):
+        raise MeasurementError(
+            "implausible wall time %.3f s at cond=%s round=%d pos=%d "
+            "(timeout %ss); the monotonic clock or the process lifetime is wrong"
+            % (wall_s, cond, round_idx + 1, pos + 1, s["timeout_seconds"]))
 
     if returncode != 0:
         raise MeasurementError(
@@ -473,7 +577,7 @@ def run_once(s, cond, round_idx, pos, qpc_per_ms):
                 "%s is %r at cond=%s round=%d pos=%d: the interval is empty"
                 % (field, row[field], cond, round_idx + 1, pos + 1))
 
-    row["_wall_s"] = round((ended - started).total_seconds(), 2)
+    row["_wall_s"] = round(wall_s, 2)
     row["wall_s"] = row["_wall_s"]
     return row
 
@@ -486,59 +590,116 @@ def run_measured(cmd, env, timeout_seconds, cond, round_idx, pos):
     job; taskkill is not used and not needed. If the job cannot be established
     the child is never started, so no measurement is taken without containment.
     """
+    close_before = len(win_job.stats()["close_failures"])
+
+    def close_suffix():
+        new = win_job.stats()["close_failures"][close_before:]
+        if not new:
+            return ""
+        return ("; %d handle(s) also failed to close: %s"
+                % (len(new), ", ".join(str(f.get("what")) for f in new)))
+
     try:
-        return win_job.spawn_in_job(cmd, env, timeout_seconds)
+        returncode = win_job.spawn_in_job(cmd, env, timeout_seconds)
+        new_close_failures = win_job.stats()["close_failures"][close_before:]
+        if new_close_failures:
+            raise win_job.JobError(
+                "%d handle(s) could not be closed after the measurement"
+                % len(new_close_failures))
+        return returncode
     except TimeoutError:
         raise MeasurementError(
             "measurement timed out after %ss (cond=%s round=%d pos=%d). "
             "The job object terminated the process tree; a timeout is not a "
-            "measurement." % (timeout_seconds, cond, round_idx + 1, pos + 1))
+            "measurement.%s"
+            % (timeout_seconds, cond, round_idx + 1, pos + 1, close_suffix()))
     except win_job.JobError as exc:
         raise MeasurementError(
             "process containment failed (cond=%s round=%d pos=%d): %s. "
-            "The measurement was not taken." % (cond, round_idx + 1, pos + 1, exc))
+            "The measurement was not taken.%s"
+            % (cond, round_idx + 1, pos + 1, exc, close_suffix()))
     except OSError as exc:
         raise MeasurementError(
-            "could not start the measurement process (cond=%s round=%d pos=%d): %s"
-            % (cond, round_idx + 1, pos + 1, exc))
+            "could not start the measurement process (cond=%s round=%d pos=%d): %s%s"
+            % (cond, round_idx + 1, pos + 1, exc, close_suffix()))
 
 
-def validate_csv(path, rounds):
-    """Reject a CSV that a reader could mistake for a complete measurement."""
-    with io.open(path, encoding="utf-8") as fh:
-        lines = [l for l in fh.read().splitlines() if l.strip()]
-    if not lines:
+def validate_csv(path, rounds, fixtures):
+    """Reject a CSV that a reader could mistake for a complete measurement.
+
+    This is the runner's own gate, not the judge: it runs before the file is
+    published. It uses the csv module (a quoted field must not shift columns),
+    requires the exact header, and checks the Latin-square position of every
+    row, the per-row fixture hashes, and that provenance is one value per
+    column. `fixtures` is the settings fixture map; it is mandatory because a
+    per-row fixture check without the declared hashes would be a guess.
+    """
+    try:
+        with io.open(path, encoding="utf-8", newline="") as fh:
+            reader = csv.reader(fh)
+            rows = list(reader)
+    except OSError as exc:
+        raise SettingsError("CSV cannot be read: %s" % exc)
+    except csv.Error as exc:
+        raise SettingsError("CSV is malformed: %s" % exc)
+    except UnicodeDecodeError as exc:
+        raise SettingsError("CSV is not UTF-8: %s" % exc)
+
+    rows = [r for r in rows if r]
+    if not rows:
         raise SettingsError("CSV is empty: %s" % path)
 
-    header = lines[0].split(",")
+    header = rows[0]
     if header != COLUMNS:
         raise SettingsError("CSV header does not match the campaign definition:\n"
                             "  expected %s\n  found    %s"
                             % (",".join(COLUMNS), ",".join(header)))
+    if len(set(header)) != len(header):
+        raise SettingsError("CSV header repeats a column name")
 
     expected_rows = rounds * 4
-    if len(lines) - 1 != expected_rows:
+    if len(rows) - 1 != expected_rows:
         raise SettingsError("CSV has %d data rows, expected %d"
-                            % (len(lines) - 1, expected_rows))
+                            % (len(rows) - 1, expected_rows))
 
-    numeric = [c for c in COLUMNS if c not in
-               ("cond", "nsl_sha", "ls_sha", "ds_sha", "run_id", "exe_sha",
-                "fixtures_sha")]
+    text_columns = ("cond", "nsl_sha", "ls_sha", "ds_sha", "run_id",
+                    "exe_sha", "fixtures_sha")
+    numeric = [c for c in COLUMNS if c not in text_columns]
     counts = {}
     seen_pos = set()
-    for n, line in enumerate(lines[1:], 2):
-        fields = line.split(",")
+    provenance = {}
+    for n, fields in enumerate(rows[1:], 2):
         if len(fields) != len(COLUMNS):
             raise SettingsError("CSV row %d has %d fields, expected %d"
                                 % (n, len(fields), len(COLUMNS)))
         rec = dict(zip(COLUMNS, fields))
-        if rec["cond"] not in CONDITIONS:
-            raise SettingsError("CSV row %d has an unknown condition %r" % (n, rec["cond"]))
+
+        for key, high in (("round", rounds), ("pos", 4)):
+            raw = rec[key]
+            if not re.match(r"^[1-9][0-9]*$", raw):
+                raise SettingsError("CSV row %d has a non-integer %s (%r)"
+                                    % (n, key, raw))
+            value = int(raw)
+            if not 1 <= value <= high:
+                raise SettingsError("CSV row %d has %s=%d, outside 1..%d"
+                                    % (n, key, value, high))
+
         key = (rec["round"], rec["pos"])
         if key in seen_pos:
             raise SettingsError("CSV row %d repeats round=%s pos=%s"
                                 % (n, rec["round"], rec["pos"]))
         seen_pos.add(key)
+
+        cond = rec["cond"]
+        if cond not in CONDITIONS:
+            raise SettingsError("CSV row %d has an unknown condition %r" % (n, cond))
+        round_idx = int(rec["round"]) - 1
+        pos_idx = int(rec["pos"]) - 1
+        expected_cond = CONDITIONS[SQUARE[ROW_ORDER[round_idx]][pos_idx]]
+        if cond != expected_cond:
+            raise SettingsError(
+                "CSV row %d is %s at round=%s pos=%s, but the campaign order "
+                "puts %s there" % (n, cond, rec["round"], rec["pos"], expected_cond))
 
         for f in numeric:
             try:
@@ -549,38 +710,69 @@ def validate_csv(path, rounds):
                 raise SettingsError("CSV row %d has a non-finite %s (%r)" % (n, f, rec[f]))
             if v < 0.0:
                 raise SettingsError("CSV row %d has a negative %s (%r)" % (n, f, rec[f]))
-            # The zero rule matches the writer exactly: intervals that may be
-            # zero are the two adjacent-read spans and the CPU-thread spans;
-            # the file sizes may be zero when the condition carries no such
-            # fixture. Every other numeric column must be strictly positive,
-            # because a zero there means the marks did not bracket any work.
             if v == 0.0 and f not in ZERO_ALLOWED and f not in CPU_FIELDS \
                     and f not in ("nsl", "ls"):
                 raise SettingsError("CSV row %d has %s=%r; a missing mark is not a timing"
                                     % (n, f, rec[f]))
+        if float(rec["wall_s"]) <= 0.0 or float(rec["wall_s"]) >= 3600.0:
+            raise SettingsError("CSV row %d has an implausible wall_s (%r)"
+                                % (n, rec["wall_s"]))
 
         for f in ("run_id", "exe_sha", "fixtures_sha"):
             if not rec[f].strip():
                 raise SettingsError("CSV row %d has an empty %s" % (n, f))
-        counts[rec["cond"]] = counts.get(rec["cond"], 0) + 1
+            if f not in provenance:
+                provenance[f] = rec[f]
+            elif provenance[f] != rec[f]:
+                raise SettingsError(
+                    "CSV row %d changes %s from %r to %r; provenance must be "
+                    "the same on every row" % (n, f, provenance[f], rec[f]))
+
+        # per-row fixture columns, exactly as judge_campaign3 checks them
+        fx = fixtures
+        if rec["ds_sha"] != fx["device_settings.xml"]:
+            raise SettingsError("CSV row %d (%s) has ds_sha=%r, expected %s"
+                                % (n, cond, rec["ds_sha"], fx["device_settings.xml"]))
+        for column, name, present in (
+                ("ls_sha", "learned_state.xml", cond in ("E1", "E3")),
+                ("nsl_sha", "noise_shaper_learn.xml", cond in ("E2", "E3"))):
+            if present:
+                if rec[column] != fx[name]:
+                    raise SettingsError("CSV row %d (%s) has %s=%r, expected %s"
+                                        % (n, cond, column, rec[column], fx[name]))
+            elif rec[column]:
+                raise SettingsError("CSV row %d (%s) must not carry %s, got %r"
+                                    % (n, cond, name, rec[column]))
+        if (cond in ("E2", "E3")) != (float(rec["nsl"]) > 0.0):
+            raise SettingsError("CSV row %d (%s) nsl=%s does not match the fixture set"
+                                % (n, cond, rec["nsl"]))
+        if (cond in ("E1", "E3")) != (float(rec["ls"]) > 0.0):
+            raise SettingsError("CSV row %d (%s) ls=%s does not match the fixture set"
+                                % (n, cond, rec["ls"]))
+
+        counts[cond] = counts.get(cond, 0) + 1
 
     for cond in CONDITIONS:
         if counts.get(cond, 0) != rounds:
             raise SettingsError("condition %s has %d rows, expected %d"
                                 % (cond, counts.get(cond, 0), rounds))
-    return len(lines) - 1
+    return len(rows) - 1
 
 
 def do_dry_run(s):
     """Everything except the measurement itself."""
     print("== campaign 3 dry run ==")
+    # Validate first: a missing binary or fixture must be an input error, not a
+    # traceback from sha16() before the check has run.
+    verify_inputs(s, require_output_absent=True, create_dirs=False)
     print("campaign_id   :", s["campaign_id"])
     print("exe           :", s["exe"])
-    print("exe sha256/16 :", sha16(s["exe"]))
+    print("exe sha256/16 :", _sha16_checked(s["exe"], "measurement binary"))
     print("fixtures dir  :", s["fixtures_dir"])
     for name, expected in sorted(s["fixtures"].items()):
         p = os.path.join(s["fixtures_dir"], name)
-        print("  %-26s %s  %s" % (name, sha16(p), "OK" if sha16(p) == expected else "MISMATCH"))
+        actual = _sha16_checked(p, "fixture %s" % name)
+        print("  %-26s %s  %s" % (name, actual, "OK" if actual == expected else "MISMATCH"))
     print("work dir      :", s["work_dir"])
     print("out csv       :", s["out_csv"])
     print("  exists      :", os.path.exists(s["out_csv"]))
@@ -595,9 +787,8 @@ def do_dry_run(s):
     since_ref, since_earliest = check_interval(s)
     print("reference end :", s["reference_end"], "->", since_ref, "ago")
     print("earliest start:", s["earliest_start"], "->", since_earliest, "ago (satisfied)")
-    verify_inputs(s, require_output_absent=True)
     print("provenance    : run_id=%s exe_sha=%s"
-          % (s["campaign_id"], sha16(s["exe"])))
+          % (s["campaign_id"], _sha16_checked(s["exe"], "measurement binary")))
     print("                fixtures_sha=%s" % fixtures_fingerprint(s))
 
     cmd = [s["exe"], "--cli-run", "--cli-exit-ms", str(s["exit_ms"]),
@@ -609,7 +800,7 @@ def do_dry_run(s):
     return 0
 
 
-def _write_row(fh, row):
+def _row_fields(row):
     fields = []
     for col in COLUMNS:
         value = row[col]
@@ -621,7 +812,35 @@ def _write_row(fh, row):
             fields.append("%.2f" % value)
         else:
             fields.append(_fmt_ms(value))
-    fh.write(",".join(fields) + "\n")
+    return fields
+
+
+def _write_row(fh, row):
+    csv.writer(fh, lineterminator="\n").writerow(_row_fields(row))
+
+
+def _publish_exclusive(tmp_path, out_path):
+    """Publish tmp_path as out_path without ever overwriting an existing file.
+
+    os.replace would silently replace a CSV that appeared while the campaign
+    was running. A hard link fails with FileExistsError instead, and the link is
+    atomic. The temporary name is removed only after the link exists.
+    """
+    try:
+        os.link(tmp_path, out_path)
+    except FileExistsError:
+        raise SettingsError(
+            "the output CSV appeared while the campaign was running: %s\n"
+            "It was not overwritten. The completed rows remain in %s"
+            % (out_path, tmp_path))
+    except OSError as exc:
+        raise SettingsError("could not publish the CSV as %s: %s"
+                            % (out_path, exc))
+    try:
+        os.unlink(tmp_path)
+    except OSError as exc:
+        print("WARNING: the CSV is published, but the temporary name %s could "
+              "not be removed: %s" % (tmp_path, exc), file=sys.stderr)
 
 
 def _unique_name(path):
@@ -666,10 +885,10 @@ def do_run(s):
 
     print("campaign 3: exe=%s" % s["exe"])
     print("            out=%s" % out)
-    verify_inputs(s, require_output_absent=True)
+    verify_inputs(s, require_output_absent=True, create_dirs=True)
     check_interval(s)
 
-    exe_sha = sha16(s["exe"])
+    exe_sha = _sha16_checked(s["exe"], "measurement binary")
     fx_sha = fixtures_fingerprint(s)
 
     completed = 0
@@ -681,8 +900,9 @@ def do_run(s):
             os.replace(tmp_out, kept)
             print("NOTE: a stale .tmp was kept as %s" % kept, file=sys.stderr)
 
-        fh = io.open(tmp_out, "w", encoding="utf-8", newline="\n")
-        fh.write(",".join(COLUMNS) + "\n")
+        fh = io.open(tmp_out, "w", encoding="utf-8", newline="")
+        writer = csv.writer(fh, lineterminator="\n")
+        writer.writerow(COLUMNS)
         fh.flush()
 
         for r, order in enumerate(rows):
@@ -702,8 +922,8 @@ def do_run(s):
 
         fh.close()
         fh = None
-        validate_csv(tmp_out, s["rounds"])
-    except (SettingsError, OSError, KeyboardInterrupt) as exc:
+        validate_csv(tmp_out, s["rounds"], s["fixtures"])
+    except BaseException as exc:
         # Every path that leaves an unfinished file goes through the same
         # preservation step: a bad measurement, a write failure, an interrupted
         # run. The original exception is re-raised unchanged so the caller still
@@ -718,10 +938,10 @@ def do_run(s):
         raise
 
     try:
-        os.replace(tmp_out, out)
-    except OSError as exc:
-        _preserve_partial(out, tmp_out, "could not finalise the CSV: %s" % exc, completed)
-        raise SettingsError("could not finalise the CSV: %s" % exc)
+        _publish_exclusive(tmp_out, out)
+    except SettingsError as exc:
+        _preserve_partial(out, tmp_out, str(exc), completed)
+        raise
 
     print("\nCSV validated and finalised: %s (%d rows)" % (out, s["rounds"] * 4))
     return 0
@@ -751,7 +971,7 @@ def judge_inputs(s):
         p = os.path.join(s["fixtures_dir"], name)
         if not os.path.isfile(p):
             raise SettingsError("cannot judge, fixture not found: %s" % p)
-        actual = sha16(p)
+        actual = _sha16_checked(p, "fixture %s" % name)
         if actual != expected:
             raise SettingsError(
                 "cannot judge, fixture %s no longer matches the campaign "
@@ -762,7 +982,7 @@ def do_judge(s):
     """Judge the finished CSV. Provenance is verified, not assumed."""
     judge_inputs(s)
 
-    expected_exe = sha16(s["exe"])
+    expected_exe = _sha16_checked(s["exe"], "measurement binary")
     expected_fx = fixtures_fingerprint(s)
     cmd = [sys.executable, JUDGE_SCRIPT, s["reference_csv"], s["out_csv"],
            "--expect-exe", expected_exe,
@@ -786,10 +1006,23 @@ def do_judge(s):
 def _qpc_per_ms():
     """QPC ticks per millisecond, read once so every run shares the divisor."""
     import ctypes
-    kernel32 = ctypes.windll.kernel32
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.QueryPerformanceFrequency.restype = wintypes.BOOL
+    kernel32.QueryPerformanceFrequency.argtypes = [
+        ctypes.POINTER(ctypes.c_longlong)]
     freq = ctypes.c_longlong()
-    kernel32.QueryPerformanceFrequency(ctypes.byref(freq))
-    return freq.value / 1000.0
+    if not kernel32.QueryPerformanceFrequency(ctypes.byref(freq)):
+        raise SettingsError("QueryPerformanceFrequency failed (win32 error %d)"
+                            % ctypes.get_last_error())
+    if freq.value <= 0:
+        raise SettingsError("QueryPerformanceFrequency returned %d; a divisor "
+                            "of zero is not usable" % freq.value)
+    per_ms = freq.value / 1000.0
+    if not math.isfinite(per_ms) or per_ms <= 0.0:
+        raise SettingsError("QueryPerformanceFrequency returned an unusable "
+                            "frequency %r" % freq.value)
+    return per_ms
 
 
 def main():

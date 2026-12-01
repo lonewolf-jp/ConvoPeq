@@ -52,7 +52,13 @@ JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
 
 WAIT_OBJECT_0 = 0x00000000
+WAIT_ABANDONED = 0x00000080
 WAIT_TIMEOUT = 0x00000102
+WAIT_FAILED = 0xFFFFFFFF
+INFINITE = 0xFFFFFFFF
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+JobObjectBasicAccountingInformation = 1
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
@@ -76,6 +82,8 @@ _stats = {
     "children_terminated": 0,
     "close_failures": [],
     "termination_failures": [],
+    "wait_failures": [],
+    "external_job_untouched": 0,
 }
 
 
@@ -249,6 +257,13 @@ def _bind_kernel32():
     k.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE,
                                  ctypes.POINTER(wintypes.BOOL)]
 
+    k.GetProcessTimes.restype = wintypes.BOOL
+    k.GetProcessTimes.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME)]
+
     return k
 
 
@@ -271,44 +286,76 @@ def _close(k, handle, what):
     return True
 
 
-def _wait_gone(k, handle, milliseconds):
-    return k.WaitForSingleObject(handle, milliseconds) == WAIT_OBJECT_0
+def _wait_result(k, handle, milliseconds, what="wait"):
+    """WaitForSingleObject, with WAIT_FAILED kept distinct from WAIT_TIMEOUT."""
+    result = k.WaitForSingleObject(handle, milliseconds)
+    if result == WAIT_FAILED:
+        error = ctypes.get_last_error()
+        _stats["wait_failures"].append(
+            {"what": what, "handle": int(handle), "win32_error": error})
+        return result, error
+    return result, 0
 
 
-def _ensure_exit(k, pid, process_handle, reason):
+def _wait_gone(k, handle, milliseconds, what="wait"):
+    result, error = _wait_result(k, handle, milliseconds, what)
+    if result == WAIT_FAILED:
+        raise JobError("WaitForSingleObject failed while %s (win32 error %d)"
+                       % (what, error))
+    return result == WAIT_OBJECT_0
+
+
+def _ensure_exit(k, pid, process_handle, reason, what="cleanup"):
     """Terminate a child created by this module and confirm it is gone.
 
     TerminateProcess is asynchronous, so its success only means the request was
     accepted. The exit is confirmed with WaitForSingleObject, and the exit code
     is read for the record. If confirmation fails the pid and the failed step
     are reported; a leaked process is never silently accepted.
+
+    children_terminated is incremented only after the wait has confirmed the
+    exit AND GetExitCodeProcess has succeeded. A failed exit-code read is a
+    failure, not a zero.
     """
-    if _wait_gone(k, process_handle, 0):
+    result, error = _wait_result(k, process_handle, 0, what + ": already gone?")
+    if result == WAIT_OBJECT_0:
         return True
+    if result == WAIT_FAILED:
+        raise JobError("WaitForSingleObject failed while %s (pid %d, win32 "
+                       "error %d); cannot confirm the child's state"
+                       % (what, pid, error))
 
     ctypes.set_last_error(0)
     terminated = bool(k.TerminateProcess(process_handle, 1))
     term_err = ctypes.get_last_error()
 
-    if not _wait_gone(k, process_handle, EXIT_WAIT_MS):
+    result, error = _wait_result(k, process_handle, EXIT_WAIT_MS, what + ": terminate")
+    if result != WAIT_OBJECT_0:
         detail = {
             "pid": pid, "reason": reason,
             "terminate_process_ok": terminated,
             "terminate_win32_error": term_err,
-            "wait": "WAIT_TIMEOUT after %d ms" % EXIT_WAIT_MS,
+            "wait_result": "0x%X" % result if result != WAIT_FAILED else "WAIT_FAILED",
+            "wait_win32_error": error,
         }
         _stats["termination_failures"].append(detail)
         raise JobError(
             "the child (pid %d) did not exit after TerminateProcess while "
-            "handling %s; TerminateProcess ok=%s, win32 error %d"
-            % (pid, reason, terminated, term_err))
+            "handling %s; TerminateProcess ok=%s, win32 error %d, wait "
+            "result %s, wait error %d"
+            % (pid, reason, terminated, term_err, detail["wait_result"], error))
 
     code = wintypes.DWORD()
     if not k.GetExitCodeProcess(process_handle, ctypes.byref(code)):
+        error = ctypes.get_last_error()
         _stats["termination_failures"].append({
             "pid": pid, "reason": reason,
-            "get_exit_code_process": "failed",
-            "win32_error": ctypes.get_last_error()})
+            "get_exit_code_process": "failed", "win32_error": error})
+        raise JobError(
+            "GetExitCodeProcess failed after the child (pid %d) exited while "
+            "handling %s (win32 error %d); the exit is not recorded as a "
+            "success" % (pid, reason, error))
+
     _stats["children_terminated"] += 1
     return True
 
@@ -321,6 +368,7 @@ def _open_nul_handles(k):
     attributes.bInheritHandle = True
 
     handles = []
+    labels = ("nul_in", "nul_out", "nul_err")
     try:
         for access in (GENERIC_READ | GENERIC_WRITE,) * 3:
             handle = k.CreateFileW(
@@ -331,8 +379,8 @@ def _open_nul_handles(k):
                                % ctypes.get_last_error())
             handles.append(handle)
     except BaseException:
-        for handle in handles:
-            k.CloseHandle(handle)
+        for label, handle in zip(labels, handles):
+            _close(k, handle, label)
         raise
     return handles
 
@@ -367,12 +415,35 @@ def _attribute_list(k, handles):
     return buffer, array
 
 
+class _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_int64),
+        ("TotalKernelTime", ctypes.c_int64),
+        ("ThisPeriodTotalUserTime", ctypes.c_int64),
+        ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+        ("TotalPageFaultCount", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TotalTerminatedProcesses", wintypes.DWORD),
+    ]
+
+
 class JobObject:
-    """A job with KILL_ON_JOB_CLOSE."""
+    """A job with KILL_ON_JOB_CLOSE and an explicit close state.
+
+    The close state is one of "open", "closed" or "failed". On a failed
+    CloseHandle the handle value is kept but never passed to CloseHandle again:
+    the API's failure does not tell us whether the handle is still valid, and a
+    second close could release an unrelated handle that reused the value. The
+    failure is reported, not hidden: close() keeps returning False and the
+    original error is available in close_error.
+    """
 
     def __init__(self, kernel32=None):
         self._kernel32 = kernel32 or _bind_kernel32()
         self.handle = None
+        self.close_state = "open"
+        self.close_error = None
         self.closed = False
 
         if _FORCE_WIN32_FAILURE == "create":
@@ -399,10 +470,14 @@ class JobObject:
             self.close()
             raise JobError("SetInformationJobObject failed (win32 error %d)" % err)
 
+    def _require_open(self, what):
+        if self.close_state != "open" or self.handle is None:
+            raise JobError("%s on a job whose close state is %r"
+                           % (what, self.close_state))
+
     def assign(self, process_handle):
         """Put an already-created (still suspended) process into the job."""
-        if self.handle is None:
-            raise JobError("AssignProcessToJobObject on a closed job")
+        self._require_open("AssignProcessToJobObject")
         if _FORCE_WIN32_FAILURE == "assign":
             raise JobError("AssignProcessToJobObject failed (forced for test)")
 
@@ -413,8 +488,8 @@ class JobObject:
         _stats["jobs_assigned"] += 1
 
     def terminate(self):
-        if self.handle is None:
-            return False
+        """Terminate every process in the job. Only the owner may call this."""
+        self._require_open("TerminateJobObject")
         if _FORCE_WIN32_FAILURE == "terminate":
             raise JobError("TerminateJobObject failed (forced for test)")
         ok = self._kernel32.TerminateJobObject(self.handle, 1)
@@ -424,16 +499,54 @@ class JobObject:
         _stats["job_terminations"] += 1
         return True
 
+    def active_processes(self):
+        """Processes the kernel still counts in this job."""
+        self._require_open("QueryInformationJobObject")
+        info = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+        returned = wintypes.DWORD()
+        ok = self._kernel32.QueryInformationJobObject(
+            self.handle, JobObjectBasicAccountingInformation,
+            ctypes.byref(info), ctypes.sizeof(info), ctypes.byref(returned))
+        if not ok:
+            raise JobError("QueryInformationJobObject failed (win32 error %d)"
+                           % ctypes.get_last_error())
+        return int(info.ActiveProcesses)
+
+    def wait_empty(self, milliseconds, poll_ms=10):
+        """Wait until the kernel reports no active process in the job."""
+        import time
+        deadline = time.monotonic() + milliseconds / 1000.0
+        while True:
+            active = self.active_processes()
+            if active == 0:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(poll_ms / 1000.0)
+
     def close(self):
-        """Close the job handle. Returns True only if the close succeeded."""
-        if self.handle is None:
+        """Close the job handle. True only when CloseHandle succeeded.
+
+        A second call after a failure returns False (never True) and does not
+        call CloseHandle again.
+        """
+        if self.close_state == "closed":
             return True
-        handle = self.handle
-        ok = _close(self._kernel32, handle, "job")
-        # The handle is invalid after CloseHandle whether or not it succeeded.
-        # Treating it as open would invite a double close.
-        self.handle = None
-        self.closed = ok
+        if self.close_state == "failed":
+            return False
+        if self.handle is None:
+            raise JobError("job close state is 'open' but the handle is null")
+
+        ok = _close(self._kernel32, self.handle, "job")
+        if ok:
+            self.handle = None
+            self.close_state = "closed"
+            self.closed = True
+        else:
+            self.close_state = "failed"
+            self.closed = False
+            failures = _stats["close_failures"]
+            self.close_error = failures[-1] if failures else None
         return ok
 
     def __enter__(self):
@@ -451,17 +564,78 @@ def _environment_block(env):
     return "\0".join(seen[k] for k in sorted(seen)) + "\0\0"
 
 
+def _note(exc, text):
+    """Attach a cleanup failure to the original exception without replacing it."""
+    print("ERROR: %s" % text, file=sys.stderr)
+    if hasattr(exc, "add_note"):
+        exc.add_note(text)
+    else:
+        setattr(exc, "cleanup_error", text)
+
+
+def _abort_child(k, job, owns_job, pid, process_handle, reason):
+    """Terminate the child, and its tree only when this module owns the job.
+
+    An external job belongs to the caller. Terminating it could kill processes
+    the caller put there, so it is never touched: only the root is terminated,
+    and the caller is told that descendants may remain. The campaign owns its
+    job, so its path always terminates the tree.
+    """
+    job_problem = None
+    if owns_job:
+        try:
+            job.terminate()
+        except JobError as exc:
+            job_problem = "TerminateJobObject failed: %s" % exc
+        else:
+            try:
+                if not job.wait_empty(EXIT_WAIT_MS):
+                    job_problem = ("the job still reports active processes after "
+                                   "TerminateJobObject")
+            except JobError as exc:
+                job_problem = "could not query the job after termination: %s" % exc
+    else:
+        _stats["external_job_untouched"] += 1
+
+    _ensure_exit(k, pid, process_handle, reason)
+    if not owns_job:
+        raise JobError(
+            "the external job was supplied by the caller and was not "
+            "terminated; only the root (pid %d) was killed. Descendants may "
+            "remain in the caller's job" % pid)
+    if job_problem:
+        _stats["termination_failures"].append(
+            {"pid": pid, "reason": reason, "job": job_problem})
+        raise JobError("%s (pid %d); closing the job will kill the remaining "
+                       "members" % (job_problem, pid))
+
+
 def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
                  on_spawned=None):
     """Start cmd in a job, wait, and kill the tree on timeout.
 
-    Returns the child's exit code. Raises JobError if the job cannot be
-    established: in that case the child is terminated before the exception
-    leaves, so no measurement is taken without containment and no suspended
-    process is left behind.
+    Ownership contract:
 
-    `on_spawned(pid)` is called as soon as the pid is known, which lets a test
-    track the process tree even when a later step fails.
+      * job=None: this function creates the job, owns it, terminates it on any
+        failure after the child exists, waits for the kernel to report no active
+        process, and closes it. Killing the tree is this function's job.
+      * job=<JobObject>: the caller owns the job. This function assigns the child
+        and never calls TerminateJobObject on it, because the job may contain
+        processes the caller owns. On failure only the root is terminated; the
+        exception says that descendants may remain, and closing the job (the
+        caller's decision) is what kills them.
+
+    The child is created suspended, assigned while it has executed no
+    instruction, and only then resumed.
+
+    Returns the child's exit code. Every failure after CreateProcessW succeeds
+    goes through cleanup: the root is terminated, its exit is confirmed, and
+    only then are handles closed. A failure to close a handle is raised after
+    the child is gone; it is never hidden.
+
+    `on_spawned(pid)` is called as soon as the pid is known. If it raises, the
+    child is still terminated: the callback runs inside the same cleanup scope
+    as the rest of the spawn.
     """
     kernel32 = kernel32 or _bind_kernel32()
     owns_job = job is None
@@ -470,9 +644,14 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
 
     info = _PROCESS_INFORMATION()
     nul_handles = []
-    created = False
-    pid = None
     attribute = None
+    created = False
+    reaped = False
+    aborted = False
+    pid = None
+    close_before = len(_stats["close_failures"])
+    outcome = None
+
     try:
         nul_handles = _open_nul_handles(kernel32)
 
@@ -499,16 +678,17 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
             raise JobError("CreateProcessW failed (win32 error %d)"
                            % ctypes.get_last_error())
 
+        # From this point the child exists. Everything below, including the
+        # handle checks and on_spawned(), runs inside the cleanup scope.
         created = True
         pid = int(info.dwProcessId)
-        if not info.hProcess or not info.hThread:
-            raise JobError("CreateProcessW returned no process or thread handle")
-        if on_spawned is not None:
-            on_spawned(pid)
 
         try:
-            # The child is suspended: it has executed no instruction, so it
-            # cannot have spawned anything outside the job.
+            if not info.hProcess or not info.hThread:
+                raise JobError("CreateProcessW returned no process or thread handle")
+            if on_spawned is not None:
+                on_spawned(pid)
+
             job.assign(info.hProcess)
 
             if _FORCE_WIN32_FAILURE == "resume":
@@ -519,16 +699,33 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
                                % ctypes.get_last_error())
 
             wait_ms = max(1, int(timeout_seconds * 1000))
-            result = kernel32.WaitForSingleObject(info.hProcess, wait_ms)
+            if _FORCE_WIN32_FAILURE == "wait_failed":
+                result, wait_error = WAIT_FAILED, 1450
+                _stats["wait_failures"].append({
+                    "what": "measurement wait", "handle": int(info.hProcess),
+                    "win32_error": wait_error, "forced": True})
+            else:
+                result, wait_error = _wait_result(kernel32, info.hProcess,
+                                                  wait_ms, "measurement wait")
 
             if result == WAIT_TIMEOUT:
-                job.terminate()
-                if not _wait_gone(kernel32, info.hProcess, EXIT_WAIT_MS):
-                    raise JobError(
-                        "the process tree (pid %d) did not exit within %d ms of "
-                        "TerminateJobObject" % (pid, EXIT_WAIT_MS))
-                raise TimeoutError("timed out after %ss" % timeout_seconds)
+                timeout_error = TimeoutError("timed out after %ss" % timeout_seconds)
+                if created and not reaped and not aborted:
+                    aborted = True
+                    try:
+                        _abort_child(kernel32, job, owns_job, pid, info.hProcess,
+                                     "timeout")
+                    except BaseException as cleanup_error:
+                        _note(timeout_error,
+                              "cleanup after the timeout also failed; pid %s may "
+                              "still be running: %s" % (pid, cleanup_error))
+                raise timeout_error
 
+            if result == WAIT_FAILED:
+                raise JobError(
+                    "WaitForSingleObject failed (win32 error %d); the wait "
+                    "outcome is unknown, so it is not treated as a timeout"
+                    % wait_error)
             if result != WAIT_OBJECT_0:
                 raise JobError("WaitForSingleObject returned 0x%X" % result)
 
@@ -536,27 +733,18 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
             if not kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code)):
                 raise JobError("GetExitCodeProcess failed (win32 error %d)"
                                % ctypes.get_last_error())
-            return code.value
+            reaped = True
+            outcome = code.value
         except BaseException as exc:
-            # Anything that goes wrong after the child exists must leave no
-            # process behind. This covers assign failure, resume failure and
-            # every other exception raised in this block.
-            #
-            # If the cleanup itself fails, the original exception is still what
-            # the caller sees, but the leaked pid is attached to it as a note so
-            # it cannot be lost. Python 3.11+ has add_note; the attribute is the
-            # fallback for older interpreters.
-            if created:
+            if created and not reaped and not aborted:
                 try:
-                    _ensure_exit(kernel32, pid, info.hProcess, "spawn failure")
-                except JobError as cleanup_error:
-                    detail = ("cleanup after the original failure also failed; "
-                              "pid %s may still be running: %s" % (pid, cleanup_error))
-                    print("ERROR: %s" % detail, file=sys.stderr)
-                    if hasattr(exc, "add_note"):
-                        exc.add_note(detail)
-                    else:
-                        exc.cleanup_error = cleanup_error
+                    _abort_child(kernel32, job, owns_job, pid, info.hProcess,
+                                 "spawn failure")
+                except BaseException as cleanup_error:
+                    _note(exc, "cleanup after the original failure also failed; "
+                               "pid %s may still be running: %s"
+                               % (pid, cleanup_error))
+                aborted = True
             raise
     finally:
         if attribute is not None:
@@ -569,52 +757,182 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
         if owns_job:
             job.close()
 
+    new_close_failures = _stats["close_failures"][close_before:]
+    if new_close_failures:
+        raise JobError(
+            "%d handle(s) could not be closed after the child exited: %s"
+            % (len(new_close_failures),
+               "; ".join("%s (handle %s, win32 error %s)"
+                         % (f.get("what"), f.get("handle"), f.get("win32_error"))
+                         for f in new_close_failures)))
+    return outcome
 
-def find_descendants(root_pid):
-    """PIDs that descend from root_pid, by ParentProcessId."""
-    ps = ("Get-CimInstance Win32_Process | "
-          "Select-Object ProcessId, ParentProcessId, Name | ConvertTo-Json -Depth 2")
+
+_WMI_DATE = None
+
+
+def _wmi_created_ms(value):
+    """CreationDate from CIM JSON: /Date(ms)/, an int, or None."""
+    global _WMI_DATE
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if not isinstance(value, str):
+        return None
+    if _WMI_DATE is None:
+        import re
+        _WMI_DATE = re.compile(r"/Date\((\d+)(?:[+-]\d+)?\)/")
+    match = _WMI_DATE.search(value)
+    return int(match.group(1)) if match else None
+
+
+def process_creation_time(pid, kernel32=None):
+    """Creation time of pid in milliseconds since the Unix epoch.
+
+    Used to tell a real descendant from an unrelated process that reused a
+    dead parent's PID. Raises JobError when the time cannot be read.
+    """
+    k = kernel32 or _bind_kernel32()
+    handle = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        raise JobError("OpenProcess(%d) failed (win32 error %d)"
+                       % (pid, ctypes.get_last_error()))
     try:
-        p = subprocess.run(
+        creation = wintypes.FILETIME()
+        exit_time = wintypes.FILETIME()
+        kernel = wintypes.FILETIME()
+        user = wintypes.FILETIME()
+        if not k.GetProcessTimes(handle, ctypes.byref(creation),
+                                 ctypes.byref(exit_time),
+                                 ctypes.byref(kernel), ctypes.byref(user)):
+            raise JobError("GetProcessTimes(%d) failed (win32 error %d)"
+                           % (pid, ctypes.get_last_error()))
+        ticks = ((creation.dwHighDateTime << 32) | creation.dwLowDateTime)
+        return (ticks - 116444736000000000) // 10000
+    finally:
+        # Not counted in handles_closed: this helper handle is not part of a
+        # measurement's six-handle contract.
+        if not k.CloseHandle(handle):
+            _stats["close_failures"].append({
+                "what": "process_time", "handle": int(handle),
+                "win32_error": ctypes.get_last_error()})
+            print("WARNING: could not close the GetProcessTimes handle for pid %d"
+                  % pid, file=sys.stderr)
+
+
+def _list_processes():
+    ps = ("Get-CimInstance Win32_Process | "
+          "Select-Object ProcessId, ParentProcessId, Name, CreationDate | "
+          "ConvertTo-Json -Depth 2")
+    try:
+        return subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps],
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=120)
     except OSError as exc:
-        raise JobError("could not list processes to find descendants of %d: %s"
-                       % (root_pid, exc))
+        raise JobError("could not list processes: %s" % exc)
     except subprocess.TimeoutExpired:
-        raise JobError("listing processes to find descendants of %d timed out"
-                       % root_pid)
-    if p.returncode != 0:
+        raise JobError("listing processes timed out")
+
+
+def find_descendants(root_pid, root_created=None, known=None, runner=None):
+    """PIDs that descend from root_pid, by ParentProcessId and creation order.
+
+    `known` is the accumulated membership from earlier calls: a dict of
+    pid -> creation-ms. It lets a grandchild whose intermediate parent has
+    already exited still be attributed, because the intermediate was observed
+    while it was alive. Entries in `known` are trusted as members; pass only
+    the root and PIDs this function returned.
+
+    Limits, stated rather than hidden:
+
+      * An intermediate that was never observed while alive cannot be linked:
+        its child's ParentProcessId points at a PID with no known creation
+        time. The function does not guess. Poll repeatedly and pass `known` to
+        close that window.
+      * PID reuse is rejected when both creation times are known: a child
+        created before its claimed parent cannot be that parent's child.
+      * The root is never returned as its own descendant.
+      * A process listing that fails, returns null, returns an empty array, or
+        is not valid JSON raises JobError. "Cannot verify" is never reported as
+        "no descendants".
+
+    Returns a list of {"pid", "name", "created"} dicts.
+    """
+    root_pid = int(root_pid)
+    if known is None:
+        known = {}
+    if root_created is not None:
+        known[int(root_pid)] = int(root_created)
+
+    p = (runner or _list_processes)()
+    if getattr(p, "returncode", 0) != 0:
         raise JobError(
-            "process listing for descendants of %d failed (rc=%d): %s"
-            % (root_pid, p.returncode, (p.stderr or "").strip()[:200]))
+            "process listing failed (rc=%s): %s"
+            % (getattr(p, "returncode", "?"),
+               (getattr(p, "stderr", "") or "").strip()[:200]))
+
+    import json
+    text = getattr(p, "stdout", "") or ""
     try:
-        import json
-        procs = json.loads(p.stdout or "[]")
+        procs = json.loads(text)
     except ValueError:
-        # An unreadable snapshot is not "no descendants": saying so would make
-        # the leak test pass for the wrong reason.
-        raise JobError(
-            "process listing for descendants of %d was not JSON: %r"
-            % (root_pid, (p.stdout or "")[:200]))
+        raise JobError("process listing was not JSON: %r" % text[:200])
+
+    if procs is None:
+        raise JobError("process listing was JSON null, not a process array")
     if isinstance(procs, dict):
         procs = [procs]
+    if not isinstance(procs, list):
+        raise JobError("process listing was %s, not an array"
+                       % type(procs).__name__)
+    if not procs:
+        # The query has no filter, so at least PowerShell itself must appear.
+        # An empty array means the listing did not work, not "no processes".
+        raise JobError("process listing was empty; cannot verify descendants")
+
+    records = []
+    for proc in procs:
+        if not isinstance(proc, dict):
+            raise JobError("process listing entry is not an object: %r"
+                           % (proc,))
+        pid = proc.get("ProcessId")
+        ppid = proc.get("ParentProcessId")
+        if not isinstance(pid, int) or not isinstance(ppid, int):
+            raise JobError("process listing entry has no integer pid/parent: %r"
+                           % (proc,))
+        created = _wmi_created_ms(proc.get("CreationDate"))
+        records.append({"pid": pid, "parent": ppid,
+                        "name": proc.get("Name"),
+                        "created": created})
 
     children = {}
-    for proc in procs:
-        children.setdefault(proc.get("ParentProcessId"), []).append(proc)
+    for record in records:
+        children.setdefault(record["parent"], []).append(record)
 
+    # known members are trusted: start from them so a descendant observed in a
+    # previous snapshot is still walked after its own parent has exited.
+    seen = set(known) | {root_pid}
+    pending = list(seen)
     found = []
-    stack = [root_pid]
-    seen = set()
-    while stack:
-        parent = stack.pop()
+    while pending:
+        parent = pending.pop()
+        parent_created = known.get(parent)
         for child in children.get(parent, []):
-            child_pid = child.get("ProcessId")
-            if child_pid in seen:
+            pid = child["pid"]
+            if pid == root_pid or pid in seen:
                 continue
-            seen.add(child_pid)
-            found.append((child_pid, child.get("Name")))
-            stack.append(child_pid)
+            created = child["created"]
+            if parent_created is not None and created is not None \
+                    and created < parent_created:
+                # The PID was reused by a process created before the parent.
+                continue
+            seen.add(pid)
+            known[pid] = created
+            found.append({"pid": pid, "name": child["name"],
+                          "created": created})
+            pending.append(pid)
+
+    found.sort(key=lambda item: item["pid"])
     return found

@@ -30,11 +30,15 @@ REFERENCE = os.path.join(os.path.dirname(HERE),
                          "20261122-1944_236ゲート改定", "campaign236_c2.csv")
 results = []
 
-EXE_SHA = "574b1f46694d4a4d"
-FX_SHA = ("device_settings.xml=a101915f8ae34a1b;"
-          "learned_state.xml=af93fe777ff9ef59;"
-          "noise_shaper_learn.xml=556068237729cb42")
+EXE_SHA = "0123456789abcdef"
+DEVICE = "a101915f8ae34a1b"
+LEARNED = "af93fe777ff9ef59"
+NOISE = "556068237729cb42"
+FX_SHA = ("device_settings.xml=%s;learned_state.xml=%s;"
+          "noise_shaper_learn.xml=%s" % (DEVICE, LEARNED, NOISE))
 RUN_ID = "campaign3-test"
+FIXTURE_MAP = {"device_settings.xml": DEVICE, "learned_state.xml": LEARNED,
+               "noise_shaper_learn.xml": NOISE}
 
 
 def record(name, ok, detail=""):
@@ -42,19 +46,44 @@ def record(name, ok, detail=""):
     return ok
 
 
-def good_row(round_idx, pos, cond, s2):
+def reference_medians():
+    """The reference's per-condition S2/S4 medians.
+
+    The good CSV is built from these, so the judge's gates are genuinely
+    passable. A fixed 550.0 happened to be close, but it produced drift and the
+    old test accepted any rc; this makes PASS the expected verdict.
+    """
+    import csv
+    import statistics
+    with io.open(REFERENCE, encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    out = {}
+    for cond in CONDS:
+        for column in ("S2", "S4"):
+            values = [float(r[column]) for r in rows if r["cond"] == cond]
+            out[(cond, column)] = statistics.median(values)
+    return out
+
+
+def good_row(round_idx, pos, cond, s2, s4):
     vals = {
         "round": str(round_idx), "pos": str(pos), "cond": cond,
-        "S1": "1700.0", "S2": "%.1f" % s2, "S3": "400.0", "S4": "30.0",
+        "S1": "1700.0", "S2": "%.1f" % s2, "S3": "400.0", "S4": "%.1f" % s4,
         "S2_noise": "3.9", "S2_close": "0.0", "S2_file": "0.1", "S2_parse": "0.4",
         "S2_init": "500.0", "S2_prep": "50.0", "S2_channel": "0.0",
         "S2_restore": "15.0", "S2_final_rebuild": "30.0",
         "S2_cpu": "300.0", "init_cpu": "280.0",
         "nsl": "0", "nsl_sha": "", "ls": "0", "ls_sha": "",
-        "ds_sha": "a101915f8ae34a1b",
+        "ds_sha": DEVICE,
         "run_id": RUN_ID, "exe_sha": EXE_SHA, "fixtures_sha": FX_SHA,
         "wall_s": "2.10",
     }
+    if cond in ("E2", "E3"):
+        vals["nsl"] = "278394"
+        vals["nsl_sha"] = NOISE
+    if cond in ("E1", "E3"):
+        vals["ls"] = "850"
+        vals["ls_sha"] = LEARNED
     return ",".join(vals[c] for c in COLS)
 
 
@@ -65,19 +94,21 @@ def write_case(name, lines):
 
 
 def build_good(rounds=20):
+    med = reference_medians()
     lines = [",".join(COLS)]
-    n = 0
-    for r in range(1, rounds + 1):
-        for pos, cond in enumerate(CONDS, 1):
-            n += 1
-            lines.append(good_row(r, pos, cond, 550.0 + n * 0.7))
+    for r in range(rounds):
+        order = campaign3.SQUARE[campaign3.ROW_ORDER[r]]
+        for pos, idx in enumerate(order, 1):
+            cond = CONDS[idx]
+            lines.append(good_row(r + 1, pos, cond, med[(cond, "S2")],
+                                  med[(cond, "S4")]))
     return lines
 
 
 def expect_reject(name, path, needle, rounds=20):
     """validate_csv must refuse the file and say why."""
     try:
-        campaign3.validate_csv(path, rounds)
+        campaign3.validate_csv(path, rounds, FIXTURE_MAP)
         return record(name, False, "validator accepted a bad CSV")
     except campaign3.SettingsError as exc:
         message = str(exc)
@@ -112,7 +143,7 @@ def main():
     good = build_good()
     p = write_case("good.csv", good)
     try:
-        rows = campaign3.validate_csv(p, 20)
+        rows = campaign3.validate_csv(p, 20, FIXTURE_MAP)
         record("well-formed CSV accepted", rows == 80, "rows=%d" % rows)
     except Exception as exc:
         record("well-formed CSV accepted", False, str(exc)[:120])
@@ -121,7 +152,8 @@ def main():
     expect_reject("empty CSV rejected", write_case("empty.csv", [""]), "CSV is empty")
     expect_reject("header-only CSV rejected", write_case("hdr.csv", [",".join(COLS)]),
                   "has 0 data rows")
-    short = [",".join(COLS)] + [good_row(1, i, CONDS[i % 4], 550 + i) for i in range(1, 40)]
+    # a valid prefix: 39 rows in the right order, so only the row count is wrong
+    short = good[:40]
     expect_reject("too few rows rejected", write_case("short.csv", short), "expected 80")
 
     missing_col = [l.replace(",S3,", ",", 1) for l in good]
@@ -157,7 +189,7 @@ def main():
     zero_ok = patch_row(good, 1, "S2_close", "0.0")
     zero_ok = patch_row(zero_ok, 1, "S2_channel", "0.0")
     try:
-        campaign3.validate_csv(write_case("zero-ok.csv", zero_ok), 20)
+        campaign3.validate_csv(write_case("zero-ok.csv", zero_ok), 20, FIXTURE_MAP)
         record("a legitimately zero interval is accepted", True, "S2_close/S2_channel")
     except campaign3.SettingsError as exc:
         record("a legitimately zero interval is accepted", False, str(exc)[:80])
@@ -181,7 +213,7 @@ def main():
         parts[COLS.index("cond")] = "E0"
         unbal.append(",".join(parts))
     expect_reject("unbalanced conditions rejected", write_case("unbal.csv", unbal),
-                  "expected 20")
+                  "campaign order")
 
     # ---- provenance inside validate_csv
     expect_reject("empty run_id rejected",
@@ -194,9 +226,68 @@ def main():
                   write_case("nofx.csv", patch_row(good, 1, "fixtures_sha", "")),
                   "empty fixtures_sha")
 
+    # ---- stricter structure: numeric formats, order, per-row provenance
+    expect_reject("a non-integer round is rejected",
+                  write_case("roundfrac.csv", patch_row(good, 1, "round", "1.0")),
+                  "non-integer round")
+    expect_reject("a zero-padded position is rejected",
+                  write_case("pospad.csv", patch_row(good, 1, "pos", "05")),
+                  "non-integer pos")
+
+    swapped = patch_row(good, 1, "cond", "E1")
+    swapped = patch_row(swapped, 2, "cond", "E0")
+    expect_reject("a condition outside the campaign order is rejected",
+                  write_case("order.csv", swapped), "campaign order")
+
+    wrong_fx = patch_row(good, 3, "nsl_sha", "ffffffffffffffff")
+    expect_reject("a row with the wrong fixture hash is rejected",
+                  write_case("rowfx.csv", wrong_fx), "expected")
+
+    wrong_ds = patch_row(good, 1, "ds_sha", "ffffffffffffffff")
+    expect_reject("a row with the wrong device hash is rejected",
+                  write_case("rowds.csv", wrong_ds), "ds_sha")
+
+    mixed_run = patch_row(good, 1, "run_id", "another-run")
+    expect_reject("a row that changes the run id is rejected",
+                  write_case("mixedrun.csv", mixed_run), "provenance must be")
+
+    # a quoted field with commas is one field, not extra columns
+    import io as _io
+    import csv as _csv
+    quoted = [",".join(COLS)]
+    for line in good[1:]:
+        parts = line.split(",")
+        parts[COLS.index("run_id")] = "run,with,commas"
+        buf = _io.StringIO()
+        _csv.writer(buf, lineterminator="\n").writerow(parts)
+        quoted.append(buf.getvalue().rstrip("\n"))
+    try:
+        n = campaign3.validate_csv(write_case("quoted.csv", quoted), 20, FIXTURE_MAP)
+        record("a quoted field with commas is read as one field", n == 80,
+               "rows=%d" % n)
+    except campaign3.SettingsError as exc:
+        record("a quoted field with commas is read as one field", False,
+               str(exc)[:90])
+
     # ---- the judge
-    rc, out, err = judge(p)
-    record("judge accepts a well-formed CSV", rc in (0, 1, 2), "rc=%d" % rc)
+    rc, out, err = judge(p, "--expect-exe", EXE_SHA,
+                         "--expect-fixtures", FX_SHA,
+                         "--expect-run-id", RUN_ID, "--expect-rows", "20")
+    record("judge accepts a well-formed CSV", rc == 0, "rc=%d" % rc)
+    record("the verdict is PASS", "VERDICT: PASS" in err,
+           (err or "").strip().splitlines()[-1] if (err or "").strip() else "no verdict")
+    def gate_is_pass(text, label):
+        for line in text.splitlines():
+            if label in line:
+                rest = line.split(label, 1)[1]
+                return "PASS" in rest and "FAIL" not in rest and "UNDECIDED" not in rest
+        return False
+
+    record("the median gate is PASS",
+           gate_is_pass(out, "campaign medians differ <= 10%"), "gate line missing")
+    record("the per-row fixture gate is PASS",
+           gate_is_pass(out, "each row used the declared fixtures"),
+           "fixture gate missing")
 
     # an explicit expectation that does not match is a FAIL, not a pass
     rc, out, err = judge(p, "--expect-exe", "deadbeefdeadbeef")
@@ -209,9 +300,10 @@ def main():
     # header check in validate_csv, and the judge never sees it in a real run.
     rc, out, err = judge(os.path.join(SANDBOX, "badhdr.csv"))
     record("judge's gate does not depend on S2_final_rebuild",
-           rc in (1, 2) and "S2 E2 median" in out, "rc=%d" % rc)
+           rc == 0 and "VERDICT: PASS" in err and "S2 E2 median" in out,
+           "rc=%d" % rc)
     try:
-        campaign3.validate_csv(os.path.join(SANDBOX, "badhdr.csv"), 20)
+        campaign3.validate_csv(os.path.join(SANDBOX, "badhdr.csv"), 20, FIXTURE_MAP)
         record("validate_csv refuses the renamed header", False, "accepted it")
     except campaign3.SettingsError as exc:
         record("validate_csv refuses the renamed header",
