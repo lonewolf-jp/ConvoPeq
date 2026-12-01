@@ -23,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # Every file whose behaviour shapes a campaign-3 result.
 SCRIPTS = (
     "campaign3.py",
+    "win_job.py",
     "judge_campaign3.py",
     "verify_provenance.py",
     "instrument_c3.py",
@@ -36,6 +37,9 @@ TESTS = (
     "test_csv_and_judge.py",
     "test_verify_provenance.py",
     "test_process_failures.py",
+    "test_job_object.py",
+    "test_success_path.py",
+    "test_abnormal_exit.py",
 )
 
 
@@ -130,12 +134,17 @@ def main():
             "sha16_expected": s["fixtures"][name],
         }
 
+    # environment.json is not hashed into itself: that would be circular. It
+    # names the commit and the script hashes; the file's own sha256 belongs in
+    # the report, computed afterwards.
     for name in SCRIPTS:
         p = os.path.join(HERE, name)
         env["scripts"][name] = {
             "sha256": sha256(p) if os.path.isfile(p) else None,
             "bytes": os.path.getsize(p) if os.path.isfile(p) else None,
         }
+    env["self_hashing"] = ("environment.json is excluded from scripts{}; its own "
+                           "sha256 is recorded in phase-a-report.md")
 
     for name in TESTS:
         p = os.path.join(HERE, name)

@@ -34,8 +34,13 @@ def run(args, timeout=300):
     return p.returncode, (p.stdout or ""), (p.stderr or "")
 
 
-def expect_stop(name, args, must_mention=None, timeout=300):
-    """The runner must exit 2 with a STOP line naming the expected reason."""
+def expect_stop(name, args, must_mention=None, timeout=300, no_traceback=True):
+    """The runner must exit 2 with a STOP line naming the expected reason.
+
+    The output inspected is the one produced by THIS call. Reading a previous
+    test's out/err would check the wrong process, and a traceback in the run
+    under test would go unnoticed.
+    """
     rc, out, err = run(args, timeout=timeout)
     combined = out + err
     ok = rc == 2
@@ -46,6 +51,9 @@ def expect_stop(name, args, must_mention=None, timeout=300):
             detail += " but no %r in output" % must_mention
         else:
             detail += " (%s)" % must_mention
+    if ok and no_traceback and "Traceback" in combined:
+        ok = False
+        detail += " but the run printed a traceback"
     if not ok:
         detail += " | " + combined.strip().replace("\n", " ")[:240]
     return record(name, ok, detail)
@@ -193,8 +201,11 @@ def main():
     p = fresh_settings(out_csv=os.path.join(blocker, "c3.csv"))
     expect_stop("output parent is a file", ["--settings", p, "--check"],
                 "cannot create")
+    # expect_stop already checked this run's own output for a traceback; this
+    # case states it explicitly so the intent is visible
+    rc, out, err = run(["--settings", p, "--check"])
     record("no traceback on an unusable output path",
-           "Traceback" not in (out + err), "")
+           rc == 2 and "Traceback" not in (out + err), "rc=%d" % rc)
 
     # ---- E. judge inputs
     expect_stop("missing reference CSV",

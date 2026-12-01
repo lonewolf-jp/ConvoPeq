@@ -42,6 +42,8 @@ import subprocess
 import sys
 import tempfile
 
+import win_job
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # The formal judge for campaign 3. There is no fallback: a settings file that
@@ -93,6 +95,20 @@ INTERVALS = {
 # QPC reads. Campaign 2 records 0.0 for both in all 80 rows. Every other interval
 # must be strictly positive; zero there means the marks did not bracket any work.
 ZERO_ALLOWED = frozenset(("S2_close", "S2_channel"))
+
+# CPU intervals are thread-time, not wall time. A thread that does almost no
+# work in the span can legitimately accrue 0.00 ms, so these may be zero. They
+# are not "missing": a missing mark is caught before the row is built.
+CPU_FIELDS = frozenset(("S2_cpu", "init_cpu"))
+
+# Values below 0.05 ms are written with three decimals so a real sub-0.1 ms
+# interval does not become "0.0" and then be rejected as a missing timing.
+# Everything else keeps the one decimal campaigns 1 and 2 used, so the columns
+# stay comparable.
+def _fmt_ms(value):
+    if 0.0 < value < 0.05:
+        return "%.3f" % value
+    return "%.1f" % value
 
 REQUIRED_SETTINGS = (
     "campaign_id",
@@ -425,136 +441,29 @@ def run_once(s, cond, round_idx, pos, qpc_per_ms):
     return row
 
 
-def _kill_tree(pid):
-    """Terminate a process and every descendant, on Windows."""
-    try:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-
 def run_measured(cmd, env, timeout_seconds, cond, round_idx, pos):
-    """Run one measurement, killing the whole process tree if it overruns.
+    """Run one measurement with its whole process tree inside a job object.
 
-    `subprocess.run(timeout=...)` kills only the direct child. A measurement
-    binary that starts a helper leaves the helper running, and it would then be
-    competing with the next measurement. The child is put in a Windows Job Object
-    with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, so closing the job takes the whole
-    tree down; taskkill /T is a second pass for anything that escaped.
+    The child is created suspended, assigned to the job while it has executed no
+    instruction, and only then resumed (see win_job). A timeout terminates the
+    job; taskkill is not used and not needed. If the job cannot be established
+    the child is never started, so no measurement is taken without containment.
     """
-    job = None
     try:
-        if hasattr(subprocess, "CREATE_NO_WINDOW"):
-            job = _JobObject()
-        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
-        if job is not None:
-            job.assign(proc.pid)
-        try:
-            proc.wait(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            _kill_tree(proc.pid)
-            if job is not None:
-                job.terminate()
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=30)
-            raise MeasurementError(
-                "measurement timed out after %ss (cond=%s round=%d pos=%d). "
-                "The process tree was terminated; a timeout is not a measurement."
-                % (timeout_seconds, cond, round_idx + 1, pos + 1))
-        return proc.returncode
+        return win_job.spawn_in_job(cmd, env, timeout_seconds)
+    except TimeoutError:
+        raise MeasurementError(
+            "measurement timed out after %ss (cond=%s round=%d pos=%d). "
+            "The job object terminated the process tree; a timeout is not a "
+            "measurement." % (timeout_seconds, cond, round_idx + 1, pos + 1))
+    except win_job.JobError as exc:
+        raise MeasurementError(
+            "process containment failed (cond=%s round=%d pos=%d): %s. "
+            "The measurement was not taken." % (cond, round_idx + 1, pos + 1, exc))
     except OSError as exc:
         raise MeasurementError(
             "could not start the measurement process (cond=%s round=%d pos=%d): %s"
             % (cond, round_idx + 1, pos + 1, exc))
-    finally:
-        if job is not None:
-            job.close()
-
-
-class _JobObject:
-    """A Windows job object that kills its members when the handle closes."""
-
-    def __init__(self):
-        import ctypes
-        from ctypes import wintypes
-
-        self._ctypes = ctypes
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
-        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
-                ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
-                ("LimitFlags", wintypes.DWORD),
-                ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t),
-                ("ActiveProcessLimit", wintypes.DWORD),
-                ("Affinity", ctypes.c_size_t),
-                ("PriorityClass", wintypes.DWORD),
-                ("SchedulingClass", wintypes.DWORD),
-            ]
-
-        class IO_COUNTERS(ctypes.Structure):
-            _fields_ = [
-                ("ReadOperationCount", ctypes.c_ulonglong),
-                ("WriteOperationCount", ctypes.c_ulonglong),
-                ("OtherOperationCount", ctypes.c_ulonglong),
-                ("ReadTransferCount", ctypes.c_ulonglong),
-                ("WriteTransferCount", ctypes.c_ulonglong),
-                ("OtherTransferCount", ctypes.c_ulonglong),
-            ]
-
-        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
-                ("IoInfo", IO_COUNTERS),
-                ("ProcessMemoryLimit", ctypes.c_size_t),
-                ("JobMemoryLimit", ctypes.c_size_t),
-                ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                ("PeakJobMemoryUsed", ctypes.c_size_t),
-            ]
-
-        self._kernel32 = kernel32
-        self._types = (JOBOBJECT_EXTENDED_LIMIT_INFORMATION,)
-        self.handle = kernel32.CreateJobObjectW(None, None)
-        if not self.handle:
-            raise OSError(ctypes.get_last_error(), "CreateJobObjectW failed")
-
-        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
-        ok = kernel32.SetInformationJobObject(
-            self.handle, 9,  # JobObjectExtendedLimitInformation
-            ctypes.byref(info), ctypes.sizeof(info))
-        if not ok:
-            err = ctypes.get_last_error()
-            kernel32.CloseHandle(self.handle)
-            self.handle = None
-            raise OSError(err, "SetInformationJobObject failed")
-
-    def assign(self, pid):
-        ctypes = self._ctypes
-        process = self._kernel32.OpenProcess(0x0100 | 0x0800, False, pid)  # SET_QUOTA|TERMINATE
-        if not process:
-            return  # the process may have already exited; nothing to contain
-        try:
-            self._kernel32.AssignProcessToJobObject(self.handle, process)
-        finally:
-            self._kernel32.CloseHandle(process)
-
-    def terminate(self):
-        if self.handle:
-            self._kernel32.TerminateJobObject(self.handle, 1)
-
-    def close(self):
-        if self.handle:
-            self._kernel32.CloseHandle(self.handle)
-            self.handle = None
 
 
 def validate_csv(path, rounds):
@@ -603,7 +512,13 @@ def validate_csv(path, rounds):
                 raise SettingsError("CSV row %d has a non-finite %s (%r)" % (n, f, rec[f]))
             if v < 0.0:
                 raise SettingsError("CSV row %d has a negative %s (%r)" % (n, f, rec[f]))
-            if v == 0.0 and f not in ZERO_ALLOWED and f not in ("nsl", "ls"):
+            # The zero rule matches the writer exactly: intervals that may be
+            # zero are the two adjacent-read spans and the CPU-thread spans;
+            # the file sizes may be zero when the condition carries no such
+            # fixture. Every other numeric column must be strictly positive,
+            # because a zero there means the marks did not bracket any work.
+            if v == 0.0 and f not in ZERO_ALLOWED and f not in CPU_FIELDS \
+                    and f not in ("nsl", "ls"):
                 raise SettingsError("CSV row %d has %s=%r; a missing mark is not a timing"
                                     % (n, f, rec[f]))
 
@@ -657,6 +572,55 @@ def do_dry_run(s):
     return 0
 
 
+def _write_row(fh, row):
+    fields = []
+    for col in COLUMNS:
+        value = row[col]
+        if isinstance(value, str):
+            fields.append(value)
+        elif col in ("nsl", "ls", "round", "pos"):
+            fields.append(str(value))
+        elif col == "wall_s":
+            fields.append("%.2f" % value)
+        else:
+            fields.append(_fmt_ms(value))
+    fh.write(",".join(fields) + "\n")
+
+
+def _unique_name(path):
+    """A free path next to `path`, never overwriting an existing record."""
+    if not os.path.exists(path):
+        return path
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = "%s.%s" % (path, stamp)
+    counter = 2
+    while os.path.exists(candidate):
+        candidate = "%s.%s-%d" % (path, stamp, counter)
+        counter += 1
+    return candidate
+
+
+def _preserve_partial(out, tmp_out, reason, completed):
+    """Move the unfinished CSV aside, keeping any earlier failure record.
+
+    Returns the path kept, or None. Never raises: a failure to preserve must not
+    replace the original exception with a second one.
+    """
+    if not os.path.exists(tmp_out):
+        return None
+    kept = _unique_name(out + ".incomplete")
+    try:
+        os.replace(tmp_out, kept)
+    except OSError as exc:
+        print("WARNING: could not preserve the partial CSV (%s); it remains at %s"
+              % (exc, tmp_out), file=sys.stderr)
+        return None
+    print("INCOMPLETE: %s" % reason, file=sys.stderr)
+    print("partial rows kept at %s (%d complete measurement(s))" % (kept, completed),
+          file=sys.stderr)
+    return kept
+
+
 def do_run(s):
     qpc_per_ms = _qpc_per_ms()
     rows = [SQUARE[i] for i in ROW_ORDER[:s["rounds"]]]
@@ -672,60 +636,94 @@ def do_run(s):
     fx_sha = fixtures_fingerprint(s)
 
     completed = 0
+    fh = None
     try:
+        # A stale .tmp is itself evidence of an interrupted run. Keep it.
         if os.path.exists(tmp_out):
-            os.remove(tmp_out)
-        with io.open(tmp_out, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(",".join(COLUMNS) + "\n")
-            fh.flush()
-            for r, order in enumerate(rows):
-                for pos, idx in enumerate(order):
-                    cond = CONDITIONS[idx]
-                    row = run_once(s, cond, r, pos, qpc_per_ms)
-                    row["run_id"] = s["campaign_id"]
-                    row["exe_sha"] = exe_sha
-                    row["fixtures_sha"] = fx_sha
-                    fields = []
-                    for col in COLUMNS:
-                        v = row[col]
-                        if isinstance(v, str):
-                            fields.append(v)
-                        elif col in ("nsl", "ls", "round", "pos"):
-                            fields.append(str(v))
-                        elif col == "wall_s":
-                            fields.append("%.2f" % v)
-                        else:
-                            fields.append("%.1f" % v)
-                    fh.write(",".join(fields) + "\n")
-                    fh.flush()
-                    completed += 1
-                    print("r%02d p%d %s S2=%7.1f  init=%6.1f restore=%5.1f final=%5.1f  %ss"
-                          % (r + 1, pos + 1, cond, row["S2"], row["S2_init"],
-                             row["S2_restore"], row["S2_final_rebuild"], row["_wall_s"]),
-                          flush=True)
+            kept = _unique_name(out + ".tmp.previous")
+            os.replace(tmp_out, kept)
+            print("NOTE: a stale .tmp was kept as %s" % kept, file=sys.stderr)
 
+        fh = io.open(tmp_out, "w", encoding="utf-8", newline="\n")
+        fh.write(",".join(COLUMNS) + "\n")
+        fh.flush()
+
+        for r, order in enumerate(rows):
+            for pos, idx in enumerate(order):
+                cond = CONDITIONS[idx]
+                row = run_once(s, cond, r, pos, qpc_per_ms)
+                row["run_id"] = s["campaign_id"]
+                row["exe_sha"] = exe_sha
+                row["fixtures_sha"] = fx_sha
+                _write_row(fh, row)
+                fh.flush()
+                completed += 1
+                print("r%02d p%d %s S2=%7.1f  init=%6.1f restore=%5.1f final=%5.1f  %ss"
+                      % (r + 1, pos + 1, cond, row["S2"], row["S2_init"],
+                         row["S2_restore"], row["S2_final_rebuild"], row["_wall_s"]),
+                      flush=True)
+
+        fh.close()
+        fh = None
         validate_csv(tmp_out, s["rounds"])
-    except SettingsError as exc:
-        # keep whatever was measured, but never let it pass as complete
-        if os.path.exists(tmp_out):
-            bad = out + ".incomplete"
-            if os.path.exists(bad):
-                os.remove(bad)
-            os.replace(tmp_out, bad)
-            print("INCOMPLETE: %s" % exc, file=sys.stderr)
-            print("partial rows kept at %s (%d complete measurement(s))"
-                  % (bad, completed), file=sys.stderr)
+    except (SettingsError, OSError, KeyboardInterrupt) as exc:
+        # Every path that leaves an unfinished file goes through the same
+        # preservation step: a bad measurement, a write failure, an interrupted
+        # run. The original exception is re-raised unchanged so the caller still
+        # sees why the run stopped.
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            fh = None
+        _preserve_partial(out, tmp_out, str(exc) or type(exc).__name__, completed)
         raise
 
-    os.replace(tmp_out, out)
+    try:
+        os.replace(tmp_out, out)
+    except OSError as exc:
+        _preserve_partial(out, tmp_out, "could not finalise the CSV: %s" % exc, completed)
+        raise SettingsError("could not finalise the CSV: %s" % exc)
+
     print("\nCSV validated and finalised: %s (%d rows)" % (out, s["rounds"] * 4))
     return 0
 
 
+def judge_inputs(s):
+    """Everything do_judge reads, checked before the judge is started.
+
+    --judge-only does not go through verify_inputs(), so a missing binary or a
+    missing reference would reach the judge as a traceback. They are checked
+    here instead, and reported as the same kind of input error.
+    """
+    missing = []
+    for label, path in (("measurement binary", s["exe"]),
+                        ("campaign-3 CSV", s["out_csv"]),
+                        ("reference CSV", s["reference_csv"]),
+                        ("judge script", JUDGE_SCRIPT)):
+        if not os.path.isfile(path):
+            missing.append("%s: %s" % (label, path))
+    if missing:
+        raise SettingsError("cannot judge, input not found - " + "; ".join(missing))
+
+    if not os.path.isdir(s["fixtures_dir"]):
+        raise SettingsError("cannot judge, fixtures directory not found: %s"
+                            % s["fixtures_dir"])
+    for name, expected in sorted(s["fixtures"].items()):
+        p = os.path.join(s["fixtures_dir"], name)
+        if not os.path.isfile(p):
+            raise SettingsError("cannot judge, fixture not found: %s" % p)
+        actual = sha16(p)
+        if actual != expected:
+            raise SettingsError(
+                "cannot judge, fixture %s no longer matches the campaign "
+                "definition: expected %s, found %s" % (name, expected, actual))
+
+
 def do_judge(s):
     """Judge the finished CSV. Provenance is verified, not assumed."""
-    if not os.path.isfile(s["out_csv"]):
-        raise SettingsError("no campaign-3 CSV to judge: %s" % s["out_csv"])
+    judge_inputs(s)
 
     expected_exe = sha16(s["exe"])
     expected_fx = fixtures_fingerprint(s)
@@ -735,8 +733,13 @@ def do_judge(s):
            "--expect-run-id", s["campaign_id"],
            "--expect-rows", str(s["rounds"])]
     print("command:", subprocess.list2cmdline(cmd))
-    proc = subprocess.run(cmd, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=600)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=600)
+    except subprocess.TimeoutExpired:
+        raise SettingsError("the judge did not finish within 600 s")
+    except OSError as exc:
+        raise SettingsError("could not start the judge: %s" % exc)
     print(proc.stdout)
     if proc.stderr:
         print(proc.stderr, file=sys.stderr)
@@ -780,7 +783,13 @@ def main():
         print("STOP: %s" % exc, file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        print("STOP: interrupted; no CSV was finalised", file=sys.stderr)
+        # do_run has already preserved the partial CSV by the time this is
+        # reached; nothing is finalised here.
+        print("STOP: interrupted. Any partial data is in a .incomplete file.",
+              file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print("STOP: filesystem error: %s" % exc, file=sys.stderr)
         return 2
 
 

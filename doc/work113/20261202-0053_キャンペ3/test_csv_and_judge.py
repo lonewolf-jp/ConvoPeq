@@ -254,6 +254,22 @@ def main():
     record("judge fails a row carrying the wrong fixture",
            rc == 1 and "must not carry" in out, "rc=%d" % rc)
 
+    # the three fixture columns are required, not optional
+    for column in ("ds_sha", "ls_sha", "nsl_sha"):
+        without = [",".join(v for i, v in enumerate(l.split(","))
+                            if i != COLS.index(column))
+                   for l in good]
+        rc, out, err = judge(write_case("no-%s.csv" % column, without),
+                             "--expect-fixtures", FX_SHA)
+        record("judge fails a CSV without the %s column" % column,
+               rc == 1 and "cannot be verified" in out, "rc=%d" % rc)
+
+    # a fixture definition that omits one of the three files
+    partial_fx = "device_settings.xml=a101915f8ae34a1b"
+    rc, out, err = judge(p, "--expect-fixtures", partial_fx)
+    record("judge fails an incomplete fixture definition",
+           rc == 1 and "is not defined" in out, "rc=%d" % rc)
+
     # missing inputs
     rc, out, err = judge(os.path.join(SANDBOX, "does-not-exist.csv"))
     record("judge reports a missing CSV as unusable input",

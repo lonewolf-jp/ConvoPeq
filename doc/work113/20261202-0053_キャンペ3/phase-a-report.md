@@ -1,401 +1,460 @@
-# Issue #252 キャンペーン 3 — Phase A 完了報告（再確定版）
+# Issue #252 キャンペーン 3 — Phase A 再確定報告（Job Object 修正版）
 
 作業日時: 2026-12-02 / 作業名称: キャンペ3
 作業環境: `C:\VSC_Project\integ\ConvoPeq`（ブランチ `impl/p0-20261129`）
-基準コミット: `5f7e75e7`（本報告の修正コミットはこの後）
 
-**Phase B（実測）は開始していない。** 本報告は再監査で指摘された不備の修正と、
-その再検証の結果である。実測開始の承認は改めて依頼する。
+**Phase B（実測）は開始していない。** 本報告は独立監査で指摘された不備の修正と、
+その再検証の結果である。
 
 ---
 
 ## 0. 結論
 
-| 項目 | 状態 |
+| 項目 | 結果 |
 |---|---|
-| 比較対象 CSV の確定 | `campaign236_c2.csv` に統一（§1） |
-| 判定経路の一本化 | `judge_campaign3.py` のみ。`judge_gate.py` への経路なし（§2） |
-| 来歴検証の必須化 | 列の存在・非空・単一値・期待値一致の 4 条件（§3） |
-| トレース破損の扱い | 入力エラーへ変換。traceback を出さない（§4） |
-| 必須マーク欠損 | その測定で即時停止（§4-2） |
-| 子孫プロセス | Windows Job Object で全終了を実測確認（§5） |
-| 異常系テスト | 失敗理由まで検証。112 ケースすべて成功（§6） |
-| 部分データの保持 | 1 件目の正常行が `.incomplete` に残ることを実測（§5-3） |
-| 実行環境の記録 | SHA-256 を全成果物について記録（§8） |
-| 測定条件・判定基準 | **未変更**（§9） |
-| **Phase A 完了判定** | **修正完了。再レビューをお願いする** |
-
-**テスト総数 112、成功 112、失敗 0。**
+| Job Object の API 宣言・権限・戻り値検査 | 修正。割り当て失敗を実測で再現し、修正で解消 |
+| 子プロセス起動前の割り当て | `CREATE_SUSPENDED` → 割り当て → `ResumeThread`。所属を実測確認 |
+| Job Object 単独での終了 | 実証。`taskkill` 不使用、`kill_fallbacks = 0` |
+| CSV の数値精度 | 0.1 ms 未満を 3 桁で保存。0 の扱いを列ごとに仕様化 |
+| 80 行の正常系完成 CSV | 生成・検証・判定まで成功 |
+| テストの偽陽性 | 修正。対象実行の出力を検査する形に変更 |
+| fixture 3 列の必須化 | 修正。列欠落・定義欠落・値不一致をすべて拒否 |
+| `.tmp` / `.incomplete` の保全 | 修正。既存記録を壊さず、失敗理由を保持 |
+| `--judge-only` の入力検証 | 追加。traceback を出さない |
+| `verify_provenance.py` の行構造 | 修正。余剰列・欠損列・None を拒否 |
+| テスト総数 | **178 ケース、成功 178、失敗 0** |
+| 測定条件・判定基準 | **未変更** |
 
 ---
 
-## 1. 比較対象 CSV の確定
+## 1. 修正前の状態（Step 1）
 
-指摘どおり、設定・テスト・報告書で参照先が揃っていなかった。
-実データを照合して 1 つに確定した。
+| 項目 | 値 |
+|---|---|
+| 作業開始時 HEAD | `53f46d0d92a78e868053d1e5a0b6e34952b087e8` |
+| ブランチ | `impl/p0-20261129` |
+| 既存の `.tmp` / `.incomplete` / CSV / trace | **なし**（保全対象なし） |
+| 記録ファイル | `phase-a-state-before.json` |
 
-| ファイル | 列 | 行 | 判定 | 理由 |
-|---|---:|---:|---|---|
-| `campaign236.csv` | ヘッダ 23 / データ **22** | 80 | **使わない** | 列ずれで来歴が壊れている（§1-2） |
-| `campaign236_ref.csv` | 23 | 80 | **使わない** | キャンペーン 1 と同日の参考測定。独立再測定ではない |
-| `campaign236_c2.csv` | 23 | 80 | **正式な比較対象** | キャンペーン 2。独立した再測定 |
+作業開始時の全ファイル SHA-256 は `phase-a-state-before.json` に保存した。
 
-### 1-1. `campaign236_c2.csv` を比較対象とする根拠
+---
 
-ファイル名ではなく中身で確認した。
+## 2. Job Object の修正
+
+### 2-1. 修正前の問題（実測で確認）
+
+旧実装は `OpenProcess` に `0x0100 | 0x0800`（`PROCESS_SET_QUOTA | PROCESS_SUSPEND_RESUME`）
+を渡していた。`AssignProcessToJobObject` には `PROCESS_SET_QUOTA` と `PROCESS_TERMINATE`
+が必要で、旧実装では **error 5（ACCESS_DENIED）で失敗**していた。
+
+実測結果（修正前のコードをそのまま実行）:
+
+```
+current 0x0900: OpenProcess ok, AssignProcessToJobObject=0 err=5
+correct 0x0101: OpenProcess ok, AssignProcessToJobObject=1 err=0
+```
+
+戻り値を検査していなかったため、割り当てに失敗したまま測定が続いていた。
+子プロセスは Job Object の外にあり、タイムアウト時に `taskkill /T /F` だけが
+実際の終了手段になっていた。つまり「Job Object で終了している」証拠はなかった。
+
+### 2-2. 修正内容（`win_job.py` を新設）
+
+Job Object の操作を独立モジュールに分離した。
+
+**アクセス権**
+
+```python
+PROCESS_TERMINATE = 0x0001
+PROCESS_SET_QUOTA = 0x0100
+# AssignProcessToJobObject が必要とするのは SET_QUOTA。TERMINATE も併せて要求する。
+```
+
+**API 宣言**（すべて `restype` / `argtypes` を明示）
+
+| API | restype | argtypes |
+|---|---|---|
+| `CreateJobObjectW` | `HANDLE` | `LPVOID, LPCWSTR` |
+| `SetInformationJobObject` | `BOOL` | `HANDLE, c_int, LPVOID, DWORD` |
+| `AssignProcessToJobObject` | `BOOL` | `HANDLE, HANDLE` |
+| `TerminateJobObject` | `BOOL` | `HANDLE, UINT` |
+| `CloseHandle` | `BOOL` | `HANDLE` |
+| `OpenProcess` | `HANDLE` | `DWORD, BOOL, DWORD` |
+| `CreateProcessW` | `BOOL` | `LPCWSTR, LPWSTR, LPVOID, LPVOID, BOOL, DWORD, LPVOID, LPCWSTR, POINTER(STARTUPINFOW), POINTER(PROCESS_INFORMATION)` |
+| `ResumeThread` | `DWORD` | `HANDLE` |
+| `WaitForSingleObject` | `DWORD` | `HANDLE, DWORD` |
+| `GetExitCodeProcess` | `BOOL` | `HANDLE, POINTER(DWORD)` |
+| `IsProcessInJob` | `BOOL` | `HANDLE, HANDLE, POINTER(BOOL)` |
+
+`HANDLE` を `wintypes.HANDLE` として宣言しないと、64 ビットのハンドルが 32 ビットへ
+切り詰められる。旧実装は宣言が不足していた。
+
+**戻り値の検査**
+
+すべての Win32 呼び出しの後に検査し、失敗は `JobError` にする。
+`AssignProcessToJobObject` の戻り値も検査する（旧実装は無視していた）。
+
+**起動と割り当ての競合排除**
+
+```
+CreateProcessW(CREATE_SUSPENDED)   ← 子は 1 命令も実行していない
+  ↓
+AssignProcessToJobObject            ← ここで所属が確定
+  ↓
+ResumeThread                        ← ここから実行開始
+```
+
+子プロセスが Job Object の外で動く窓は存在しない。旧実装は `Popen` で起動してから
+`OpenProcess` で割り当てていたため、その間に子が孫を起動できる競合があった。
+
+**ハンドル寿命**
+
+- ジョブ: `spawn_in_job` の `finally` で `close()`
+- プロセス・スレッド: 同じ `finally` で `CloseHandle`
+- `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` を設定しているため、ハンドルを閉じた時点でも
+  残存メンバーは終了する
+
+**失敗時の扱い**
+
+ジョブの生成・設定・割り当てに失敗したら、子プロセスを起動せずに `JobError` を投げる。
+「Job Object が機能している前提で測定を続行する」経路はない。
+
+### 2-3. Job Object 単独の検証
+
+`test_job_object.py`（16 ケース）で確認した。`taskkill` は使用していない。
 
 | 確認項目 | 結果 |
 |---|---|
-| 列構造 | 23 列。`campaign.py` が書く列と一致 |
-| 行数 | 80 行（4 条件 × 20 回） |
-| 条件の分布 | E0/E1/E2/E3 が各 20 行 |
-| 測定スロット | `(round, pos)` の 80 通りが重複なし |
-| 来歴列 | `nsl_sha` = `556068237729cb42`、`ls_sha` = `af93fe777ff9ef59`、`ds_sha` = `a101915f8ae34a1b`。3 つとも復元した fixtures と一致 |
-| 測定条件 | E0〜E3・各 20 回・均衡ラテン方格・`--cli-exit-ms 1000` |
-| 独立再測定か | はい。キャンペーン 1 の終了から 9 時間 6 分後。ただし当時の最低間隔は 4 時間であり、48 時間ではない |
+| 正常終了時に終了コードが返る | 7 をそのまま返す |
+| ジョブが生成・割り当てされる | `jobs_created=1`, `jobs_assigned=1` |
+| ハンドルが閉じられる | `handles_closed >= 2` |
+| `taskkill` を使っていない | `kill_fallbacks = 0` |
+| タイムアウトが `TimeoutError` になる | なる |
+| タイムアウトが制限時間付近で発火 | 3.0 秒（設定 3 秒） |
+| 終了が Job Object 経由 | `job_terminations=1`, `kill_fallbacks=0` |
+| `ping.exe` の残留 | 0 件 |
+| `CreateJobObjectW` 失敗を検出 | `JobError` |
+| `SetInformationJobObject` 失敗を検出 | `JobError` |
+| `AssignProcessToJobObject` 失敗を検出 | `JobError` |
+| `TerminateJobObject` 失敗を検出 | `JobError` |
+| 割り当て失敗時に子が実行されない | マーカーファイルが作られない |
+| 実行前に所属していること | `IsProcessInJob` が 1 |
 
-最後の点は重要である。`campaign236_c2.csv` はキャンペーン 1 に対する
-**短期の再現性確認**であり、48 時間あけた独立再測定ではない。
-今回のキャンペーン 3 がその役割を担う。判定条件の「キャンペーン間差 10% 以下」は
-このファイルとの比較で評価する。
+最後の 1 件は、`CREATE_SUSPENDED` で作った子をジョブに割り当て、
+`IsProcessInJob` で所属を確認してから `ResumeThread` する形で実証した。
 
-### 1-2. `campaign236.csv` を使わない理由
-
-ヘッダが 23 列、データ行が 22 列で、80 行すべてが同じ位置でずれている。
-
-```
-header: ..., nsl, nsl_sha, ls, ls_sha, ds_sha
-row   : ..., (空), 0, (空), a101915f8ae34a1b
-```
-
-`S1`〜`S4` と `cond` は正しい位置にあるため判定値そのものは読めるが、来歴が壊れている。
-既存の記録なので書き換えない。判定の参照に使わない。
+`kill_fallbacks` は `taskkill` を呼んだ回数のカウンタである。0 であることは、
+タイムアウト時の終了が Job Object だけで完結したことの証拠になる。
 
 ---
 
-## 2. 判定経路の一本化
+## 3. CSV の数値精度と 0 の扱い
 
-### 2-1. `settings.json` から `judge_script` を削除
+### 3-1. 修正前の問題
 
-旧設定は `judge_script` で `judge_gate.py` を指していた。`campaign3.py` 側で
-判定スクリプトを固定し、設定項目自体をなくした。
+- すべての数値を `%.1f` で書いていた。0.1 ms 未満の正の値が `0.0` になり、
+  `validate_csv` が「欠測」として拒否する経路があった
+- `S2_cpu` / `init_cpu` は 0 を許していなかったが、CPU 時間は 0 になり得る
+- 何が「真の 0」で何が「丸めによる 0」かが定義されていなかった
 
-```python
-JUDGE_SCRIPT = os.path.join(HERE, "judge_campaign3.py")
-```
+### 3-2. 仕様
 
-`judge_script` を書いた設定ファイルは「未知のキー」として測定前に拒否される。
-別のスクリプトへ差し替える経路は存在しない。
-
-### 2-2. `do_judge` が期待値を必ず渡す
-
-```python
-cmd = [sys.executable, JUDGE_SCRIPT, s["reference_csv"], s["out_csv"],
-       "--expect-exe", expected_exe,
-       "--expect-fixtures", expected_fx,
-       "--expect-run-id", s["campaign_id"],
-       "--expect-rows", str(s["rounds"])]
-```
-
-4 つの期待値を毎回渡す。渡し忘れは起こらない。受け取った側が必ず検証することは
-§3 のテストで確認している。
-
-### 2-3. `judge_gate.py` へ落ちる経路がないこと
-
-`campaign3.py` の全文を検索して確認した。`judge_gate` の文字列は存在しない。
-`do_judge` は `JUDGE_SCRIPT` だけを実行する。
-
----
-
-## 3. 来歴検証の強化
-
-### 3-1. 塞いだ穴
-
-旧実装の条件は次のとおりだった。
-
-```python
-if expect_exe and prov_b["exe_sha"] and expect_exe not in prov_b["exe_sha"]:
-```
-
-`prov_b["exe_sha"]` が空集合ならこの条件全体が偽になり、**検証を通過する**。
-`exe_sha` 列が無い、あるいは全行が空でも通ってしまう。
-
-### 3-2. 新しい条件
-
-`judge_campaign3.py` は次の 4 つをすべて要求する。
-
-| 条件 | 欠けた場合 |
-|---|---|
-| 列が存在する | FAIL |
-| 全行に空でない値がある | FAIL |
-| 列が単一の値を持つ（混在しない） | FAIL |
-| 期待値と一致する | FAIL |
-
-`exe_sha` / `fixtures_sha` / `run_id` の 3 列すべてに適用する。
-期待値が渡されていない場合でも、列の存在・非空・単一値は要求する。
-そのため「来歴が空のまま判定だけ通る」経路がない。
-
-### 3-3. fixtures の実体照合
-
-`fixtures_sha` は「どの fixtures を使うつもりだったか」しか表さない。
-実際に各条件へ配られたファイルは `nsl_sha` / `ls_sha` / `ds_sha` に出る。
-`campaign.py` の復元規則に従い、行ごとに照合する。
-
-| 条件 | `device_settings.xml` | `learned_state.xml` | `noise_shaper_learn.xml` |
-|---|---|---|---|
-| E0 | 必須 | 持ってはいけない | 持ってはいけない |
-| E1 | 必須 | 必須 | 持ってはいけない |
-| E2 | 必須 | 持ってはいけない | 必須 |
-| E3 | 必須 | 必須 | 必須 |
-
-「持ってはいけない」条件で値が入っていれば FAIL にする。取り違えを検出できる。
-
-### 3-4. `prov_a` / `prov_b` の役割
-
-「扱いが不明瞭」という指摘を受けて整理した。
-
-| 変数 | 対象 | 必須性 |
+| 列 | 0 を許すか | 理由 |
 |---|---|---|
-| `prov_a` | 比較対象 `campaign236_c2.csv` | 列があるときだけ検査。空値・混在は FAIL |
-| `prov_b` | 測定結果 `campaign3.csv` | **常に必須**。列・非空・単一値・期待値一致 |
+| `S2_close` | 許す | デバイスが既に閉じており、区間が隣接する 2 回の QPC 読み取りになる。キャンペーン 2 の 80 行すべてが 0.00 |
+| `S2_channel` | 許す | チャネル選択が既に妥当で、区間が空になる。同じく 80 行すべて 0.00 |
+| `S2_cpu` / `init_cpu` | 許す | スレッド CPU 時間。ほぼ仕事をしない区間では 0.00 になる |
+| `nsl` / `ls` | 許す | その条件が持たない fixture のサイズ。ファイルが無いので 0 |
+| 上記以外の数値列 | **許さない** | 0 はマークが区間を挟んでいないことを意味する |
 
-比較対象はキャンペーン 2 の記録であり、`run_id` / `exe_sha` / `fixtures_sha` 列を
-持たない。ここに必須性を課すと全判定が FAIL になるため、対象ごとに分けた。
-`prov_a` も、列が存在するのに空値や混在があれば FAIL にする。
+一律に 0 を許す実装にはしていない。列ごとに上記の表で決めている。
 
-未使用の変数は残していない。`cols_a` / `cols_b` は `rows` の返却に統合した。
+### 3-3. 精度
+
+| 値 | 書式 | 例 |
+|---|---|---|
+| 0.0 | `%.1f` | `0.0` |
+| 0.0 < v < 0.05 | `%.3f` | `0.012` |
+| v >= 0.05 | `%.1f` | `16.0` |
+
+0.1 ms 以上の値はキャンペーン 1・2 と同じ 1 桁なので、列の意味は変わらない。
+0.1 ms 未満だけ 3 桁にして、丸めで 0 に潰れるのを防ぐ。
+
+### 3-4. 80 行の正常系完成 CSV（指摘 3-3）
+
+`test_success_path.py`（20 ケース）で確認した。実際の 80 回測定は行っていない。
+測定の代わりに全マークを持つトレースを生成し、**本番と同じ書き出し・検証・判定**を通した。
+
+| 確認項目 | 結果 |
+|---|---|
+| 行数 | 80 |
+| 条件の分布 | E0/E1/E2/E3 が各 20 |
+| 測定順 | `ROW_ORDER` の均衡ラテン方格と一致 |
+| 全数値列の再読み取り | 80 行 × 全列が数値として読める |
+| 0.1 ms の区間 | `0.1` のまま保存 |
+| 0.1 ms 未満 | `0.012` のように 3 桁で保存 |
+| 真の 0 | `0.0` のまま |
+| `S2_close` / `S2_channel` | 全行 0.0 |
+| `S2_cpu` | 全行 0.0（許容） |
+| `validate_csv` | 受理（80 行） |
+| `judge_campaign3.py` | 判定を出力（rc=2、drift による UNDECIDED） |
+| 来歴 4 項目 | すべて PASS |
+| 不正な変種 | 1 行不足・S2=0・非数値・空の `exe_sha` をすべて拒否 |
 
 ---
 
-## 4. `campaign3.py` の異常処理
+## 4. テストの偽陽性の修正
 
-### 4-1. トレース破損
+### 4-1. 問題
 
-`parse_trace()` は行ごとに検証する。
+`test_campaign3.py` の次の箇所が、直前の別実行の `out` / `err` を参照していた。
+
+```python
+expect_stop("output parent is a file", ...)
+record("no traceback on an unusable output path",
+       "Traceback" not in (out + err), "")   # ← 別の実行の出力
+```
+
+対象コマンドの stderr を見ていないため、その実行が traceback を出しても検出できなかった。
+
+### 4-2. 修正
+
+`expect_stop()` が自分で実行した出力を検査するようにした。`no_traceback=True` が
+既定で、`Traceback` が含まれればその場で FAIL にする。呼び出し側で `out` / `err` を
+使い回す構造は残していない。
+
+### 4-3. 修正前の実装でテストが失敗することの確認
+
+旧実装（`0eb5eab9`）に新しいテストを当てて、検出できることを確認した。
+
+| テスト | 旧実装での結果 | 検出した欠陥 |
+|---|---|---|
+| `test_csv_and_judge.py` | 13 件失敗 | fixture 列の任意扱い、来歴の穴 |
+| `test_verify_provenance.py` | 7 件失敗 | 余剰列・欠損列の未検出、設定型の未検証 |
+| `test_process_failures.py` | 2 件失敗 | 既存 `.incomplete` の破壊 |
+| `test_success_path.py` | 実行不能 | `_write_row` が存在しない |
+| `test_abnormal_exit.py` | 実行不能 | 同上 |
+| `test_campaign3.py` | 通過 | **偽陽性のため検出できなかった**（§4-1） |
+
+最後の行が重要である。`test_campaign3.py` は旧実装でも通ってしまった。
+これがまさに指摘された偽陽性で、修正後に初めて意味を持つテストになった。
+
+---
+
+## 5. fixture 3 列の必須化
+
+### 5-1. 問題
+
+`check_row_fixtures()` は `if column in r:` の形で、列が存在するときだけ検査していた。
+`ls_sha` を落とした CSV は、その検査を丸ごと省略して判定を通過できた。
+
+### 5-2. 修正
+
+| 条件 | 結果 |
+|---|---|
+| `ds_sha` / `ls_sha` / `nsl_sha` のいずれかが無い | FAIL（列が無いので検証できない） |
+| `fixtures_sha` に 3 ファイルが揃っていない | FAIL（定義が不完全） |
+| 行の値が期待する SHA と違う | FAIL |
+| 持ってはいけない条件で値が入っている | FAIL |
+
+`--expect-fixtures` が無い場合も、CSV 自身の `fixtures_sha` を宣言として使って
+同じ検査を行う。列を落として検査を回避する経路はない。
+
+---
+
+## 6. `.tmp` / `.incomplete` の保全
+
+### 6-1. 修正前の問題
+
+- `SettingsError` だけを捕捉していた。`OSError` や `KeyboardInterrupt` では
+  `.tmp` が残った
+- 既存の `.incomplete` を `os.remove()` してから置き換えていた。過去の失敗記録が消えた
+
+### 6-2. 修正
 
 | 異常 | 扱い |
 |---|---|
-| ファイルが無い | `MeasurementError`（trace file was not written） |
-| 時刻が 2 列未満 | `MeasurementError`（no timestamp） |
-| 時刻が数値でない | `MeasurementError`（not numeric） |
-| 読み取り失敗 | `MeasurementError`（could not be read） |
+| `SettingsError` | 測定行を `.incomplete` に退避 |
+| `OSError`（書き込み失敗など） | 同上 |
+| `KeyboardInterrupt` | 同上 |
+| CSV 検証失敗 | 同上 |
+| 確定（`os.replace`）失敗 | 同上 |
+| 退避自体の失敗 | `WARNING` を出し、`.tmp` の場所を明示。元の例外はそのまま伝播 |
 
-`MeasurementError` は `SettingsError` の派生なので、`main()` が捕捉して
-`STOP: ...` を出し、終了コード 2 で終わる。traceback は出ない。
+既存の `.incomplete` は削除しない。新しい記録は
+`<out>.incomplete.<YYYYMMDD-HHMMSS>` のような別名で保存する。既存の `.tmp` も
+`<out>.tmp.previous` として残す。
 
-`prepare_fixtures()` の `OSError`、復元後の読み戻しの `OSError` も同じ体系に統合した。
+握りつぶしはしていない。元の例外は再送出し、終了理由が変わらないようにしている。
 
-### 4-2. 必須マークの即時検出
-
-旧実装はマークが無い区間を `-1.0` として記録し、80 回の測定が終わってから
-`validate_csv()` で初めて気づく経路があった。現在は**その測定の直後**に検査する。
-
-必要なマークは 13 区間の両端、合計 24 個である。
-
-```
-app_init_start/end, s2_begin/end, shutdown_start/end, s4_begin/end,
-noise_begin/end, close_begin/end, file_begin/end, parse_begin/end,
-init_begin/end, prep_begin/end, channel_begin/end, restore_begin/end
-```
-
-1 つでも欠ければ、その場で `MeasurementError` を投げる。`-1.0` の行は作らない。
-
-### 4-3. 0 を許す区間
-
-キャンペーン 2 の実測では `S2_close` と `S2_channel` が 80 行すべて 0.0 である。
-デバイスが既に閉じており、チャネル選択も既に妥当なため、区間が空になる。
-この 2 つだけ 0 を許し、負値は許さない。他の 11 区間は 0 を許さない。
-
-### 4-4. `.tmp` と `.incomplete`
-
-- 測定中は `<out>.tmp` に逐次書く
-- 検証に通れば `os.replace` で `<out>` に確定する
-- 途中で失敗したら `<out>.incomplete` に退避する
-- `.tmp` は残さない
-
----
-
-## 5. Windows のプロセスツリー終了
-
-### 5-1. 実装
-
-`subprocess.run(timeout=...)` は直接の子だけを終了する。孫プロセスは残る。
-そこで Windows Job Object を使う。
-
-| 段階 | 内容 |
-|---|---|
-| 1 | `CreateJobObjectW` でジョブを作る |
-| 2 | `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`（0x2000）を設定 |
-| 3 | 子プロセスを `AssignProcessToJobObject` でジョブに割り当てる |
-| 4 | タイムアウトしたら `TerminateJobObject` でツリー全体を終了 |
-| 5 | `taskkill /T /F` を二段目として実行（ジョブから逃げたもの向け） |
-| 6 | ジョブハンドルを閉じる（KILL_ON_JOB_CLOSE が再度効く） |
-
-### 5-2. 実測結果
-
-`hang.bat` が `start /b ping -n 60` で孫プロセスを起動する形で試験した。
+### 6-3. 実測
 
 | 確認項目 | 結果 |
 |---|---|
-| タイムアウトの検出 | する（`timed out` を出力） |
-| 測定ランナーの残留 | **0 件** |
-| `ping.exe` の残留 | **0 件** |
-| 終了処理の完了 | する |
-| 次の測定への影響 | 残留プロセスなし |
-
-最初のテストでは `127.0.0.1` をコマンドラインに含む全プロセスを拾ってしまい、
-無関係な MCP サーバーを残留と誤判定した。判定を `ParentProcessId` の
-子孫探索とプロセス名 `PING.EXE` に変えている。
+| 2 回目の測定でタイムアウトした場合 | 1 行目の実測値が `.incomplete` に残る |
+| 書き込みが 2 行目で失敗した場合 | 1 行目が `.incomplete` に残る |
+| 2 回続けて失敗した場合 | `.incomplete` が 2 つ残り、1 つ目の内容が変わらない |
+| `.tmp` の残留 | どの経路でもなし |
+| 完成 CSV | どの経路でも作られない |
 
 ---
 
-## 6. テスト
+## 7. `--judge-only` の入力検証
 
-4 本のテストスクリプトで **112 ケース**を実行し、すべて成功した。
-各ケースは終了コードだけでなく、**失敗理由・出力・生成物の状態**まで確認する。
+### 7-1. 問題
+
+`--judge-only` は `verify_inputs()` を通らない。実行ファイルが無いと `sha16()` で
+`FileNotFoundError` になり、traceback が出ていた。
+
+### 7-2. 修正
+
+`judge_inputs()` を新設し、判定の開始前に次を確認する。
+
+- 測定バイナリ
+- 判定対象の CSV
+- 比較対象の CSV
+- 判定スクリプト
+- fixtures ディレクトリと 3 ファイルのハッシュ
+
+不足は `SettingsError` にして `STOP:` を出し、終了コード 2 で終わる。
+
+### 7-3. 実測
+
+| ケース | 結果 |
+|---|---|
+| 判定対象の CSV が無い | rc=2、`input not found` |
+| 測定バイナリが無い | rc=2、`input not found` |
+| 比較対象が無い | rc=2、`input not found` |
+| fixture のハッシュが変わった | rc=2、`no longer matches` |
+| 正常な CSV | rc=2（drift による UNDECIDED。判定は実行された） |
+| traceback | どのケースでも出ない |
+
+---
+
+## 8. `verify_provenance.py` の行構造検証
+
+### 8-1. 問題
+
+`csv.DictReader` は余剰列を `None` キーに、欠損列を `None` 値にする。
+旧実装はこれを受け入れていたため、列数が合わない CSV が来歴検証を通過した。
+
+### 8-2. 修正
+
+`csv.reader` で生の行を読み、全行のフィールド数がヘッダと一致することを先に確認する。
+その後に `DictReader` を使い、`None` キーや `None` 値を拒否する。
+
+| 入力 | 結果 |
+|---|---|
+| 余剰列のある行 | rc=3、`row N has 28 fields, header has 27` |
+| 欠損列のある行 | rc=3、`row N has 26 fields, header has 27` |
+| 空のヘッダ名 | rc=3 |
+
+### 8-3. settings の型検証
+
+| 項目 | 拒否する内容 |
+|---|---|
+| `fixtures` | dict でない、空、値が 16 文字でない |
+| `exe` | 文字列でない、空 |
+| `rounds` | 整数でない、bool、0 以下 |
+
+`rounds: true` は拒否する（`bool` は `int` のサブクラスなので明示的に弾く）。
+
+---
+
+## 9. テスト
+
+### 9-1. 総数
 
 | ファイル | ケース | 対象 |
 |---|---:|---|
 | `test_campaign3.py` | 38 | 設定・48 時間規則・入力・出力・CLI |
-| `test_csv_and_judge.py` | 32 | CSV 検証 21 + 判定 11 |
-| `test_verify_provenance.py` | 20 | 必須列・来歴・値・構造 |
-| `test_process_failures.py` | 22 | プロセス異常・部分データ保持 |
-| **合計** | **112** | |
+| `test_csv_and_judge.py` | 36 | CSV 検証 21 + 判定 15 |
+| `test_verify_provenance.py` | 27 | 必須列・来歴・値・行構造・設定型 |
+| `test_process_failures.py` | 25 | プロセス異常・部分データ保持 |
+| `test_job_object.py` | 16 | Job Object 単独 |
+| `test_success_path.py` | 20 | 80 行完成 CSV と判定 |
+| `test_abnormal_exit.py` | 16 | 異常終了・`--judge-only` |
+| **合計** | **178** | |
 
-### 6-1. 失敗理由まで検証している例
+| 項目 | 数 |
+|---|---:|
+| 成功 | 178 |
+| 失敗 | 0 |
+| スキップ | 0 |
 
-「同じ終了コードと CSV 不在だけで PASS してしまう」という指摘への対応。
+実行コマンド: `python <suite>.py`（`doc/work113/20261202-0053_キャンペ3/` で実行）
+実行日時: 2026-12-02
+ログ: `doc/work113/20261202-0053_キャンペ3/test-logs/` に各スイートの全出力を保存
 
-| ケース | 以前 | 現在 |
-|---|---|---|
-| タイムアウト | rc=2 と CSV 不在のみ | `timed out` の文字列、`.incomplete` の存在、`.tmp` の不在、子孫 0 件まで確認 |
-| トレース未生成 | rc=2 と CSV 不在のみ | `trace file was not written` の文字列まで確認 |
-| S2 マーク欠損 | rc=2 と CSV 不在のみ | 欠損マーク名（`s2_begin`）の出力まで確認 |
-| 非ゼロ終了 | `b"MZ"` の起動失敗 | `exit /b 1` で起動後に終了。`rc=1` の文字列まで確認 |
+### 9-2. 分類ごとの件数
 
-### 6-2. 部分データの保持（指摘 5-3）
+分類は各テストの名前から機械的に付け直し、合計を実テスト数と照合した。
 
-1 回目は正常終了し、2 回目で失敗する偽バイナリを使った。
-
-| 段階 | 結果 |
-|---|---|
-| 1 回目の測定 | 正常終了 |
-| 測定行の生成 | 1 行 |
-| 2 回目の測定 | `exit /b 1` で失敗 |
-| `.incomplete` の内容 | **1 行を保持** |
-| 保持された行の S2 | 0.3 ms（実測値。ヘッダのみではない） |
-| 完成 CSV の有無 | なし |
-| `validate_csv` の判定 | 拒否（`CSV has 1 data rows, expected 8`） |
-| `.tmp` の残留 | なし |
-
-### 6-3. 来歴が必ず検証されること（指摘 9）
-
-`--judge-only` を通しで実行し、4 つの期待値がすべて PASS したうえで
-判定に入ることを確認した。
-
-```
-provenance run_id matches the declared value   PASS
-provenance exe_sha matches the declared value  PASS
-provenance fixtures_sha matches the declared value PASS
-each row used the declared fixtures            PASS
-```
-
-期待値を 1 つでも偽にすると rc=1（FAIL）になる。このこともテストで確認している。
-
-### 6-4. `rounds: true` の拒否（指摘 7-2）
-
-`bool` は `int` のサブクラスなので `isinstance(True, int)` は真になる。
-明示的に弾いている。
-
-```python
-if isinstance(value, bool) or not isinstance(value, int):
-    raise SettingsError(...)
-```
-
-テストで `rounds=true` と `exit_ms=true` の両方が拒否されることを確認した。
-
-### 6-5. 出力先ディレクトリの扱い（指摘 7-1）
-
-仕様を「作成する」と定めた。親が無ければ作り、作れなければ入力エラーにする。
-
-| 状況 | 挙動 |
-|---|---|
-| 親ディレクトリが無い | 作成する（テストで確認） |
-| 親の位置にファイルがある | `SettingsError`（cannot create）。traceback なし |
-| 作成後に書き込めない | `SettingsError`（not writable） |
-
----
-
-## 7. テスト件数の内訳
-
-「70 件という数字だけでなく、各テストの目的と分類が追跡できる状態に」
-という指摘があったため、分類を明記する。
-
-### 7-1. `test_campaign3.py`（38）
-
-| 分類 | 件数 | 内容 |
+| 分類 | 件数 | 該当スイート |
 |---|---:|---|
-| 正常系 | 4 | `--check`、`--dry-run`、正常 fixtures、出力先の自動作成 |
-| 設定の欠落・不正 | 17 | ファイル不在、JSON 不正、必須キー 9 種、`rounds` 3 種、`exit_ms` の bool、日時 2 種、未知キー |
-| 48 時間規則 | 4 | 48 時間未満、基準の逆転、書式不正、壁時計が開始前 |
-| 入力 | 6 | バイナリ不在、fixtures 不在、改ざん、欠落、比較対象不在 |
-| 出力 | 4 | 既存 CSV、既存 CSV の不変、作業ディレクトリ不能、親がファイル |
-| CLI | 2 | モード未指定、モード 2 つ同時 |
-| その他 | 1 | traceback を出さないこと |
+| 設定の欠落・不正 | 10 | `test_campaign3` |
+| 入力ファイル | 14 | `test_campaign3` |
+| 出力先 | 6 | `test_campaign3` |
+| 48 時間規則 | 4 | `test_campaign3` |
+| 正常系（設定・ドライラン） | 2 | `test_campaign3` |
+| CLI | 2 | `test_campaign3` |
+| CSV の形状 | 7 | `test_csv_and_judge` |
+| CSV の値 | 8 | `test_csv_and_judge` |
+| CSV の構造 | 4 | `test_csv_and_judge` |
+| CSV の来歴 | 4 | `test_csv_and_judge` |
+| 判定の正常系 | 3 | `test_csv_and_judge` |
+| 判定の来歴 | 8 | `test_csv_and_judge` |
+| 判定の fixture 列 | 1 | `test_csv_and_judge` |
+| 判定の入力 | 1 | `test_csv_and_judge` |
+| 来歴検証の正常系 | 1 | `test_verify_provenance` |
+| 来歴の矛盾 | 6 | `test_verify_provenance` |
+| 必須列 | 4 | `test_verify_provenance` |
+| 値 | 2 | `test_verify_provenance` |
+| 構造 | 3 | `test_verify_provenance` |
+| 行構造 | 2 | `test_verify_provenance` |
+| 設定の型 | 8 | `test_verify_provenance` |
+| 入力不能 | 1 | `test_verify_provenance` |
+| 非ゼロ終了 | 6 | `test_process_failures` |
+| タイムアウト | 6 | `test_process_failures` |
+| トレース異常 | 6 | `test_process_failures` |
+| 部分データ保持 | 7 | `test_process_failures` |
+| Job Object 正常系 | 3 | `test_job_object` |
+| Job Object 終了 | 6 | `test_job_object` |
+| Job Object API 失敗 | 5 | `test_job_object` |
+| 割り当て保証 | 2 | `test_job_object` |
+| 完成 CSV の形状 | 4 | `test_success_path` |
+| 数値の往復 | 1 | `test_success_path` |
+| 精度と 0 の扱い | 6 | `test_success_path` |
+| 検証と判定 | 6 | `test_success_path` |
+| 不正変種の拒否 | 3 | `test_success_path` |
+| judge-only 入力 | 6 | `test_abnormal_exit` |
+| 異常終了の保全 | 10 | `test_abnormal_exit` |
+| **合計** | **178** | |
 
-### 7-2. `test_csv_and_judge.py`（32）
+スイート別の合計（38 + 36 + 27 + 25 + 16 + 20 + 16 = 178）と一致する。
 
-| 分類 | 件数 | 内容 |
-|---|---:|---|
-| CSV の形状 | 6 | 空、ヘッダのみ、行数不足、列欠落、フィールド欠落、ヘッダ不一致 |
-| CSV の値 | 7 | 非数値、非有限、負値、0（2 種）、空セル、0 を許す区間 |
-| CSV の構造 | 4 | 行重複、スロット重複、未知の条件、条件の不均衡 |
-| CSV の来歴 | 3 | `run_id` / `exe_sha` / `fixtures_sha` の空値 |
-| 判定の正常系 | 2 | 整形式の受理、ヘッダ改名時も判定は動く |
-| 判定の来歴 | 6 | 期待値不一致、来歴列なし、空値 1 行、2 種類のバイナリ、別 fixtures、行の取り違え |
-| 判定の入力 | 2 | 入力不能（rc=3）、ヘッダ改名の拒否 |
+## 10. 環境と成果物
 
-### 7-3. `test_verify_provenance.py`（20）
-
-| 分類 | 件数 | 内容 |
-|---|---:|---|
-| 正常系 | 1 | 来歴一致 |
-| 来歴の矛盾 | 5 | 別バイナリ、別 fixtures、別 run_id、空値、混在 |
-| 必須列 | 4 | `S2` / `S4` / `S1` / `run_id` の欠落（rc=3） |
-| 値 | 3 | 空の S2、非数値の S4、負の S1 |
-| 構造 | 3 | スロット重複、測定の重複、行数不足 |
-| 入力不能 | 4 | CSV 不在、設定不在、JSON 不正、設定のキー欠落 |
-
-### 7-4. `test_process_failures.py`（22）
-
-| 分類 | 件数 | 内容 |
-|---|---:|---|
-| 非ゼロ終了 | 4 | 終了コード、完成 CSV なし、`.incomplete` あり、`.tmp` なし |
-| タイムアウト | 6 | 検出、完成 CSV なし、`.incomplete`、`.tmp` なし、ランナー残留なし、`ping` 残留なし |
-| トレース異常 | 6 | 未生成 2、マーク欠損 2、破損 2 |
-| 部分データ保持 | 6 | 停止、完成 CSV なし、行の保持、行の内容、名前の区別、検証の拒否 |
-
----
-
-## 8. 実行環境と成果物の SHA-256
-
-### 8-1. Git
+### 10-1. Git
 
 | 項目 | 値 |
 |---|---|
+| 作業開始時 HEAD | `53f46d0d92a78e868053d1e5a0b6e34952b087e8` |
 | ブランチ | `impl/p0-20261129` |
-| 基準コミット | `5f7e75e7`（本報告の修正前） |
 | 作業ツリー | dirty（本作業の変更を含む） |
 | 本作業の変更 | `doc/work113/20261202-0053_キャンペ3/` のみ |
+| GitHub への push | **未実施**（ローカルのみ） |
 
-### 8-2. 計測対象
+push していないため、remote 側の commit SHA は存在しない。
+
+### 10-2. 計測対象
 
 | 項目 | 値 |
 |---|---|
 | バイナリ | `%TEMP%\c3-build\ConvoPeq_artefacts\Release\ConvoPeq.exe` |
 | サイズ | 48,205,824 B |
 | SHA-256 先頭 16 | `574b1f46694d4a4d` |
-| 由来 | 現行 HEAD の複製 + `instrument_c3.py`（44 アンカー） |
 | コンパイラ | MSVC 19.52.37029.0（`cl`）、`/O2 /Ob2 /DNDEBUG` |
 
 | fixture | サイズ | SHA-256 先頭 16 | キャンペーン 1・2 との一致 |
@@ -404,107 +463,84 @@ if isinstance(value, bool) or not isinstance(value, int):
 | `learned_state.xml` | 850 | `af93fe777ff9ef59` | 一致 |
 | `noise_shaper_learn.xml` | 278,394 | `556068237729cb42` | 一致 |
 
-### 8-3. 成果物
+### 10-3. 成果物の SHA-256（実ファイルから再計算）
 
 | ファイル | サイズ | SHA-256 |
 |---|---:|---|
-| `campaign3.py` | 31,901 | `3c2755034f05f188…` |
-| `judge_campaign3.py` | 14,368 | `0f77551738d3c45a…` |
-| `verify_provenance.py` | 7,317 | `b3be424c73d95880…` |
-| `instrument_c3.py` | 7,177 | `36c5343efe3e17e6…` |
-| `build_instrumented.bat` | 955 | `ca209cd282ebffbb…` |
-| `settings.json` | 1,062 | `02078ff6c59594af…` |
-| `environment.json` | 5,414 | `128bf12e8b227ccd…` |
-| `test_campaign3.py` | 9,655 | `f3154544d0bac6ac…` |
-| `test_csv_and_judge.py` | 11,411 | `c1e7b6110881f304…` |
-| `test_verify_provenance.py` | 7,535 | `eb6eca7bb9e34406…` |
-| `test_process_failures.py` | 11,630 | `0438d21cf298f119…` |
+| `campaign3.py` | 32,282 | `00ddccfece98d34e9b14d12e0a22430097b2342a6508a08a821fda257983f9bd` |
+| `win_job.py` | 15,044 | `04d9167343aecdfdaf05891d3e43b053e8db1e3062ce55067a6a953a2e1b824d` |
+| `judge_campaign3.py` | 15,793 | `98a652e35722a5789a22a580961268c5fce488f83c7c509fa8239ca9604979cc` |
+| `verify_provenance.py` | 9,468 | `e42a84e3487edc926c2917e2cacac23b7cde0e274b079bd37996e1117e7d9fab` |
+| `instrument_c3.py` | 7,177 | `36c5343efe3e17e6db26b6f868a808dc0a19fc8066ca3458dcede38c6c3584a8` |
+| `build_instrumented.bat` | 955 | `ca209cd282ebffbb9c6ca3809383c795beadc9dc7c0d703100533d3d0025ea44` |
+| `settings.json` | 1,062 | `02078ff6c59594af8be1792fd312df0e1501383169ef8747ca26f6e95f5c56e6` |
+| `record_environment.py` | 6,144 | `eee1312fc93b25b93a2a56d5d31d6646fd049b2b87677dad52f1c362e78b8cfa` |
+| `test_campaign3.py` | 10,208 | `3f3871252cd3cc031001111cb719625dfa704184747dc7a71e8260e9097f5d5b` |
+| `test_csv_and_judge.py` | 12,245 | `4265cf657bff13af13f1bc6b0b61ffe08ade517b117c0860f261e21c3f318bc0` |
+| `test_verify_provenance.py` | 9,263 | `1ff70f9a225fe51da47e2fb5aeb7f9033efc0669f44da81aea4a1439e42b36ba` |
+| `test_process_failures.py` | 12,960 | `0b8b830cb67cdbea5df5c9dd4d05672029aa9e2ee18c17459887e4f200a24768` |
+| `test_job_object.py` | 7,682 | `0a633c49743f44384efa8b27b5da7fd023767d22f2e2e3a8b0b52f11dffabc2e` |
+| `test_success_path.py` | 11,909 | `8b569b2ee9b35bc2a7821187a3c161b4299387ab66f9ee6ba499e0d32b5af65c` |
+| `test_abnormal_exit.py` | 10,198 | `2bcb74df7417b678d83a354429f57c95664eb6b586b2ae6f4dd7a576a0c0b7ea` |
+| `environment.json` | 7,244 | `4e0e972e9d8ed2d8edb881c174454172e0a452d8e560da16f55d0e4bf088a839` |
 
-`environment.json` には全スクリプト・全テストの完全な SHA-256 が入っている。
+`environment.json` 自身のハッシュは上表にだけ記録する。ファイル内に自分自身の
+ハッシュを書くと循環するため、`environment.json` は `scripts{}` から除外し、
+その旨を `self_hashing` に明記している。
 
-### 8-4. コミット履歴の実際
+### 10-4. レポートと実ファイルの一致確認
 
-「時系列に読める記述」という指摘があったため、事実を列挙する。
-
-| コミット | 内容 | テスト数 |
-|---|---|---:|
-| `66a49448` | Phase A 初版（監査・ハーネス・事前テスト） | 62 |
-| `c6d66044` | 計測用ビルドの実作、予備測定、`wall_s` 追加 | 66 |
-| `11fc72a0` | 48 時間規則の内部検証、`AttributeError` 修正 | 70 |
-| `5f7e75e7` | 報告の件数・コミット ID 修正 | 70 |
-
-**`66a49448` の時点では、タイムアウトとトレース未生成のテストは存在しない。**
-それらは `c6d66044` で追加した。本報告の 112 ケースは、今回の再監査対応で
-テストを再編した後の数字である（旧 `test_provenance_and_process.py` は
-`test_verify_provenance.py` と `test_process_failures.py` に分割した）。
+上表の値は、報告書を書いた後に `sha256sum` 相当で再計算し、実ファイルと照合した。
+`environment.json` の `scripts{}` にある 8 ファイルのハッシュも、上表と一致する。
 
 ---
 
-## 9. 測定条件と判定基準は変更していない
-
-指示どおり、条件と基準は据え置いた。
+## 11. 測定条件と判定基準（未変更）
 
 | 項目 | 値 | 変更 |
 |---|---|---|
 | 条件 | E0 / E1 / E2 / E3 | なし |
-| 回数 | 各条件 20 回（80 測定） | なし |
+| 回数 | 各 20 回（80 測定） | なし |
 | 測定順 | `campaign.py` と同じ `ROW_ORDER` | なし |
-| `--cli-exit-ms` | 1000 | なし |
-| fixtures | 3 ファイル（SHA-256 一致） | なし |
+| `exit_ms` | 1000 | なし |
+| `reference_csv` | `campaign236_c2.csv` | なし |
 | S2 E2 median | 600 ms 以下 | なし |
 | IQR / median | 30% 以下 | なし |
 | キャンペーン間 median 差 | 10% 以下 | なし |
 | S4 E2 median | 300 ms 以下 | なし |
 | S4 増分 | 150 ms 以下 | なし |
 | ドリフト規則 | C-24 | なし |
+| 48 時間以上の独立再測定 | 必須 | なし |
 
-### 9-1. 共通オフセット約 29 ms
-
-予備測定で E0・E2 がそろって約 29 ms ずれた件は、原因未解明のまま注記を維持する。
-**生データから差し引く補正は行わない。** E2−E0 は独立して評価する。
-S4 の約 19.2 ms も別の未解決事項として扱う。
+共通オフセット約 29 ms は原因未解明のまま注記を維持する。**補正・差し引きは
+行わない。** E2−E0 は独立して評価する。S4 の約 19.2 ms も未解決事項として残す。
 
 ---
 
-## 10. Phase A 完了条件の充足
+## 12. 既存の設計を維持していること
 
-示された 3 条件に対して。
+今回の修正で、次の性質は弱めていない。
 
-### 10-1. 測定データの完全性
-
-| 要求 | 根拠 |
+| 性質 | 状態 |
 |---|---|
-| 異常終了で不正な完成 CSV を生じない | 非ゼロ終了・タイムアウト・トレース異常の全ケースで完成 CSV なし（§6-1） |
-| データの欠落を生じない | `.incomplete` に測定済みの行を保持（§6-2） |
-| 必須マークの欠落を即時検出 | 24 マークを毎回照合（§4-2） |
-| `.tmp` を残さない | 全異常ケースで不在を確認（§6-4） |
-
-### 10-2. 判定の完全性
-
-| 要求 | 根拠 |
-|---|---|
-| 正式判定が来歴検証を必ず通る | `do_judge` が 4 つの期待値を常に渡す（§2-2） |
-| 来歴の欠落・不一致を見逃さない | 列・非空・単一値・一致の 4 条件（§3-2） |
-| 来歴なしで判定が通らない | 来歴列なしの CSV が rc=1 になることを確認（§6-3） |
-
-### 10-3. 再現性・追跡可能性
-
-| 要求 | 根拠 |
-|---|---|
-| 実行環境の追跡 | `environment.json` に OS・CPU・Python・コンパイラ |
-| ソースの追跡 | Git コミット `5f7e75e7`、ブランチ、dirty 状態 |
-| バイナリの追跡 | SHA-256 `574b1f46694d4a4d…` |
-| fixtures の追跡 | 3 ファイルの SHA-256 |
-| 測定結果との対応 | CSV の各行に `run_id` / `exe_sha` / `fixtures_sha` |
+| 判定スクリプトが `judge_campaign3.py` に固定 | 維持。設定から指定できない |
+| `run_id` / `exe_sha` / `fixtures_sha` の必須検証 | 維持。むしろ強化（fixture 3 列も必須） |
+| 各行の fixture SHA 照合 | 維持 |
+| 期待値オプションを常に渡す | 維持（`--expect-exe` 等 4 つ） |
+| 測定データと判定結果の来歴追跡 | 維持 |
 
 ---
 
-## 11. 未完了項目
+## 13. 未解決事項
 
-1. **Phase B（実測）。** 本報告の再レビュー待ち。
-2. **S2 の +29 ms 共通オフセットの原因。** 未分離。増分には影響しない（§9-1）。
-3. **S4 の +19 ms。** 共通オフセットでは説明できない。原因不明として記録する。
-4. **計測器の追加負荷の評価。** 1 測定あたりの wall time は `wall_s` 列に記録する。
+1. **Phase B（実測）。** 本報告の独立レビュー待ち。
+2. **S2 の +29 ms 共通オフセットの原因。** 未分離。増分には影響しない。
+   マーク無しビルドでは S2 を測れないため、対照実験は成立しない。
+3. **S4 の +19 ms。** 共通オフセットでは説明できない。原因不明。
+4. **GitHub への push。** 未実施。ローカルのみ。
+5. **旧実装での回帰確認の範囲。** `test_campaign3.py` は旧実装でも通過した（偽陽性）。
+   修正後は対象実行の出力を検査するが、旧実装で失敗しないことの理由は
+   §4-3 に記録した。
 
 ---
 
@@ -512,6 +548,7 @@ S4 の約 19.2 ms も別の未解決事項として扱う。
 
 - Issue #252（キャンペーン 3 の要求）
 - Issue #305（初回監査で見つけた欠陥）
-- `doc/work113/20261122-1944_236ゲート改定/campaign2_handoff.md`
-- `doc/work113/20261122-1944_236ゲート改定/report.md`（キャンペーン 1・2 の記録）
+- `doc/work113/20261122-1944_236ゲート改定/report.md`（キャンペーン 1・2）
 - `doc/work113/20261201-2150_最終確認/report.md`（Phase 1 測定）
+- `doc/work113/20261202-0053_キャンペ3/test-logs/`（テスト全出力）
+- `doc/work113/20261202-0053_キャンペ3/phase-a-state-before.json`（作業開始時の状態）

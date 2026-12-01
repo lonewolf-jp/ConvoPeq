@@ -192,6 +192,48 @@ def main():
     record("settings without fixtures is an input error",
            rc == 3 and "no 'fixtures'" in err, "rc=%d" % rc)
 
+    # ---- row shape: an extra or missing field must be refused, not absorbed
+    extra = list(good)
+    extra[3] = extra[3] + ",EXTRA"
+    expect("an extra field is refused",
+           write_csv("extra.csv", extra), 3, "fields, header has")
+
+    short_row = list(good)
+    short_row[4] = ",".join(short_row[4].split(",")[:-1])
+    expect("a missing field is refused",
+           write_csv("shortrow.csv", short_row), 3, "fields, header has")
+
+    # ---- settings type defects must not reach the later checks
+    def broken_settings(mutator, name):
+        import copy
+        bad = copy.deepcopy(s)
+        mutator(bad)
+        path = os.path.join(SANDBOX, name)
+        io.open(path, "w", encoding="utf-8", newline="\n").write(
+            json.dumps(bad, ensure_ascii=False))
+        return path
+
+    cases = [
+        ("fixtures is a list", lambda d: d.__setitem__("fixtures", ["a"]),
+         "must be a non-empty object"),
+        ("a fixture hash is short",
+         lambda d: d["fixtures"].__setitem__("device_settings.xml", "abc"),
+         "16-character"),
+        ("exe is not a string", lambda d: d.__setitem__("exe", 123),
+         "must be a non-empty string"),
+        ("rounds is a string", lambda d: d.__setitem__("rounds", "20"),
+         "positive integer"),
+        ("rounds is a bool", lambda d: d.__setitem__("rounds", True),
+         "positive integer"),
+    ]
+    for label, mutate, needle in cases:
+        path = broken_settings(mutate, "bad-%d.json" % len(results))
+        rc, out, err = verify(p, settings=path)
+        combined = out + err
+        record("settings rejected: %s" % label,
+               rc == 3 and needle in combined and "Traceback" not in combined,
+               "rc=%d" % rc)
+
     failures = [r for r in results if not r[1]]
     print("=" * 78)
     for name, ok, detail in results:

@@ -131,7 +131,7 @@ def load(path):
             provenance[key] = {(r.get(key) or "").strip() for r in rows}
         else:
             provenance[key] = None  # absent column
-    return data, provenance, rows
+    return data, provenance, rows, columns
 
 
 def med(v):
@@ -188,7 +188,32 @@ def parse_fixture_fingerprint(text):
     return out
 
 
-def check_row_fixtures(path, rows, expected):
+FIXTURE_COLUMNS = ("ds_sha", "ls_sha", "nsl_sha")
+
+# Which fixture each condition must carry. device_settings.xml is restored for
+# every condition; learned_state.xml only for E1/E3; noise_shaper_learn.xml only
+# for E2/E3. This is campaign.py's prepare() rule, stated once.
+FIXTURE_RULES = {
+    "ds_sha": ("device_settings.xml", lambda cond: True),
+    "ls_sha": ("learned_state.xml", lambda cond: cond in ("E1", "E3")),
+    "nsl_sha": ("noise_shaper_learn.xml", lambda cond: cond in ("E2", "E3")),
+}
+
+
+def check_fixture_definition(expected):
+    """The declared fixture set must define all three files.
+
+    A definition that omits one would otherwise make its column unchecked.
+    """
+    problems = []
+    for column, (name, _) in FIXTURE_RULES.items():
+        if not expected.get(name):
+            problems.append("%s is not defined in fixtures_sha, so %s cannot be "
+                            "verified" % (name, column))
+    return problems
+
+
+def check_row_fixtures(path, rows, expected, columns):
     """The files actually restored for each condition must be the declared ones.
 
     fixtures_sha says which fixtures the campaign intended to use. Those columns
@@ -196,41 +221,37 @@ def check_row_fixtures(path, rows, expected):
     for every condition, learned_state.xml for E1/E3 and noise_shaper_learn.xml
     for E2/E3, so a row that claims the wrong size or hash did not measure the
     condition it says it did.
+
+    All three columns are required. An earlier version checked a column only if
+    it was present, so a CSV that dropped ls_sha passed with that check skipped.
     """
     problems = []
-    ds = expected.get("device_settings.xml")
-    ls = expected.get("learned_state.xml")
-    ns = expected.get("noise_shaper_learn.xml")
+
+    missing = [c for c in FIXTURE_COLUMNS if c not in (columns or [])]
+    if missing:
+        return ["CSV has no %s column, so the per-row fixtures cannot be verified"
+                % ", ".join(missing)]
+
+    problems.extend(check_fixture_definition(expected))
+    if problems:
+        return problems
 
     for n, r in enumerate(rows, 2):
         cond = (r.get("cond") or "").strip()
         if cond not in CONDITIONS:
+            problems.append("row %d has an unknown condition %r" % (n, cond))
             continue
 
-        if ds and "ds_sha" in r:
-            if (r.get("ds_sha") or "").strip() != ds:
-                problems.append("row %d (%s) ds_sha=%r, expected %s"
-                                % (n, cond, r.get("ds_sha"), ds))
-
-        if ls and "ls_sha" in r:
-            want_ls = cond in ("E1", "E3")
-            got = (r.get("ls_sha") or "").strip()
-            if want_ls and got != ls:
-                problems.append("row %d (%s) should carry learned_state.xml %s, got %r"
-                                % (n, cond, ls, got))
-            if not want_ls and got:
-                problems.append("row %d (%s) must not carry learned_state.xml, got %r"
-                                % (n, cond, got))
-
-        if ns and "nsl_sha" in r:
-            want_ns = cond in ("E2", "E3")
-            got = (r.get("nsl_sha") or "").strip()
-            if want_ns and got != ns:
-                problems.append("row %d (%s) should carry noise_shaper_learn.xml %s, got %r"
-                                % (n, cond, ns, got))
-            if not want_ns and got:
-                problems.append("row %d (%s) must not carry noise_shaper_learn.xml, got %r"
-                                % (n, cond, got))
+        for column, (name, wanted) in FIXTURE_RULES.items():
+            got = (r.get(column) or "").strip()
+            should_carry = wanted(cond)
+            if should_carry:
+                if got != expected[name]:
+                    problems.append("row %d (%s) %s=%r, expected %s for %s"
+                                    % (n, cond, column, got, expected[name], name))
+            elif got:
+                problems.append("row %d (%s) must not carry %s, got %r"
+                                % (n, cond, name, got))
     return problems
 
 
@@ -288,8 +309,8 @@ def check_provenance(path, prov, opts, *, mandatory):
 def main():
     reference_path, campaign_path, opts = parse_args(sys.argv[1:])
 
-    a, prov_a, _ = load(reference_path)
-    b, prov_b, b_rows = load(campaign_path)
+    a, prov_a, _, _ = load(reference_path)
+    b, prov_b, b_rows, cols_b = load(campaign_path)
 
     rows_per_condition = opts.get("rows")
     if rows_per_condition is not None and rows_per_condition != ROWS_PER_CONDITION:
@@ -323,15 +344,29 @@ def main():
     checks.extend(check_provenance(reference_path, prov_a, {}, mandatory=False))
     checks.extend(check_provenance(campaign_path, prov_b, opts, mandatory=True))
 
-    if opts.get("fixtures"):
-        expected_fixtures = parse_fixture_fingerprint(opts["fixtures"])
+    # The per-row fixture check runs whether or not --expect-fixtures was given.
+    # Without it, the declared set comes from the measured file's own
+    # fixtures_sha; with it, from the caller. Either way the three columns must
+    # exist and every row must match, so a CSV cannot drop a column to skip the
+    # check.
+    declared = opts.get("fixtures")
+    if declared is None:
+        observed = prov_b.get("fixtures_sha") or set()
+        if len(observed) == 1:
+            declared = next(iter(observed))
+    if declared:
+        expected_fixtures = parse_fixture_fingerprint(declared)
         if not expected_fixtures:
-            usage("--expect-fixtures is not a name=sha16;name=sha16 fingerprint")
-        row_problems = check_row_fixtures(campaign_path, b_rows, expected_fixtures)
+            usage("fixtures_sha is not a name=sha16;name=sha16 fingerprint")
+        row_problems = check_row_fixtures(campaign_path, b_rows,
+                                          expected_fixtures, cols_b)
         checks.append(("each row used the declared fixtures",
                        not row_problems,
                        "OK" if not row_problems
                        else "; ".join(row_problems[:4])))
+    else:
+        checks.append(("each row used the declared fixtures", False,
+                       "fixtures_sha does not identify one fixture set"))
 
     inc = med(b["E2"]["S2"]) - med(b["E0"]["S2"])
     dr = max(drift(b["E2"]["S2"]), drift(b["E0"]["S2"]))

@@ -285,6 +285,36 @@ def main():
     else:
         record("validate_csv rejects the .incomplete file", False, "file missing")
 
+    # ---- an existing .incomplete must not be destroyed by a later failure
+    # Run the same failing binary twice into the same out_csv. Each run must
+    # leave its own record, so the earlier partial data survives.
+    sp_b, s_b = settings_for(flaky, "flaky2", rounds=2, timeout=30)
+    counter2 = os.path.join(os.environ["TEMP"], "c3-flaky-counter2.txt")
+
+    first_incomplete = s_b["out_csv"] + ".incomplete"
+    first_bytes = b""
+    for attempt in range(2):
+        if os.path.exists(counter2):
+            os.remove(counter2)
+        os.environ["C3_COUNTER"] = counter2
+        try:
+            run(sp_b)
+        finally:
+            os.environ.pop("C3_COUNTER", None)
+        if attempt == 0 and os.path.exists(first_incomplete):
+            first_bytes = io.open(first_incomplete, "rb").read()
+
+    import glob
+    kept = sorted(glob.glob(s_b["out_csv"] + ".incomplete*"))
+    record("a previous .incomplete is preserved", len(kept) >= 2,
+           "files=%d" % len(kept))
+    record("the earlier .incomplete still holds its data",
+           bool(first_bytes) and any(io.open(f, "rb").read() == first_bytes
+                                     for f in kept),
+           "matched=%s" % bool(first_bytes))
+    record("no .tmp is left after either failure",
+           not os.path.exists(s_b["out_csv"] + ".tmp"), "")
+
     failures = [r for r in results if not r[1]]
     print("=" * 78)
     for name, ok, detail in results:

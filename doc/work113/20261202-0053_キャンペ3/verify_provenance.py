@@ -58,6 +58,30 @@ def unusable(message):
     raise SystemExit(3)
 
 
+def check_row_shape(text):
+    """Every line must have the same number of comma-separated fields.
+
+    Returns a message, or None when the shape is consistent. Quoted fields
+    containing commas are counted with the csv module, so a legitimate quoted
+    value does not look like an extra column.
+    """
+    try:
+        rows = list(csv.reader(io.StringIO(text)))
+    except csv.Error as exc:
+        return "CSV is malformed: %s" % exc
+
+    rows = [r for r in rows if r]
+    if not rows:
+        return "CSV is empty"
+
+    width = len(rows[0])
+    for n, row in enumerate(rows, 1):
+        if len(row) != width:
+            return ("row %d has %d fields, header has %d"
+                    % (n, len(row), width))
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--csv", required=True)
@@ -75,9 +99,22 @@ def main():
             s = json.load(fh)
     except ValueError as exc:
         unusable("settings is not valid JSON: %s" % exc)
-    for key in ("campaign_id", "exe", "fixtures", "rounds"):
+    for key in ("campaign_id", "exe", "fixtures", "rounds", "fixtures_dir"):
         if key not in s:
             unusable("settings has no %r" % key)
+
+    if not isinstance(s["exe"], str) or not s["exe"].strip():
+        unusable("settings 'exe' must be a non-empty string")
+    if not isinstance(s["fixtures"], dict) or not s["fixtures"]:
+        unusable("settings 'fixtures' must be a non-empty object")
+    for name, digest in s["fixtures"].items():
+        if not isinstance(digest, str) or len(digest) != 16:
+            unusable("settings 'fixtures' entry %r must be a 16-character "
+                     "sha256 prefix" % name)
+    if isinstance(s["rounds"], bool) or not isinstance(s["rounds"], int) \
+            or s["rounds"] <= 0:
+        unusable("settings 'rounds' must be a positive integer, got %r"
+                 % (s["rounds"],))
 
     if not os.path.isfile(s["exe"]):
         unusable("measurement binary is gone: %s" % s["exe"])
@@ -86,22 +123,41 @@ def main():
 
     try:
         with io.open(args.csv, encoding="utf-8") as fh:
-            reader = csv.DictReader(fh)
-            rows = list(reader)
-            columns = reader.fieldnames or []
+            text = fh.read()
     except OSError as exc:
         unusable("CSV cannot be read: %s" % exc)
-    except csv.Error as exc:
-        unusable("CSV is malformed: %s" % exc)
     except UnicodeDecodeError as exc:
         unusable("CSV is not UTF-8: %s" % exc)
+
+    # DictReader hides two defects: an extra field lands under the None key and a
+    # missing field becomes None, and neither raises. The raw line lengths are
+    # checked first so the shape is verified before anything is indexed.
+    shape_problem = check_row_shape(text)
+    if shape_problem:
+        unusable(shape_problem)
+
+    try:
+        reader = csv.DictReader(io.StringIO(text))
+        rows = list(reader)
+        columns = reader.fieldnames or []
+    except csv.Error as exc:
+        unusable("CSV is malformed: %s" % exc)
 
     if not rows:
         unusable("CSV has no data rows")
 
+    if None in columns:
+        unusable("the CSV header has an empty column name")
+
     missing = [c for c in REQUIRED_COLUMNS if c not in columns]
     if missing:
         unusable("CSV is missing required column(s): %s" % ", ".join(missing))
+
+    for n, r in enumerate(rows, 2):
+        if None in r:
+            unusable("row %d has more fields than the header" % n)
+        if any(v is None for v in r.values()):
+            unusable("row %d has fewer fields than the header" % n)
 
     problems = []
 
