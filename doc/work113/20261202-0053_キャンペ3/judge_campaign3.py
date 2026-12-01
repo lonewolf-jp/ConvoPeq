@@ -1,28 +1,36 @@
-"""Judge campaign 3 against the reference campaign, with the input checks fixed.
+"""Judge campaign 3 against the reference campaign.
 
-This is `judge_gate.py` from the campaign-1 folder plus the two defects the
-Phase A audit found (Issue #305):
+This is `judge_gate.py` with the input handling fixed. The gate itself is
+unchanged: S2 E2 median <= 600 ms, IQR/median <= 30 %, cross-campaign medians
+within 10 %, S4 300 ms and 150 ms increment, and the C-24 drift rule for the S2
+increment. The 400 ms gate stays as history.
+
+What is different from judge_gate.py, and why:
 
   1. A missing or unreadable CSV raised an uncaught FileNotFoundError, whose
      exit code is 1. That collides with "a measured condition failed", so a
      caller could read a broken input as a legitimate FAIL. It now exits 3.
-  2. Nothing checked that the two campaigns measured the same binary and
-     fixtures. The provenance columns were ignored. They are now compared, and
-     a mismatch is undecidable (exit 2), not a pass.
-
-The gate itself is unchanged: S2 E2 median <= 600 ms, IQR/median <= 30 %,
-cross-campaign medians within 10 %, S4 300 ms and 150 ms increment, and the
-C-24 drift rule for the S2 increment. The 400 ms gate stays as history.
-
-Usage:
-    python judge_campaign3.py <reference.csv> <campaign3.csv>
-    python judge_campaign3.py <reference.csv> <campaign3.csv> --expect-exe <sha16>
+  2. judge_gate.py reads only `cond` and `S1`..`S4`, so it cannot tell whether
+     the rows came from the binary and fixtures the campaign claims. With the
+     --expect-* options the provenance columns are mandatory and must match.
+  3. A provenance column that is present but empty used to satisfy every check,
+     because an empty string is a member of the set of observed values. Missing,
+     empty and mixed provenance are now all failures.
 
 Exit codes:
     0 all conditions pass
     1 a measured condition fails
-    2 a condition is undecidable (drift, or provenance does not match)
-    3 the input data is not usable
+    2 a condition is undecidable (drift), or provenance does not match
+    3 the input data is not usable (missing file, missing column, bad number)
+
+Usage:
+    python judge_campaign3.py <reference.csv> <campaign3.csv>
+    python judge_campaign3.py <reference.csv> <campaign3.csv> \\
+        --expect-exe <sha16> --expect-fixtures <fingerprint> \\
+        --expect-run-id <id> --expect-rows <n>
+
+Without --expect-* the CSV must still carry every provenance column with a
+non-empty value, so an incomplete file is never judged.
 """
 import csv
 import math
@@ -32,6 +40,7 @@ import sys
 CONDITIONS = ("E0", "E1", "E2", "E3")
 FIELDS = ("S1", "S2", "S3", "S4")
 ROWS_PER_CONDITION = 20
+PROVENANCE = ("run_id", "exe_sha", "fixtures_sha")
 
 
 def unusable(message):
@@ -39,7 +48,44 @@ def unusable(message):
     raise SystemExit(3)
 
 
+def usage(message=None):
+    if message:
+        print("ERROR: %s" % message, file=sys.stderr)
+    print(__doc__)
+    raise SystemExit(3)
+
+
+def parse_args(argv):
+    """Split positional paths from the --expect-* options."""
+    opts = {}
+    positional = []
+    known = {"--expect-exe": "exe", "--expect-fixtures": "fixtures",
+             "--expect-run-id": "run_id", "--expect-rows": "rows"}
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token in known:
+            if i + 1 >= len(argv):
+                usage("%s needs a value" % token)
+            opts[known[token]] = argv[i + 1]
+            i += 2
+            continue
+        if token.startswith("--"):
+            usage("unknown option %s" % token)
+        positional.append(token)
+        i += 1
+    if len(positional) != 2:
+        usage("expected exactly two CSV paths")
+    if "rows" in opts:
+        try:
+            opts["rows"] = int(opts["rows"])
+        except ValueError:
+            usage("--expect-rows must be an integer")
+    return positional[0], positional[1], opts
+
+
 def load(path):
+    """Read a CSV and return its timings plus its provenance, or exit 3."""
     try:
         with open(path, encoding="utf-8") as fh:
             reader = csv.DictReader(fh)
@@ -47,13 +93,17 @@ def load(path):
             columns = reader.fieldnames or []
     except OSError as exc:
         unusable("%s: cannot be read (%s)" % (path, exc))
+    except csv.Error as exc:
+        unusable("%s: not valid CSV (%s)" % (path, exc))
+    except UnicodeDecodeError as exc:
+        unusable("%s: not UTF-8 (%s)" % (path, exc))
 
     missing = [c for c in ("cond",) + FIELDS if c not in columns]
     if missing:
         unusable("%s: missing column(s) %s" % (path, ", ".join(missing)))
 
     data = {}
-    provenance = {"run_id": set(), "exe_sha": set(), "fixtures_sha": set()}
+    provenance = {key: set() for key in PROVENANCE}
     for cond in CONDITIONS:
         selected = [r for r in rows if r.get("cond") == cond]
         if len(selected) != ROWS_PER_CONDITION:
@@ -73,11 +123,15 @@ def load(path):
                              % (path, cond, field, r[field]))
                 values.append(v)
             data[cond][field] = values
-        for key in provenance:
-            if key in columns:
-                for r in selected:
-                    provenance[key].add(r.get(key) or "")
-    return data, provenance
+
+    # provenance is collected from every row, so a column that is present in the
+    # header but empty in the data is visible as the empty string
+    for key in PROVENANCE:
+        if key in columns:
+            provenance[key] = {(r.get(key) or "").strip() for r in rows}
+        else:
+            provenance[key] = None  # absent column
+    return data, provenance, rows
 
 
 def med(v):
@@ -123,21 +177,125 @@ def report(name, data):
     print("  S4 E2 median=%.1f p95=%.1f" % (med(data["E2"]["S4"]), p95(data["E2"]["S4"])))
 
 
+def parse_fixture_fingerprint(text):
+    """'a=0123456789abcdef;b=...' -> {'a': '0123456789abcdef', ...}."""
+    out = {}
+    for part in (text or "").split(";"):
+        if not part.strip():
+            continue
+        name, _, digest = part.partition("=")
+        out[name.strip()] = digest.strip()
+    return out
+
+
+def check_row_fixtures(path, rows, expected):
+    """The files actually restored for each condition must be the declared ones.
+
+    fixtures_sha says which fixtures the campaign intended to use. Those columns
+    say which files each row actually saw. campaign.py copies device_settings.xml
+    for every condition, learned_state.xml for E1/E3 and noise_shaper_learn.xml
+    for E2/E3, so a row that claims the wrong size or hash did not measure the
+    condition it says it did.
+    """
+    problems = []
+    ds = expected.get("device_settings.xml")
+    ls = expected.get("learned_state.xml")
+    ns = expected.get("noise_shaper_learn.xml")
+
+    for n, r in enumerate(rows, 2):
+        cond = (r.get("cond") or "").strip()
+        if cond not in CONDITIONS:
+            continue
+
+        if ds and "ds_sha" in r:
+            if (r.get("ds_sha") or "").strip() != ds:
+                problems.append("row %d (%s) ds_sha=%r, expected %s"
+                                % (n, cond, r.get("ds_sha"), ds))
+
+        if ls and "ls_sha" in r:
+            want_ls = cond in ("E1", "E3")
+            got = (r.get("ls_sha") or "").strip()
+            if want_ls and got != ls:
+                problems.append("row %d (%s) should carry learned_state.xml %s, got %r"
+                                % (n, cond, ls, got))
+            if not want_ls and got:
+                problems.append("row %d (%s) must not carry learned_state.xml, got %r"
+                                % (n, cond, got))
+
+        if ns and "nsl_sha" in r:
+            want_ns = cond in ("E2", "E3")
+            got = (r.get("nsl_sha") or "").strip()
+            if want_ns and got != ns:
+                problems.append("row %d (%s) should carry noise_shaper_learn.xml %s, got %r"
+                                % (n, cond, ns, got))
+            if not want_ns and got:
+                problems.append("row %d (%s) must not carry noise_shaper_learn.xml, got %r"
+                                % (n, cond, got))
+    return problems
+
+
+def check_provenance(path, prov, opts, *, mandatory):
+    """Return a list of (label, ok, detail) for provenance.
+
+    `mandatory` is the campaign-3 rule: all three columns must exist, every row
+    must carry a value, and each column must hold exactly one value. The
+    reference files from campaigns 1 and 2 predate these columns, so for them
+    the columns are checked only when present - but a column that IS present and
+    is empty, or holds more than one value, is still a contradiction.
+
+    A contradiction is a FAIL (exit 1). campaign3.do_judge passes all three
+    --expect-* options, so the measured file is always checked against the
+    binary, fixtures and run id the settings declare.
+    """
+    checks = []
+
+    def describe(key):
+        if prov[key] is None:
+            return "absent"
+        return ", ".join(sorted(repr(v) for v in prov[key]))
+
+    for key in PROVENANCE:
+        observed = prov[key]
+        label = "provenance %s" % key
+
+        if observed is None:
+            if mandatory:
+                checks.append((label + " present", False, "column is missing"))
+            continue
+
+        if "" in observed:
+            checks.append((label + " non-empty", False,
+                           "an empty value is recorded (%s)" % describe(key)))
+            continue
+
+        if len(observed) != 1:
+            checks.append((label + " single-valued", False,
+                           "%d different values: %s" % (len(observed), describe(key))))
+            continue
+
+        expected = opts.get({"run_id": "run_id", "exe_sha": "exe",
+                             "fixtures_sha": "fixtures"}[key])
+        if expected is not None:
+            matches = observed == {expected}
+            checks.append((label + " matches the declared value", matches,
+                           "expected %r, CSV has %s" % (expected, describe(key))))
+        else:
+            checks.append((label + " is well formed", True, describe(key)))
+
+    return checks
+
+
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    expect_exe = None
-    if "--expect-exe" in sys.argv:
-        i = sys.argv.index("--expect-exe")
-        if i + 1 < len(sys.argv):
-            expect_exe = sys.argv[i + 1]
-        args = [a for a in args if a != expect_exe]
+    reference_path, campaign_path, opts = parse_args(sys.argv[1:])
 
-    if len(args) != 2:
-        print(__doc__)
-        raise SystemExit(3)
+    a, prov_a, _ = load(reference_path)
+    b, prov_b, b_rows = load(campaign_path)
 
-    a, prov_a = load(args[0])
-    b, prov_b = load(args[1])
+    rows_per_condition = opts.get("rows")
+    if rows_per_condition is not None and rows_per_condition != ROWS_PER_CONDITION:
+        usage("--expect-rows %d is not the campaign definition (%d)"
+              % (rows_per_condition, ROWS_PER_CONDITION))
+
     report("reference", a)
     report("campaign 3", b)
 
@@ -156,20 +314,24 @@ def main():
          "%.1f ms" % (med(b["E2"]["S4"]) - med(b["E0"]["S4"]))),
     ]
 
-    # provenance: campaign 3 must record a single run id and binary, and that
-    # binary must be the one the caller says was measured
-    prov_ok = True
-    if len(prov_b["run_id"]) > 1:
-        checks.append(("campaign 3 has one run id", False, str(sorted(prov_b["run_id"]))))
-        prov_ok = False
-    if len(prov_b["exe_sha"]) > 1:
-        checks.append(("campaign 3 has one binary", False, str(sorted(prov_b["exe_sha"]))))
-        prov_ok = False
-    if expect_exe and prov_b["exe_sha"] and expect_exe not in prov_b["exe_sha"]:
-        checks.append(("campaign 3 binary matches --expect-exe", None,
-                       "expected %s, CSV has %s"
-                       % (expect_exe, sorted(prov_b["exe_sha"]))))
-        prov_ok = False
+    # The reference is an independent record too: it must carry provenance when
+    # the file has the columns. campaign236_c2.csv does; the 22-column
+    # campaign236.csv does not, so it cannot be used as the reference.
+    # The reference is an older record: its provenance columns are checked when
+    # present, but they are not required, because campaigns 1 and 2 never wrote
+    # them. The measured file must carry all three.
+    checks.extend(check_provenance(reference_path, prov_a, {}, mandatory=False))
+    checks.extend(check_provenance(campaign_path, prov_b, opts, mandatory=True))
+
+    if opts.get("fixtures"):
+        expected_fixtures = parse_fixture_fingerprint(opts["fixtures"])
+        if not expected_fixtures:
+            usage("--expect-fixtures is not a name=sha16;name=sha16 fingerprint")
+        row_problems = check_row_fixtures(campaign_path, b_rows, expected_fixtures)
+        checks.append(("each row used the declared fixtures",
+                       not row_problems,
+                       "OK" if not row_problems
+                       else "; ".join(row_problems[:4])))
 
     inc = med(b["E2"]["S2"]) - med(b["E0"]["S2"])
     dr = max(drift(b["E2"]["S2"]), drift(b["E0"]["S2"]))
@@ -192,16 +354,19 @@ def main():
             failed = True
         elif passed is None:
             undecided = True
-        print("  %-42s %-9s %s" % (label, state, value))
+        print("  %-46s %-9s %s" % (label, state, value))
 
     print("\n  400 ms gate (history): reference %.1f ms -> %s" % (
         e2a, "FAIL" if e2a > 400.0 else "PASS"))
     print("  formal pass needs the two campaigns to be at least two days apart")
 
     if failed:
+        print("\nVERDICT: FAIL", file=sys.stderr)
         raise SystemExit(1)
     if undecided:
+        print("\nVERDICT: UNDECIDED", file=sys.stderr)
         raise SystemExit(2)
+    print("\nVERDICT: PASS", file=sys.stderr)
     raise SystemExit(0)
 
 

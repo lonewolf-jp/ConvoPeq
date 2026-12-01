@@ -1,5 +1,5 @@
 {
- "recorded_at": "2026-12-02 01:36:30",
+ "recorded_at": "2026-12-02 02:04:39",
  "campaign_id": "campaign3-20261202",
  "os": {
   "platform": "Windows-11-10.0.26300-SP0",
@@ -39,30 +39,84 @@
  },
  "git": {
   "repo": "C:\\VSC_Project\\integ\\ConvoPeq",
-  "commit": "c6d66044a4e787faff7ad33e818c0abeb3ac1d1b",
+  "commit": "5f7e75e7bb75f88431f816c40453b6befea833d8",
   "branch": "impl/p0-20261129",
-  "dirty": true
+  "worktree_dirty": true,
+  "campaign_files_dirty": [
+   " M \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/campaign3.py\"",
+   " M \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/environment.json\"",
+   " M \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/judge_campaign3.py\"",
+   " M \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/phase-a-report.md\"",
+   " M \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/record_environment.py\"",
+   " M \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/settings.json\"",
+   " M \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test_campaign3.py\"",
+   " M \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test_csv_and_judge.py\"",
+   " D \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test_provenance_and_process.py\"",
+   " M \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/verify_provenance.py\"",
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test-csv-sandbox/\"",
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test-process-sandbox/\"",
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test-sandbox/\"",
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test-verify-sandbox/\"",
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test_process_failures.py\"",
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test_verify_provenance.py\""
+  ]
+ },
+ "judging": {
+  "script": "judge_campaign3.py",
+  "fallback_allowed": false,
+  "reference_csv": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261122-1944_236ゲート改定\\campaign236_c2.csv",
+  "expectations_passed": [
+   "exe_sha",
+   "fixtures_sha",
+   "run_id"
+  ]
  },
  "scripts": {
   "campaign3.py": {
-   "sha256": "90e94f037f12542acc5bafdf43bb7f13c23808b14a7ff1575abba9e0796ab6ed",
-   "git_commit_at_run": "c6d66044a4e787faff7ad33e818c0abeb3ac1d1b"
+   "sha256": "3c2755034f05f1881be7574cac599b4f6eb7553780cb8fc3dad4bee3bd8b01c9",
+   "bytes": 31901
   },
   "judge_campaign3.py": {
-   "sha256": "79efb6288bc6aae7fcc90afb5fd38eb4a1446aac64e411f3f8bd193808c6709a",
-   "git_commit_at_run": "c6d66044a4e787faff7ad33e818c0abeb3ac1d1b"
+   "sha256": "0f77551738d3c45a495fbc0b7375cbf03c13475d81d39d901f9e1b0c162f32ed",
+   "bytes": 14368
   },
   "verify_provenance.py": {
-   "sha256": "368557dd8e7db4b24bc67e2d0751d11035ab67e9fe9e9a32033669dfbc68092e",
-   "git_commit_at_run": "c6d66044a4e787faff7ad33e818c0abeb3ac1d1b"
+   "sha256": "b3be424c73d95880a5d085111d1f1de74530cb58d5d646f6bb15736ae7c57e88",
+   "bytes": 7317
   },
   "instrument_c3.py": {
    "sha256": "36c5343efe3e17e6db26b6f868a808dc0a19fc8066ca3458dcede38c6c3584a8",
-   "git_commit_at_run": "c6d66044a4e787faff7ad33e818c0abeb3ac1d1b"
+   "bytes": 7177
   },
   "build_instrumented.bat": {
    "sha256": "ca209cd282ebffbb9c6ca3809383c795beadc9dc7c0d703100533d3d0025ea44",
-   "git_commit_at_run": "c6d66044a4e787faff7ad33e818c0abeb3ac1d1b"
+   "bytes": 955
+  },
+  "settings.json": {
+   "sha256": "02078ff6c59594af8be1792fd312df0e1501383169ef8747ca26f6e95f5c56e6",
+   "bytes": 1062
+  },
+  "record_environment.py": {
+   "sha256": "a42b1e7f1c27ac1c492aba04fb0ca0a2ea94ac748a737d0f14a257b8a3fdef4f",
+   "bytes": 5695
+  }
+ },
+ "tests": {
+  "test_campaign3.py": {
+   "sha256": "f3154544d0bac6acd4c83933b038be8a8a5137c000e8f556495c648550767a15",
+   "bytes": 9655
+  },
+  "test_csv_and_judge.py": {
+   "sha256": "c1e7b6110881f304bf55b3805abb991ffdce2ca9f1a8f5f526b0b82499c0ed09",
+   "bytes": 11411
+  },
+  "test_verify_provenance.py": {
+   "sha256": "eb6eca7bb9e34406f9633f9201e51281084bd4983f7be53eb7f80d0ee277852d",
+   "bytes": 7535
+  },
+  "test_process_failures.py": {
+   "sha256": "0438d21cf298f11927b5f46d6ca15738ee71e5b5ed3ce6dfacdbdf7b281403c6",
+   "bytes": 11630
   }
  },
  "environment_variables": {

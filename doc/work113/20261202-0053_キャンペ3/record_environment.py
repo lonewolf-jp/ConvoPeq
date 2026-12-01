@@ -1,12 +1,15 @@
 """Record the environment a campaign-3 measurement ran in.
 
 Writes `environment.json` next to this script: the binary, the fixtures, the
-machine, the interpreter, and the git state. A later reader can compare two
-campaigns and see whether the conditions were the same.
+machine, the interpreter, the git state and the SHA-256 of every script the
+campaign depends on. A later reader can compare two campaigns and see whether
+the conditions were the same, and can tell which version of each tool produced
+the numbers.
 
 Usage:  python record_environment.py --settings settings.json
 """
 import argparse
+import datetime
 import hashlib
 import io
 import json
@@ -16,6 +19,24 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Every file whose behaviour shapes a campaign-3 result.
+SCRIPTS = (
+    "campaign3.py",
+    "judge_campaign3.py",
+    "verify_provenance.py",
+    "instrument_c3.py",
+    "build_instrumented.bat",
+    "settings.json",
+    "record_environment.py",
+)
+
+TESTS = (
+    "test_campaign3.py",
+    "test_csv_and_judge.py",
+    "test_verify_provenance.py",
+    "test_process_failures.py",
+)
 
 
 def sha256(path):
@@ -42,8 +63,16 @@ def main():
     with io.open(args.settings, encoding="utf-8") as fh:
         s = json.load(fh)
 
+    head = sh(["git", "rev-parse", "HEAD"], args.repo)
+    status = sh(["git", "status", "--porcelain"], args.repo)
+    # only the files this campaign owns count as its own dirt; the worktree has
+    # unrelated changes from other work and they must not be attributed here
+    own_prefixes = ("doc/work113/20261202-0053_",)
+    own_dirty = [line for line in status.splitlines()
+                 if any(prefix in line for prefix in own_prefixes)]
+
     env = {
-        "recorded_at": __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "recorded_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "campaign_id": s["campaign_id"],
         "os": {
             "platform": platform.platform(),
@@ -64,11 +93,19 @@ def main():
         "fixtures": {},
         "git": {
             "repo": args.repo,
-            "commit": sh(["git", "rev-parse", "HEAD"], args.repo),
+            "commit": head,
             "branch": sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], args.repo),
-            "dirty": bool(sh(["git", "status", "--porcelain"], args.repo)),
+            "worktree_dirty": bool(status),
+            "campaign_files_dirty": own_dirty,
+        },
+        "judging": {
+            "script": "judge_campaign3.py",
+            "fallback_allowed": False,
+            "reference_csv": s["reference_csv"],
+            "expectations_passed": ["exe_sha", "fixtures_sha", "run_id"],
         },
         "scripts": {},
+        "tests": {},
         "environment_variables": {
             "CONVOPEQ_APPDATA_DIR": s["appdata_dir"],
             "CONVOPEQ_M236_TRACE": "<per-run trace file>",
@@ -93,24 +130,34 @@ def main():
             "sha16_expected": s["fixtures"][name],
         }
 
-    for name in ("campaign3.py", "judge_campaign3.py", "verify_provenance.py",
-                 "instrument_c3.py", "build_instrumented.bat"):
+    for name in SCRIPTS:
         p = os.path.join(HERE, name)
         env["scripts"][name] = {
             "sha256": sha256(p) if os.path.isfile(p) else None,
-            "git_commit_at_run": env["git"]["commit"],
+            "bytes": os.path.getsize(p) if os.path.isfile(p) else None,
+        }
+
+    for name in TESTS:
+        p = os.path.join(HERE, name)
+        env["tests"][name] = {
+            "sha256": sha256(p) if os.path.isfile(p) else None,
+            "bytes": os.path.getsize(p) if os.path.isfile(p) else None,
         }
 
     with io.open(args.out, "w", encoding="utf-8", newline="\n") as fh:
         json.dump(env, fh, ensure_ascii=False, indent=1)
 
     print("wrote", args.out)
-    print("  commit :", env["git"]["commit"][:12], "| dirty:", env["git"]["dirty"])
-    print("  binary :", env["binary"]["sha256"][:16] if env["binary"]["sha256"] else "MISSING")
+    print("  commit :", (head or "<unknown>")[:12],
+          "| worktree dirty:", env["git"]["worktree_dirty"],
+          "| campaign files dirty:", len(own_dirty))
+    print("  binary :", (env["binary"]["sha256"] or "MISSING")[:16])
     for name, info in env["fixtures"].items():
         ok = info["sha256"] and info["sha256"][:16] == info["sha16_expected"]
         print("  %-26s %s %s" % (name, (info["sha256"] or "")[:16],
                                  "OK" if ok else "MISMATCH"))
+    for name, info in env["scripts"].items():
+        print("  script %-22s %s" % (name, (info["sha256"] or "MISSING")[:16]))
     return 0
 
 

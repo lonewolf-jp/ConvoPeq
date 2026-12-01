@@ -14,10 +14,15 @@ Design rules that came out of the Phase A audit (Issue #305):
     only then moved into place. An incomplete CSV is kept with a `.incomplete`
     suffix so the raw data survives for diagnosis without being mistaken for a
     finished result.
+  * A measurement that is missing any timing mark is a failure at that
+    measurement, not a row of -1.0 discovered after eighty runs.
   * The binary and the fixtures are hashed before the run and recorded in the
     CSV, so a later reader can prove which inputs produced the numbers.
-  * Judging is a separate step. Raw rows are kept, so the verdict can be
-    recomputed without measuring again.
+  * A timeout kills the whole process tree, not just the direct child. A
+    measurement binary that spawns helpers would otherwise leave them running
+    into the next measurement.
+  * Judging is a separate step and never falls back to another script. Raw rows
+    are kept, so the verdict can be recomputed without measuring again.
 
 Usage:
     python campaign3.py --settings settings.json --check
@@ -26,16 +31,23 @@ Usage:
     python campaign3.py --judge-only --settings settings.json
 """
 import argparse
+import csv
 import datetime
 import hashlib
 import io
 import json
+import math
 import os
 import subprocess
 import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# The formal judge for campaign 3. There is no fallback: a settings file that
+# names another script is rejected, because the old judge_gate.py ignores
+# provenance and cannot tell a broken input from a failed condition.
+JUDGE_SCRIPT = os.path.join(HERE, "judge_campaign3.py")
 
 # The four conditions are part of the measurement definition and are fixed.
 CONDITIONS = ("E0", "E1", "E2", "E3")
@@ -57,6 +69,31 @@ COLUMNS = [
     "wall_s",
 ]
 
+# Every interval the campaign derives, and the two marks that bound it. A run
+# that does not carry both marks is rejected at that run. The names match
+# campaign.py so the numbers mean the same thing as in campaigns 1 and 2.
+INTERVALS = {
+    "S1": ("app_init_start", "app_init_end"),
+    "S2": ("s2_begin", "s2_end"),
+    "S3": ("shutdown_start", "shutdown_end"),
+    "S4": ("s4_begin", "s4_end"),
+    "S2_noise": ("noise_begin", "noise_end"),
+    "S2_close": ("close_begin", "close_end"),
+    "S2_file": ("file_begin", "file_end"),
+    "S2_parse": ("parse_begin", "parse_end"),
+    "S2_init": ("init_begin", "init_end"),
+    "S2_prep": ("prep_begin", "prep_end"),
+    "S2_channel": ("channel_begin", "channel_end"),
+    "S2_restore": ("restore_begin", "restore_end"),
+    "S2_final_rebuild": ("restore_end", "s2_end"),
+}
+
+# Intervals that may legitimately measure zero: the device is already closed and
+# the channel selection is already usable, so both spans are a pair of adjacent
+# QPC reads. Campaign 2 records 0.0 for both in all 80 rows. Every other interval
+# must be strictly positive; zero there means the marks did not bracket any work.
+ZERO_ALLOWED = frozenset(("S2_close", "S2_channel"))
+
 REQUIRED_SETTINGS = (
     "campaign_id",
     "exe",
@@ -72,12 +109,26 @@ REQUIRED_SETTINGS = (
     "earliest_start",
     "reference_end",
     "reference_csv",
-    "judge_script",
 )
 
 
 class SettingsError(Exception):
     """A setting is missing, malformed, or unsafe. Raised before measuring."""
+
+
+class MeasurementError(SettingsError):
+    """A single measurement did not produce usable data."""
+
+
+def _require_int(s, key, low, high):
+    value = s[key]
+    # bool is a subclass of int in Python, so `rounds: true` would otherwise be
+    # accepted as 1 and silently shorten the campaign.
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SettingsError("%s must be an integer, got %r" % (key, value))
+    if not (low <= value <= high):
+        raise SettingsError("%s must be in %d..%d, got %d" % (key, low, high, value))
+    return value
 
 
 def load_settings(path):
@@ -88,6 +139,8 @@ def load_settings(path):
             raw = json.load(fh)
     except ValueError as exc:
         raise SettingsError("settings file is not valid JSON: %s" % exc)
+    if not isinstance(raw, dict):
+        raise SettingsError("settings file must hold a JSON object")
 
     missing = [k for k in REQUIRED_SETTINGS if k not in raw]
     if missing:
@@ -99,19 +152,29 @@ def load_settings(path):
         raise SettingsError("unknown setting(s): %s" % ", ".join(sorted(unknown)))
 
     s = dict(raw)
-    if not isinstance(s["rounds"], int) or s["rounds"] <= 0 or s["rounds"] > len(ROW_ORDER):
-        raise SettingsError("rounds must be an integer in 1..%d, got %r"
-                            % (len(ROW_ORDER), s["rounds"]))
-    for key in ("exit_ms", "timeout_seconds"):
-        if not isinstance(s[key], int) or s[key] <= 0:
-            raise SettingsError("%s must be a positive integer, got %r" % (key, s[key]))
+    _require_int(s, "rounds", 1, len(ROW_ORDER))
+    _require_int(s, "exit_ms", 1, 600000)
+    _require_int(s, "timeout_seconds", 1, 3600)
+
     if not isinstance(s["fixtures"], dict) or not s["fixtures"]:
         raise SettingsError("fixtures must be a non-empty object of name -> sha16")
+    for name, digest in s["fixtures"].items():
+        if not isinstance(name, str) or not name:
+            raise SettingsError("fixture names must be non-empty strings")
+        if not isinstance(digest, str) or len(digest) != 16:
+            raise SettingsError(
+                "fixture %s must map to a 16-character sha256 prefix, got %r"
+                % (name, digest))
+
+    for key in ("campaign_id", "exe", "fixtures_dir", "work_dir", "out_csv",
+                "log_file", "appdata_dir", "reference_csv"):
+        if not isinstance(s[key], str) or not s[key].strip():
+            raise SettingsError("%s must be a non-empty string" % key)
 
     for key in ("earliest_start", "reference_end"):
         try:
             s[key + "_dt"] = datetime.datetime.strptime(s[key], "%Y-%m-%d %H:%M")
-        except ValueError:
+        except (TypeError, ValueError):
             raise SettingsError("%s must be 'YYYY-MM-DD HH:MM', got %r"
                                 % (key, s[key]))
 
@@ -130,6 +193,24 @@ def load_settings(path):
 def sha16(path):
     with open(path, "rb") as fh:
         return hashlib.sha256(fh.read()).hexdigest()[:16]
+
+
+def fixtures_fingerprint(s):
+    """The provenance string recorded in every CSV row."""
+    return ";".join("%s=%s" % (k, s["fixtures"][k]) for k in sorted(s["fixtures"]))
+
+
+def ensure_parent_dir(path, what):
+    """Create the parent of an output path, or say exactly why it cannot be used."""
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError as exc:
+        raise SettingsError("cannot create the %s directory %s: %s"
+                            % (what, parent, exc))
+    if not os.path.isdir(parent):
+        raise SettingsError("the %s directory is not a directory: %s" % (what, parent))
+    return parent
 
 
 def verify_inputs(s, *, require_output_absent):
@@ -151,8 +232,8 @@ def verify_inputs(s, *, require_output_absent):
 
     if not os.path.isfile(s["reference_csv"]):
         raise SettingsError("reference CSV not found: %s" % s["reference_csv"])
-    if not os.path.isfile(s["judge_script"]):
-        raise SettingsError("judge script not found: %s" % s["judge_script"])
+    if not os.path.isfile(JUDGE_SCRIPT):
+        raise SettingsError("judge script not found: %s" % JUDGE_SCRIPT)
 
     out = s["out_csv"]
     if require_output_absent and os.path.exists(out):
@@ -167,11 +248,15 @@ def verify_inputs(s, *, require_output_absent):
     except OSError as exc:
         raise SettingsError("cannot create the working directories: %s" % exc)
 
-    for target in (os.path.dirname(os.path.abspath(out)) or ".",
-                   s["work_dir"],
-                   os.path.dirname(os.path.abspath(s["log_file"])) or "."):
-        probe = tempfile.NamedTemporaryFile(dir=target, delete=True)
-        probe.close()
+    # the output parents are created here; a probe write proves they are usable
+    for path, what in ((out, "output"), (s["log_file"], "log")):
+        parent = ensure_parent_dir(path, what)
+        try:
+            probe = tempfile.NamedTemporaryFile(dir=parent, delete=True)
+            probe.close()
+        except OSError as exc:
+            raise SettingsError("the %s directory %s is not writable: %s"
+                                % (what, parent, exc))
 
 
 def check_interval(s, now=None):
@@ -191,49 +276,93 @@ def check_interval(s, now=None):
 def prepare_fixtures(s, cond):
     """Restore the exact fixture set for the condition (campaign 1 and 2 logic)."""
     appdata = s["appdata_dir"]
-    for name in ("noise_shaper_learn.xml", "learned_state.xml"):
-        p = os.path.join(appdata, name)
-        if os.path.exists(p):
-            os.remove(p)
+    try:
+        for name in ("noise_shaper_learn.xml", "learned_state.xml"):
+            p = os.path.join(appdata, name)
+            if os.path.exists(p):
+                os.remove(p)
 
-    device = os.path.join(s["fixtures_dir"], "device_settings.xml")
-    if not os.path.isfile(device):
-        raise SettingsError("device_settings.xml is missing from the fixtures")
-    with open(device, "rb") as src, open(os.path.join(appdata, "device_settings.xml"), "wb") as dst:
-        dst.write(src.read())
+        device = os.path.join(s["fixtures_dir"], "device_settings.xml")
+        if not os.path.isfile(device):
+            raise SettingsError("device_settings.xml is missing from the fixtures")
+        _copy(device, os.path.join(appdata, "device_settings.xml"))
 
-    if cond in ("E1", "E3"):
-        with open(os.path.join(s["fixtures_dir"], "learned_state.xml"), "rb") as src, \
-             open(os.path.join(appdata, "learned_state.xml"), "wb") as dst:
-            dst.write(src.read())
-    if cond in ("E2", "E3"):
-        with open(os.path.join(s["fixtures_dir"], "noise_shaper_learn.xml"), "rb") as src, \
-             open(os.path.join(appdata, "noise_shaper_learn.xml"), "wb") as dst:
-            dst.write(src.read())
+        if cond in ("E1", "E3"):
+            _copy(os.path.join(s["fixtures_dir"], "learned_state.xml"),
+                  os.path.join(appdata, "learned_state.xml"))
+        if cond in ("E2", "E3"):
+            _copy(os.path.join(s["fixtures_dir"], "noise_shaper_learn.xml"),
+                  os.path.join(appdata, "noise_shaper_learn.xml"))
+    except OSError as exc:
+        raise MeasurementError(
+            "could not restore the fixtures for %s (cond=%s): %s"
+            % (cond, cond, exc))
+
+
+def _copy(src, dst):
+    with open(src, "rb") as fh_src:
+        data = fh_src.read()
+    with open(dst, "wb") as fh_dst:
+        fh_dst.write(data)
 
 
 def parse_trace(path):
-    marks, cpu = {}, {}
+    """Read a trace file, turning every malformed line into a clean error."""
     if not os.path.isfile(path):
-        raise SettingsError("trace file was not written: %s" % path)
-    with io.open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            parts = line.split()
-            if len(parts) >= 2:
-                marks[parts[0]] = int(parts[1])
-                cpu[parts[0]] = int(parts[2]) if len(parts) > 2 else 0
+        raise MeasurementError("trace file was not written: %s" % path)
+
+    marks, cpu = {}, {}
+    try:
+        with io.open(path, encoding="utf-8", errors="replace") as fh:
+            for line_no, line in enumerate(fh, 1):
+                parts = line.split()
+                if not parts:
+                    continue
+                if len(parts) < 2:
+                    raise MeasurementError(
+                        "trace line %d has no timestamp: %r" % (line_no, line[:80]))
+                try:
+                    stamp = int(parts[1])
+                    cycles = int(parts[2]) if len(parts) > 2 else 0
+                except ValueError:
+                    raise MeasurementError(
+                        "trace line %d is not numeric: %r" % (line_no, line[:80]))
+                marks[parts[0]] = stamp
+                cpu[parts[0]] = cycles
+    except OSError as exc:
+        raise MeasurementError("trace file could not be read (%s): %s" % (path, exc))
     return marks, cpu
 
 
+def missing_marks(marks):
+    """Every mark the campaign needs that the trace does not carry."""
+    needed = set()
+    for a, b in INTERVALS.values():
+        needed.add(a)
+        needed.add(b)
+    return sorted(tag for tag in needed if tag not in marks)
+
+
 def run_once(s, cond, round_idx, pos, qpc_per_ms):
-    prepare_fixtures(s, cond)
+    try:
+        prepare_fixtures(s, cond)
+    except OSError as exc:
+        raise MeasurementError(
+            "fixture restore failed (cond=%s round=%d pos=%d): %s"
+            % (cond, round_idx + 1, pos + 1, exc))
 
     sizes = {}
-    for name in ("noise_shaper_learn.xml", "learned_state.xml", "device_settings.xml"):
-        p = os.path.join(s["appdata_dir"], name)
-        sizes[name] = (os.path.getsize(p), sha16(p)) if os.path.exists(p) else (0, "")
+    try:
+        for name in ("noise_shaper_learn.xml", "learned_state.xml", "device_settings.xml"):
+            p = os.path.join(s["appdata_dir"], name)
+            sizes[name] = (os.path.getsize(p), sha16(p)) if os.path.exists(p) else (0, "")
+    except OSError as exc:
+        raise MeasurementError(
+            "could not read back the restored fixtures (cond=%s round=%d pos=%d): %s"
+            % (cond, round_idx + 1, pos + 1, exc))
 
-    trace = os.path.join(s["work_dir"], "c3_%s_r%02d_p%d.txt" % (cond, round_idx + 1, pos + 1))
+    trace = os.path.join(s["work_dir"],
+                         "c3_%s_r%02d_p%d.txt" % (cond, round_idx + 1, pos + 1))
     if os.path.exists(trace):
         os.remove(trace)
 
@@ -244,46 +373,30 @@ def run_once(s, cond, round_idx, pos, qpc_per_ms):
     cmd = [s["exe"], "--cli-run", "--cli-exit-ms", str(s["exit_ms"]),
            "--cli-log-file", s["log_file"]]
     started = datetime.datetime.now()
-    try:
-        proc = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL,
-                              timeout=s["timeout_seconds"])
-    except subprocess.TimeoutExpired:
-        raise SettingsError(
-            "measurement timed out after %ss (cond=%s round=%d pos=%d). "
-            "A timeout is not a measurement." % (s["timeout_seconds"], cond, round_idx + 1, pos + 1))
-    except OSError as exc:
-        raise SettingsError("could not start the measurement process: %s" % exc)
+    returncode = run_measured(cmd, env, s["timeout_seconds"], cond, round_idx, pos)
     ended = datetime.datetime.now()
 
-    if proc.returncode != 0:
-        raise SettingsError(
+    if returncode != 0:
+        raise MeasurementError(
             "measurement process failed: cond=%s round=%d pos=%d rc=%d"
-            % (cond, round_idx + 1, pos + 1, proc.returncode))
+            % (cond, round_idx + 1, pos + 1, returncode))
 
     marks, cpu = parse_trace(trace)
 
+    absent = missing_marks(marks)
+    if absent:
+        raise MeasurementError(
+            "trace is missing %d required mark(s) (cond=%s round=%d pos=%d): %s"
+            % (len(absent), cond, round_idx + 1, pos + 1, ", ".join(absent)))
+
     def d(a, b):
-        return (marks[b] - marks[a]) / qpc_per_ms if (a in marks and b in marks) else -1.0
+        return (marks[b] - marks[a]) / qpc_per_ms
 
     def dc(a, b):
-        return (cpu[b] - cpu[a]) / 10000.0 if (a in cpu and b in cpu) else -1.0
+        return (cpu[b] - cpu[a]) / 10000.0
 
     row = {
         "round": round_idx + 1, "pos": pos + 1, "cond": cond,
-        "S1": d("app_init_start", "app_init_end"),
-        "S2": d("s2_begin", "s2_end"),
-        "S3": d("shutdown_start", "shutdown_end"),
-        "S4": d("s4_begin", "s4_end"),
-        "S2_noise": d("noise_begin", "noise_end"),
-        "S2_close": d("close_begin", "close_end"),
-        "S2_file": d("file_begin", "file_end"),
-        "S2_parse": d("parse_begin", "parse_end"),
-        "S2_init": d("init_begin", "init_end"),
-        "S2_prep": d("prep_begin", "prep_end"),
-        "S2_channel": d("channel_begin", "channel_end"),
-        "S2_restore": d("restore_begin", "restore_end"),
-        "S2_final_rebuild": d("restore_end", "s2_end"),
         "S2_cpu": dc("s2_begin", "s2_end"),
         "init_cpu": dc("init_begin", "init_end"),
         "nsl": sizes["noise_shaper_learn.xml"][0],
@@ -292,9 +405,156 @@ def run_once(s, cond, round_idx, pos, qpc_per_ms):
         "ls_sha": sizes["learned_state.xml"][1],
         "ds_sha": sizes["device_settings.xml"][1],
     }
+    for field, (a, b) in INTERVALS.items():
+        row[field] = d(a, b)
+
+    # a zero span is allowed only where campaign 2 also records zero
+    for field in INTERVALS:
+        if field in ZERO_ALLOWED:
+            if row[field] < 0.0:
+                raise MeasurementError(
+                    "%s is negative (%r) at cond=%s round=%d pos=%d: the marks "
+                    "are out of order" % (field, row[field], cond, round_idx + 1, pos + 1))
+        elif row[field] <= 0.0:
+            raise MeasurementError(
+                "%s is %r at cond=%s round=%d pos=%d: the interval is empty"
+                % (field, row[field], cond, round_idx + 1, pos + 1))
+
     row["_wall_s"] = round((ended - started).total_seconds(), 2)
     row["wall_s"] = row["_wall_s"]
     return row
+
+
+def _kill_tree(pid):
+    """Terminate a process and every descendant, on Windows."""
+    try:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def run_measured(cmd, env, timeout_seconds, cond, round_idx, pos):
+    """Run one measurement, killing the whole process tree if it overruns.
+
+    `subprocess.run(timeout=...)` kills only the direct child. A measurement
+    binary that starts a helper leaves the helper running, and it would then be
+    competing with the next measurement. The child is put in a Windows Job Object
+    with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, so closing the job takes the whole
+    tree down; taskkill /T is a second pass for anything that escaped.
+    """
+    job = None
+    try:
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            job = _JobObject()
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        if job is not None:
+            job.assign(proc.pid)
+        try:
+            proc.wait(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc.pid)
+            if job is not None:
+                job.terminate()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=30)
+            raise MeasurementError(
+                "measurement timed out after %ss (cond=%s round=%d pos=%d). "
+                "The process tree was terminated; a timeout is not a measurement."
+                % (timeout_seconds, cond, round_idx + 1, pos + 1))
+        return proc.returncode
+    except OSError as exc:
+        raise MeasurementError(
+            "could not start the measurement process (cond=%s round=%d pos=%d): %s"
+            % (cond, round_idx + 1, pos + 1, exc))
+    finally:
+        if job is not None:
+            job.close()
+
+
+class _JobObject:
+    """A Windows job object that kills its members when the handle closes."""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_ulonglong),
+                ("WriteOperationCount", ctypes.c_ulonglong),
+                ("OtherOperationCount", ctypes.c_ulonglong),
+                ("ReadTransferCount", ctypes.c_ulonglong),
+                ("WriteTransferCount", ctypes.c_ulonglong),
+                ("OtherTransferCount", ctypes.c_ulonglong),
+            ]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        self._kernel32 = kernel32
+        self._types = (JOBOBJECT_EXTENDED_LIMIT_INFORMATION,)
+        self.handle = kernel32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise OSError(ctypes.get_last_error(), "CreateJobObjectW failed")
+
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            self.handle, 9,  # JobObjectExtendedLimitInformation
+            ctypes.byref(info), ctypes.sizeof(info))
+        if not ok:
+            err = ctypes.get_last_error()
+            kernel32.CloseHandle(self.handle)
+            self.handle = None
+            raise OSError(err, "SetInformationJobObject failed")
+
+    def assign(self, pid):
+        ctypes = self._ctypes
+        process = self._kernel32.OpenProcess(0x0100 | 0x0800, False, pid)  # SET_QUOTA|TERMINATE
+        if not process:
+            return  # the process may have already exited; nothing to contain
+        try:
+            self._kernel32.AssignProcessToJobObject(self.handle, process)
+        finally:
+            self._kernel32.CloseHandle(process)
+
+    def terminate(self):
+        if self.handle:
+            self._kernel32.TerminateJobObject(self.handle, 1)
+
+    def close(self):
+        if self.handle:
+            self._kernel32.CloseHandle(self.handle)
+            self.handle = None
 
 
 def validate_csv(path, rounds):
@@ -315,6 +575,9 @@ def validate_csv(path, rounds):
         raise SettingsError("CSV has %d data rows, expected %d"
                             % (len(lines) - 1, expected_rows))
 
+    numeric = [c for c in COLUMNS if c not in
+               ("cond", "nsl_sha", "ls_sha", "ds_sha", "run_id", "exe_sha",
+                "fixtures_sha")]
     counts = {}
     seen_pos = set()
     for n, line in enumerate(lines[1:], 2):
@@ -330,14 +593,23 @@ def validate_csv(path, rounds):
             raise SettingsError("CSV row %d repeats round=%s pos=%s"
                                 % (n, rec["round"], rec["pos"]))
         seen_pos.add(key)
-        for f in ("S1", "S2", "S3", "S4"):
+
+        for f in numeric:
             try:
                 v = float(rec[f])
             except ValueError:
                 raise SettingsError("CSV row %d has a non-numeric %s (%r)" % (n, f, rec[f]))
-            if v <= 0:
+            if not math.isfinite(v):
+                raise SettingsError("CSV row %d has a non-finite %s (%r)" % (n, f, rec[f]))
+            if v < 0.0:
+                raise SettingsError("CSV row %d has a negative %s (%r)" % (n, f, rec[f]))
+            if v == 0.0 and f not in ZERO_ALLOWED and f not in ("nsl", "ls"):
                 raise SettingsError("CSV row %d has %s=%r; a missing mark is not a timing"
                                     % (n, f, rec[f]))
+
+        for f in ("run_id", "exe_sha", "fixtures_sha"):
+            if not rec[f].strip():
+                raise SettingsError("CSV row %d has an empty %s" % (n, f))
         counts[rec["cond"]] = counts.get(rec["cond"], 0) + 1
 
     for cond in CONDITIONS:
@@ -366,12 +638,15 @@ def do_dry_run(s):
     print("exit-ms       :", s["exit_ms"])
     print("timeout       :", s["timeout_seconds"], "s")
     print("reference csv :", s["reference_csv"])
-    print("judge script  :", s["judge_script"])
+    print("judge script  :", JUDGE_SCRIPT)
 
     since_ref, since_earliest = check_interval(s)
     print("reference end :", s["reference_end"], "->", since_ref, "ago")
     print("earliest start:", s["earliest_start"], "->", since_earliest, "ago (satisfied)")
     verify_inputs(s, require_output_absent=True)
+    print("provenance    : run_id=%s exe_sha=%s"
+          % (s["campaign_id"], sha16(s["exe"])))
+    print("                fixtures_sha=%s" % fixtures_fingerprint(s))
 
     cmd = [s["exe"], "--cli-run", "--cli-exit-ms", str(s["exit_ms"]),
            "--cli-log-file", s["log_file"]]
@@ -394,19 +669,22 @@ def do_run(s):
     check_interval(s)
 
     exe_sha = sha16(s["exe"])
-    fixtures_sha = ";".join("%s=%s" % (k, s["fixtures"][k]) for k in sorted(s["fixtures"]))
+    fx_sha = fixtures_fingerprint(s)
 
     completed = 0
     try:
+        if os.path.exists(tmp_out):
+            os.remove(tmp_out)
         with io.open(tmp_out, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(",".join(COLUMNS) + "\n")
+            fh.flush()
             for r, order in enumerate(rows):
                 for pos, idx in enumerate(order):
                     cond = CONDITIONS[idx]
                     row = run_once(s, cond, r, pos, qpc_per_ms)
                     row["run_id"] = s["campaign_id"]
                     row["exe_sha"] = exe_sha
-                    row["fixtures_sha"] = fixtures_sha
+                    row["fixtures_sha"] = fx_sha
                     fields = []
                     for col in COLUMNS:
                         v = row[col]
@@ -431,10 +709,12 @@ def do_run(s):
         # keep whatever was measured, but never let it pass as complete
         if os.path.exists(tmp_out):
             bad = out + ".incomplete"
+            if os.path.exists(bad):
+                os.remove(bad)
             os.replace(tmp_out, bad)
             print("INCOMPLETE: %s" % exc, file=sys.stderr)
-            print("partial rows kept at %s (%d measurement(s))" % (bad, completed),
-                  file=sys.stderr)
+            print("partial rows kept at %s (%d complete measurement(s))"
+                  % (bad, completed), file=sys.stderr)
         raise
 
     os.replace(tmp_out, out)
@@ -443,10 +723,20 @@ def do_run(s):
 
 
 def do_judge(s):
-    cmd = [sys.executable, s["judge_script"], s["reference_csv"], s["out_csv"]]
+    """Judge the finished CSV. Provenance is verified, not assumed."""
+    if not os.path.isfile(s["out_csv"]):
+        raise SettingsError("no campaign-3 CSV to judge: %s" % s["out_csv"])
+
+    expected_exe = sha16(s["exe"])
+    expected_fx = fixtures_fingerprint(s)
+    cmd = [sys.executable, JUDGE_SCRIPT, s["reference_csv"], s["out_csv"],
+           "--expect-exe", expected_exe,
+           "--expect-fixtures", expected_fx,
+           "--expect-run-id", s["campaign_id"],
+           "--expect-rows", str(s["rounds"])]
     print("command:", subprocess.list2cmdline(cmd))
     proc = subprocess.run(cmd, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace")
+                          encoding="utf-8", errors="replace", timeout=600)
     print(proc.stdout)
     if proc.stderr:
         print(proc.stderr, file=sys.stderr)
@@ -488,6 +778,9 @@ def main():
         return do_run(s)
     except SettingsError as exc:
         print("STOP: %s" % exc, file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("STOP: interrupted; no CSV was finalised", file=sys.stderr)
         return 2
 
 

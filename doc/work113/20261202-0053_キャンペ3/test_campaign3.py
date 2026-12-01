@@ -1,8 +1,8 @@
 """Negative and positive tests for campaign3.py.
 
-Each case breaks one thing on purpose and asserts that the runner stops before
-measuring. A case that reports PASS when it should report FAIL is itself a
-failure of this test script.
+Every case breaks one thing on purpose and asserts what the runner does. The
+assertions check the reason for the failure, not just the exit code: two
+different problems that both exit 2 must not both count as the expected one.
 
 Usage:  python test_campaign3.py
 Exit:   0 every case behaved as required, 1 otherwise
@@ -22,17 +22,33 @@ SANDBOX = os.path.join(HERE, "test-sandbox")
 results = []
 
 
-def record(name, expected_rc, actual_rc, output, note=""):
-    ok = actual_rc == expected_rc
-    results.append((name, ok, expected_rc, actual_rc, output, note))
+def record(name, ok, detail=""):
+    results.append((name, ok, detail))
     return ok
 
 
-def run(args):
+def run(args, timeout=300):
     p = subprocess.run([sys.executable, RUNNER] + args, cwd=HERE,
                        capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=300)
-    return p.returncode, (p.stdout or "") + (p.stderr or "")
+                       encoding="utf-8", errors="replace", timeout=timeout)
+    return p.returncode, (p.stdout or ""), (p.stderr or "")
+
+
+def expect_stop(name, args, must_mention=None, timeout=300):
+    """The runner must exit 2 with a STOP line naming the expected reason."""
+    rc, out, err = run(args, timeout=timeout)
+    combined = out + err
+    ok = rc == 2
+    detail = "rc=%d" % rc
+    if ok and must_mention is not None:
+        if must_mention not in combined:
+            ok = False
+            detail += " but no %r in output" % must_mention
+        else:
+            detail += " (%s)" % must_mention
+    if not ok:
+        detail += " | " + combined.strip().replace("\n", " ")[:240]
+    return record(name, ok, detail)
 
 
 def fresh_settings(**overrides):
@@ -45,151 +61,157 @@ def fresh_settings(**overrides):
     return path
 
 
+def base_settings():
+    with io.open(SETTINGS, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
 def main():
     shutil.rmtree(SANDBOX, ignore_errors=True)
     os.makedirs(SANDBOX, exist_ok=True)
+    base = base_settings()
 
-    # ---- positive control: the real settings must pass --check
-    rc, out = run(["--settings", SETTINGS, "--check"])
-    record("baseline --check succeeds", 0, rc, out)
+    # ---- positive control
+    rc, out, err = run(["--settings", SETTINGS, "--check"])
+    record("baseline --check succeeds", rc == 0 and "CHECK OK" in out, "rc=%d" % rc)
 
-    rc, out = run(["--settings", SETTINGS, "--dry-run"])
-    record("baseline --dry-run succeeds", 0, rc, out)
+    rc, out, err = run(["--settings", SETTINGS, "--dry-run"])
+    record("baseline --dry-run succeeds", rc == 0 and "Dry run OK" in out, "rc=%d" % rc)
 
     # ---- A. settings file problems
-    rc, out = run(["--settings", os.path.join(SANDBOX, "nope.json"), "--check"])
-    record("missing settings file -> stop", 2, rc, out)
+    expect_stop("missing settings file",
+                ["--settings", os.path.join(SANDBOX, "nope.json"), "--check"],
+                "settings file not found")
 
-    p = os.path.join(SANDBOX, "bad.json")
-    io.open(p, "w", encoding="utf-8").write("{ not json")
-    rc, out = run(["--settings", p, "--check"])
-    record("settings not JSON -> stop", 2, rc, out)
-
-    with io.open(SETTINGS, encoding="utf-8") as fh:
-        base = json.load(fh)
+    bad = os.path.join(SANDBOX, "bad.json")
+    io.open(bad, "w", encoding="utf-8").write("{ not json")
+    expect_stop("settings not JSON", ["--settings", bad, "--check"], "not valid JSON")
 
     for key in ("campaign_id", "exe", "fixtures_dir", "out_csv", "earliest_start",
-                "reference_end", "fixtures", "judge_script", "timeout_seconds"):
-        s = dict(base); s.pop(key)
+                "reference_end", "fixtures", "timeout_seconds", "work_dir"):
+        s = dict(base)
+        s.pop(key)
         p = os.path.join(SANDBOX, "missing-%s.json" % key)
         io.open(p, "w", encoding="utf-8").write(json.dumps(s, ensure_ascii=False))
-        rc, out = run(["--settings", p, "--check"])
-        record("missing %s -> stop" % key, 2, rc, out)
+        expect_stop("missing %s" % key, ["--settings", p, "--check"],
+                    "missing required setting")
 
-    p = fresh_settings(rounds=0)
-    rc, out = run(["--settings", p, "--check"])
-    record("rounds=0 -> stop", 2, rc, out)
+    expect_stop("rounds=0", ["--settings", fresh_settings(rounds=0), "--check"],
+                "rounds must be")
+    expect_stop("rounds too large", ["--settings", fresh_settings(rounds=99), "--check"],
+                "rounds must be")
+    # bool is an int subclass: `true` must not be accepted as 1
+    expect_stop("rounds=true (bool, not int)",
+                ["--settings", fresh_settings(rounds=True), "--check"],
+                "rounds must be an integer")
+    expect_stop("exit_ms=true (bool, not int)",
+                ["--settings", fresh_settings(exit_ms=True), "--check"],
+                "exit_ms must be an integer")
+    expect_stop("bad earliest_start",
+                ["--settings", fresh_settings(earliest_start="not a date"), "--check"],
+                "earliest_start must be")
+    expect_stop("unknown setting key",
+                ["--settings", fresh_settings(extra_key="typo"), "--check"],
+                "unknown setting")
 
-    p = fresh_settings(rounds=99)
-    rc, out = run(["--settings", p, "--check"])
-    record("rounds too large -> stop", 2, rc, out)
+    # ---- B. the 48 hour rule
+    expect_stop("earliest_start under 48 h after reference end",
+                ["--settings", fresh_settings(earliest_start="2026-11-24 04:50"), "--check"],
+                "less than 48 h")
+    expect_stop("reference end after earliest start",
+                ["--settings", fresh_settings(reference_end="2026-12-01 00:00"), "--check"],
+                "less than 48 h")
+    expect_stop("bad reference_end",
+                ["--settings", fresh_settings(reference_end="not a date"), "--check"],
+                "reference_end must be")
 
-    p = fresh_settings(earliest_start="not a date")
-    rc, out = run(["--settings", p, "--check"])
-    record("bad earliest_start -> stop", 2, rc, out)
+    # the wall clock is before the earliest start: both dates stay consistent
+    future = fresh_settings(reference_end="2099-01-01 00:00", earliest_start="2099-01-03 00:00")
+    expect_stop("wall clock before the earliest start",
+                ["--settings", future, "--check"], "48 h separation is not satisfied")
+    expect_stop("dry run also enforces the interval",
+                ["--settings", future, "--dry-run"], "48 h separation is not satisfied")
 
-    p = fresh_settings(extra_key="typo")
-    rc, out = run(["--settings", p, "--check"])
-    record("unknown setting key -> stop", 2, rc, out)
+    # ---- C. binary and fixtures
+    expect_stop("missing binary",
+                ["--settings", fresh_settings(exe=os.path.join(SANDBOX, "no-such.exe")),
+                 "--check"], "measurement binary not found")
+    expect_stop("missing fixtures dir",
+                ["--settings", fresh_settings(fixtures_dir=os.path.join(SANDBOX, "no-fx")),
+                 "--check"], "fixtures directory not found")
 
-    # ---- B. binary and fixtures
-    p = fresh_settings(exe=os.path.join(SANDBOX, "no-such.exe"))
-    rc, out = run(["--settings", p, "--check"])
-    record("missing binary -> stop", 2, rc, out)
-
-    p = fresh_settings(fixtures_dir=os.path.join(SANDBOX, "no-fixtures"))
-    rc, out = run(["--settings", p, "--check"])
-    record("missing fixtures dir -> stop", 2, rc, out)
-
-    # copy fixtures, corrupt one, and keep the recorded hash -> must stop
     fx = os.path.join(SANDBOX, "fixtures-ok")
     shutil.copytree(base["fixtures_dir"], fx)
-    p = fresh_settings(fixtures_dir=fx)
-    rc, out = run(["--settings", p, "--check"])
-    record("copied fixtures without corruption -> succeeds", 0, rc, out)
+    rc, out, err = run(["--settings", fresh_settings(fixtures_dir=fx), "--check"])
+    record("copied fixtures without corruption succeeds", rc == 0, "rc=%d" % rc)
 
     fx_bad = os.path.join(SANDBOX, "fixtures-bad")
     shutil.copytree(base["fixtures_dir"], fx_bad)
     with io.open(os.path.join(fx_bad, "learned_state.xml"), "a", encoding="utf-8") as fh:
         fh.write("\n<!-- tampered -->\n")
-    p = fresh_settings(fixtures_dir=fx_bad)
-    rc, out = run(["--settings", p, "--check"])
-    record("tampered fixture hash mismatch -> stop", 2, rc, out)
+    expect_stop("tampered fixture hash mismatch",
+                ["--settings", fresh_settings(fixtures_dir=fx_bad), "--check"],
+                "does not match the campaign definition")
 
-    # a fixture deleted from the set
     fx_missing = os.path.join(SANDBOX, "fixtures-missing")
     shutil.copytree(base["fixtures_dir"], fx_missing)
     os.remove(os.path.join(fx_missing, "noise_shaper_learn.xml"))
-    p = fresh_settings(fixtures_dir=fx_missing)
-    rc, out = run(["--settings", p, "--check"])
-    record("fixture file missing -> stop", 2, rc, out)
+    expect_stop("fixture file missing",
+                ["--settings", fresh_settings(fixtures_dir=fx_missing), "--check"],
+                "fixture not found")
 
-    # ---- C. output safety
+    # ---- D. output safety
     existing = os.path.join(SANDBOX, "campaign3-exists.csv")
     io.open(existing, "w", encoding="utf-8").write("sentinel\n")
-    p = fresh_settings(out_csv=existing)
-    rc, out = run(["--settings", p, "--check"])
-    record("existing campaign-3 CSV -> stop", 2, rc, out)
+    expect_stop("existing campaign-3 CSV",
+                ["--settings", fresh_settings(out_csv=existing), "--check"],
+                "already exists")
     kept = io.open(existing, encoding="utf-8").read().strip()
-    results.append(("existing CSV not modified", kept == "sentinel", "sentinel", kept, "", ""))
+    record("existing CSV not modified", kept == "sentinel", kept)
 
-    # output directory that cannot be created (a file occupies the path)
+    # a file where a directory must go
     blocker = os.path.join(SANDBOX, "blocker")
     io.open(blocker, "w", encoding="utf-8").write("x")
-    p = fresh_settings(work_dir=os.path.join(blocker, "raw"),
-                       appdata_dir=os.path.join(blocker, "appdata"),
-                       log_file=os.path.join(blocker, "raw", "log.txt"),
-                       out_csv=os.path.join(SANDBOX, "ok-out.csv"))
-    rc, out = run(["--settings", p, "--check"])
-    record("unwritable working dir -> stop", 2, rc, out)
+    expect_stop("work dir cannot be created",
+                ["--settings", fresh_settings(work_dir=os.path.join(blocker, "raw"),
+                                              appdata_dir=os.path.join(blocker, "appdata"),
+                                              log_file=os.path.join(blocker, "raw", "log.txt"),
+                                              out_csv=os.path.join(SANDBOX, "ok-out.csv")),
+                 "--check"], "cannot create")
 
-    # ---- D. judge inputs
-    p = fresh_settings(reference_csv=os.path.join(SANDBOX, "no-ref.csv"))
-    rc, out = run(["--settings", p, "--check"])
-    record("missing reference CSV -> stop", 2, rc, out)
+    # an output directory that does not exist yet must be created, not crash
+    newdir = os.path.join(SANDBOX, "fresh-out", "nested")
+    p = fresh_settings(out_csv=os.path.join(newdir, "c3.csv"),
+                       log_file=os.path.join(newdir, "cli.log"),
+                       work_dir=os.path.join(SANDBOX, "work-fresh"),
+                       appdata_dir=os.path.join(SANDBOX, "appdata-fresh"))
+    rc, out, err = run(["--settings", p, "--check"])
+    record("a missing output directory is created", rc == 0 and os.path.isdir(newdir),
+           "rc=%d exists=%s" % (rc, os.path.isdir(newdir)))
 
-    p = fresh_settings(judge_script=os.path.join(SANDBOX, "no-judge.py"))
-    rc, out = run(["--settings", p, "--check"])
-    record("missing judge script -> stop", 2, rc, out)
+    # an output path whose parent is a file is an input error, not a traceback
+    p = fresh_settings(out_csv=os.path.join(blocker, "c3.csv"))
+    expect_stop("output parent is a file", ["--settings", p, "--check"],
+                "cannot create")
+    record("no traceback on an unusable output path",
+           "Traceback" not in (out + err), "")
 
-    # ---- E. the 48 hour rule
-    # the wall clock is before the earliest start: both dates stay consistent
-    p = fresh_settings(reference_end="2099-01-01 00:00", earliest_start="2099-01-03 00:00")
-    rc, out = run(["--settings", p, "--check"])
-    record("48 h not satisfied -> stop", 2, rc, out)
-
-    p = fresh_settings(reference_end="2099-01-01 00:00", earliest_start="2099-01-03 00:00")
-    rc, out = run(["--settings", p, "--dry-run"])
-    record("dry run also enforces the interval", 2, rc, out)
-
-    # the 48 h rule must hold between reference_end and earliest_start, not be
-    # asserted by a hand-entered date
-    p = fresh_settings(earliest_start="2026-11-24 04:50")  # only 24 h after
-    rc, out = run(["--settings", p, "--check"])
-    record("earliest_start under 48 h after reference end -> stop", 2, rc, out)
-
-    p = fresh_settings(reference_end="2026-12-01 00:00")  # after earliest_start
-    rc, out = run(["--settings", p, "--check"])
-    record("reference end after earliest start -> stop", 2, rc, out)
-
-    p = fresh_settings(reference_end="not a date")
-    rc, out = run(["--settings", p, "--check"])
-    record("bad reference_end -> stop", 2, rc, out)
+    # ---- E. judge inputs
+    expect_stop("missing reference CSV",
+                ["--settings", fresh_settings(reference_csv=os.path.join(SANDBOX, "no-ref.csv")),
+                 "--check"], "reference CSV not found")
 
     # ---- F. CLI shape
-    rc, out = run(["--settings", SETTINGS])
-    record("no mode given -> usage error", 2, rc, out)
-
-    rc, out = run(["--settings", SETTINGS, "--check", "--run"])
-    record("two modes at once -> usage error", 2, rc, out)
+    rc, out, err = run(["--settings", SETTINGS])
+    record("no mode given is a usage error", rc == 2, "rc=%d" % rc)
+    rc, out, err = run(["--settings", SETTINGS, "--check", "--run"])
+    record("two modes at once is a usage error", rc == 2, "rc=%d" % rc)
 
     # ---- report
     failures = [r for r in results if not r[1]]
     print("=" * 78)
-    for name, ok, want, got, out, note in results:
-        print("%s  %-46s want=%s got=%s" % ("PASS" if ok else "FAIL", name, want, got))
-        if not ok:
-            print("      output:", (out or "").strip().replace("\n", " | ")[:300])
+    for name, ok, detail in results:
+        print("%s  %-46s %s" % ("PASS" if ok else "FAIL", name, detail))
     print("=" * 78)
     print("%d case(s), %d failure(s)" % (len(results), len(failures)))
     return 0 if not failures else 1
