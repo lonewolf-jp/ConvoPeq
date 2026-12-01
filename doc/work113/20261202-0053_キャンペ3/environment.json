@@ -1,5 +1,5 @@
 {
- "recorded_at": "2026-12-02 01:21:08",
+ "recorded_at": "2026-12-02 01:36:30",
  "campaign_id": "campaign3-20261202",
  "os": {
   "platform": "Windows-11-10.0.26300-SP0",
@@ -13,9 +13,9 @@
   "executable": "C:\\Python315\\python.exe"
  },
  "binary": {
-  "path": "C:\\VSC_Project\\integ\\ConvoPeq\\build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
-  "size": 48202752,
-  "sha256": "29f84d2be0a0aaf0773f670de92fd77c2275fa3f921bce57e7af9f9370576307"
+  "path": "C:\\Users\\user\\AppData\\Local\\Temp\\c3-build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+  "size": 48205824,
+  "sha256": "574b1f46694d4a4da086d111d2754a1932a6831184157eaf53673142444a54ab"
  },
  "fixtures": {
   "device_settings.xml": {
@@ -39,22 +39,30 @@
  },
  "git": {
   "repo": "C:\\VSC_Project\\integ\\ConvoPeq",
-  "commit": "66a49448a0883fd6c21b9d66216448fde9f5863b",
+  "commit": "c6d66044a4e787faff7ad33e818c0abeb3ac1d1b",
   "branch": "impl/p0-20261129",
   "dirty": true
  },
  "scripts": {
   "campaign3.py": {
-   "sha256": "0683e6c21899a5c4e3f57bae283471216c167060d9e3c9ad83837ec5aec59171",
-   "git_commit_at_run": "66a49448a0883fd6c21b9d66216448fde9f5863b"
+   "sha256": "90e94f037f12542acc5bafdf43bb7f13c23808b14a7ff1575abba9e0796ab6ed",
+   "git_commit_at_run": "c6d66044a4e787faff7ad33e818c0abeb3ac1d1b"
   },
   "judge_campaign3.py": {
    "sha256": "79efb6288bc6aae7fcc90afb5fd38eb4a1446aac64e411f3f8bd193808c6709a",
-   "git_commit_at_run": "66a49448a0883fd6c21b9d66216448fde9f5863b"
+   "git_commit_at_run": "c6d66044a4e787faff7ad33e818c0abeb3ac1d1b"
   },
   "verify_provenance.py": {
    "sha256": "368557dd8e7db4b24bc67e2d0751d11035ab67e9fe9e9a32033669dfbc68092e",
-   "git_commit_at_run": "66a49448a0883fd6c21b9d66216448fde9f5863b"
+   "git_commit_at_run": "c6d66044a4e787faff7ad33e818c0abeb3ac1d1b"
+  },
+  "instrument_c3.py": {
+   "sha256": "36c5343efe3e17e6db26b6f868a808dc0a19fc8066ca3458dcede38c6c3584a8",
+   "git_commit_at_run": "c6d66044a4e787faff7ad33e818c0abeb3ac1d1b"
+  },
+  "build_instrumented.bat": {
+   "sha256": "ca209cd282ebffbb9c6ca3809383c795beadc9dc7c0d703100533d3d0025ea44",
+   "git_commit_at_run": "c6d66044a4e787faff7ad33e818c0abeb3ac1d1b"
   }
  },
  "environment_variables": {
@@ -74,7 +82,7 @@
   ]
  },
  "command": [
-  "C:\\VSC_Project\\integ\\ConvoPeq\\build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+  "C:\\Users\\user\\AppData\\Local\\Temp\\c3-build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
   "--cli-run",
   "--cli-exit-ms",
   "1000",

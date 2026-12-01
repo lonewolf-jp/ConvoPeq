@@ -69,7 +69,7 @@ def main():
         base = json.load(fh)
 
     for key in ("campaign_id", "exe", "fixtures_dir", "out_csv", "earliest_start",
-                "fixtures", "judge_script", "timeout_seconds"):
+                "reference_end", "fixtures", "judge_script", "timeout_seconds"):
         s = dict(base); s.pop(key)
         p = os.path.join(SANDBOX, "missing-%s.json" % key)
         io.open(p, "w", encoding="utf-8").write(json.dumps(s, ensure_ascii=False))
@@ -153,13 +153,28 @@ def main():
     record("missing judge script -> stop", 2, rc, out)
 
     # ---- E. the 48 hour rule
-    p = fresh_settings(earliest_start="2099-01-01 00:00")
+    # the wall clock is before the earliest start: both dates stay consistent
+    p = fresh_settings(reference_end="2099-01-01 00:00", earliest_start="2099-01-03 00:00")
     rc, out = run(["--settings", p, "--check"])
     record("48 h not satisfied -> stop", 2, rc, out)
 
-    p = fresh_settings(earliest_start="2099-01-01 00:00")
+    p = fresh_settings(reference_end="2099-01-01 00:00", earliest_start="2099-01-03 00:00")
     rc, out = run(["--settings", p, "--dry-run"])
     record("dry run also enforces the interval", 2, rc, out)
+
+    # the 48 h rule must hold between reference_end and earliest_start, not be
+    # asserted by a hand-entered date
+    p = fresh_settings(earliest_start="2026-11-24 04:50")  # only 24 h after
+    rc, out = run(["--settings", p, "--check"])
+    record("earliest_start under 48 h after reference end -> stop", 2, rc, out)
+
+    p = fresh_settings(reference_end="2026-12-01 00:00")  # after earliest_start
+    rc, out = run(["--settings", p, "--check"])
+    record("reference end after earliest start -> stop", 2, rc, out)
+
+    p = fresh_settings(reference_end="not a date")
+    rc, out = run(["--settings", p, "--check"])
+    record("bad reference_end -> stop", 2, rc, out)
 
     # ---- F. CLI shape
     rc, out = run(["--settings", SETTINGS])

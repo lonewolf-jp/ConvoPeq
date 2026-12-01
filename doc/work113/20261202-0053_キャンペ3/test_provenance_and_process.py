@@ -161,7 +161,8 @@ def main():
         "log_file": os.path.join(SANDBOX, "work2", "log.txt"),
         "out_csv": os.path.join(SANDBOX, "out2.csv"),
         "rounds": 1,
-        "earliest_start": "2026-01-01 00:00",
+        "reference_end": "2026-01-01 00:00",
+        "earliest_start": "2026-01-03 00:00",
         "timeout_seconds": 10,
     })
     p2 = os.path.join(SANDBOX, "settings-crash.json")

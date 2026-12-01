@@ -70,6 +70,7 @@ REQUIRED_SETTINGS = (
     "exit_ms",
     "timeout_seconds",
     "earliest_start",
+    "reference_end",
     "reference_csv",
     "judge_script",
 )
@@ -107,12 +108,22 @@ def load_settings(path):
     if not isinstance(s["fixtures"], dict) or not s["fixtures"]:
         raise SettingsError("fixtures must be a non-empty object of name -> sha16")
 
-    try:
-        s["earliest_start_dt"] = datetime.datetime.strptime(
-            s["earliest_start"], "%Y-%m-%d %H:%M")
-    except ValueError:
-        raise SettingsError("earliest_start must be 'YYYY-MM-DD HH:MM', got %r"
-                            % s["earliest_start"])
+    for key in ("earliest_start", "reference_end"):
+        try:
+            s[key + "_dt"] = datetime.datetime.strptime(s[key], "%Y-%m-%d %H:%M")
+        except ValueError:
+            raise SettingsError("%s must be 'YYYY-MM-DD HH:MM', got %r"
+                                % (key, s[key]))
+
+    # The 48 h rule is checked here, not merely asserted by the two dates.
+    # earliest_start is the reference end plus the required separation; if the
+    # two disagree the settings are wrong, whatever the wall clock says.
+    required = datetime.timedelta(hours=48)
+    if s["earliest_start_dt"] - s["reference_end_dt"] < required:
+        raise SettingsError(
+            "earliest_start (%s) is less than 48 h after reference_end (%s); "
+            "the separation rule would not be enforced"
+            % (s["earliest_start"], s["reference_end"]))
     return s
 
 
@@ -164,15 +175,17 @@ def verify_inputs(s, *, require_output_absent):
 
 
 def check_interval(s, now=None):
+    """Return (gap since the reference ended, gap since the earliest start)."""
     now = now or datetime.datetime.now()
     gap = now - s["earliest_start_dt"]
     if gap.total_seconds() < 0:
         raise SettingsError(
-            "the 48 h separation is not satisfied. Earliest allowed start is %s; "
-            "now is %s. Nothing was measured."
-            % (s["earliest_start_dt"].strftime("%Y-%m-%d %H:%M"),
+            "the 48 h separation is not satisfied. reference_end is %s, so the "
+            "earliest allowed start is %s; now is %s. Nothing was measured."
+            % (s["reference_end_dt"].strftime("%Y-%m-%d %H:%M"),
+               s["earliest_start_dt"].strftime("%Y-%m-%d %H:%M"),
                now.strftime("%Y-%m-%d %H:%M")))
-    return gap
+    return now - s["reference_end_dt"], gap
 
 
 def prepare_fixtures(s, cond):
@@ -355,8 +368,9 @@ def do_dry_run(s):
     print("reference csv :", s["reference_csv"])
     print("judge script  :", s["judge_script"])
 
-    gap = check_interval(s)
-    print("interval      :", gap, "(satisfied)")
+    since_ref, since_earliest = check_interval(s)
+    print("reference end :", s["reference_end"], "->", since_ref, "ago")
+    print("earliest start:", s["earliest_start"], "->", since_earliest, "ago (satisfied)")
     verify_inputs(s, require_output_absent=True)
 
     cmd = [s["exe"], "--cli-run", "--cli-exit-ms", str(s["exit_ms"]),
@@ -463,8 +477,9 @@ def main():
         s = load_settings(args.settings)
         if args.check:
             verify_inputs(s, require_output_absent=True)
-            gap = check_interval(s)
-            print("CHECK OK: interval %s satisfied, inputs verified, output path free" % gap)
+            since_ref, since_earliest = check_interval(s)
+            print("CHECK OK: reference ended %s ago (>= 48 h); "
+                  "inputs verified, output path free" % since_ref)
             return 0
         if args.dry_run:
             return do_dry_run(s)
