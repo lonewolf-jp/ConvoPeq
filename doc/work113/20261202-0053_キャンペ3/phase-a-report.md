@@ -535,6 +535,7 @@ success 8、abnormal 7、process 1 の合計 73 件である。
 |---|---|
 | 作業開始時 HEAD | `a181fffa255c` |
 | 本修正（コード）のコミット | `0942abbc4912` |
+| 環境記録の基準 HEAD | `9eb79c5452a4`（コードを含む） |
 | ブランチ | `impl/p0-20261129` |
 | 作業ツリー | 追跡ファイルは clean。`test-logs/` は未コミット（§9） |
 | 本作業の変更 | `doc/work113/20261202-0053_キャンペ3/` のみ |
@@ -542,7 +543,7 @@ success 8、abnormal 7、process 1 の合計 73 件である。
 
 上流は `gh/impl/p0-20261129`（`https://github.com/lonewolf-jp/ConvoPeq.git`）で、
 その HEAD は `27f838cf` のまま。本報告のドキュメントコミットを含め、本作業の
-17 コミットはローカルにのみ存在し、remote 側には反映されていない。
+18 コミットはローカルにのみ存在し、remote 側には反映されていない。
 push していないため、本作業に対応する remote 側の commit SHA は存在しない。
 
 `campaign_files_dirty` が空でも、`test-logs/` がコミット済みという意味ではない。
@@ -563,17 +564,21 @@ push していないため、本作業に対応する remote 側の commit SHA �
 | `2b94b35d` | 4 回目のレビュー対応（失敗時終了・CSV 書式・D-02・stdio） | 215 |
 | `a181fffa` | 4 回目の報告・環境記録 | 215 |
 | `0942abbc` | **本修正**（追加監査 B-01〜B-13） | **288** |
+| `9eb79c54` | B-01〜B-13 の報告・環境記録 | 288 |
+| 本更新 | 288 ケースのログ再生成と環境記録の更新 | 288 |
 
 `66a49448` の時点ではタイムアウトとトレース未生成のテストは存在しない。
 それらは `c6d66044` で追加した。
 
-`environment.json` の `git.commit` は `0942abbc` である。これは
-**スクリプトの内容を作ったコミット**を指す。環境記録と本報告書はその後に
-更新するドキュメントであり、それ自体はコードを変えない。したがって
+`environment.json` の `git.commit` は `9eb79c54` である。これは
+**計測対象のコードを含む HEAD** を指す。計測対象のコードそのものは `0942abbc` で
+作られ、`9eb79c54` はその上に報告と環境記録を載せたコミットである。したがって
 
-- コードの基準: `0942abbc`
-- そのコードに対する環境記録: 同コミットを記録した `environment.json`
-- 報告書と `environment.json` の更新: 最後のドキュメントコミット
+- 計測対象コードの基準: `0942abbc`
+- そのコードを含む環境記録: `9eb79c54` を記録した `environment.json`
+- ログ再生成後の `environment.json` の更新: 最後のドキュメントコミット
+
+という 3 層になる。
 
 という 3 層になる。`environment.json` に自分自身のハッシュを書かない理由も
 同じで、書くと内容が自分のハッシュに依存して循環する。
@@ -617,10 +622,10 @@ push していないため、本作業に対応する remote 側の commit SHA �
 | `test_job_object.py` | 25,817 | `815f11dfa315f4b0eeb79e16239f6001b2057c68933bf1dd435e7fd69490538f` |
 | `test_success_path.py` | 15,399 | `c5aa347b4b202e20135ece23ec56454688e1f10f5f6a4e0a0b37968f92064f7c` |
 | `test_abnormal_exit.py` | 13,208 | `663fd57e304cdb682146d12b9401d1028cb589bb9b66594b7eafe865215d8b39` |
-| `environment.json` | 5,963 | `5dd50ee7ece30bb01364a8d6a91ffb8c99e769ecd3afda9c461d481563cd75f2` |
+| `environment.json` | 5,963 | `26139398afebe3d691e99f19c65d27ccebb3a37d6019d683d2da613b177e7182` |
 | `phase-a-state-before-r3.json` | 10,581 | `eef8c2565524e995594b80f5f8da9ce47c534925a78936e16d2eac702b6c113f` |
 | `phase-a-state-before-r5.json` | 10,905 | `c3c85dce51c5cd0f636b163adfd4817d9e034319c9732af306ab371702ab58ad` |
-| `additional-audit-response.md` | 12,494 | `f27168e0facbe6440656960878858af0e0a33ab983b5730975fe63a76a10c93c` |
+| `additional-audit-response.md` | 12,562 | `4b82b3de858cd29014fd0e40aacdcb0d29f4790e2febd598cd81acd4b1d30c3f` |
 
 `environment.json` 自身のハッシュは上表にだけ記録する。ファイル内に自分自身の
 ハッシュを書くと循環するため、`environment.json` は `scripts{}` から除外し、

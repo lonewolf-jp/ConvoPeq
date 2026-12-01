@@ -1,5 +1,5 @@
 {
- "recorded_at": "2026-12-02 08:39:11",
+ "recorded_at": "2026-12-02 08:42:55",
  "campaign_id": "campaign3-20261202",
  "os": {
   "platform": "Windows-11-10.0.26300-SP0",
@@ -39,7 +39,7 @@
  },
  "git": {
   "repo": "C:\\VSC_Project\\integ\\ConvoPeq",
-  "commit": "0942abbc49120b3fc80ff27e5464e53bad809314",
+  "commit": "9eb79c5452a42aeca4ea4700c0be18d7b0b413b9",
   "branch": "impl/p0-20261129",
   "worktree_dirty": true,
   "campaign_files_dirty": [],
@@ -125,35 +125,35 @@
  },
  "test_logs": {
   "summary.json": {
-   "sha256": "0dd7904022ae893ca3e565a4de43b1e6375498ef5dcaaee171746f71b047e2b1",
+   "sha256": "3402832c22192951fcfe17a7656148029a41e726bb2ff88057bf311c6e8be435",
    "bytes": 2615
   },
   "test_abnormal_exit.log": {
-   "sha256": "f819ff1377490e44d777695bd3c3d4d466a2712725b579ae0dacef7e902f5343",
+   "sha256": "34d06c0fb9db83440b588700406a15401776e5f0e4a7ac5f0e1cf436c4c5a7ac",
    "bytes": 1964
   },
   "test_campaign3.log": {
-   "sha256": "c941341ce680f99b137f0828275ecf9557c90e51557f2ec8495c96452ecd1c18",
+   "sha256": "b826602818bcd72c257dd87bdee28f495053592c2bcf9b648a93af2e86f92ae4",
    "bytes": 5452
   },
   "test_csv_and_judge.log": {
-   "sha256": "952352b91890c8aed5d85530be88bc82dae109a9513d72d65826a194c68bf1a8",
+   "sha256": "d1cc954b7f46437fb34d5b42a701b17271ad06d7d918cbc11e3354a4821fb2fa",
    "bytes": 4554
   },
   "test_job_object.log": {
-   "sha256": "aba62f4fb46404b25fdca3ffc4a0b8e3daeacdccb38f8a9136e9ed4d96804378",
+   "sha256": "b313acef1c9e6c66e7a44e2045eabaf09d9e250e7aa9e0a87367dcf4bec54b12",
    "bytes": 7063
   },
   "test_process_failures.log": {
-   "sha256": "e97fd8a5258b41b6074cc14f4acc9f67f8754ba66adddc3ae852cdeccc3270b9",
+   "sha256": "40f42731fbb9554582a152d6f74dcbbae55048eb81b1e226f12d107e018d9efe",
    "bytes": 2406
   },
   "test_success_path.log": {
-   "sha256": "a730bcd7d517d8e62fd931d0c7178fb9a45149dc373db898a41e4c1f2dcc8f00",
+   "sha256": "45c896222477f13ca3fac9ed62704a4f5c0aaa2143246d1e84e58844400891b7",
    "bytes": 3016
   },
   "test_verify_provenance.log": {
-   "sha256": "1e16c78fe6f65b894f1daca7b85b99258c4307d71c169f2d58fc269fecf84011",
+   "sha256": "c25338e1c58bd928285cc7e8d7edad166fe633d38721437436a74ce3eec15ac8",
    "bytes": 3163
   }
  },
