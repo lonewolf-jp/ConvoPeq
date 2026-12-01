@@ -644,3 +644,8 @@ jobs:
             storage/isr_inventory/current_authority_inventory.json
             storage/isr_inventory/post_authority_inventory.json
             storage/isr_inventory/inventory_diff_report.json
+            # ★ 2026-12-01: clang-tidy 監査の失敗理由は report の outputPreview にしか
+            #   出ない（throw は 1 行の要約だけを出す）。artifact に含めないと
+            #   失敗時に診断できない（exhaustive が main で落ちた際に実際に困った）。
+            evidence/clang_tidy_audit_report.json
+            evidence/clang_tidy_readiness_report.json
