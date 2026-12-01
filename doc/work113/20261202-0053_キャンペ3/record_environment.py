@@ -32,6 +32,11 @@ SCRIPTS = (
     "record_environment.py",
 )
 
+# The four --expect-* values campaign3.do_judge always passes to
+# judge_campaign3.py. This list must stay in step with do_judge: it is a claim
+# about what the verdict actually verified.
+JUDGE_EXPECTATIONS = ("exe_sha", "fixtures_sha", "run_id", "rows")
+
 TESTS = (
     "test_campaign3.py",
     "test_csv_and_judge.py",
@@ -106,7 +111,7 @@ def main():
             "script": "judge_campaign3.py",
             "fallback_allowed": False,
             "reference_csv": s["reference_csv"],
-            "expectations_passed": ["exe_sha", "fixtures_sha", "run_id"],
+            "expectations_passed": list(JUDGE_EXPECTATIONS),
         },
         "scripts": {},
         "tests": {},

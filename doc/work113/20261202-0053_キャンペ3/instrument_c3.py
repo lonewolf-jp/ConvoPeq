@@ -17,6 +17,18 @@ never set that variable and campaign 3 does not either, so it is dropped: with t
 variable unset the block was dead code, and leaving it out keeps the instrumented
 program identical in behaviour to the shipping one.
 
+Two further changes, both because of design decision D-02:
+
+  * `m236::mark()` calls `GetThreadTimes`, and `instrument.py` also placed marks
+    in `AudioEngineProcessor::processBlock`, which is the RT callback. D-02
+    rejects in-callback CPU APIs (`doc/residual-20261101/
+    D02-MEASUREMENT-DESIGN-20261101.md` measured GetThreadTimes at 300 ns p50
+    and concluded it is not proven RT-safe). The processBlock marks are
+    therefore not inserted. Every remaining mark is on a Non-RT path.
+  * `threadCpu100ns()` used to return 0 when `GetThreadTimes` failed, which is
+    indistinguishable from a real 0. It now returns -1, and the reader treats a
+    negative endpoint as a measurement failure.
+
 Usage:
     python instrument_c3.py --tree <scratch copy> --dry-run
     python instrument_c3.py --tree <scratch copy> --apply
@@ -69,6 +81,92 @@ OVERRIDES = {
 }
 
 
+# Replacement for instrument.py's HEADER. Same marks, but a failed
+# GetThreadTimes is reported as -1 instead of 0, so "could not read" and "the
+# thread used no CPU" stay distinguishable. mark() itself must not be called
+# from an RT thread; every call site this script inserts is Non-RT (see the
+# module docstring).
+HEADER = r'''// Measurement-only QPC marks for issue #236. Not committed.
+//
+// CPU time comes from GetThreadTimes. Design decision D-02 forbids calling that
+// from an RT callback, so mark() must only be used on Non-RT paths. It returns
+// -1 in the cpu column when the value cannot be read, which the campaign reader
+// treats as a measurement failure rather than as zero.
+#pragma once
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <windows.h>
+
+namespace m236
+{
+    struct Mark
+    {
+        const char* tag;
+        long long qpc;
+        long long cpu;
+    };
+
+    inline long long threadCpu100ns() noexcept
+    {
+        FILETIME creation, exit, kernel, user;
+        if (GetThreadTimes (GetCurrentThread(), &creation, &exit, &kernel, &user) == 0)
+            return -1;
+        const long long k = (static_cast<long long> (kernel.dwHighDateTime) << 32) | kernel.dwLowDateTime;
+        const long long u = (static_cast<long long> (user.dwHighDateTime) << 32) | user.dwLowDateTime;
+        return k + u;
+    }
+
+    inline Mark* buffer() noexcept
+    {
+        static Mark marks[256];
+        return marks;
+    }
+
+    inline std::atomic<int>& count() noexcept
+    {
+        static std::atomic<int> n { 0 };
+        return n;
+    }
+
+    inline void mark (const char* tag) noexcept
+    {
+        LARGE_INTEGER c;
+        QueryPerformanceCounter (&c);
+        const int n = count().fetch_add (1, std::memory_order_acq_rel);
+        if (n < 256)
+        {
+            buffer()[n].tag = tag;
+            buffer()[n].qpc = c.QuadPart;
+            buffer()[n].cpu = threadCpu100ns();
+        }
+    }
+
+    inline void dump() noexcept
+    {
+        const char* path = std::getenv ("CONVOPEQ_M236_TRACE");
+        if (path == nullptr)
+            return;
+
+        FILE* f = nullptr;
+        if (fopen_s (&f, path, "w") != 0 || f == nullptr)
+            return;
+
+        const int n = count().load (std::memory_order_acquire);
+        for (int i = 0; i < n && i < 256; ++i)
+            std::fprintf (f, "%s %lld %lld\n", buffer()[i].tag, buffer()[i].qpc, buffer()[i].cpu);
+
+        std::fclose (f);
+    }
+
+    struct AutoDump
+    {
+        ~AutoDump() { dump(); }
+    };
+}
+'''
+
+
 def load_original():
     spec = importlib.util.spec_from_file_location("instrument236", ORIGINAL)
     module = importlib.util.module_from_spec(spec)
@@ -119,7 +217,15 @@ def anchors(original):
         return current
 
     walk(apply_fn.body, None)
-    return out
+    # D-02: no CPU API in the RT callback. The processBlock marks exist only to
+    # count the first five callbacks; campaign 3 does not read them, and keeping
+    # them would call GetThreadTimes inside the audio callback.
+    without_rt = [edit for edit in out if edit[1] != "cb first"]
+    dropped = len(out) - len(without_rt)
+    if dropped != 1:
+        raise SystemExit("expected exactly one RT-callback edit to drop, found %d"
+                         % dropped)
+    return without_rt
 
 
 def sub1(text, old, new, label):
@@ -166,7 +272,7 @@ def main():
     header = os.path.join(tree, HEADER_PATH)
     header_ok = True
     if args.apply:
-        io.open(header, "w", encoding="utf-8", newline="\n").write(original.HEADER)
+        io.open(header, "w", encoding="utf-8", newline="\n").write(HEADER)
     else:
         header_ok = "os.path.exists"  # a dry run does not create it
 

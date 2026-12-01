@@ -101,14 +101,31 @@ ZERO_ALLOWED = frozenset(("S2_close", "S2_channel"))
 # are not "missing": a missing mark is caught before the row is built.
 CPU_FIELDS = frozenset(("S2_cpu", "init_cpu"))
 
-# Values below 0.05 ms are written with three decimals so a real sub-0.1 ms
-# interval does not become "0.0" and then be rejected as a missing timing.
-# Everything else keeps the one decimal campaigns 1 and 2 used, so the columns
-# stay comparable.
 def _fmt_ms(value):
-    if 0.0 < value < 0.05:
-        return "%.3f" % value
-    return "%.1f" % value
+    """Format a millisecond value so that a positive value never reads as zero.
+
+    The invariant: if 0 < value < inf then float(_fmt_ms(value)) > 0. A fixed
+    "%.3f" breaks it for 0.0001 ms, which rounds to "0.000" and would then be
+    rejected by validate_csv as a missing timing.
+
+    One decimal stays the default because campaigns 1 and 2 used it and the
+    columns have to remain comparable. Values below 0.05 ms get as many
+    decimals as they need to survive the round trip, up to 12; anything smaller
+    than that falls back to repr, which is exact.
+    """
+    if not math.isfinite(value):
+        raise SettingsError("refusing to write a non-finite timing (%r)" % value)
+    if value < 0.0:
+        raise SettingsError("refusing to write a negative timing (%r)" % value)
+    if value == 0.0:
+        return "0.0"
+    if value >= 0.05:
+        return "%.1f" % value
+    for digits in (3, 6, 9, 12):
+        text = "%.*f" % (digits, value)
+        if float(text) > 0.0:
+            return text
+    return repr(float(value))
 
 REQUIRED_SETTINGS = (
     "campaign_id",
@@ -380,7 +397,13 @@ def run_once(s, cond, round_idx, pos, qpc_per_ms):
     trace = os.path.join(s["work_dir"],
                          "c3_%s_r%02d_p%d.txt" % (cond, round_idx + 1, pos + 1))
     if os.path.exists(trace):
-        os.remove(trace)
+        try:
+            os.remove(trace)
+        except OSError as exc:
+            raise MeasurementError(
+                "could not remove the previous trace for this slot "
+                "(cond=%s round=%d pos=%d, %s): %s"
+                % (cond, round_idx + 1, pos + 1, trace, exc)) from exc
 
     env = dict(os.environ)
     env["CONVOPEQ_M236_TRACE"] = trace
@@ -408,8 +431,22 @@ def run_once(s, cond, round_idx, pos, qpc_per_ms):
     def d(a, b):
         return (marks[b] - marks[a]) / qpc_per_ms
 
+    # The instrumentation writes -1 for a CPU value it could not read
+    # (GetThreadTimes failed). A true 0 and a failed read are different things,
+    # so a negative endpoint is a measurement failure, not a zero.
     def dc(a, b):
-        return (cpu[b] - cpu[a]) / 10000.0
+        if cpu.get(a, -1) < 0 or cpu.get(b, -1) < 0:
+            raise MeasurementError(
+                "CPU time could not be read at cond=%s round=%d pos=%d "
+                "(%s=%r, %s=%r): the instrumentation reported no value"
+                % (cond, round_idx + 1, pos + 1, a, cpu.get(a), b, cpu.get(b)))
+        delta = cpu[b] - cpu[a]
+        if delta < 0:
+            raise MeasurementError(
+                "CPU time went backwards at cond=%s round=%d pos=%d "
+                "(%s=%d -> %s=%d)" % (cond, round_idx + 1, pos + 1,
+                                      a, cpu[a], b, cpu[b]))
+        return delta / 10000.0
 
     row = {
         "round": round_idx + 1, "pos": pos + 1, "cond": cond,

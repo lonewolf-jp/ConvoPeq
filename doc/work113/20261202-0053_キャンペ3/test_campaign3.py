@@ -15,6 +15,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import campaign3  # noqa: E402
 RUNNER = os.path.join(HERE, "campaign3.py")
 SETTINGS = os.path.join(HERE, "settings.json")
 SANDBOX = os.path.join(HERE, "test-sandbox")
@@ -217,6 +219,22 @@ def main():
     record("no mode given is a usage error", rc == 2, "rc=%d" % rc)
     rc, out, err = run(["--settings", SETTINGS, "--check", "--run"])
     record("two modes at once is a usage error", rc == 2, "rc=%d" % rc)
+
+    # ---- G. the CSV formatter must not turn a positive timing into zero
+    # The invariant is float(_fmt_ms(v)) > 0 for every finite v > 0; a fixed
+    # "%.3f" broke it for 0.0001 ms, and validate_csv then rejected the row.
+    record("_fmt_ms writes zero as 0.0", campaign3._fmt_ms(0.0) == "0.0",
+           campaign3._fmt_ms(0.0))
+    for value in (0.0001, 0.0004, 0.0005, 0.001, 0.0499, 0.05, 0.1):
+        text = campaign3._fmt_ms(value)
+        record("_fmt_ms keeps %r positive" % value, float(text) > 0.0, text)
+    for bad in (float("nan"), float("inf"), -0.1, -1e-9):
+        try:
+            campaign3._fmt_ms(bad)
+            ok, detail = False, "no error raised"
+        except campaign3.SettingsError as exc:
+            ok, detail = True, str(exc)[:50]
+        record("_fmt_ms refuses %r" % bad, ok, detail)
 
     # ---- report
     failures = [r for r in results if not r[1]]

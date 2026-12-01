@@ -166,7 +166,19 @@ def main():
            not os.path.exists(s["out_csv"] + ".tmp"), "")
 
     # ---- hangs, with a child that also hangs
-    hang = make_exe("hang.bat", "start /b ping -n 60 127.0.0.1 >nul\r\nping -n 60 127.0.0.1 >nul\r\n")
+    # The child is a copy of ping.exe under a name this test owns, so a survivor
+    # is attributable to this measurement. A system-wide PING.EXE scan would
+    # also report an unrelated ping that happened to be running.
+    # %TEMP% is ASCII here; the sandbox path contains Japanese and make_exe
+    # refuses non-ASCII batch files on purpose.
+    unique_ping = os.path.join(os.environ["TEMP"], "c3ping.exe")
+    shutil.copyfile(
+        os.path.join(os.environ["SystemRoot"], "System32", "PING.EXE"),
+        unique_ping)
+    hang = make_exe(
+        "hang.bat",
+        'start /b "" "%s" -n 60 127.0.0.1 >nul\r\n'
+        '"%s" -n 60 127.0.0.1 >nul\r\n' % (unique_ping, unique_ping))
     sp, s = settings_for(hang, "hang", timeout=3)
     rc, out, err = run(sp)
     combined = out + err
@@ -178,16 +190,18 @@ def main():
 
     # the measurement binary is cmd.exe running hang.bat; its ping children must
     # be gone. Nothing of the tree may outlive the timeout.
-    leftovers = find_runner_pid("campaign3.py")
+    # Only a runner carrying this case's settings name is this run's runner.
+    leftovers = find_runner_pid(os.path.basename(sp))
     record("no measurement runner survives the timeout", not leftovers,
            "pids=%s" % leftovers[:5])
     stray_ping = subprocess.run(
         ["powershell", "-NoProfile", "-Command",
-         "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'PING.EXE' } | "
+         "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'c3ping.exe' } | "
          "Select-Object -ExpandProperty ProcessId"],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     pings = [l for l in (stray_ping.stdout or "").split() if l.strip().isdigit()]
-    record("no ping.exe survives the timeout", not pings, "pids=%s" % pings[:5])
+    record("no child of the hung measurement survives the timeout", not pings,
+           "pids=%s" % pings[:5])
 
     # ---- exits 0 but writes no trace
     silent = make_exe("silent.bat", "exit /b 0\r\n")
@@ -225,6 +239,56 @@ def main():
            rc == 2 and "not numeric" in combined and "Traceback" not in combined,
            "rc=%d" % rc)
     record("a corrupt trace leaves no finished CSV",
+           not os.path.exists(s["out_csv"]), "")
+
+    # ---- a CPU value the instrumentation could not read (-1) is a failure
+    # GetThreadTimes failing used to be reported as 0, which is indistinguishable
+    # from a thread that really used no CPU. The header now writes -1 and the
+    # reader refuses the row.
+    cpu_unknown = make_exe(
+        "cpu_unknown.bat",
+        "(\r\n" + "".join(
+            "echo %s\r\n" % line
+            for line in GOOD_MARKS.replace("init_begin 3900 0",
+                                           "init_begin 3900 -1").splitlines())
+        + ') > "%CONVOPEQ_M236_TRACE%"\r\n')
+    sp, s = settings_for(cpu_unknown, "cpu_unknown", timeout=30)
+    rc, out, err = run(sp)
+    combined = out + err
+    record("an unreadable CPU value is reported, not read as zero",
+           rc == 2 and "CPU time could not be read" in combined
+           and "init_begin" in combined and "Traceback" not in combined,
+           "rc=%d" % rc)
+    record("an unreadable CPU value leaves no finished CSV",
+           not os.path.exists(s["out_csv"]), "")
+
+    # ---- CPU time that goes backwards is also a failure
+    backwards = make_exe(
+        "cpu_backwards.bat",
+        "(\r\n" + "".join(
+            "echo %s\r\n" % line
+            for line in GOOD_MARKS.replace("s2_begin 3000 0", "s2_begin 3000 100")
+                                  .replace("s2_end 6000 0", "s2_end 6000 50").splitlines())
+        + ') > "%CONVOPEQ_M236_TRACE%"\r\n')
+    sp, s = settings_for(backwards, "cpu_backwards", timeout=30)
+    rc, out, err = run(sp)
+    combined = out + err
+    record("CPU time that goes backwards is reported",
+           rc == 2 and "went backwards" in combined and "Traceback" not in combined,
+           "rc=%d" % rc)
+
+    # ---- a trace that cannot be removed is a clean failure naming the slot
+    # (a directory squatting on the trace name is one way os.remove fails)
+    sp, s = settings_for(silent, "trace_squat", timeout=30)
+    squat = os.path.join(s["work_dir"], "c3_E0_r01_p1.txt")
+    os.makedirs(squat, exist_ok=True)
+    rc, out, err = run(sp)
+    combined = out + err
+    record("a trace that cannot be removed fails with its slot",
+           rc == 2 and "could not remove the previous trace" in combined
+           and "cond=E0 round=1 pos=1" in combined and "Traceback" not in combined,
+           "rc=%d" % rc)
+    record("a trace-removal failure leaves no finished CSV",
            not os.path.exists(s["out_csv"]), "")
 
     # ---- succeed once, then fail: the first row must survive
