@@ -204,8 +204,19 @@ OpenChamber（OpenCode 2.0.16）はモデル通信を `ANTHROPIC_BASE_URL` 経�
 `C:\Users\user\.local\share\opencode\log\opencode.log` （OpenCode サーバーログ。セッションのツール出力ではない）。MCP 接続は `message="mcp connected" server=<name> tools=<n>`、プラグイン失敗は `message="failed to load plugin" target=<name> cause=...` で記録される。設定が読めていない時は `message="configuration normalization diagnostic" path=$.mcp.servers.<name> kind=invalid action="skipped malformed recognized value"` が出る。
 > `opencode mcp list`（`C:\Users\user\.bun\bin\opencode.exe`）は**この環境のサーバー一覧を一切返さない**（「No MCP servers configured」のまま）。信用しないこと。壊れた config キーが無視される理由もここには出ない。
 
-### MCP 設定スキーマ — `cwd` / `enabled` / `timeout` は使えない（重要）
-このビルドの `mcp.servers.<name>` で有効なキーは **`type` / `command` / `disabled` / `environment` / `env` / `url` / `headers` のみ**。
+### MCP 設定スキーマ — 2.4.2 では `cwd` / `timeout` / `protocol` / `pool` / `codemode` が使える（2026-11-29 訂正）
+
+**2.4.2 の実スキーマ**（`app.asar` 内 `@opencode/schema/dist/mcp.js` の `LocalConfig`）が受け付けるキー:
+`type` / `command` / **`cwd`** / `environment` / `disabled` / **`codemode`**（既定 true）/ **`timeout`**
+（`{startup, catalog, execution}` ミリ秒）/ **`protocol`**（`legacy`|`auto`|`2026-07-28`、既定 `auto`）/
+**`pool`**（既定 false）。`enabled` はスキーマに無いが、`enabled: true` を持つ `context-mode` が
+`tools=9` で接続しているため**未知キーは無視される**（エントリ破棄にならない）。
+
+- `pool: true` は「同一設定の接続をディレクトリ間で共有する」。`protocol` が `2026-07-28` の接続だけが
+  対象。グローバル設定とプロジェクト設定の両方に同名サーバーを書くと層ごとに 1 本ずつ起動する
+  （2026-11-29 に graphify / semble で 4 インスタンス・16 プロセスを観測）ので、その解消に使える。
+- 以下は **2.0.16 時点の記録**（当時は正しかった）:
+  このビルドの `mcp.servers.<name>` で有効なキーは **`type` / `command` / `disabled` / `environment` / `env` / `url` / `headers` のみ**。
 - `cwd`・`enabled`・`timeout` の **1 つでも入れると entry 全体が破棄される**（公式 opencode.ai ドキュメントには載っているが、この実装は未対応）。ログに `kind=invalid action="skipped malformed recognized value"`。
 - 有効化は `enabled: true` ではなく **`"disabled": false`**。
 - cwd 依存を回避するには、絶対パスを `command` に直接書く（例: graphify は `--graph <絶対パス>`）か、`environment` で環境変数を渡す。
@@ -265,7 +276,14 @@ and an effect or setup function. (cause: SchemaError(Missing key at ["default"])
   - `cocoindex` = `ccc.exe mcp`
 - **再起動が必要**（config とラッパーの適用には OpenChamber の再起動が要る）。
 
-- **GUI の「MCP サーバー」パネルはグローバル設定だけを見る（仕様・回退ではない）**:
+- **GUI の「MCP サーバー」パネルは 2.8.2 ではプロジェクト層も読む（2026-11-29 訂正）**:
+  `@openchamber/web` の `listMcpConfigs(workingDirectory)` は、ユーザー層
+  （`~/.config/opencode/opencode.json` / `.jsonc`）に加えて、祖先ディレクトリの
+  `opencode.json(c)` と `.opencode/opencode.json(c)` も読み、`scope: project` を付けて返す。
+  `findMcpSource` は**後勝ち**（`.opencode/opencode.json` > `opencode.json` > グローバル）なので、
+  同名サーバーはプロジェクト側の定義が実効になる。GUI からの書き込みも `scope` に応じて
+  プロジェクト側の `.opencode/opencode.json` を選ぶ。
+- 以下は **2.0.16 時点の記録**:
   OpenChamber は `C:\Users\user\.config\opencode\opencode.jsonc` しか読み書きしない
   （`logs\main.log` に `Created config backup: ...opencode.jsonc.openchamber.backup` /
   `Successfully wrote config file: ...opencode.jsonc` のみが残り、プロジェクト設定には触れない）。
@@ -586,6 +604,21 @@ Console で「トークンを生成」→ ダイアログの readonly input に 
 - **留保**: 旧実装との直接比較は未実施。原因の同定は当時のプローブ計測に基づく（`src/InputInspection.cpp` は未追跡のため当時のコードは残っていない）。
 - 上記により `HeadlessAudioPathVerification`（タイムアウト 30 秒）に対する余裕の懸念は解消した。**タイムアウト延長で隠さない方針は維持する。**
 - 根拠: `doc/work113/20261110-1313_終了遅延調査/report.md`、`doc/work113/20261110-1418_プローブ計測/report.md`、`doc/work113/20261113-1530_BUG2原因確定/report.md`。
+
+## APPDATA 隔離 — 実 `%APPDATA%` を触らずに CLI 実測する（2026-11-28・Phase 4E）
+
+- **環境変数 `APPDATA` の差し替えでは隔離できない。** Windows 版 JUCE の
+  `userApplicationDataDirectory` は `CSIDL_APPDATA` を引くため、env は無視される（`juce_Files_windows.cpp`）。
+- **`CONVOPEQ_APPDATA_DIR` を使う。** 非空ならそのパスが ConvoPeq のアプリデータルートになり、
+  未設定・空なら従来どおり `<userApplicationDataDirectory>/ConvoPeq`。解決は `src/AppDataRoot.h`
+  （`convo::appDataRoot()` は作成あり、`appDataRootWithoutCreate()` は無副作用）。
+  `device_settings.xml` / `noise_shaper_learn.xml` / `learned_state.xml` / `IRCache` /
+  `MixedPhaseCacheV3` / `asio_blacklist.txt` / `--migrate-learned-state` の全経路がここを通る。
+- **解決先の確認は `--print-appdata-root`**（副作用なし）。`--print-appdata-root-out=<file>` でファイルにも書ける。
+- 実測手順: run ごとに `%TEMP%\ConvoPeq-Phase4E\<config>\<condition>\<run-id>\appdata` を作り、
+  `CONVOPEQ_APPDATA_DIR` にそれを渡す。run の前後で実 `%APPDATA%\ConvoPeq` を SHA-256 で突き合わせ、
+  1 バイトでも変われば測定を止める。
+- 根拠: `doc/work113/20261128-0920_Phase4E実測/report.md`（20 run で実 APPDATA の変化 0）。
 
 ## Gate 1: EQ の RCU 入場失敗時は退役対象に触れない（2026-11-11）
 
@@ -1036,3 +1069,664 @@ OpenChamber Desktop（`opencode-cli.exe` 2.3.2、Windows 11 x64）で 3 ツー�
 - 試験: `CONVOPEQ_NS_RESTORE_SYNC_TEST=1 build\Release\AudioEngineHarness.exe`（約 2 秒・opt-in）。
   `CONVOPEQ_NS_STATE_RACE_TEST=1` は従来どおり係数バンクの torn read を見る。
 - 根拠: `doc/work113/20261124-0800_B07同期/report.md`
+
+## B-11 実測証跡の意味と検証（2026-11-24 実装・PR 承認待ち）
+
+- **`artifactDetail[].measured` は「実測由来か」**である（`fileExistsAndNonEmpty` ではない）。判定は artifact 自身の
+  `provenance` / `status` / `runId` / `generatedAtNs` を見て、`provenance=runtime` かつ `runId` 一致かつ
+  `generatedAtNs>0` かつ `status!=not_measured` のときだけ true。迷う入力は未測定へ倒す。
+- **エクスポータは既存ファイルの provenance を書き換えない。** 出所不明は `unattributed`。実測 emitter
+  （closure graph / HB trace / HB 違反レポート / retire timeline / shutdown trace）が自分で `provenance="runtime"` を書く。
+- **`isr-generate-runtime-evidence.ps1` と `isr-run-runtime-evidence.ps1` の合成物は実測ではない。**
+  `provenance=synthesized` / `status=not_measured` / `reason` 付きで書き、収集スクリプトは provenance を上書きしない。
+  これが無いと runtime evidence gate は fixture だけで通る。
+- **検証器 `isr-verify-evidence-provenance.ps1` は実行モード別の必須集合**を持つ。常時（mutation / closure /
+  retire timeline / shutdown trace）、Debug・CI（HB trace / HB 違反レポート）、CI シナリオ（`scenarioRun=true` のとき
+  retire latency / payload tier）、live（`live_runtime_evidence.json`）。必須 artifact は manifest の申告と
+  実ファイルの両方で確認する。`proofLevel=off` で HB が measured なら矛盾として拒否する。
+- **`shutdown_trace.json` は v1 と v4 の両方**を検証器が許す。v1 は placeholder / seed、v4 は実測 emitter。
+- **live 証跡モード**（`--verify-runtime-evidence-live`）はプロセス内の強制証跡モードを有効にし、
+  `shutdown()` の最後（`mainWindow.reset()` の後）で解除する。manifest は終了処理の後に書き直す。
+- **TelemetrySnapshot** は `emitEvidenceTickNonRt`（非 RT・1 秒）で取り、Exporter へ渡す。snapshot が無い run は
+  `status=not_measured` と理由を書く（空を実測として出さない）。
+- **既知の未解決**: `retire_latency_report.json` と `payload_tier_report.json` に実測者がいない /
+  `isr-verification.yml` に音声デバイスが無い。このため strict runtime gate は現状合格できない
+  （未測定を合格に読み替えない）。
+  **訂正（2026-11-25）**: 「`closure_graph.json` は transition publish でしか書かれない」は誤り。
+  発行条件は「active または fading の runtime を持つ世界が publish されること」で、定常 publish でも
+  書かれる（`AudioEngine.Commit.cpp:252-296`。`hasFading` と `hasTransitionNext` は同じ値）。
+- 試験: `ISREvidenceExporterTests`（ctest 登録）、`pwsh -File .github\scripts\test-isr-verify-evidence-provenance.ps1`（**12 ケース**。2026-11-25 に実測して訂正。従来の「13」は誤記）。
+- 根拠: `doc/work113/20261124-1330_B11実装/report.md`
+
+## B-11 設計レビュー — 実測生成経路の実態（2026-11-25・`doc/work113/20261125-1630_B11設計/report.md`）
+
+- **`closure_graph.json` は実測 emitter を既に持つ**（`ClosureGraphWalker::emitClosureArtifact`、
+  `AudioEngine::runPublicationPrecheckNonRt` ← `RuntimePublicationBridge::validatePublicationNonRt`
+  ← `RuntimePublicationCoordinator::publishWorld`）。足りないのは実 publish を含む run だけで、
+  Phase 2 のシナリオは `--cli-ir` を渡していないため placeholder のままだった。
+  `AudioEngine.Commit.cpp:256-257` で active / fading / transition が全部 0 なら emit しない。
+  walker は `runId` / `generatedAtNs` を書かず、exporter が補う（`ISREvidenceExporter.cpp:155-171`）。
+- **`retire_latency_report.json` は判定器を持つが独立ファイルを書く主体が無い**。判定は
+  `HBVerifierRuntime::evaluateRetireDelay()`（`ISRHB.cpp:690-770`、50 ms・`kNReq=59`・runtime 段・
+  normal path = sync/drain/queue/quarantine）で、既に `hb_violation_report.json` の `scenarioResults`
+  に入っている。前例として `RetireLatencyTeardownReporter` → `evidence/retire_latency_post_teardown.json`
+  がある（Phase 2 の Release 実行でも `requests=133 / overflow=0 / pending=0` で書かれていた）。
+- **`payload_tier_report.json` は測定対象が未定義**。tier 検証は descriptor 単位
+  （`RuntimeIntentCoordinator::precheckPublish` → `PayloadTierValidator::isPublishAllowed`）だけで、
+  累積カウンタは無い（`lastRejectCode_` に最後の 1 件のみ）。closure ノードは `payloadTier` を持つが
+  `ClosureValidator::validateClosureGraph` は tier を見ない。**`MutableAuthority` はソースに存在しない**
+  （`PayloadTier` は InlineImmutable / ImmutableShared / ExternalPinned / RTLocalOnly / Forbidden / Invalid）
+  のに、`isr-verify-v4.ps1` は family `retireSlot` を必須にし、placeholder と seed が
+  `tier="MutableAuthority"` と書いている。families は現状「測定値」ではなく「宣言値」である。
+- **runtime evidence の経路は現在動かない**。`isr-run-tiered-verification.ps1:186` が
+  `isr-verify-evidence-consistency.ps1` を呼ぶが、このファイルはリポジトリに無い（保護ツリーの
+  未追跡 WIP で、`doc/work113/20261124-0030_反映計画/mapping.tsv:58` に U2「除外」と記録）。
+  `-AllowSynthesis` は `isr-run-runtime-evidence.ps1` に `param` が無いため `$args` に落ちて無効
+  （エラーにならず fallback が常に走る）。collector は manifest に `scenarioRun` が**無ければ
+  false を補完**し（`:262-264`、既存値は保持）、全 artifact の `runId` を `-Force` で上書きする
+  （`:370`）。**true を書く箇所がリポジトリ内に無い**ため結果は false になり、
+  `retire_latency_report.json` / `payload_tier_report.json` の必須条件は**到達不能**。
+  本質は「シナリオを実行して実行済みを宣言する主体が無いこと」である（collector の強制ではない）。
+  加えて `isr-run-tiered-verification.ps1:185` が指す `evidence/runs/<runId>/evidence` を
+  **作る処理がリポジトリ内に無い**（`git grep` で作成箇所 0）。
+- **実測を接続すると現状のビルドは gate に落ちる見込み**。`withinThreshold=false` は
+  `isr-verify-safety-regression.ps1` で 2 と評価され（基準 `publicationLatencyP99Ratio: 1`、
+  許容 ×1.05）、`isr-verify-v7.ps1` も落ちる。50 ms 基準は既存記録でも不成立
+  （Phase 2 A の EQ queue は 60 件中 40 件が 50 ms 超、最大 891.1 ms）。**「実測を接続する」と
+  「gate を通す」は別の決定**である。
+- `isr-verify-v4.ps1` は `status` に `ok` を許すが `isr-verify-v9.ps1` は `generated` のみを許す。
+  実測 emitter は `status="generated"` を書く必要がある（walker の `valid` / `invalid` は v3 / v10 用）。
+
+## B-11 方針の確定と段階 1 の実装計画（2026-11-25・`doc/work113/20261125-1740_B11方針と計画/`）
+
+- **確定した 6 項目**（Owner 判断）。① `retireSlot` / `MutableAuthority` は **v4 の必須 family から外す**
+  （新しい tier を定義しない）。② 50 ms 基準は**維持し、実測結果をそのまま fail として扱う**。
+  ③ `scenarioRun` の宣言主体は**実際にシナリオを実行する runner に限る**（collector は true を書かない）。
+  ④ evidence consistency script は**新設する**（runner への接続はテスト完了後）。⑤ **Release 通常経路では
+  retire latency を測らない**（`emitCIArtifacts` 系＝Debug/CI/強制証跡のみ）。⑥ collector の `runId` は
+  **上書き禁止・欠落のみ補完・不一致は fail**。
+- **v4 の必須 family を 3 種にするときの注意**: `fadingNode` / `transitionNext` は遷移が起きた run にしか
+  現れない（`AudioEngine.Commit.cpp:288-296`）。3 種を常時必須にすると定常 publish の run が落ちる。
+  推奨は「`activeNode` は常時必須、遷移を観測したときだけ他 2 種を必須」（artifact に `transitionObserved`）。
+- **方針 ② の帰結**: `withinThreshold=false` をそのまま書くと、strict runtime evidence の run では
+  `isr-verify-v7.ps1` と `isr-verify-safety-regression.ps1`（基準 `publicationLatencyP99Ratio: 1`、許容 ×1.05）
+  が落ちる。これは測定と gate を分離した結果であり、不具合ではない。PR の通常 CI は seed 経路なので無影響。
+- **段階 1 で直す 4 点**: D1 存在しない呼出し先（`isr-verify-evidence-consistency.ps1`）／D2 無効な
+  `-AllowSynthesis`（`param` 化して既定 fail-closed）／D3 `runId` の `-Force` 上書き（不一致は fail）／
+  D4 `evidence/runs/<runId>/evidence` の不在（collector が copy で作る。`evidence/` 直下は
+  既存検証器が読むので残す）。
+- **新しい manifest フィールド `scenarioId`**: `scenarioRun=true` のとき必須。実行した runner だけが
+  書ける鍵であり、collector が true を書いても通らない。`scenarioRun=false` で scenario artifact が
+  実測でも**矛盾にしない**（段階 3 以降はアプリ自身が測るため、実行有無と実測可否は独立）。
+- `isr-verify-common.ps1` は**触らない**（パス解決がスクリプト位置基準で `-EvidenceRoot` を受け取れず、
+  200 本超の呼出し元に波及する）。新スクリプトは自己完結にし、`measured` 規則の一致は
+  フィクスチャで両スクリプトを突き合わせて担保する。
+
+## 段階 1 実装 — runtime evidence 経路の修復（2026-11-25・`doc/work113/20261125-1830_段階1実装/report.md`）
+
+- **実装したもの**（`.github/scripts` のみ。`src/` は不変）。
+  - 新規 `isr-verify-evidence-consistency.ps1`（`-EvidenceRoot`、C1〜C7、`evidence_consistency_report.json`）。
+    既存の呼出し `isr-run-tiered-verification.ps1:186` がそのまま有効になる。
+  - 新規 `test-isr-verify-evidence-consistency.ps1`（15 ケース。T11 で provenance 検証器との判定一致を検査）。
+  - `isr-run-runtime-evidence.ps1`: `param([switch]$AllowSynthesis)`（既定 fail-closed）、`runId` は欠落補完・
+    不一致は throw（`-Force` 廃止）、manifest 書出し後に `evidence/runs/<runId>/evidence/` へ copy。
+- **合成 fallback が「合格」を名乗っていた**（重要）。`shutdown_trace` は `verified=true`、`retire_latency_report` は
+  `withinThreshold=true` を持ち、status も無かった。このため合成物でも `isr-verify-v6.ps1` / `isr-verify-v7.ps1` が
+  **通っていた**（フィクスチャで実測）。全 fallback に `status=not_measured` を付け、`verified` / `withinThreshold` を
+  削除した。変更後は合成物で v6 / v7 が「必須フィールド欠落」で落ち、実測物では通る。`retire_timeline` の
+  fallback schema も v1 → v2 に直した。
+- **`scenarioRun` は collector が true を書かない**（値が無ければ false を補完）。`scenarioRun=true` の根拠として
+  `scenarioId`（任意フィールド）を要求し、根拠と実測 artifact の両方が無ければ C6 が落とす。
+  `scenarioRun=false` で scenario artifact が実測でも**矛盾にしない**（実行の有無と実測の可否は独立）。
+- **検証結果**: 新規 15/15 PASS、provenance 12/12 PASS、verifier selftest PASS、`-Tier smoke` PASS（8.8 秒）、
+  標準 tier の個別 16 本 PASS（`evidence-hierarchy` は `pr-sla` 先行が条件）。collector はフィクスチャ
+  （.NET Framework `csc.exe` で作った 5 KB のスタブ exe。**アプリは起動しない**）で 4 ケースを実測。
+- **ブランチ既存の失敗**: `check-src-atomic-dotcall.ps1` が **81 件**で FAIL（`RetirePerEntryRecorder.h` /
+  `RetirePerEntryDump.cpp` / `DeferredDeletionQueue.h` の直接 dot-call）。`src/` のみを走査するスクリプトなので
+  段階 1 とは無関係で、Push すると `list-compliance` が落ちる。修正は `src/` の変更＝別承認。
+  計画書の「258 件の現状維持」は誤りだった（258 は PR #207 時点の別状態）。
+- **PowerShell 7 の落とし穴（実測）**:
+  1. 行頭 `+` での文字列連結は式の継続にならない（`throw ("..." + x` の次行を `+ "..."` で始めると
+     `Missing closing ')'`）。演算子は前行末に置く。
+  2. `@($list)`（`List[object]`）は `Argument types do not match` になる。`$list.ToArray()` を使う。
+  3. `param` ブロックが無いスクリプトへ `-Foo` を渡しても**エラーにならず `$args` に入る**（黙って無視される）。
+
+## 段階 1 の追試 — C4 と strict 通し確認（2026-11-25・`doc/work113/20261125-1940_段階1追試/`）
+
+- **C4 の空 `runId`**: プロパティは在るが値が空の artifact を違反にした（従来は検査を飛ばしていた）。
+  テスト `T13-empty-run-id` を追加し、`runId=(empty)` として C4 だけが落ちることを確認。新規 16/16 PASS、
+  provenance 12/12 PASS、verifier selftest PASS。
+- **strict 経路は成立した**（アプリ起動 1 回、Debug exe `aa10ebd940f1ec30…`、13.0 秒、rc 1）。
+  collector → `evidence/runs/<runId>/evidence/`（28 ファイル）→ **consistency C1〜C7 PASS** まで通った。
+  合成 fallback は **0 件**（`[WARN] Synthesized placeholders` が出ていない）。
+- **実測の内訳**: measured 9 / アプリの placeholder 3（`closure_graph` / `retire_latency_report` /
+  `payload_tier_report`）/ `provenance` を持たない emitter 出力 14（監査・teardown 系）。
+- **`irLoaded=false` を実測**（`live_runtime_evidence.json`、192 kHz・ASIO Voicemeeter・598 callback）。
+  publish が起きないので `closure_graph` が placeholder になる。段階 2 で `--cli-ir` を渡す根拠。
+- **`retire_delay` は実測で fail**: `latency_exceeds_threshold`、観測 70（必要 59）、最大 **924.45 ms**、
+  `queue` 68 件中 42 件が 50 ms 超（`drain` は 13.91 ms）。段階 3 の `withinThreshold=false` はこれで裏づけられた。
+- **新規発見（gate 側の不整合）**: `isr-verify-v6.ps1` は `shutdown_trace_v1` を単一 schema として要求するが、
+  実測 emitter は **v4** を書く。provenance 検証器は B-11 A-2 で v1|v4 を許すよう直したが v6 は未対応。
+  strict 経路が通るようになって初めて表面化した。修正は gate 変更なので別承認。
+- その他の verifier は実測どおり失敗（v3/v4/v9/v10 は `status=not_measured`、v7 は `withinThreshold=false`、
+  safety-regression は `current=2 threshold=1.05`）。**閾値・検証条件は変更していない**。
+- 実行前後で Git は不変（`6d8b1e3a`、clean、`git diff --check` clean）。証跡は `evidence/`（gitignore）のみ。
+
+## atomic dot-call 81 件の修正計画（2026-11-25・`doc/work113/20261125-1940_dotcall修正/`）
+
+- 81 件は **60 行**（21 行は `atomic-dot-call` と `forbidden-seq-cst` で二重計上）。3 ファイル
+  （`RetirePerEntryRecorder.h` 37 / `DeferredDeletionQueue.h` 22 / `RetirePerEntryDump.cpp` 1）。
+- 内訳: A 36（ヘルパー置換・順序そのまま）、B 3（`std::atomic_ref` でヘルパー不可）、C1 9（テスト seam を弱化）、
+  C2 1（`bumpGeneration` を acq_rel へ）、**C3 11（seq_cst を維持）**。
+- **C3 は store-buffer 問題**。writer が `inflight++` して `recordingClosed` を読み、waiter が
+  `recordingClosed=true` して `inflight==0` を待つ形は SB リトマスそのもので、acquire/release では
+  「writer が closed を見落とし、waiter が inflight==0 を見る」結果が許される（reset が書き込み中の
+  スロットを初期化する）。seq_cst だけがこれを禁止する。**弱めてはいけない**。
+- 検出器は `memory_order_relaxed` と `NOLINT(atomic-dot-call)` を**行単位で全ルール免除**する。
+  したがって 11 行は NOLINT＋根拠コメントで表現できる（検出器の変更は不要）。`DeferredDeletionQueue.h:275`
+  と `:488` は relaxed が次行にあるための偽陽性。
+- **方針は決定済み（2026-11-25 Owner 判断）**: §7 は案 (1)（11 行に NOLINT＋根拠コメント、監視 allowlist・検出器は
+  変更しない）、`atomic_ref` 3 行は案 1（`AtomicAccess.h` に `consumeAtomicRef` / `compareExchangeAtomicRef` を
+  新設し、例外を wrapper 内部の 2 行に閉じ込める）。
+- **`DeferredDeletionQueue.h:916` は `acquire` を維持する。** 以前の計画にあった `acq_rel` 化は取り下げ。
+  consumer claim の取得は解放側 `store(false, release)` と対で同期が成立しており、取得側に release を足す根拠が無い。
+  置換は `convo::exchangeAtomic (flag, true, std::memory_order_acquire)` までとする。
+- 実装順序は A → C1/C2 → C3 → B → 試験。**`src/` の着手は別承認**。
+- **C2 の前提は監査済み（2026-11-25、`doc/work113/20261125-1940_dotcall修正/report.md` §5.5）**:
+  `bumpGeneration()` の呼出し元は `enableAndReset()` の 4 行（700〜703）だけで、その中で
+  「closed=true（680）→ 共有 50 ms 期限 → 4 リングの `waitIdleUntil` → 失敗なら bump せず false」が
+  コードで強制されている。`enableAndReset()` の呼出しは `instance()` 初回（659）、
+  `AudioEngine` コンストラクタ経由（`CtorDtor.cpp:74` → `ISRRetireLatency.h:899`）、テストの 3 系統のみ。
+- **C2 は 680 / 710 / 327 / 362 / 333 / 363 の seq_cst に依存する**。閉鎖判定を通った writer は 710 と同期し、
+  413 は 710 より前にあるため、その writer の世代読みは必ず新しい世代を観測する。ここを弱めるとスロットを
+  二重使用する。`RingSet::release`（357〜372）も世代を検証してから `slotFree` を戻す（seq_cst の読みに依存）。
+- **T5 の新規試験は不要**。既存 (6b) `RetirePerEntryRecorderTests.cpp:408〜420` が「1 リングを塞ぐと世代が
+  進まない・全リング閉・`resetDeferred>=1`」、(6b-2) 同 422〜441 が「共有 50 ms 期限」を固定している。
+
+## `isr-verify-v6.ps1` の v1 / v4 両対応の設計（2026-11-25・`doc/work113/20261125-2030_v6設計/`）
+
+- **v1 と v4 の両方を受け入れる**（Owner 判断）。v4 の `verified` はそのまま成功判定に使える。実測 emitter
+  （`ISRShutdown.cpp:250,262,299`）は `verified = (transitionViolations == 0 && sh1〜sh6 がすべて 0)` を書いており、
+  **`phase` / `verified` / `sh1`〜`sh6` のキー名は v1 と同一**（`sh1_callbackCount` 形式）。
+- v4 では `transitionViolations` を**明示的に検査**する（非負整数かつ 0）。schema で分岐し、プロパティの有無では
+  分岐しない（v4 からキーが落ちたときに黙って素通りさせないため）。**`healthState` は `verified` の代替にしない**。
+- 実装は `isr-verify-common.ps1` の `-Schema` を `[string[]]` 化（比較は `-notcontains`、メッセージは `-join '|'`）。
+  単一値の呼出しでは `-join '|'` が元の文字列と同一なので、**既存の成功ログも例外文も文字単位で不変**（実測）。
+  `-Schema` を渡す箇所は **13**（実装後は 1 値が 12 箇所・9 スクリプト、配列が v6 の 1 箇所）。
+- **`pwsh -File x.ps1 -Schema a,b` は 1 要素（`"a,b"`）に束縛される**（`-File` は配列を分割しない）。v6 は
+  スクリプト内から dot-source するので無関係。CLI から集合を渡す必要が出たら `-Command` かスクリプト内配列を使う。
+- **placeholder は従来どおり失敗させる**。`ISREvidenceExporter.cpp:493` の v1 placeholder は `verified=false`、
+  seed 経路（`isr-seed-evidence.ps1` ほか）も v1 のまま。v4 を許すのは「実測 trace がある run」だけ。
+- **テストは一時ツリー複製で隔離する**（`<temp>/.github/scripts/{common,v6}.ps1` ＋ `<temp>/evidence/shutdown_trace.json`）。
+  `isr-verify-common.ps1` は `$PSScriptRoot\..\..\evidence` を解決するため `-EvidenceRoot` を受け取れない。
+  実測で現行 v6 の v4 不一致を再現でき、リポジトリの `evidence/` を汚さない。
+- **実装済み（`90522793`、2026-11-25 20:23）**。`.github/scripts` の 3 ファイル（common +4 −4 / v6 +19 −1 /
+  新規 `test-isr-verify-v6.ps1` +220・11 ケース）。詳細は `doc/work113/20261125-2023_v6実装/report.md`。
+- **common のコメントは `$Schema` の行末に置く**。独立行にすると例外が指す行番号（57 → 59）が動き、
+  失敗時の stderr が既存 12 箇所で byte 一致しなくなる（実測）。行数を変えなければ stderr まで完全一致する。
+- **strict 再実行（`stage1-v6-20261125`、13.6 秒、rc 1）**: v6 は 18 番目で PASS
+  （`schema=shutdown_trace_v1|shutdown_trace_v4`）。**停止点は 42 番目の `isr-verify-v3.ps1`**
+  （`closure_graph` が `status=not_measured`、IR 未ロードで publish 0 回）で、**v7 には到達しない**。
+  42 本実行・`[PASS]` 38 行・合成 fallback 0 件・consistency `ready=true`・per-run 28 ファイル。
+- **予測の訂正**: 「v6 の次は v7 で停止」は誤り。**実行順は smoke 41 本 → standard ブロックで、その先頭が v3
+  （全体 42 番目）**、v7 は同ブロック 4 番目（全体 45 番目）であり、**v3 が通るまで v7 は走らない**。
+  前回は smoke 18 番目（v6）で止まり standard に到達していなかった。**次の関門は段階 2（`closure_graph`）**。
+  v7 を単体で実行すると実測どおり `Retire latency threshold exceeded`（`queue` 68 件中 40 件が 50 ms 超、
+  最大 967.55 ms）。tier 順で v7 を確認することは v3 が通るまで構造的に不可能。
+- **検出力**: 変異試験 M1（`-gt 1`）で T4、M2（単一値比較へ戻す）で 7 件、M3（プロパティ有無で分岐）で T6 が
+  FAIL することを確認。単一 schema の 9 スクリプト（12 箇所）は rc・stdout・stderr が `00d3d76e` と完全一致。
+- **既存の不整合（未修正・別課題）**: `isr-verify-validator-tiering.ps1` は `generatedAtNs` を epoch とみなすが、
+  実測 artifact は steady clock（`295609715020300` ≈ 3.4 日）を書くため 1970-01-04 となり
+  `SLA breach` 2 件（`hbViolation` / `payloadMismatch`）で失敗する。**HEAD のスクリプトでも同じ**で、
+  standard tier にも `isr-verification.yml` にも入っていない。
+
+## 段階2 — `closure_graph` の証跡生成は production publish から到達不能（2026-11-25 実測・設計のみ）
+
+- **collector に `--cli-ir` を追加済み**（`90522793` の次、`9ed4b441`）。live 起動の引数は
+  `--verify-runtime-evidence-live --cli-run --cli-exit-ms 3000 --cli-ir sampledata/impulse.wav` で、
+  `-WorkingDirectory $repoRoot` を live と exporter-only の両方に付けた（`--cli-ir` はアプリ CWD 基準、
+  walker の出力も `current_path()/evidence` のため。`MainWindow.cpp:988-991`／`ISRClosureGraphWalker.cpp:35-37`）。
+- **`--cli-ir` 単独では publish が起きない**（実測 `stage2-closure-20261125-a1`: `irLoaded=true` だが
+  `publishedCount=1` のみ、`closure_graph` は placeholder）。IR ロード経路 `loadIRImpl` は rebuild を要求しない。
+- **本質的な原因**: `ClosureGraphWalker::validateGraph` の呼出しは `AudioEngine.Commit.cpp:316` の 1 箇所で、
+  その `runPublicationPrecheckNonRt` は `RuntimePublicationBridge::validatePublicationNonRt`
+  （`AudioEngine.h:4066`）からのみ呼ばれる。production の publish は `PublishExecutor` → `authority.publish`
+  → `didPublish / willRetire / retire` で **validate を呼ばない**。`RuntimePublishAuthority<>` は **tests のみ**、
+  bootstrap world は `runtimeUuid=0`（`RuntimeBuilder.cpp:87-90`）で `Commit.cpp:256-257` により早期 return。
+  したがって **collector の引数追加だけでは `closure_graph` は実測にならない**（`--cli-rebuild` も無効）。
+- **採用方式（Owner 判断 2026-11-25）: 案 (b) 修正版**。publish 成功後の immutable World から descriptor を
+  構築し、**専用 flush**（下記の 3 箇所）で artifact を書く。汎用の `emitEvidenceTickNonRt` には入れない。
+  precheck は呼ばない（`semanticTransactionState` を Building にし reject カウンタも動かすため、証跡目的の再利用は不可）。
+- **設計 v2 が最終**（`doc/work113/20261125-2146_b案設計v2/report.md`）。v1 はレビューで 2 点差し戻され、
+  v2 で修正した。**実装は未承認**。
+- **v2 の修正点 1: closure の flush を `emitEvidenceTickNonRt` に入れない。** 同関数は publish callback
+  （`Commit.cpp:459`）と precheck 拒否（`Commit.cpp:171`）からも呼ばれるため、入れると publish 経路に I/O が載る。
+  専用の `flushClosureEvidenceNonRt(bool force)` を作り、呼出しは「`Timer.cpp:706` の直後（false）」
+  「`ReleaseResources.cpp:237` の join → `238` の直後（true）」「`CtorDtor.cpp:198` の join → `199` の直後（true）」
+  の 3 箇所だけにする。`git grep -n flushClosureEvidenceNonRt -- src` で到達不能性を確認できる形にする。
+- **v2 の修正点 2: `buildClosureDescriptorFromWorld` に `noexcept` を付けない。** `push_back` の例外が
+  `std::terminate` になり外側の `try/catch` が効かなくなるため。捕捉は `noteClosureEvidence…`（`noexcept`）の
+  `try/catch(...)` で行う。`runPublicationPrecheckNonRt` の `noexcept` は既存契約のまま維持し、
+  そこでの allocation failure が terminate になるのは**既存仕様**（今回の変更で改善したことにしない）。
+- v2 の T7 対応: `emitClosureArtifact` は開けない場合に黙って return するため、engine 側で **tmp に書いて rename** し、
+  失敗カウンタ（`closureEvidenceWriteFailureCount_`）で検出する。旧 artifact が stale で残る件は残余リスク。
+  **walker は `std::ofstream(path, trunc)` で対象を直接切り詰める**（`ISRClosureGraphWalker.cpp:41-47`）ので、
+  tmp を経由しないと出力失敗で旧 artifact が壊れる。
+- **v2 r2（2026-11-25 22:05）**: 抽出範囲は `Commit.cpp:259-306` のみ（308-314 の `TieredPayloadDescriptor` は
+  precheck に残す）。`hasTransitionNext` は `fadingRuntimeUuid != 0` 由来（226）という既存の導出をそのまま保つ
+  （直すと node 数と edges が変わる）。**`releaseResources` は 57（reconfigure）／67／75／81 で早期 return する**ため
+  238 の flush は通常経路のみで、最終保証は `~AudioEngine` の 199 直後（189 の `stopTimer()` 後・198 の join 後）。
+  T5 を T5a（238 通常経路）／T5b（早期 return → dtor 199）に分割した。
+- **artifact の主張範囲**: descriptor の node 属性は固定値（`Commit.cpp:269-281`）であり、
+  「published World の topology projection」であって実オブジェクト ownership graph ではない。
+
+## 退役遅延の実測 — EQ の待ちは複合、EngineISR は裾（2026-11-24・99 実行）
+
+- **EQ の率は `queue` 経路を分母にする。** domain の `count`（123 / 533）は shutdown の `drainAll` で除外した
+  63 / 273 件を含む。実測できるのは `queue` の 60 / 260 件で、50 ms 超は 20 連続で 40/60（**66.7%**）、
+  59 連続でも 40/60（**67.2%**）、公開を駆動すると 220/260（**84.6%**）である。最大は 741.5〜981.2 ms。
+  domain `count` で割った 33% / 45% は誤り。
+- **`driverWait` は 1 つの待ちではない。** (a) 次の 100 ms ティックまで、(b) メッセージスレッドの停止、
+  (c) 先頭 entry が回収できず次の publication まで待つ head-of-line が混ざる。集計値では分離できない。
+  最大 741.5〜981.2 ms は (a) 単独では説明できず、平均 299.5〜383.2 ms（公開駆動時 135.8〜137.3 ms）も
+  (a) の上限 100 ms を超える。したがって**周期だけを原因と断定しない**（(c) は 2026-11-13 の記録とも整合する）。
+- **EngineISR の 50 ms 超は 8.1%。** 20 秒 59 連続で 6/59（10.2%）、先行の 40 実行の 2 件と合わせて **8/99**
+  （Clopper-Pearson 両側 95% で 3.6〜15.3%）。最大 67.3 ms、100 ms 超は 0/99（**片側 95% の正確二項上限 2.98%**、
+  両側 95% の Wilson 上限 3.74%）。20 秒 20 連続が 0/20 だったのは
+  静かな区間で、真の率が 8% なら 19% の確率で起きる。**50 ms の基準は現状不成立、100 ms は暫定基準の候補。**
+  区間を書くときは算出方法と片側・両側を併記する（旧記録の「片側 3.7%」は Wilson の両側上限）。
+  20 回連続の確認は候補にとどめる（0 件/20 回が排除できるのは 13.9% まで、`1 - 0.05^(1/n)`）。
+  成分の分離には per-entry の時刻リング（承認要）が要る。EQ と EngineISR の測定仕様と状態は
+  `doc/work113/20261124-2200_計測仕様/` の `spec.md`（リング拡張・tick リング・publish リング）と
+  `criteria.md`（統計表記の規則・分母・合否状態）に分けてある。EQ は成分分離まで基準を確定しない。
+- **per-entry 仕様の改訂（2026-11-25 v6.6 で承認済み）**: `tickWait` は
+  `cadence = min(gap, 周期+許容)` と `stall = max(0, gap - 周期 - 許容)` に分け、
+  `driverWait = tickWait + queueWait + stallWait + scanDelay + noTickResidual + nonTimerWait + residual` を満たす。
+  `t0` は `recordRequest` ではなくキュー公開時刻（`publishedTs`）を使い、`enqueueDelay` を別に出す。
+  `HeadBlocked` かつ `headId == 自分` は起こる（tick 入口 < 評価時刻）ので `tickWait` に分類する。
+  リングは書き手ごとに分ける（entry 8×1024、publish 4×128、tick 1×1024、safety sample 8×64）。スロットと世代はリング種別ごとに独立。
+  `ebrWait` は公開待ちと Reader 待ちに割り、`safeConditionTs` は最初に真を観測した時刻（遅い側にぶれる）。
+  整合は `python doc\work113\20261124-2200_計測仕様\check_additivity.py` で確認する。
+- **v6.6 を計測仕様の確定版として承認（2026-11-25 00:31）。** 承認は `spec.md`（v6.5 本文）と
+  参照モデルに限る。実装着手・測定・B-11 gate 変更・PR 作成/push/merge は別承認のまま。
+  承認記録は `doc/work113/20261124-2200_計測仕様/APPROVAL.md`。
+- **Phase 0（実装前調査）完了（2026-11-25 00:52・`doc/work113/20261125-0046_実装前調査/report.md`）**。
+  仕様が名指す 3 ファイルの配置は現行と一致するが、計測器は単一 512 スロット（8 range × 64）で、
+  4 リング・per-ring TLS・admission・世代付き reset・`publishedTs`・tick/publish/sample リングは未実装。
+  既存 `RetireLatencyRecorder` は残し、per-entry 系を併設する方針。Phase 1 の着手前に 2 点の判断が要る。
+  (1) `publishedTs` の保存先 — `DeletionEntry` は 56/64 B 固定の `static_assert` があり 8 B 追加で破れる。
+  推奨はキュー内の並列配列（`publishedTsNs[4096]`、非 RT の enqueue だけが書く）。
+  (2) TSan は MSVC で不可（`CMakeLists.txt` 2604 が明示拒否、`CONVOPEQ_ENABLE_TSAN_SUBSTRATE` は
+  Linux clang 前提）。Phase 2 は未実施と明記し、ASan Debug と反復ストレスで代替する。
+  実装ブランチは未作成（`docs/isr-tail-20261124` は文書のみ）。
+- **Phase 1（per-entry 計測の実装）完了（2026-11-25 01:37・`doc/work113/20261125-0137_実装/report.md`）**。
+  既存 `RetireLatencyRecorder` は残し、`RetirePerEntryRecorder`（新規ヘッダ + `RetirePerEntryDump.cpp`）を併設した。
+  entry 8×1024 / tick 1×1024 / publish 4×128 / sample 8×64、リング単位の `slotFree` CAS、種別ごとの TLS、
+  admission、世代付き reset、プロセス寿命（`new (std::nothrow)` を解放しない）、`publishedTs` はキュー内の
+  並列配列（`publishedTsNs_[4096]`、非 RT 専用 `enqueueMeasured` の producer だけが `seq` 公開前に書く）。
+  **RT producer は実在する**（`retireRT` → `EpochDomain::enqueueRetireRt` → `enqueue`）ため、RT には計測処理を足していない。
+  ctest 71/71 PASS、参照モデル rc 0、12 秒実測で EQ `path=queue` 60 件中 50 ms 超 40 件（66.7%・2026-11-24 と一致）。
+  **未達 3 点**: tick の走査詳細（`driverWait` の成分分解。`tryReclaim` が結果を返さないため）、
+  `scanThread` の Coordinator/Release/Destructor、publish の `source`/`headIdAtPublish`。いずれも承認済み変更対象の外
+  （`ISRRetireRouter.h` / `AudioEngine.h` / `CtorDtor.cpp` / `ReleaseResources.cpp` / `SnapshotCoordinator.h` / `EQProcessor.h`）。
+  TSan は MSVC で未実施（残余リスク未解消）。dump は当初 `waitForDrain` の終了時に書いていた（最終 `drainAll` の前）。
+- **Phase 1 レビュー対応（2026-11-25 09:19・`doc/work113/20261125-0919_レビュー対応/report.md`）**。
+  `publishEpoch()` は**加算前の値を返す従来契約に戻し**、記録は戻り値 + 1（読み直しを挟まない）。
+  reset は**全体境界**（全リングを閉じる → 全部の inflight 0 を待つ → 全部成功時だけ世代前進 → 再開）に変更。
+  `enqueueMeasured` は計測無効時に時刻取得も store もしない（`instance()` 判定）。`enqueueSized` にも capture を追加
+  （診断 ON は構文検査のみ）。sample は reclaim 呼出しごと・`headId`/`headEpoch` 付き・domain 引数化・走査 1 時刻。
+  `deriveEbr` は publish の `minReaderEpochAfter` も安全条件に使う。dump は `~AudioEngine` の最終 `drainAll` 後
+  （`AudioEngine.CtorDtor.cpp` を**追加申請**）。`RetirePerEntryPublishEpochTests` を追加。ctest **72/72**。
+  **未解決**: sample 容量 512 に対し実測 82,236 件（上書き）。`safeObservationLag` は今回未算出。
+  tick の走査詳細・`scanThread` 残り・publish の `source`/`headIdAtPublish` は従来どおり未達。
+- **Phase 1 レビュー対応 第 2 版（2026-11-25 09:38・`doc/work113/20261125-0938_レビュー対応2/report.md`）**。
+  `recordingClosed` を記録全体で 1 つの atomic にし、reset の待機は**全リング共有の 1 つの 50 ms 期限**、
+  再開も 1 回の store にした（リングごとの open をやめた）。sample は `reclaim` の入口で
+  **空 queue でも呼出しごとに 1 件**、domain は引数を写像。`safeObservationLag` は sample と publish を
+  時刻順に統合し「最初の真の直前の偽」から算出（真の後の偽は無視）。summary に `sampleRings` と
+  `sampleWritesTotal` / `sampleRetained` を追加し、`dropped` は `totalWrites - retained` の合計にした。
+  実測 12 秒で sample 82,756 件が **ring 1 に集中**（他のリングは 0〜11 件）し、保持 81 件。
+  ctest **72/72**。**未決**: sample 容量（間引きなし・値は分布を見て決定）、lag 未算出、診断 ON のフルビルド。
+- **Phase 1 レビュー対応 第 3 版（2026-11-25 09:58・`doc/work113/20261125-0958_レビュー対応3/report.md`）**。
+  50 ms / 100 ms の判定を **`>` に統一**（「超」の指標名と一致）。`safeObservationLag` は entry ごとの
+  `safeObservationLagValid` と summary の `safeObservationLagMeasuredCount` を出し、算出 0 件なら
+  p50/p95/max を **`null`** にする（0 の実測は統計に含める）。算出は 2 段階（同時刻の並び順に依存しない）。
+  sample 容量は **1 本 262,144 件 × 8 本 = 96 MiB** に変更（Owner 承認・`SPEC-DELTA-v6.7.md`）。
+  12 秒で **破棄 0**、ピーク Working Set の差 98,893,824 B（≈94.3 MiB）。実測の `safeObservationLagMeasuredCount` は 0
+  （偽→真の遷移を観測した entry が無い。`ebrWait>0` の 3 件は `drainAll` で真を観測せず `safeAtDestroyOnly`）。ctest 72/72。
+- **Phase 1 レビュー対応 第 4 版（2026-11-25 10:22・`doc/work113/20261125-1022_レビュー対応4/report.md`）**。
+  lag の同時刻規則を確定（同時刻の偽・真は **lag = 0 の有効値**、探索は `ts <= safeTs`）し、合成テストで
+  JSONL の 0 / valid と summary 件数一致を固定。**同時に、`minReaderEpochAtScan` / `currentEpochAtScan` が
+  完了時の値だった不具合を修正**（`firstScanTsNs` と対で初回評価時の値を並列配列に記録）。
+  この修正で **EQ の `ebrWait` は µs 級から最大 630 ms に変わった**（従来は過小評価）。実測 lag は 6 件・
+  p50 45〜46 ms・max 67〜69 ms。`ebrPublishWait` は 0 のまま（publish が疎で公開を観測できず reader 側へ）。
+  ctest 72/72。**未解決**: 公開待ちの分離は公開駆動シナリオで再評価、tick 詳細・`scanThread`・`source` は未達。
+- **Phase 1 レビュー対応 第 5 版（2026-11-25 11:57・`doc/work113/20261125-1157_レビュー対応5/report.md`）**。
+  初回評価値の置き場を、計測が有効なときだけ確保するヒープ領域（`PerEntryScanSnapshot`、4096 × 48 B）へ移した。
+  `sizeof(DeferredDeletionQueue)` はベース `26c5b33f` と一致（Release 246,080 B / 診断 ON 278,848 B）で、
+  計測無効時は `operator new` 置換プローブで **確保 0 回**（prepare 0 / enqueue+reclaim 256 回で 0）。
+  確保は `EpochDomain` の構築時に 1 回だけで、`reclaim` / `enqueue` は確保しない。
+  複数 consumer 対策として、スロットの全フィールドを atomic にし、`stamp = (seq << 1) | 1` の CAS に
+  勝った 1 人だけが書く（`entry.firstScanTsNs` も CAS の内側）。読み手は stamp 一致のときだけ読む。
+  ロックもスピンも使わない。`reclaim()` はキュー満杯時の同期 reclaim（`ISRRetireRouter.cpp:540-546`）で
+  別スレッドからも入るため、単一 consumer を前提にしない。4 consumer × 500 回 × 20 連続で失敗 0。ctest 72/72。
+- **Phase 1 レビュー対応 第 6 版（2026-11-25 12:48・`doc/work113/20261125-1248_レビュー対応6/report.md`）**。
+  R6 の stamp は「記録中」に偶数値を使っていたため、**同じ値への CAS が必ず成功**し排他になっていなかった。
+  確定点を `entry.firstScanTsNs` の `compare_exchange(0 → 初回評価時刻)` へ移した（0 → 非 0 なので 2 人は勝てない）。
+  敗者は CAS が返した既存値を受け取り、書かない。stamp は `(seq << 1) | 1` の 1 種類だけで「記録中」を持たず、
+  付随値（minReader / currentEpoch / valid）を出した後に release で 1 回だけ公開する。
+  `firstScanTsNs` は**計測の有効・無効・確保失敗のすべてで `std::atomic_ref` 経由**に統一した
+  （`enqueue` は store(0)、`reclaim` は CAS、`drainAllUnsafe` / `peekHead` は load）。
+  スロットは 40 B、領域は 163,848 B。`sizeof` はベースと一致（246,080 / 診断 ON 278,848）。
+  検出力: 8 consumer × 300 head で確定回数 **300**、欠陥版（load → store）は **304** で FAIL。
+  ctest 72/72。**注意**: `copy2` でヘッダを戻すと mtime が古いままで Ninja が再ビルドを省略する
+  （今回も 1 回それで古いバイナリを測った）。戻したら必ず `os.utime` する。
+- **Phase 1 レビュー対応 第 7 版（2026-11-25 13:27・`doc/work113/20261125-1327_レビュー対応7/report.md`）**。
+  R7 で残した 2 点（付随値の occupant 間整合・payload 読み取りとスロット再利用）は同じ原因なので、
+  **consumer claim** で解いた。`reclaim()` は先頭で `exchange(true)` を 1 回だけ試し、取れなければ
+  何もせず 0 を返す（待たない・スピンしない）。評価・dequeue・seq 解放・deleter 実行までを claim の
+  内側に置き、RAII で解放する。producer の再利用条件は `seq == pos` なので、payload 読み取り中に
+  スロットが再利用されることはない。`peekHead()` も同じ claim を取り、取れなければ false（推定しない）。
+  `drainAllUnsafe()` は shutdown 専用の前提を変えない。`atomic_ref` は
+  `is_always_lock_free` / `required_alignment=8` / `offsetof=48` / `sizeof=56` を static_assert で固定。
+  決定的試験: claim 保持中は別 consumer の reclaim が 0、deleter 0 回、`peekHead` が false。
+  claim を外す変異版では 4 件 FAIL。20,000 件 × 3 consumer の再利用試験で freed=20,000・
+  `firstScanCaptureWins`=20,000。テスト 10 回連続失敗 0、ctest 72/72（200.4 秒）。
+- **Phase 1 レビュー対応 第 8 版（2026-11-25 13:49・`doc/work113/20261125-1349_レビュー対応8/report.md`）**。
+  レビュー要求の**決定的な再利用シナリオ試験**を追加した。テスト専用の継ぎ目
+  `CONVOPEQ_PER_ENTRY_TEST_SEAMS`（`RetirePerEntryPublishEpochTests` だけに定義）で
+  `capturePauseHook_` を有効にし、初回評価を確定した直後に consumer を停止させる。その間:
+  別 consumer の `reclaim()` は 0、キュー件数は 1 のまま、deleter 0 回、`peekHead()` は false。
+  再開後は 1 件回収。続けて容量 1 周ぶんを流して同じ物理スロットに次の occupant を載せ、
+  付随値が新しい occupant の epoch（111 → 222）と seq に入れ替わることを確認した。
+  製品ビルドでは `invokeCapturePauseHook()` が空の inline 関数になり、フック変数も存在しない。
+  変異試験: claim を外すと **8 件 FAIL**（戻すと 0 件）。テスト 10 回連続失敗 0、
+  ctest 72/72（196.0 秒）。`sizeof` と確保回数は前版から不変。
+- **Phase 1 レビュー対応 第 9 版（2026-11-25 14:22・`doc/work113/20261125-1422_レビュー対応9/report.md`）**。
+  `tryClaimConsumerForTest()` / `releaseConsumerClaimForTest()` を `CONVOPEQ_PER_ENTRY_TEST_SEAMS` の
+  内側へ移した（製品ビルドには存在しない。マクロ無しの TU から呼ぶと C2039 で落ちることを確認）。
+  consumer claim の進行保証を契約化: **`enqueue` は lock-free MPMC、`reclaim` は 1 回 1 consumer の
+  非待機ゲートで、consumer 側の lock-free progress を保証しない**。保持者の停止中は他の consumer は
+  進めない。理由（payload の寿命が consumer の排他に依存・回収ドライバは 1 本・ゲートは想定外の
+  同時呼出し用の安全装置）をヘッダ先頭のコメントと `SPEC-DELTA-v6.7.md` §6 に明記した。
+  ゲートは deleter 実行中も保持する（deleter は短い前提）ことも明記。`consumerClaimBusyCount()`
+  （プロセス全体・通常 0）を追加し、拒否 1 回の計上をテストで確認。ctest 72/72（204.5 秒）、
+  テスト 10 回連続失敗 0、`sizeof` はベース一致のまま。
+- **Phase 2 測定（2026-11-25 15:22・`doc/work113/20261125-1520_Phase2測定/report.md`）**。Owner 承認済みの
+  2 シナリオを独立実行した。A（app 20 s 通常）: entry 133、EQ queue 60 / 50 ms 超 40 / 100 ms 超 40、
+  queue 最大 891.1 ms、`ebrWait` 最大 605.7 ms、**`ebrPublishWait` 0**、claim busy 0、lag 6。
+  B（ハーネス 20 s・publish 170 ms / driver 5 ms / producer 140 ms）: 143 件、publish 122、
+  **`ebrPublishWait` 117/143（82%）が 0 超・p50 84.1 ms・最大 170.2 ms**、readerWait 0、drops 0、claim busy 0。
+  **app で bypass burst 100 ms を 20 s 流しても publish 95 回で `ebrPublishWait` は 0**
+  （ドライバが publish→reclaim を同一呼出しで行うため初回評価時に epoch が既に進んでいる。加えて
+  entry リングが 3,210 件中 2,051 件を破棄）。公開待ちは「初回評価が publish より先」の entry にしか
+  現れず、1 publish 窓に entry が複数あると先頭以外は publish 後の初回評価になって 0 になる
+  （producer 20 ms では 12〜13% だけ）。`tickSplitAvailable=false`、`scanThread` は Unknown /
+  EngineTimerCallback / WaitForDrain のみ、`source` と `headIdAtPublish` は未取得、TSan 未実施。
+  ctest 72/72（182.9 秒）、`sizeof` と確保回数は不変。summary に `consumerClaimBusy` と内訳
+  （Reclaim / Peek）を追加。クラス説明の「ロックフリー MPMC 削除キュー」も producer 側の性質と分かる表現に統一。
+  **追記（同日 16:13・B2 追加測定）**: B の producer 140 ms は publish 170 ms より短いため
+  「1 publish 窓 1 件以下」を保証しない（20 s で publish 118 回・enqueue 143 件）。条件を厳密にした
+  B2（producer 200 ms > publish 170 ms）では 100 件中 **98 件（98%）が `ebrPublishWait > 0`**、
+  p50 87.2 ms・最大 171.5 ms、readerWait 0、破棄 0、claim busy 0。待ち 0 の 2 件は
+  `currentEpochAtScan == epoch + 1`（初回走査前に publish 済み）。A の `t0Source` は
+  published 68 / requestOnly 65 で、後者は `publishedTs` を取れていない経路である。
+  **表現の留保**: `sleep_for` は publisher の間隔上限を保証しないため「1 窓 1 件以下を保証」ではなく
+  「意図した周期条件」と書く。raw timestamp で確認した実測は、B が 121 窓で最大 2 件（0:4 / 1:91 / 2:26）、
+  B2 が 121 窓で最大 1 件（0:21 / 1:100）。保証ではなく、その実行で観測された事実である。
+- **閾値・gate・シナリオは変更していない。** 基準の設計は承認事項である。
+- 再現: `python doc\work113\20261124-1610_ISR裾測定\isr_tail_sweep.py`（16 実行、`isr_tail_sweep.csv`）、
+  `--kind baseline --ms 20000 --n 20 --out isr_tail_isr20.csv`（20 連続）。掃引ごとに作業ディレクトリ
+  （`%TEMP%\opencode\isrtail_<csv 名>`）を分ける。同じ名前を使い回すと前回の raw 証跡を消す。
+- 根拠: `doc/work113/20261124-1610_ISR裾測定/report.md`、判断は `doc/work113/20261124-1420_B11判断/report.md`。
+
+## 段階2 closure evidence — 測定値と構成差（2026-11-26 実測）
+
+- **`--closure-evidence` は Debug / Release とも 336 チェックすべて OK（0 FAIL・exit 0）**。
+  `artifactDetail` を読む T12b / T12c / T13 / T14 / T19 だけ、既存の強制証跡モード
+  `setForceEvidenceEmission(true)` を RAII（`ForceEvidenceScope`）で有効にする。Release の通常動作は
+  `minimalEvidence` のままで、強制モードの外では `minimalEvidence: true` / `artifactDetail` なしを
+  テストで検査する。
+- **M4（必須条件）は Debug 2.90〜18.80 µs、Release 0.10〜0.40 µs**（各 200 回、増分 p99）。
+  Debug 最悪値の余裕は約 1.2 µs。M8 は 0.2〜0.3 µs（Debug）/ 0.1 µs（Release）。
+- **M5（flush p99 < 2 ms）は満たさない**。Debug 4.02〜8.63 ms、Release 3.74〜7.65 ms（I/O 変動を含む）。
+  1 KB の書き込みと rename の実時間（セキュリティソフトの走査を含む）が支配しており、
+  ビルド構成では解消しない。前提条件（§15.2 の 6 条件）は 1,000/1,000 成立。
+- **M3 の Debug 4.4〜12.5 µs は Debug の速度由来**。Release では 0.2〜0.3 µs で参考目標 5 µs 内。
+- **M6 は設計 §15.3 の方式（`resetTimerFlushThrottleForTest()` で 1 秒間引きを解除し、flush が
+  実際に走った tick だけを母数にする）で測る**。Release は記録値 +6.36 ms（p99 13.09→19.45）、
+  再測 −0.36 ms（p99 29.45→29.09、p50 +5.81）で、p99 は環境ばらつきが大きい。
+  Debug は −8.72 ms。目標 3 ms は満たしていない（または判定不能）で、受容は Owner 判断。
+- **テスト順序の制約**: T21h は slot テーブル（64）を埋めるため、T3b を T21h より前に実行する。
+- **`--closure-evidence` は cwd を変更しない**（設計 §13.5）。各 harness は `start()` の前に
+  `setEvidenceRootForTest` で test root を設定し、start 直後の pending は `flushNowForTest(true)` で
+  test root へ drain する。T21h は先に temp root を設定してから slot を埋める。実行前後で
+  `current_path()` と `evidence/closure_graph.json` の mtime・内容（全文）を比較する。
+- **T9 の verifier は対象が別**。`isr-verify-v3.ps1` は `closure_graph.json`、`isr-verify-v10.ps1` は
+  `runtime_budget_report.json` を検証する（v10 は closure graph を見ない）。両方 PASS を個別に確認した。
+- ctest は Debug 70/71（`RetirePerEntryPublishEpochTests` の 0xC00000FD は既知の構成要因）。
+- 根拠: `doc/work113/20261126-0959_段階2実装/report.md`。
+
+## AudioEngineHarness も実 APPDATA を書く（2026-11-28 実測）
+
+- `CONVOPEQ_APPDATA_DIR` は **アプリだけでなく `AudioEngineHarness` にも設定する**。未設定で
+  ハーネスを実行すると、`h.start()` するテストが実 `%APPDATA%\ConvoPeq` の
+  `device_settings.xml` と `noise_shaper_learn.xml` を書き換える（2026-11-28 19:05 に実測）。
+- CLI の `--cli-run` だけを隔離しても不十分である。テスト実行のラッパーで run ごとに
+  `%TEMP%\...\appdata` を作り、`CONVOPEQ_APPDATA_DIR` を渡すこと。
+- `RetirePerEntryPublishEpochTests` の Debug SEGFAULT は 0xC00000FD（スタック不足）で、
+  変更とは無関係（既知）。`editbin /STACK:8388608` で回避できる。
+
+## IRFix-R P0 — idle World の `dspProjection` は `currentBuildSnapshot_` から作ってはいけない（2026-11-29 調査・設計のみ）
+
+R 実装は主作業元に無く、隔離ツリー `%TEMP%\ConvoPeq-Phase5-IRFix-20261128-1702\repo` が対象である。
+行番号はそのツリー基準。主作業元の行番号として使わない。
+
+- **`currentBuildSnapshot_` は「最新の build 要求」であり「現在 commit 済みの DSP」ではない。**
+  `enqueuePublicationIntentForRuntimeCommit` が publish の成否に関係なく代入する
+  （`AudioEngine.Commit.cpp:1810-1813`）。メンバ宣言のコメント（`AudioEngine.h:6905-6909`）とは意味が違う。
+  reset は prepare / release にも無い。Recovery 用の値としてのみ正しい。
+- **idle World の 2 サイトがこれを Builder に渡している**（`AudioEngine.Timer.cpp:1067`、`:1725`）。
+  `RuntimeBuilder` は snapshot 非 null なら `dspProjection` を snapshot から書き、active DSP を読まない
+  （`RuntimeBuilder.cpp:238-251`）。snapshot と DSP の identity を照合する仕組みは無い。
+  結果、active DSP が IR-A のまま idle World の投影だけ IR-B になり得る（P0-A）。
+- **R が commit 時に committed を書くようになった**ため（`AudioEngine.Commit.cpp:387-392`、
+  STG-6-D1 対策）、誤った投影が committed に固定され、`convolverParamsChanged` が
+  UI と一致して再 build しない状態が成立する。誤投影自体は pre-R（`:1725`）からある。
+- **同期**: 書き込みは `currentBuildSnapshotMutex_` 下、getter（`getCurrentBuildSnapshotForRecovery`）も
+  mutex 下だが、上記 2 サイトは mutex 無しで `&currentBuildSnapshot_` を渡す（P0-B、データ競合）。
+- **追加発見 (P0-C)**: `publishWorld` は `publishAndSwap` の後に `didPublish` を呼び、
+  `lastCommittedPublicationSequence_` はその中で後から書かれる（`RuntimePublicationCoordinator.h:130-140`、
+  `AudioEngine.Commit.cpp:386`）。World 公開後・sequence 更新前に wake/evaluate が走ると
+  deferred が Ready になり得て、`previousSequenceId` の履歴が飛ぶ。
+- **修正候補（未承認）**: F1 = idle 2 サイトで `sealedSnapshot=nullptr`（active DSP から投影、2 行、
+  `publishIdleWorldOnly` と同じ経路）。F4 = 現在 World の `dspProjection` を Spec で渡す（Builder API 追加、
+  診断値と INV-12 を保持）。どちらでも Timer の `currentBuildSnapshot_` 読みは消え、P0-B も解消する。
+- **deferred 再投入は案 C（discard 通知＋Message での冪等再評価）を IR/convolver に限定**。
+  `evaluateDeferred` は TTL / generation / sequence をすべて `StaleDiscard` にするため
+  （`PublicationAdmission.cpp:78-88`）、原因を区別する `DeferredDiscardCause` の追加が前提。
+  `lastIssuedConvolverStructuralHash_` の dedup（`AudioEngine.UIEvents.cpp:117-135`）は**再投入を抑止しない**
+  （`prevHash == uiHash` はログと telemetry `Merged/HashDedup` を出すだけで `return` しない。2026-11-29 に実装で確認）。
+  したがって dedup の bypass は不要で、再評価は既存の `submitRebuildIntent` をそのまま呼ぶ。再投入対象は `SequenceStale` のみ。
+  案 E（再スタンプ）は active DSP identity・semantic dependency・UI 意図を metadata が持たず不採用。
+- 根拠: `doc/work113/20261129-0132_P0設計/`（`report.md` / `p0-trace.md` / `p0-fix-options.md` /
+  `policy-ced.md` / `test-plan.md` / `decisions.md`）。設計時点では実装・ビルド・テスト未実施。
+
+### P0-A/B 実装と案C（2026-11-29・隔離 IRFix-R ツリー・未コミット）
+
+- **F1 を実装**（`AudioEngine.Timer.cpp` の idle 2 サイトで `sealedSnapshot=nullptr`）。EQ は
+  `publishIdleWorldOnly` と同じ null 経路＝UI shadow になる。`RuntimeBuilder.cpp` は不変。
+- **P0-B は F1 の副作用として解消**。Timer から `&currentBuildSnapshot_` が消えた（`rg` で 0）。
+  P7 の source contract に「Timer は `&currentBuildSnapshot_` を含まない」を追加して固定。
+- **案C**: `DeferredAdmissionResult::discardCause`（`DeferredDiscardCause`: Shutdown / TtlExpired /
+  GenerationSuperseded / SequenceStale）を additive 追加。Orchestrator の discard 分岐で
+  `SequenceStale` のときだけ `noteDeferredSequenceStaleDiscard()` を呼ぶ。Message Thread
+  （`timerCallback` と `handleAsyncUpdate`）の `reevaluateDeferredDiscardNoticeNonRt()` が
+  `pending.exchange(false)` で 1 回だけ消費し、UI と committed を比較して必要なら
+  `submitRebuildIntent(Structural, Replaceable)` を発行する。上限 2 回 / 30 秒 / shutdown・loading・
+  generation 不一致で停止。payload は渡さず再利用しない。release で clear。
+- **dedup bypass は実装していない**（上記のとおり不要）。
+- **検証**: Debug ctest 78/79（既知の `RetirePerEntryPublishEpochTests` スタック不足のみ）、
+  Release ctest **80/80**、`Phase5IRFixRTests`（P5–P8 + P0）Debug / Release とも PASS、
+  ASan（CI 構成＝RelWithDebInfo・診断 OFF）で `AudioEngineHarness` 2 実行とも EXIT 0・レポートなし、
+  CLI 20 run（`--cli-run --cli-exit-ms 5000`、偶数 run は `--cli-ir`）が 20/20 rc 0。
+- **P0-C は未修正**。`publishAndSwap` → `didPublish` の間に deferred 評価が入り、ハーネスで
+  `worldSeq=6 / committedSeq=5` の窓を実測した（`staleDiscard=0` で Ready 消費）。修正候補は
+  C1（観測 World の sequence を判定に使う）/ C3（max を取る）。Coordinator の同期設計に触れる。
+- **ASan で既存バグを検出**（Issue #287）: `juce::String::formatted` の `%s` に `const char*` を
+  渡している箇所が 4 つあり、`_vsnwprintf` がワイドとして読むため `global-buffer-overflow` になる。
+  `AudioEngine.CtorDtor.cpp:524` は診断マクロのガードが無く全ビルドで実行される。修正は未実施。
+- 根拠: `doc/work113/20261129-0921_P0AB実装/`（`report.md` / `phase0-1.md` / `design.md` / `p0c.md` /
+  `asan-findings.md` / `test-plan.md` / `diff.md` / `production.diff` / `tests.diff` /
+  `run-gate3r.ps1` / `gate3r.csv`）。dedup 記述の訂正は
+  `doc/work113/20261129-0132_P0設計/CORRECTION-20261129.md`。
+
+## ツール更新 2026-11-29（graphify 0.9.123 / semble 0.8.0・OpenChamber 2.8.2 / opencode 2.4.2）
+
+- 環境: OpenChamber 2.8.2-canary.20261128.34、opencode v2.4.2。
+  graphify の venv は CPython 3.14.7、semble は 3.13.12（いずれも uv tool の独立 venv）。
+- 更新: `uv tool install "graphifyy[mcp]==0.9.123" --force` と
+  `uv tool install "semble[mcp]==0.8.0" --python 3.13 --force`。
+  uv は `C:\Users\user\AppData\Roaming\Python\Python315\Scripts\uv.exe`（0.13.3）を使う。
+  PATH 先頭の `C:\Python314\Scripts\uv.exe`（0.12.10）は古い。
+- **更新前に graphify / semble の MCP 子プロセスを止める**（exe ロック）。止めるとそのセッションから
+  両 MCP ツールが消える。復帰は 2 段階で、**アプリ（Electron）の再起動だけでは戻らない**。
+  1. OpenChamber を終了しても `opencode.exe` は孤児として残ることがある。実測では、アプリは 11:59 に
+     再起動したが opencode サーバーは 11-27 09:45 のプロセスのままで、`mcp connected` は増えず、
+     graphify / semble のプロセスも 0 のままだった（他の MCP 18 個は旧サーバーの子として生存）。
+  2. その `opencode.exe` を**ツリーごと**停止すると、OpenChamber が新しいサーバーを起動して MCP を
+     すべて再読込する。実測: 13:38:29 に新サーバー、13:38:44 と 13:38:58 に `graphify tools=13`、
+     13:38:38 と 13:38:58 に `semble tools=2`。セッションは自動再開し、切断されなかった。
+  判定は `opencode.log` の `message="mcp connected" server=graphify tools=13` で行う。
+- 起動のたびに `configuration normalization diagnostic source=OPENCODE_CONFIG_CONTENT path=$
+  kind=invalid action="rejected malformed JSON or JSONC document"` が出る。MCP の接続には
+  影響していない（2026-11-29 の再起動後に 33 サーバーが接続。本作業の変更前から出ていた）。
+- graphify MCP は 12 → **13 ツール**（`import_cycles` を追加）。semble は 2 ツールのまま。
+- **起動コストの実測**: graphify はコールドスタート 5.7〜6.4 秒・RSS 341〜343 MB（起動時に
+  `graphify-out/graph.json` 77.8 MB を読むため）、semble は 1.0 秒・RSS 225〜226 MB。
+  二重起動していると 2 本ずつで合計 864.8 MB になる（実測）。
+- **AST キャッシュは 57 → 59**。0.9.122 と 0.9.123 で C++ 抽出が変わったため `graphify update .` で
+  再抽出される。実測: 70,168 → **74,303 ノード**、97,377 → **102,847 エッジ**、構築コミットが HEAD と一致
+  （1 回目 74,235 / 102,783、2 回目で本作業の文書を取り込み 74,303 / 102,847）。
+  増分はコミット差分・C++ 修正・追加文書の合計で、**内訳は分離できていない**。
+- C++ 修正の中身: 可視性マクロ（`MYLIB_API void f();`）の空白化、`#define` 内ブロックコメントの空白化、
+  コメント・文字列内での誤発火の抑止（0.9.123）。いずれも落ちていた宣言とエッジの回復。
+- **semble 0.8.0 の変更は 1 件だけ**: 検索ルートの `.git/info/exclude` を尊重する。
+  ConvoPeq の `.git/info/exclude` はコメントのみなので結果は変わらない。
+- **cwd 依存は `project_path` 引数で回避できる**。graphify の全 MCP ツールが
+  `project_path`（`graphify-out` を含むディレクトリの絶対パス）を受け付ける。
+  実測: cwd を `C:\Users\user` にして `project_path=C:/VSC_Project/ConvoPeq` を渡すと、
+  凍結ツリーのグラフ（71,126 ノード）を読んだ。`--graph` を書かなくても呼び出し単位で選べる。
+- `semble install --agent opencode` は使わない。`uvx --from semble[mcp]==0.8.0 semble` を
+  `enabled: true` 付きで書くため、ネットワーク依存になり `nowin.py` も挟まれない。
+- **二重起動**: グローバルとプロジェクトの両方に graphify / semble を書くと層ごとに 1 本ずつ起動する
+  （実測 4 インスタンス・16 プロセス）。`pool: true`（2.4.2 の新キー、`protocol: "2026-07-28"` のみ対象）
+  で共有できる。設定の変更は次回起動時に反映する。
+- Graphify Cloud 無料プランは使用中（`graphify-cloud` リモート MCP、OAuth 済み、23 ツール）。
+  実測 `plan: free`、リポジトリ 1/3、横断グラフ 0/1、最大グラフ 14,037/25,000 ノード、
+  PR レビュー 10/月、文書は README.md のみ。構築コミットは `d5f26926`。
+  **ローカル（74,303 ノード）とは別系統**で、Cloud はコード中心の軽量版。
+- graphify の LLM ラベリングは未設定（`.graphify_labels.json` は `{}`）。コミュニティ名はハブ名。
+- C++ の 3 ファイル（`DeviceSettings.cpp` / `AudioEngine.CtorDtor.cpp` / `AudioEngine.h`）は
+  構文エラー領域が出る（0.9.123 でも未解消）。`.ps1` は 11 ファイルが 0 シンボル（仕様）。
+- 根拠: `doc/work113/20261129-1130_ツール更新/`（`report.md` / `env-check.md` / `changes.md` / `verify.md`）。
+
+
+## セッションデータの置き場所とマージ運用（2026-11-29 Owner 決定）
+
+- **`C:\VSC_Project` は C: に置いたままにする（現状維持）。** E: は外付け HDD で
+  小さなファイルの作成が 19 個/秒しか出ず（C: は 3,531 個/秒）、git リポジトリを置くと
+  `git status` に 12〜23 分かかる。D:（587 個/秒）なら現実的だが、現状は C: を維持する。
+- **役割を終えたセッションデータは `E:\opencode_data` へ移して C: の空きを確保する。**
+  - 移し方: 小さなファイルが多いので tar で 1 ファイルにまとめる（実測 70〜139 MB/s。
+    robocopy は 4〜19 MB/s しか出ない）。`E:\opencode_data\archive-cold-data.py` を使う。
+  - 移す前に「エントリ数 = 元のファイル数」と「無作為 3 ファイルの SHA-256 一致」を確認し、
+    一致したときだけ元を削除する。
+  - アーカイブは `E:\opencode_data\archives\`、ログは `E:\opencode_data\logs\`。
+  - 手順と復元方法は `E:\opencode_data\MIGRATION.md`。
+- **OpenCode のセッションデータ（DB・ログ・repos）は E: で使う。**
+  `XDG_DATA_HOME=E:\opencode_data\xdg\data` を設定すると data だけが E: になる
+  （config / cache / state は C: のまま）。起動は `E:\opencode_data\launch-openchamber.cmd`
+  （起動前に C: の DB が新しければ E: へ同期する）。デスクトップとスタートメニューの
+  `OpenChamber.lnk` はこの .cmd を指している。
+- **作業ブランチは main へマージする。** 役割を終えたブランチと作業ツリーは残さず、
+  必要な成果物だけを `doc/` と E: に残す。
+
+
+## isr-verification.yml の Python 引数渡しと exhaustive の落とし穴（2026-12-01 実測）
+
+- **`python $script $argsStr` は引数が 1 個になる。** PowerShell は変数 1 個を 1 引数として渡すため、
+  `'script|--verify --repo-root .'` は argparse に `"--verify --repo-root ."` という単一文字列が届き
+  `error: unrecognized arguments:` で exit 2 になる。**必ず配列にする**:
+  `$spec = Split-IsrVerifierSpec -Spec $v; python $spec.Script @($spec.Arguments)`。
+  分割規則は `.github/scripts/isr-verifier-arguments.ps1`（PR #295）。
+- **Practical Stable ISR は失敗を warning にして `exit 0` する。** そのため「verifier が一度も走っていない」
+  状態でもジョブは緑に見える。main `e5d06dc9` では `generate_publication_manifest.py` と
+  `runtime_graph_authority_verifier.py` が exit=2 のまま未実行だった。
+  **workflow の緑は「verifier が走った」ことを意味しない。** 確認は `##[warning]...failed (exit=` を探す。
+- **`$PSScriptRoot` は runner の `-Command` 起動では空**。step 内で dot-source するときは
+  `$env:GITHUB_WORKSPACE` を使う（実測）。
+- **`test-isr-verifier-arguments.ps1` の T3 は実際に argparse を動かす**（旧形式が非 0・配列形式が 0）。
+  この種の欠陥は「文字列分割の単体テスト」だけでは捕まらない。
+- **exhaustive の clang-tidy は CI 環境で落ちる（コード違反ではない）。** MSVC 14.52 の STL が
+  `STL1000: Unexpected compiler version, expected Clang 22 or newer` を出し、CI の clang-tidy が
+  古いと `clang-diagnostic-error` になる。main `d0c481fa` を CI と同じ手順（`CONVO_CI_BUILD=1`、
+  MKL/IPP、`JuceHeader.h` 生成）でローカル再現すると `status=ok` / `violations=[]` で PASS する。
+  **exhaustive の赤はまず「(1) 引数バグで未実行 (2) clang-tidy 版 (3) 実違反」の順で切り分ける。**
+  Issue #297。
+- **失敗理由は artifact に無いと追えない。** `isr-verify-clang-tidy-audit.ps1` は
+  `outputPreview` にしか診断を残さず、その JSON は artifact 対象外だった。PR #295 で
+  失敗時に `auditOutput` をログへ出し、`clang_tidy_audit_report.json` を artifact に追加した。
+- **exhaustive は 171 ゲート**（2026-12-01 実測で訂正。旧記録の「102」は総数ではなく
+  **停止までの実行数**だった）。`Run tier-runner gate scripts` の停止位置は
+  `[INFO] tier=exhaustive run:` の最後の行で分かる。
+  main `d0c481fa` の 102 ゲート列は、完走した run（PR #298）の 171 ゲート列の**先頭 102 件と
+  完全一致**し、残り 63 ゲートは一度も実行されていなかった。**「FAIL 0 で止まった」を
+  「全ゲート PASS」と読まないこと。** 完走の判定は `[PASS] tiered verification completed. tier=exhaustive`
+  の有無で行う。
+
+## clang-tidy の LLVM 版固定（Issue #297 / PR #298・2026-12-01 実測）
+
+- **ランナー既定の LLVM は 22 未満。** `windows-latest`（Windows2022 / Windows2025 とも）は
+  LLVM **20.1.8**、VS 18 同梱は Clang 17.14。MSVC 14.52 の STL は Clang 22 以上を要求する
+  （`yvals_core.h:923` の `STL1000`）。
+- **「VS 同梱版にフォールバックしている」は誤りだった。** 実際は `C:\Program Files\LLVM\bin\clang-tidy.exe`
+  （ランナーのマシン全体版）が選ばれていた。`clangTidyCandidates` を見ればどれが選ばれたか分かる。
+- **導入は PyPI `clang-tidy` wheel が最も軽い。** 28 MB（`pip download --no-deps` で取得、
+  wheel 内に `clang_tidy/data/bin/clang-tidy.exe` 88 MB）。LLVM 公式リリースの
+  `clang+llvm-*-x86_64-pc-windows-msvc.tar.xz` は 901 MB で 10 分ジョブには重い。
+  choco は最高 23.1.3、winget は 23.1.6 を版固定できるが数百 MB。
+- **tier runner は監査スクリプトへ引数を渡さない。** `isr-run-tiered-verification.ps1` の
+  スクリプト一覧に名前があるだけで、`-ClangTidyPath` のような引数は渡らない。したがって
+  workflow から効かせるには `GITHUB_ENV` 経由（`CONVOPEQ_CLANG_TIDY_PATH` /
+  `CONVOPEQ_CLANG_TIDY_MIN_MAJOR`）にする。**引数だけ実装しても CI には届かない。**
+- **版不一致は fail にする。** skip / warning で通すと、実際のコード違反が環境エラーに埋もれる。
+  版を判定できない場合も fail（満たしていると推定しない）。
+- 根拠: `doc/work113/20261201-1653_PR297-296/report-297.md`。
+
+## A2-T1 の計測競合（Issue #296 / PR #299・2026-12-01 実測）
+
+- **engine の `EpochDomain` はテストと共有されている。** `AudioEngine.CtorDtor.cpp:92` が
+  `m_retireRouter` を `m_epochDomain` で作り、`CoordinatorLoop` が 1 ms ごとに
+  `runCoordinatorPhase()` の末尾で `driveRetireReclaimFromCoordinator()` →
+  `drainDeferredRetireQueues(false)` を呼ぶ。後者は `m_retireRouter->tryReclaim()` と
+  `m_coordinator.reclaim(...)` を実行する（`AudioEngine.Retire.cpp:84-86`）。
+- **`resetFadeStateAndRetireTarget()` は publish してから enqueue する**
+  （`SnapshotCoordinator.cpp:131,139`）。この隙に engine が回収すると、ring は `0 -> 0` のまま
+  epoch だけ `N -> N+1` になる。`pendingRetireCount()` は `enqueuePos - dequeuePos` なので
+  回収で即 0 に戻る。
+- **実測**: 呼び出し直後は `ring 0->1, epoch 4->5`、300 ms 後は `ring=0, epoch=8`。
+  Release は窓が閉じるので PASS、ASan は低速で窓が広がるので CI だけ落ちる。
+- **対策はテスト専用 `EpochDomain` への分離**（`std::make_unique<EpochDomain>(RetireDomainId::Unknown)`）。
+  `EpochDomain` は退役キュー約 230 KB を内包するので**必ず heap**（スタックだと 0xC00000FD）。
+  同じファイルの `checkReaderFenceContract` / `checkQuarantineContract` と同じ形。
+- **検出力の確認は変異試験で行う。** funnel 呼び出しを `if (false)` にすると
+  `ring 0->0, epoch 1->1` で FAIL する（assertion が生きている証拠）。
+- 根拠: `doc/work113/20261201-1653_PR297-296/report-296.md`。
+
+## ローカルの検証構成メモ（2026-12-01 実測）
+
+- **`AudioEngineHarness` を main から新規ビルドするときは `JuceHeader.h` を先に作る。**
+  いきなり全ターゲットをビルドすると `fatal error C1083: 'JuceHeader.h'` で落ちる。
+  `ninja -f build-Release.ninja ConvoPeq_artefacts/JuceLibraryCode/JuceHeader.h` を先に実行する。
+- `ctest --test-dir build -C Release` は **79 テスト**（main `8aa03abb` 時点）。
