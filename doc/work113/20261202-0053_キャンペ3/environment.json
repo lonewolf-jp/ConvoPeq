@@ -1,0 +1,84 @@
+{
+ "recorded_at": "2026-12-02 00:58:25",
+ "campaign_id": "campaign3-20261202",
+ "os": {
+  "platform": "Windows-11-10.0.26300-SP0",
+  "version": "10.0.26300",
+  "machine": "AMD64",
+  "processor": "Intel64 Family 6 Model 167 Stepping 1, GenuineIntel",
+  "cpu_count": 16
+ },
+ "python": {
+  "version": "3.15.2 (tags/v3.15.2:5e58eaa, Oct 25 2026, 17:27:03) [MSC v.1951 64 bit (AMD64)]",
+  "executable": "C:\\Python315\\python.exe"
+ },
+ "binary": {
+  "path": "C:\\VSC_Project\\integ\\ConvoPeq\\build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+  "size": 48202752,
+  "sha256": "29f84d2be0a0aaf0773f670de92fd77c2275fa3f921bce57e7af9f9370576307"
+ },
+ "fixtures": {
+  "device_settings.xml": {
+   "path": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\m24run\\fixtures\\device_settings.xml",
+   "size": 11712,
+   "sha256": "a101915f8ae34a1b793e7d1bdee3ba4ae1d980717cb8c4ddc6947011aa2ed90e",
+   "sha16_expected": "a101915f8ae34a1b"
+  },
+  "learned_state.xml": {
+   "path": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\m24run\\fixtures\\learned_state.xml",
+   "size": 850,
+   "sha256": "af93fe777ff9ef599a16239c3e1184536286a9efb683e0bbb5bd71b2e54a782a",
+   "sha16_expected": "af93fe777ff9ef59"
+  },
+  "noise_shaper_learn.xml": {
+   "path": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\m24run\\fixtures\\noise_shaper_learn.xml",
+   "size": 278394,
+   "sha256": "556068237729cb42b660e34cfab7aa47623b47ce09cf981e2b51b6d71bc38ff2",
+   "sha16_expected": "556068237729cb42"
+  }
+ },
+ "git": {
+  "repo": "C:\\VSC_Project\\integ\\ConvoPeq",
+  "commit": "3929b4ca161a1547f96030e2cb693dcd64e83e5e",
+  "branch": "impl/p0-20261129",
+  "dirty": true
+ },
+ "scripts": {
+  "campaign3.py": {
+   "sha256": "c2ae2c1b1c6b85f599f92a501951f3b2655aacf0aaaf3e01b3314cf0d5afc827",
+   "git_commit_at_run": "3929b4ca161a1547f96030e2cb693dcd64e83e5e"
+  },
+  "judge_campaign3.py": {
+   "sha256": "79efb6288bc6aae7fcc90afb5fd38eb4a1446aac64e411f3f8bd193808c6709a",
+   "git_commit_at_run": "3929b4ca161a1547f96030e2cb693dcd64e83e5e"
+  },
+  "verify_provenance.py": {
+   "sha256": "368557dd8e7db4b24bc67e2d0751d11035ab67e9fe9e9a32033669dfbc68092e",
+   "git_commit_at_run": "3929b4ca161a1547f96030e2cb693dcd64e83e5e"
+  }
+ },
+ "environment_variables": {
+  "CONVOPEQ_APPDATA_DIR": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\appdata",
+  "CONVOPEQ_M236_TRACE": "<per-run trace file>"
+ },
+ "measurement": {
+  "rounds": 20,
+  "measurements": 80,
+  "exit_ms": 8000,
+  "timeout_seconds": 120,
+  "conditions": [
+   "E0",
+   "E1",
+   "E2",
+   "E3"
+  ]
+ },
+ "command": [
+  "C:\\VSC_Project\\integ\\ConvoPeq\\build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+  "--cli-run",
+  "--cli-exit-ms",
+  "8000",
+  "--cli-log-file",
+  "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\raw\\campaign3_cli.log"
+ ]
+}

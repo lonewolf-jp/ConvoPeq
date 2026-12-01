@@ -1,0 +1,20 @@
+{
+ "campaign_id": "campaign3-20261202",
+ "exe": "C:\\VSC_Project\\integ\\ConvoPeq\\build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+ "fixtures_dir": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\m24run\\fixtures",
+ "work_dir": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\raw",
+ "out_csv": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\campaign3.csv",
+ "log_file": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\raw\\campaign3_cli.log",
+ "appdata_dir": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\appdata",
+ "fixtures": {
+  "device_settings.xml": "a101915f8ae34a1b",
+  "learned_state.xml": "af93fe777ff9ef59",
+  "noise_shaper_learn.xml": "556068237729cb42"
+ },
+ "rounds": 20,
+ "exit_ms": 8000,
+ "timeout_seconds": 120,
+ "earliest_start": "2026-11-25 04:50",
+ "reference_csv": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261122-1944_236ゲート改定\\campaign236.csv",
+ "judge_script": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261122-1944_236ゲート改定\\judge_gate.py"
+}
