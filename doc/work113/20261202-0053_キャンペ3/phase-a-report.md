@@ -441,12 +441,39 @@ record("no traceback on an unusable output path",
 | 項目 | 値 |
 |---|---|
 | 作業開始時 HEAD | `53f46d0d92a78e868053d1e5a0b6e34952b087e8` |
+| 本修正の最終 HEAD | `2afb575d6050ae39849f4c951f62f22a762e58e9` |
 | ブランチ | `impl/p0-20261129` |
-| 作業ツリー | dirty（本作業の変更を含む） |
+| 作業ツリー | 本作業のファイルは clean（他の作業の変更は残る） |
 | 本作業の変更 | `doc/work113/20261202-0053_キャンペ3/` のみ |
 | GitHub への push | **未実施**（ローカルのみ） |
 
 push していないため、remote 側の commit SHA は存在しない。
+
+### 10-1a. コミット一覧
+
+| コミット | 内容 | テスト数 |
+|---|---|---:|
+| `66a49448` | Phase A 初版 | 62 |
+| `c6d66044` | 計測用ビルド・予備測定 | 66 |
+| `11fc72a0` | 48 時間規則の内部検証 | 70 |
+| `5f7e75e7` | 報告の修正 | 70 |
+| `0eb5eab9` | 2 回目のレビュー対応 | 112 |
+| `53f46d0d` | 環境記録の再生成 | 112 |
+| `2afb575d` | **本修正**（Job Object・CSV 精度・異常経路） | **178** |
+
+`66a49448` の時点ではタイムアウトとトレース未生成のテストは存在しない。
+それらは `c6d66044` で追加した。
+
+`environment.json` の `git.commit` は `2afb575d` である。これは
+**スクリプトの内容を作ったコミット**を指す。環境記録と本報告書はその後に
+更新するドキュメントであり、それ自体はコードを変えない。したがって
+
+- コードの基準: `2afb575d`
+- そのコードに対する環境記録: 同コミットを記録した `environment.json`
+- 報告書と `environment.json` の更新: 最後のドキュメントコミット
+
+という 3 層になる。`environment.json` に自分自身のハッシュを書かない理由も
+同じで、書くと内容が自分のハッシュに依存して循環する。
 
 ### 10-2. 計測対象
 
@@ -482,7 +509,7 @@ push していないため、remote 側の commit SHA は存在しない。
 | `test_job_object.py` | 7,682 | `0a633c49743f44384efa8b27b5da7fd023767d22f2e2e3a8b0b52f11dffabc2e` |
 | `test_success_path.py` | 11,909 | `8b569b2ee9b35bc2a7821187a3c161b4299387ab66f9ee6ba499e0d32b5af65c` |
 | `test_abnormal_exit.py` | 10,198 | `2bcb74df7417b678d83a354429f57c95664eb6b586b2ae6f4dd7a576a0c0b7ea` |
-| `environment.json` | 7,244 | `4e0e972e9d8ed2d8edb881c174454172e0a452d8e560da16f55d0e4bf088a839` |
+| `environment.json` | 4,701 | `f5124e90d0fc1549c7d1bc3bb1c38c62ecfc0ed3507a51a7223648347c942d5e` |
 
 `environment.json` 自身のハッシュは上表にだけ記録する。ファイル内に自分自身の
 ハッシュを書くと循環するため、`environment.json` は `scripts{}` から除外し、
