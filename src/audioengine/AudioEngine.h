@@ -4394,7 +4394,9 @@ public:
     void flushClosureEvidenceNonRt (bool force) noexcept;
     void flushClosureEvidenceLocked (bool force) noexcept;
     [[nodiscard]] bool tryAcquireClosureFlushGuard (std::chrono::milliseconds timeout) noexcept;
-    [[nodiscard]] bool lockClosureEvidence() noexcept;
+    // const: 取得するのは mutable な closureEvidenceMutex_ だけで、論理状態を変えない。
+    // const な観測メンバ（hasPendingForTest など）から const_cast 無しで使えるようにする。
+    [[nodiscard]] bool lockClosureEvidence() const noexcept;
     [[nodiscard]] convo::isr::ClosureWriteOutcome
         writeClosureEvidence (const PendingClosureEvidence& pending,
                               const convo::isr::ClosureValidationResult& validation,
