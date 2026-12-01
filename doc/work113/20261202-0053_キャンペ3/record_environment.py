@@ -93,7 +93,8 @@ def main():
             "sha16_expected": s["fixtures"][name],
         }
 
-    for name in ("campaign3.py", "judge_campaign3.py", "verify_provenance.py"):
+    for name in ("campaign3.py", "judge_campaign3.py", "verify_provenance.py",
+                 "instrument_c3.py", "build_instrumented.bat"):
         p = os.path.join(HERE, name)
         env["scripts"][name] = {
             "sha256": sha256(p) if os.path.isfile(p) else None,

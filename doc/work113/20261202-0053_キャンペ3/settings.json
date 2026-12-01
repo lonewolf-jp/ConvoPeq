@@ -12,7 +12,7 @@
   "noise_shaper_learn.xml": "556068237729cb42"
  },
  "rounds": 20,
- "exit_ms": 8000,
+ "exit_ms": 1000,
  "timeout_seconds": 120,
  "earliest_start": "2026-11-25 04:50",
  "reference_csv": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261122-1944_236ゲート改定\\campaign236.csv",

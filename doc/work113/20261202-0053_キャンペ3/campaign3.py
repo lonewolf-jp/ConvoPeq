@@ -52,6 +52,9 @@ COLUMNS = [
     "nsl", "nsl_sha", "ls", "ls_sha", "ds_sha",
     # campaign 3 additions: provenance the reader can verify
     "run_id", "exe_sha", "fixtures_sha",
+    # wall time of one measurement process: lets a later reader check that the
+    # instrumented build did not slow the run down
+    "wall_s",
 ]
 
 REQUIRED_SETTINGS = (
@@ -277,6 +280,7 @@ def run_once(s, cond, round_idx, pos, qpc_per_ms):
         "ds_sha": sizes["device_settings.xml"][1],
     }
     row["_wall_s"] = round((ended - started).total_seconds(), 2)
+    row["wall_s"] = row["_wall_s"]
     return row
 
 
@@ -396,6 +400,8 @@ def do_run(s):
                             fields.append(v)
                         elif col in ("nsl", "ls", "round", "pos"):
                             fields.append(str(v))
+                        elif col == "wall_s":
+                            fields.append("%.2f" % v)
                         else:
                             fields.append("%.1f" % v)
                     fh.write(",".join(fields) + "\n")

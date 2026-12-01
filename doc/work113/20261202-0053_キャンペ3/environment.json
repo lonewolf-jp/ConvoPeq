@@ -1,5 +1,5 @@
 {
- "recorded_at": "2026-12-02 00:58:25",
+ "recorded_at": "2026-12-02 01:21:08",
  "campaign_id": "campaign3-20261202",
  "os": {
   "platform": "Windows-11-10.0.26300-SP0",
@@ -39,22 +39,22 @@
  },
  "git": {
   "repo": "C:\\VSC_Project\\integ\\ConvoPeq",
-  "commit": "3929b4ca161a1547f96030e2cb693dcd64e83e5e",
+  "commit": "66a49448a0883fd6c21b9d66216448fde9f5863b",
   "branch": "impl/p0-20261129",
   "dirty": true
  },
  "scripts": {
   "campaign3.py": {
-   "sha256": "c2ae2c1b1c6b85f599f92a501951f3b2655aacf0aaaf3e01b3314cf0d5afc827",
-   "git_commit_at_run": "3929b4ca161a1547f96030e2cb693dcd64e83e5e"
+   "sha256": "0683e6c21899a5c4e3f57bae283471216c167060d9e3c9ad83837ec5aec59171",
+   "git_commit_at_run": "66a49448a0883fd6c21b9d66216448fde9f5863b"
   },
   "judge_campaign3.py": {
    "sha256": "79efb6288bc6aae7fcc90afb5fd38eb4a1446aac64e411f3f8bd193808c6709a",
-   "git_commit_at_run": "3929b4ca161a1547f96030e2cb693dcd64e83e5e"
+   "git_commit_at_run": "66a49448a0883fd6c21b9d66216448fde9f5863b"
   },
   "verify_provenance.py": {
    "sha256": "368557dd8e7db4b24bc67e2d0751d11035ab67e9fe9e9a32033669dfbc68092e",
-   "git_commit_at_run": "3929b4ca161a1547f96030e2cb693dcd64e83e5e"
+   "git_commit_at_run": "66a49448a0883fd6c21b9d66216448fde9f5863b"
   }
  },
  "environment_variables": {
@@ -64,7 +64,7 @@
  "measurement": {
   "rounds": 20,
   "measurements": 80,
-  "exit_ms": 8000,
+  "exit_ms": 1000,
   "timeout_seconds": 120,
   "conditions": [
    "E0",
@@ -77,7 +77,7 @@
   "C:\\VSC_Project\\integ\\ConvoPeq\\build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
   "--cli-run",
   "--cli-exit-ms",
-  "8000",
+  "1000",
   "--cli-log-file",
   "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\raw\\campaign3_cli.log"
  ]

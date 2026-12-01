@@ -54,6 +54,7 @@ def make_csv(path, run_id, exe_sha, fx_sha, rounds=20, s2base=550.0):
                 "nsl": "0", "nsl_sha": "", "ls": "0", "ls_sha": "",
                 "ds_sha": "a101915f8ae34a1b",
                 "run_id": run_id, "exe_sha": exe_sha, "fixtures_sha": fx_sha,
+                "wall_s": "2.10",
             })
             lines.append(",".join(row[c] for c in COLS))
     io.open(path, "w", encoding="utf-8", newline="\n").write("\n".join(lines) + "\n")
@@ -176,6 +177,78 @@ def main():
     detail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
     if detail:
         record("failure explains itself", "STOP:" in "\n".join(detail), detail[-1][:80])
+
+    # a stall: the process outlives the timeout and must be killed, not recorded
+    hang = os.path.join(fake_dir, "hang.bat")
+    io.open(hang, "w", encoding="ascii", newline="\r\n").write(
+        "@echo off\r\nping -n 30 127.0.0.1 >nul\r\nexit /b 0\r\n")
+    s3 = dict(s2)
+    s3.update({
+        "exe": hang,
+        "work_dir": os.path.join(SANDBOX, "work3"),
+        "appdata_dir": os.path.join(SANDBOX, "appdata3"),
+        "log_file": os.path.join(SANDBOX, "work3", "log.txt"),
+        "out_csv": os.path.join(SANDBOX, "out3.csv"),
+        "timeout_seconds": 3,
+    })
+    p3 = os.path.join(SANDBOX, "settings-hang.json")
+    io.open(p3, "w", encoding="utf-8").write(json.dumps(s3, ensure_ascii=False, indent=1))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "campaign3.py"),
+                        "--settings", p3, "--run"],
+                       cwd=HERE, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=180)
+    record("timeout never finalises a CSV", r.returncode == 2 and not os.path.exists(s3["out_csv"]),
+           "rc=%d out_exists=%s" % (r.returncode, os.path.exists(s3["out_csv"])))
+    record("timeout keeps partial rows as .incomplete",
+           os.path.exists(s3["out_csv"] + ".incomplete"), "")
+
+    # exits 0 but writes no trace: a zero exit code is not a measurement
+    silent = os.path.join(fake_dir, "notrace.bat")
+    io.open(silent, "w", encoding="ascii", newline="\r\n").write("@echo off\r\nexit /b 0\r\n")
+    s4 = dict(s2)
+    s4.update({
+        "exe": silent,
+        "work_dir": os.path.join(SANDBOX, "work4"),
+        "appdata_dir": os.path.join(SANDBOX, "appdata4"),
+        "log_file": os.path.join(SANDBOX, "work4", "log.txt"),
+        "out_csv": os.path.join(SANDBOX, "out4.csv"),
+        "timeout_seconds": 30,
+    })
+    p4 = os.path.join(SANDBOX, "settings-silent.json")
+    io.open(p4, "w", encoding="utf-8").write(json.dumps(s4, ensure_ascii=False, indent=1))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "campaign3.py"),
+                        "--settings", p4, "--run"],
+                       cwd=HERE, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=180)
+    record("no trace file never finalises a CSV",
+           r.returncode == 2 and not os.path.exists(s4["out_csv"]),
+           "rc=%d out_exists=%s" % (r.returncode, os.path.exists(s4["out_csv"])))
+
+    # a trace that exists but carries none of the S2 marks
+    partial = os.path.join(fake_dir, "partial.bat")
+    io.open(partial, "w", encoding="ascii", newline="\r\n").write(
+        "@echo off\r\n"
+        "echo app_init_start 100 0 > \"%CONVOPEQ_M236_TRACE%\"\r\n"
+        "exit /b 0\r\n")
+    s5 = dict(s4)
+    s5.update({
+        "exe": partial,
+        "work_dir": os.path.join(SANDBOX, "work5"),
+        "appdata_dir": os.path.join(SANDBOX, "appdata5"),
+        "log_file": os.path.join(SANDBOX, "work5", "log.txt"),
+        "out_csv": os.path.join(SANDBOX, "out5.csv"),
+    })
+    p5 = os.path.join(SANDBOX, "settings-partial.json")
+    io.open(p5, "w", encoding="utf-8").write(json.dumps(s5, ensure_ascii=False, indent=1))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "campaign3.py"),
+                        "--settings", p5, "--run"],
+                       cwd=HERE, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=180)
+    # the run completes and the CSV is written, but every timing is -1, so the
+    # validator must refuse to finalise it
+    record("trace without the S2 marks never finalises a CSV",
+           r.returncode == 2 and not os.path.exists(s5["out_csv"]),
+           "rc=%d out_exists=%s" % (r.returncode, os.path.exists(s5["out_csv"])))
 
     failures = [x for x in results if not x[1]]
     print("=" * 78)

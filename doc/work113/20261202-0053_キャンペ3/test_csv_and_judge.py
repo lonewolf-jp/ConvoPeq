@@ -44,7 +44,7 @@ def good_row(round_idx, pos, cond, s2):
         "nsl": "0", "nsl_sha": "", "ls": "0", "ls_sha": "",
         "ds_sha": "a101915f8ae34a1b",
         "run_id": "campaign3-test", "exe_sha": "0123456789abcdef",
-        "fixtures_sha": "x=y",
+        "fixtures_sha": "x=y", "wall_s": "2.10",
     }
     return ",".join(vals[c] for c in COLS)
 
