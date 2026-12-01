@@ -241,7 +241,11 @@ jobs:
           }
 
           # 後続 step が Path で拾えるようにしつつ、パスは出力として後続へ渡す。
-          $exe | Out-File -Append -FilePath $env:GITHUB_PATH
+          # GITHUB_PATH は「ディレクトリ」を追加する場所であり、実行ファイルを書いても
+          #   後続 step の PATH には入らない。ここでは exe の親ディレクトリを追加する。
+          #   （監査スクリプトは CONVOPEQ_CLANG_TIDY_PATH を優先するため、この修正は
+          #     フォールバック経路（Get-Command clang-tidy）を正しくするためのもの。）
+          Split-Path -Parent $exe | Out-File -Append -FilePath $env:GITHUB_PATH
           "CLANG_TIDY_EXE=$exe" | Out-File -Append -FilePath $env:GITHUB_ENV
           # tier runner は監査スクリプトへ引数を渡さないため、環境変数で明示する。
           "CONVOPEQ_CLANG_TIDY_PATH=$exe" | Out-File -Append -FilePath $env:GITHUB_ENV
