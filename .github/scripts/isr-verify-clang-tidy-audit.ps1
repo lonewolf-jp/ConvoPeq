@@ -269,6 +269,14 @@ if ($status -eq 'failed') {
     foreach ($violation in $violations) {
         Write-Host "[ERROR] $violation"
     }
+    # ★ 2026-12-01: 失敗理由は clang-tidy 自身の出力にしかない。throw は 1 行の要約だけを
+    #   出すため、ここで生の出力をログへ流す（従来は report の outputPreview にしか無く、
+    #   artifact にも含まれていなかったため原因が追えなかった）。
+    if (-not [string]::IsNullOrWhiteSpace($auditOutput)) {
+        Write-Host '--- clang-tidy output (first 4000 chars) ---'
+        Write-Host $auditOutput.Substring(0, [Math]::Min(4000, $auditOutput.Length))
+        Write-Host '--- end clang-tidy output ---'
+    }
     throw "clang-tidy audit gate failed. count=$($violations.Count)"
 }
 
