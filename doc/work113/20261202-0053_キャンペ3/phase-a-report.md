@@ -445,9 +445,12 @@ record("no traceback on an unusable output path",
 | ブランチ | `impl/p0-20261129` |
 | 作業ツリー | 本作業のファイルは clean（他の作業の変更は残る） |
 | 本作業の変更 | `doc/work113/20261202-0053_キャンペ3/` のみ |
-| GitHub への push | **未実施**（ローカルのみ） |
+| GitHub への push | **本作業のコミットは未 push** |
 
-push していないため、remote 側の commit SHA は存在しない。
+上流は `gh/impl/p0-20261129`（`https://github.com/lonewolf-jp/ConvoPeq.git`）で、
+その HEAD は `27f838cf` のまま。本作業の 12 コミットはローカルにのみ存在し、
+remote 側には反映されていない。push していないため、本作業に対応する
+remote 側の commit SHA は存在しない。
 
 ### 10-1a. コミット一覧
 
