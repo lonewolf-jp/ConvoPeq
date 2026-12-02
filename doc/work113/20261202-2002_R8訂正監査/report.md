@@ -1,6 +1,7 @@
 # R8 報告書の訂正と Phase A 判断材料の整理
 
 作業日: 2026-12-02
+コミット: `cd7e2537`（docs(252): correct the R8 report and classify its residual risks）
 対象 Issue: #252（キャンペーン 3 Phase A）
 対象ブランチ: `impl/p0-20261129`
 作業ディレクトリ: `C:\VSC_Project\integ\ConvoPeq`
@@ -66,8 +67,8 @@ git diff --stat 6444e5b4..HEAD -- doc/work113/20261202-0053_キャンペ3
 
 | 項目 | 値 |
 |---|---|
-| HEAD | 本コミット（`git log -1 --oneline` で確認） |
-| ahead / behind | 56 / 0（本コミット後） |
+| HEAD | `cd7e2537d59c9aa6a7cca2d81b389fbc6c170a8b` |
+| ahead / behind | 56 / 0 |
 | tracked の変更 | 開始時の 5 件 + 本作業の 2 件（`r8-reaudit-response.md`、`environment.json`） |
 | untracked | 開始時 + `phase-a-state-after-correction.json`、`r8-test-run-20261202.log` |
 
@@ -214,6 +215,7 @@ rc=1
 | Git 管理対象か | **未追跡**。`git check-ignore` は該当せず、`git add` すれば入る状態 |
 | 第三者が取得できるか | **現時点では取得できない**。リポジトリを clone しても `test-logs/` は含まれない。ハッシュだけでは中身を復元できない |
 | 運用の妥当性 | ログは合計 60 KB 程度で、無視する理由は無い。`environment.json` にハッシュを記録する運用は、**本体が同じ場所に残っている前提**でのみ意味を持つ |
+| 未追跡の構造的な原因 | `.gitignore:38` の `*.log`。**個別の判断で除外したのではなく、拡張子で機械的に落ちていた**。`environment.json` の `git.test_logs_committed=false` はこの結果である |
 
 **リスク**: この作業ツリーが失われると、`environment.json` のハッシュは「あった証拠」だけを残し、中身は失われる。第三者は検証できない。
 
@@ -334,5 +336,6 @@ NTFS であることだけを根拠に「すべての運用条件で問題ない
 - main への merge
 - Phase B（80 回 campaign）の開始
 - Phase A の承認済みへの変更
+- `*.log` の `.gitignore` 変更（既存の運用に触れないため、本報告の再実行ログは `.txt` で追跡した）
 
 以上。

@@ -1,7 +1,7 @@
 {
  "report": "report.md",
- "report_sha256": "01d36be28e2010782a3caa1e3ee7fb015d6836aadee7e5d76bd2c491fabee93f",
- "report_bytes": 20157,
+ "report_sha256": "d2323e82eb658e54e4bd4c17feffc8a44207283bd69c02b9f3305a05ce9a15d1",
+ "report_bytes": 20590,
  "corrected_files": {
   "r8-reaudit-response.md": {
    "bytes": 37426,
@@ -25,5 +25,7 @@
  "phase_a": "not approved",
  "phase_b": "not started",
  "pushed": false,
- "merged": false
+ "merged": false,
+ "commit": "cd7e2537d59c9aa6a7cca2d81b389fbc6c170a8b",
+ "gitignore_finding": ".gitignore line 38 is '*.log', which is the structural reason the suite logs were never tracked"
 }
