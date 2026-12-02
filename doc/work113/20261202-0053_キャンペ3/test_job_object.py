@@ -313,6 +313,113 @@ def main():
                "closed=%d rc=%s raised=%s"
                % (s["handles_closed"], rc, type(raised).__name__))
 
+    # ---- A-03: a NULL hProcess must not reach Wait/Terminate
+    class NullHandleKernel:
+        """Delegates to the real kernel32, but returns a chosen NULL handle."""
+
+        def __init__(self, real, null_process=False, null_thread=False):
+            self._real = real
+            self._null_process = null_process
+            self._null_thread = null_thread
+            self.saved = []
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def CreateProcessW(self, *args):
+            ok = self._real.CreateProcessW(*args)
+            if not ok:
+                return ok
+            info = ctypes.cast(args[-1], ctypes.POINTER(win_job._PROCESS_INFORMATION))
+            self.saved.append((int(info.contents.dwProcessId),
+                               int(info.contents.hProcess),
+                               int(info.contents.hThread)))
+            if self._null_process:
+                info.contents.hProcess = None
+            if self._null_thread:
+                info.contents.hThread = None
+            return ok
+
+    for label, kwargs, expect in (
+            ("NULL hProcess", {"null_process": True}, "no process handle"),
+            ("NULL hThread", {"null_thread": True}, "no thread handle")):
+        real = win_job._bind_kernel32()
+        wrapper = NullHandleKernel(real, **kwargs)
+        win_job.reset_stats()
+        raised = None
+        try:
+            win_job.spawn_in_job(["cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul"],
+                                 dict(os.environ), 15, kernel32=wrapper)
+        except BaseException as exc:  # noqa: BLE001
+            raised = exc
+        # clean up the real handles the wrapper hid from the module
+        pid, process_handle, thread_handle = wrapper.saved[0]
+        killed = False
+        if "no process handle" in str(raised):
+            killed = not alive(pid)
+            if process_handle:
+                real.TerminateProcess(process_handle, 1)
+                real.WaitForSingleObject(process_handle, 5000)
+        else:
+            killed = not alive(pid)
+        if thread_handle:
+            real.CloseHandle(thread_handle)
+        if process_handle:
+            real.CloseHandle(process_handle)
+        record("A-03 %s is reported without a secondary fault" % label,
+               isinstance(raised, win_job.JobError) and expect in str(raised)
+               and "Traceback" not in str(raised), str(raised)[:70])
+        record("A-03 %s leaves no live child and no double close" % label,
+               killed and not win_job.stats()["close_failures"],
+               "alive=%s close_failures=%s"
+               % (not killed, win_job.stats()["close_failures"]))
+
+    # ---- A-04: a concurrent writer's failure is not this call's failure
+    class ForeignFailureKernel:
+        def __init__(self, real):
+            self._real = real
+            self.injected = False
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def CloseHandle(self, handle):
+            if not self.injected:
+                self.injected = True
+                # another caller's failure, landing in the shared list
+                win_job._stats["close_failures"].append(
+                    {"what": "foreign", "handle": 1, "win32_error": 0})
+            return self._real.CloseHandle(handle)
+
+    win_job.reset_stats()
+    foreign = ForeignFailureKernel(win_job._bind_kernel32())
+    try:
+        rc = win_job.spawn_in_job(["cmd.exe", "/c", "exit 4"],
+                                  dict(os.environ), 20, kernel32=foreign)
+        raised = None
+    except BaseException as exc:  # noqa: BLE001
+        rc, raised = None, exc
+    record("A-04 a foreign close failure does not fail this call",
+           rc == 4 and raised is None and foreign.injected,
+           "rc=%s raised=%s" % (rc, type(raised).__name__ if raised else None))
+
+    # ---- A-04: a close failure during a timeout is reported, not swallowed
+    win_job.reset_stats()
+    win_job._FORCE_WIN32_FAILURE = "close_process"
+    try:
+        win_job.spawn_in_job(["cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul"],
+                             dict(os.environ), 2)
+        raised = None
+    except BaseException as exc:  # noqa: BLE001
+        raised = exc
+    finally:
+        win_job._FORCE_WIN32_FAILURE = None
+    notes = " ".join(getattr(raised, "__notes__", []) or [])
+    text = str(raised) + " " + notes
+    record("A-04 a close failure during a timeout reaches the caller",
+           isinstance(raised, TimeoutError) and "close" in text.lower(),
+           text[:100])
+
     # ---- the campaign runner does not overlook a close failure
     win_job.reset_stats()
     win_job._FORCE_WIN32_FAILURE = "close_process"

@@ -19,6 +19,13 @@ it. This module contains the whole mechanism:
     explicit handle list, so the child cannot write into this process's console
     and cannot inherit any other handle.
 
+Concurrency: the API is written for a single measurement runner calling it from
+one thread at a time. It is not a general multi-threaded utility. Handler-level
+CloseHandle failures are tracked per call (see spawn_in_job), so two processes
+that happen to run concurrently in separate runners do not mix: each runner is a
+separate process with its own module state. Two threads inside one process are
+not supported; the statistics in `_stats` are module globals.
+
 Measured facts behind the design:
 
   * AssignProcessToJobObject needs PROCESS_SET_QUOTA and PROCESS_TERMINATE.
@@ -58,6 +65,7 @@ WAIT_FAILED = 0xFFFFFFFF
 INFINITE = 0xFFFFFFFF
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SYNCHRONIZE = 0x00100000
 JobObjectBasicAccountingInformation = 1
 
 GENERIC_READ = 0x80000000
@@ -267,20 +275,33 @@ def _bind_kernel32():
     return k
 
 
-def _close(k, handle, what):
-    """Close a handle, and report the result instead of assuming success."""
+def _record_close_failure(what, handle, error, forced, sink):
+    record = {"what": what, "handle": int(handle) if handle else None,
+              "win32_error": error}
+    if forced:
+        record["forced"] = True
+    _stats["close_failures"].append(record)
+    if sink is not None:
+        sink.append(dict(record))
+
+
+def _close(k, handle, what, sink=None):
+    """Close a handle, and report the result instead of assuming success.
+
+    `sink` is an optional per-call list. The global statistics are kept for
+    callers that read stats(); a caller that must not share them with another
+    call passes its own sink and reads the failures from there.
+    """
     if not handle:
         return True
     if _FORCE_WIN32_FAILURE == "close_" + what:
         # record the failure, then close for real so the test does not leak
-        _stats["close_failures"].append({"what": what, "handle": int(handle),
-                                         "win32_error": 0, "forced": True})
+        _record_close_failure(what, handle, 0, True, sink)
         k.CloseHandle(handle)
         return False
     ok = k.CloseHandle(handle)
     if not ok:
-        _stats["close_failures"].append({"what": what, "handle": int(handle),
-                                         "win32_error": ctypes.get_last_error()})
+        _record_close_failure(what, handle, ctypes.get_last_error(), False, sink)
         return False
     _stats["handles_closed"] += 1
     return True
@@ -317,6 +338,10 @@ def _ensure_exit(k, pid, process_handle, reason, what="cleanup"):
     exit AND GetExitCodeProcess has succeeded. A failed exit-code read is a
     failure, not a zero.
     """
+    if not process_handle:
+        raise JobError(
+            "no process handle for pid %s while %s; the child cannot be waited "
+            "for or terminated, so its state is unconfirmed" % (pid, what))
     result, error = _wait_result(k, process_handle, 0, what + ": already gone?")
     if result == WAIT_OBJECT_0:
         return True
@@ -524,11 +549,11 @@ class JobObject:
                 return False
             time.sleep(poll_ms / 1000.0)
 
-    def close(self):
+    def close(self, sink=None):
         """Close the job handle. True only when CloseHandle succeeded.
 
         A second call after a failure returns False (never True) and does not
-        call CloseHandle again.
+        call CloseHandle again. `sink` receives this call's failure records.
         """
         if self.close_state == "closed":
             return True
@@ -537,7 +562,7 @@ class JobObject:
         if self.handle is None:
             raise JobError("job close state is 'open' but the handle is null")
 
-        ok = _close(self._kernel32, self.handle, "job")
+        ok = _close(self._kernel32, self.handle, "job", sink)
         if ok:
             self.handle = None
             self.close_state = "closed"
@@ -648,8 +673,10 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
     created = False
     reaped = False
     aborted = False
+    process_handle_is_recovered = False
     pid = None
     close_before = len(_stats["close_failures"])
+    close_sink = []
     outcome = None
 
     try:
@@ -684,8 +711,38 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
         pid = int(info.dwProcessId)
 
         try:
-            if not info.hProcess or not info.hThread:
-                raise JobError("CreateProcessW returned no process or thread handle")
+            # The two handles are independent. A NULL hProcess must not reach
+            # _abort_child: WaitForSingleObject/TerminateProcess on NULL would
+            # turn one error into a secondary one and hide the original.
+            if not info.hProcess:
+                # The child exists and is suspended, so it must be terminated.
+                # A NULL handle cannot be waited on or terminated: recover a
+                # handle by pid for the cleanup, then report the anomaly. The
+                # recovered handle is used only to kill and wait, never to
+                # continue the measurement. No NULL handle reaches
+                # WaitForSingleObject or TerminateProcess.
+                recovered = kernel32.OpenProcess(
+                    PROCESS_TERMINATE | PROCESS_SET_QUOTA | SYNCHRONIZE,
+                    False, pid)
+                if not recovered:
+                    raise JobError(
+                        "CreateProcessW returned no process handle for pid %s "
+                        "and OpenProcess could not recover one (win32 error %d); "
+                        "the suspended child may still be running"
+                        % (pid, ctypes.get_last_error()))
+                info.hProcess = recovered
+                process_handle_is_recovered = True
+                raise JobError(
+                    "CreateProcessW succeeded but returned no process handle "
+                    "(pid %s); a handle was recovered by pid so the child can be "
+                    "terminated, but the spawn is not usable" % pid)
+            if not info.hThread:
+                # hProcess is usable, so the suspended child can still be
+                # terminated through the normal cleanup path.
+                raise JobError(
+                    "CreateProcessW succeeded but returned no thread handle "
+                    "(pid %s); the child was created suspended and cannot be "
+                    "resumed" % pid)
             if on_spawned is not None:
                 on_spawned(pid)
 
@@ -750,21 +807,40 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
         if attribute is not None:
             kernel32.DeleteProcThreadAttributeList(attribute[0])
         for label, handle in zip(("nul_in", "nul_out", "nul_err"), nul_handles):
-            _close(kernel32, handle, label)
+            _close(kernel32, handle, label, close_sink)
         if created:
-            _close(kernel32, info.hThread, "thread")
-            _close(kernel32, info.hProcess, "process")
+            # Close only the handles that exist. _close ignores a falsy handle,
+            # but naming them separately keeps a NULL from being counted.
+            if info.hThread:
+                _close(kernel32, info.hThread, "thread", close_sink)
+            if info.hProcess:
+                _close(kernel32, info.hProcess,
+                       "process_recovered" if process_handle_is_recovered
+                       else "process", close_sink)
         if owns_job:
-            job.close()
+            job.close(close_sink)
 
-    new_close_failures = _stats["close_failures"][close_before:]
-    if new_close_failures:
-        raise JobError(
-            "%d handle(s) could not be closed after the child exited: %s"
-            % (len(new_close_failures),
-               "; ".join("%s (handle %s, win32 error %s)"
-                         % (f.get("what"), f.get("handle"), f.get("win32_error"))
-                         for f in new_close_failures)))
+        # Read this call's failures, not a global slice: another call would
+        # otherwise contribute entries. The global list is still appended to,
+        # for stats(), but the decision uses the per-call sink.
+        #
+        # This runs inside finally because an exception would otherwise leave
+        # the block before reaching any check. A timeout or a JobError already
+        # explains why the run failed, so the close failure is attached to it
+        # (add_note) instead of replacing it. With no pending exception, the
+        # close failure is the only error and is raised as such.
+        if close_sink:
+            detail = ("%d handle(s) could not be closed after the child exited: "
+                      "%s" % (len(close_sink),
+                              "; ".join("%s (handle %s, win32 error %s)"
+                                        % (f.get("what"), f.get("handle"),
+                                           f.get("win32_error"))
+                                        for f in close_sink)))
+            pending = sys.exc_info()[1]
+            if isinstance(pending, BaseException):
+                _note(pending, detail)
+            else:
+                raise JobError(detail)
     return outcome
 
 

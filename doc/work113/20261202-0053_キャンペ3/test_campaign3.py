@@ -61,6 +61,42 @@ def expect_stop(name, args, must_mention=None, timeout=300, no_traceback=True):
     return record(name, ok, detail)
 
 
+def _fmt_rejects(fn, values):
+    for value in values:
+        try:
+            fn(value)
+        except campaign3.SettingsError:
+            continue
+        except Exception:
+            return False
+        return False
+    return True
+
+
+def campaign3_instrument_header():
+    """The C++ header text instrument_c3.py writes, without importing it."""
+    import importlib.util
+    path = os.path.join(HERE, "instrument_c3.py")
+    spec = importlib.util.spec_from_file_location("instrument_c3_for_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.HEADER
+
+
+def campaign3_instrument_sources():
+    """Every target file and anchor the instrumentation touches, as text."""
+    import importlib.util
+    path = os.path.join(HERE, "instrument_c3.py")
+    spec = importlib.util.spec_from_file_location("instrument_c3_for_test2", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    parts = [module.HEADER]
+    for edit in module.anchors(module.load_original()):
+        parts.append(edit[2])
+        parts.append(edit[3])
+    return "\n".join(parts)
+
+
 def fresh_settings(**overrides):
     with io.open(SETTINGS, encoding="utf-8") as fh:
         s = json.load(fh)
@@ -324,6 +360,113 @@ def main():
                str(exc)[:70])
     record("a refused publish leaves the temporary rows in place",
            os.path.exists(tmp) and io.open(tmp).read() == "new", "")
+
+    # ---- A-02: the wall-time producer and validator share one contract
+    record("A-02 wall_s of exactly 0 is refused",
+           not campaign3.wall_seconds_acceptable(0.0, 120))
+    record("A-02 a negative wall_s is refused",
+           not campaign3.wall_seconds_acceptable(-0.001, 120))
+    record("A-02 a sub-10 ms wall_s is accepted",
+           campaign3.wall_seconds_acceptable(0.0049, 120)
+           and campaign3.wall_seconds_acceptable(0.0051, 120))
+    record("A-02 NaN and infinities are refused",
+           not campaign3.wall_seconds_acceptable(float("nan"), 120)
+           and not campaign3.wall_seconds_acceptable(float("inf"), 120)
+           and not campaign3.wall_seconds_acceptable(float("-inf"), 120))
+    record("A-02 the bound is timeout + 60 s",
+           campaign3.wall_seconds_acceptable(180.0, 120)
+           and not campaign3.wall_seconds_acceptable(180.001, 120)
+           and campaign3.wall_upper_bound(120) == 180.0)
+    record("A-02 the bound follows a changed timeout",
+           campaign3.wall_seconds_acceptable(65.0, 5)
+           and not campaign3.wall_seconds_acceptable(66.0, 5))
+
+    record("A-02 a 4 ms wall time keeps three decimals",
+           campaign3.fmt_wall_s(0.004) == "0.004", campaign3.fmt_wall_s(0.004))
+    record("A-02 a 5 ms wall time stays positive",
+           float(campaign3.fmt_wall_s(0.005)) > 0.0, campaign3.fmt_wall_s(0.005))
+    record("A-02 wall formatting refuses NaN and negatives",
+           _fmt_rejects(campaign3.fmt_wall_s, (float("nan"), -0.1)))
+
+    # a produced row must pass the validator: the exact self-contradiction the
+    # audit described (a positive wall_s rounded to 0.00 and then rejected)
+    tiny_row_path = os.path.join(SANDBOX, "a02-tiny.csv")
+    fx_map = base["fixtures"]
+    fx_line = ";".join("%s=%s" % (k, fx_map[k]) for k in sorted(fx_map))
+    rows = [",".join(campaign3.COLUMNS)]
+    for pos, idx in enumerate(campaign3.SQUARE[campaign3.ROW_ORDER[0]], 1):
+        cond = campaign3.CONDITIONS[idx]
+        tiny = {c: "0" for c in campaign3.COLUMNS}
+        tiny.update({"round": "1", "pos": str(pos), "cond": cond,
+                     "S1": "1.0", "S2": "1.0", "S3": "1.0", "S4": "1.0",
+                     "S2_noise": "0.1", "S2_close": "0.0", "S2_file": "0.001",
+                     "S2_parse": "0.001", "S2_init": "0.1", "S2_prep": "0.1",
+                     "S2_channel": "0.0", "S2_restore": "0.1",
+                     "S2_final_rebuild": "0.1", "S2_cpu": "0.0",
+                     "init_cpu": "0.0",
+                     "nsl": "278394" if cond in ("E2", "E3") else "0",
+                     "ls": "850" if cond in ("E1", "E3") else "0",
+                     "ds_sha": fx_map["device_settings.xml"],
+                     "run_id": base["campaign_id"], "exe_sha": "a" * 16,
+                     "fixtures_sha": fx_line,
+                     "wall_s": campaign3.fmt_wall_s(0.004)})
+        tiny["nsl_sha"] = fx_map["noise_shaper_learn.xml"] if cond in ("E2", "E3") else ""
+        tiny["ls_sha"] = fx_map["learned_state.xml"] if cond in ("E1", "E3") else ""
+        rows.append(",".join(tiny[c] for c in campaign3.COLUMNS))
+    io.open(tiny_row_path, "w", encoding="utf-8", newline="\n").write(
+        "\n".join(rows) + "\n")
+    try:
+        campaign3.validate_csv(tiny_row_path, 1, base["fixtures"], 120)
+        record("A-02 a 4 ms produced row passes validate_csv", True, "accepted")
+    except campaign3.SettingsError as exc:
+        record("A-02 a 4 ms produced row passes validate_csv", False,
+               str(exc)[:90])
+    # the same rows with 70 s wall time exceed a 5 s timeout + 60 s grace
+    slow_path = os.path.join(SANDBOX, "a02-slow.csv")
+    slow_rows = [rows[0]]
+    for line in rows[1:]:
+        parts = line.split(",")
+        parts[campaign3.COLUMNS.index("wall_s")] = "70.000"
+        slow_rows.append(",".join(parts))
+    io.open(slow_path, "w", encoding="utf-8", newline="\n").write(
+        "\n".join(slow_rows) + "\n")
+    try:
+        campaign3.validate_csv(slow_path, 1, base["fixtures"], 120)
+        record("A-02 validate_csv accepts wall_s inside timeout + 60", True,
+               "70 s under a 120 s timeout")
+    except campaign3.SettingsError as exc:
+        record("A-02 validate_csv accepts wall_s inside timeout + 60", False,
+               str(exc)[:80])
+    try:
+        campaign3.validate_csv(slow_path, 1, base["fixtures"], 5)
+        record("A-02 validate_csv rejects wall_s above the bound", False,
+               "accepted 70 s with a 5 s timeout")
+    except campaign3.SettingsError as exc:
+        record("A-02 validate_csv rejects wall_s above the bound",
+               "outside" in str(exc), str(exc)[:90])
+
+    # ---- A-05: mark/dump threading contract and slot publication
+    # The header is generated text, so it is taken from instrument_c3.py and
+    # checked here; compiling it needs a C++ toolchain, which the test suite
+    # does not require. The invariants checked are the ones the audit named:
+    # a slot is filled before the published counter moves, dump() reads only
+    # published slots, and no lock is introduced.
+    import re as _re
+    header = campaign3_instrument_header()
+    record("A-05 the header states the message-thread contract",
+           "message thread" in header and "D-02" in header, "")
+    record("A-05 the slot is filled before it is published",
+           header.index("slot.tag = tag") < header.index("published().store")
+           and "std::memory_order_release" in header, "")
+    record("A-05 dump reads only published slots",
+           "published().load (std::memory_order_acquire)" in header
+           and "i < n && i < 256" in header, "")
+    record("A-05 mark does not allocate, lock or wait",
+           not _re.search(r"\b(malloc|std::mutex|lock_guard|Sleep)\s*\(",
+                          header), "")
+    sources = campaign3_instrument_sources()
+    record("A-05 no anchor places a mark in processBlock",
+           "processBlock" not in sources, "")
 
     # ---- report
     failures = [r for r in results if not r[1]]    # ---- report

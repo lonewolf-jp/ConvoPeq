@@ -92,6 +92,16 @@ HEADER = r'''// Measurement-only QPC marks for issue #236. Not committed.
 // from an RT callback, so mark() must only be used on Non-RT paths. It returns
 // -1 in the cpu column when the value cannot be read, which the campaign reader
 // treats as a measurement failure rather than as zero.
+//
+// Threading contract (verified at the call sites, see instrument_c3.py anchors):
+// every mark() and the single dump() run on the message thread, inside the
+// JUCE message loop that DeviceSettings, MainWindow, MainApplication and
+// AudioEngineProcessor use. No audio thread calls mark(). dump() runs from one
+// static AutoDump destructor at process exit, after juce::JUCEApplicationBase
+// has stopped the message loop, so it cannot overlap a mark(). Because that is a
+// real single-writer/single-reader sequence, the header does not take a lock; it
+// publishes each slot with a release store and dump() reads only published
+// slots, so even a future overlap would never print a half-filled slot.
 #pragma once
 #include <atomic>
 #include <cstdio>
@@ -123,7 +133,12 @@ namespace m236
         return marks;
     }
 
-    inline std::atomic<int>& count() noexcept
+    // mark() is called from the message thread only (see the contract below).
+    // The slot is filled before `published` is incremented, and dump() reads
+    // exactly `published` slots: a slot below the counter is always complete.
+    // No lock, no allocation and no wait is used, so the message thread is
+    // never blocked, and no RT path is involved (D-02).
+    inline std::atomic<int>& published() noexcept
     {
         static std::atomic<int> n { 0 };
         return n;
@@ -133,13 +148,18 @@ namespace m236
     {
         LARGE_INTEGER c;
         QueryPerformanceCounter (&c);
-        const int n = count().fetch_add (1, std::memory_order_acq_rel);
-        if (n < 256)
-        {
-            buffer()[n].tag = tag;
-            buffer()[n].qpc = c.QuadPart;
-            buffer()[n].cpu = threadCpu100ns();
-        }
+        const int n = published().load (std::memory_order_relaxed);
+        if (n >= 256)
+            return;
+
+        Mark& slot = buffer()[n];
+        slot.tag = tag;
+        slot.qpc = c.QuadPart;
+        slot.cpu = threadCpu100ns();
+
+        // Release: every field above is visible to a reader that observes this
+        // counter value. Nothing reads a slot at or above it.
+        published().store (n + 1, std::memory_order_release);
     }
 
     inline void dump() noexcept
@@ -152,7 +172,7 @@ namespace m236
         if (fopen_s (&f, path, "w") != 0 || f == nullptr)
             return;
 
-        const int n = count().load (std::memory_order_acquire);
+        const int n = published().load (std::memory_order_acquire);
         for (int i = 0; i < n && i < 256; ++i)
             std::fprintf (f, "%s %lld %lld\n", buffer()[i].tag, buffer()[i].qpc, buffer()[i].cpu);
 

@@ -244,6 +244,108 @@ def main():
     expect("equal S2/S4 with other differences is accepted",
            write_csv("tie.csv", tie), 0, "provenance   : OK")
 
+    # ---- A-01: the fixture definition is validated here, not assumed
+    def expect_unusable(name, mutate, needle):
+        s2 = json.loads(json.dumps(s))
+        mutate(s2)
+        path = os.path.join(SANDBOX, "a01-" + name + ".json")
+        io.open(path, "w", encoding="utf-8", newline="\n").write(
+            json.dumps(s2, ensure_ascii=False, indent=1))
+        rc, out, err = verify(p, settings=path)
+        record(name, rc == 3 and needle in err and "Traceback" not in err,
+               "rc=%d %s" % (rc, (err or "").strip().splitlines()[-1][:70]
+                             if (err or "").strip() else ""))
+
+    expect_unusable("A-01 one required fixture missing",
+                    lambda x: x["fixtures"].pop("learned_state.xml"),
+                    "missing required file")
+    expect_unusable("A-01 every fixture missing",
+                    lambda x: x["fixtures"].clear(),
+                    "must not be empty")
+    expect_unusable("A-01 fixtures is null",
+                    lambda x: x.__setitem__("fixtures", None), "must be an object")
+    expect_unusable("A-01 fixtures is an array",
+                    lambda x: x.__setitem__("fixtures", []), "must be an object")
+    expect_unusable("A-01 fixtures is a string",
+                    lambda x: x.__setitem__("fixtures", "x"), "must be an object")
+    for label, value in (("null", None), ("number", 5), ("empty", "")):
+        expect_unusable("A-01 fixtures_dir is %s" % label,
+                        lambda x, v=value: x.__setitem__("fixtures_dir", v),
+                        "fixtures_dir")
+    expect_unusable("A-01 a fixture hash is a number",
+                    lambda x: x["fixtures"].__setitem__("learned_state.xml", 123),
+                    "sha256 prefix")
+    expect_unusable("A-01 a fixture hash is too short",
+                    lambda x: x["fixtures"].__setitem__("learned_state.xml", "abc"),
+                    "sha256 prefix")
+    expect_unusable("A-01 a fixture hash is not lowercase hex",
+                    lambda x: x["fixtures"].__setitem__("learned_state.xml",
+                                                        "A" * 16),
+                    "sha256 prefix")
+
+    # settings that cannot be decoded, and a settings file that is gone
+    bad_utf8 = os.path.join(SANDBOX, "a01-badutf8.json")
+    open(bad_utf8, "wb").write(b'\xff\xfe{"campaign_id":1}')
+    rc, out, err = verify(p, settings=bad_utf8)
+    record("A-01 a non-UTF-8 settings file is an input error",
+           rc == 3 and "not UTF-8" in err and "Traceback" not in err, "rc=%d" % rc)
+    rc, out, err = verify(p, settings=os.path.join(SANDBOX, "a01-absent.json"))
+    record("A-01 a missing settings file is an input error",
+           rc == 3 and "settings not found" in err and "Traceback" not in err,
+           "rc=%d" % rc)
+
+    # a fixture that is not a readable file
+    missing_fx = os.path.join(SANDBOX, "a01-fx-unreadable")
+    shutil.copytree(s["fixtures_dir"], missing_fx)
+    os.remove(os.path.join(missing_fx, "learned_state.xml"))
+    s3 = json.loads(json.dumps(s))
+    s3["fixtures_dir"] = missing_fx
+    path = os.path.join(SANDBOX, "a01-unreadable.json")
+    io.open(path, "w", encoding="utf-8", newline="\n").write(json.dumps(s3))
+    rc, out, err = verify(p, settings=path)
+    record("A-01 a fixture that is not a file is an input error",
+           rc == 3 and ("fixture is gone" in err or "cannot hash" in err)
+           and "Traceback" not in err, "rc=%d" % rc)
+
+    # the hash step itself failing: run main() in-process with sha16 raising
+    sys.path.insert(0, HERE)
+    import importlib
+    import verify_provenance as vp
+    importlib.reload(vp)
+    original_sha16 = vp.sha16
+    calls = {"n": 0}
+
+    def failing_sha16(path):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise OSError(13, "permission denied (simulated)")
+        return original_sha16(path)
+
+    argv = sys.argv
+    vp.sha16 = failing_sha16
+    sys.argv = ["verify_provenance.py", "--csv", p, "--settings", SETTINGS]
+    captured = io.StringIO()
+    import contextlib
+    uncaught = None
+    try:
+        with contextlib.redirect_stderr(captured):
+            try:
+                vp.main()
+                code = 0
+            except SystemExit as exc:
+                code = exc.code
+            except BaseException as exc:  # noqa: BLE001 - the defect under test
+                code, uncaught = None, exc
+    finally:
+        vp.sha16 = original_sha16
+        sys.argv = argv
+    err = captured.getvalue()
+    record("A-01 a failing fixture hash is an input error",
+           code == 3 and "cannot hash" in err and uncaught is None,
+           "code=%s uncaught=%s %s"
+           % (code, type(uncaught).__name__ if uncaught else None,
+              err.strip().splitlines()[-1][:50] if err.strip() else ""))
+
     # ---- unreadable inputs
     rc, out, err = verify(os.path.join(SANDBOX, "nope.csv"))
     record("missing CSV is an input error", rc == 3 and "not found" in err, "rc=%d" % rc)
@@ -289,7 +391,7 @@ def main():
 
     cases = [
         ("fixtures is a list", lambda d: d.__setitem__("fixtures", ["a"]),
-         "must be a non-empty object"),
+         "must be an object"),
         ("a fixture hash is short",
          lambda d: d["fixtures"].__setitem__("device_settings.xml", "abc"),
          "16-character"),

@@ -31,6 +31,11 @@ import sys
 
 CONDITIONS = ("E0", "E1", "E2", "E3")
 
+# The runner owns the fixture contract; importing it keeps the two scripts from
+# disagreeing about which files are required.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import campaign3  # noqa: E402
+
 # Every column this script touches. S2 and S4 are read for the repeated-value
 # check, so they are required here; the old list omitted them and would have
 # raised KeyError on a CSV that lacked them.
@@ -104,6 +109,10 @@ def main():
     try:
         with io.open(args.settings, encoding="utf-8") as fh:
             s = json.load(fh)
+    except OSError as exc:
+        unusable("settings cannot be read (%s): %s" % (args.settings, exc))
+    except UnicodeDecodeError as exc:
+        unusable("settings is not UTF-8 (%s): %s" % (args.settings, exc))
     except ValueError as exc:
         unusable("settings is not valid JSON: %s" % exc)
     if not isinstance(s, dict):
@@ -112,14 +121,22 @@ def main():
         if key not in s:
             unusable("settings has no %r" % key)
 
+    if not isinstance(s["campaign_id"], str) or not s["campaign_id"].strip():
+        unusable("settings 'campaign_id' must be a non-empty string")
     if not isinstance(s["exe"], str) or not s["exe"].strip():
         unusable("settings 'exe' must be a non-empty string")
-    if not isinstance(s["fixtures"], dict) or not s["fixtures"]:
-        unusable("settings 'fixtures' must be a non-empty object")
-    for name, digest in s["fixtures"].items():
-        if not isinstance(digest, str) or len(digest) != 16:
-            unusable("settings 'fixtures' entry %r must be a 16-character "
-                     "sha256 prefix" % name)
+    if not isinstance(s["fixtures_dir"], str) or not s["fixtures_dir"].strip():
+        unusable("settings 'fixtures_dir' must be a non-empty string, got %r"
+                 % (s["fixtures_dir"],))
+
+    # The fixture definition is checked with the runner's own function, so the
+    # required set cannot drift between the two scripts. A missing fixture is
+    # reported here, not as a KeyError later when the fingerprint is built.
+    fixture_problems = campaign3.check_fixture_definition(s["fixtures"])
+    if fixture_problems:
+        unusable("settings fixtures are not usable - "
+                 + "; ".join(fixture_problems))
+
     if isinstance(s["rounds"], bool) or not isinstance(s["rounds"], int) \
             or s["rounds"] <= 0:
         unusable("settings 'rounds' must be a positive integer, got %r"
@@ -129,7 +146,10 @@ def main():
         unusable("measurement binary is gone: %s" % s["exe"])
     if not os.path.isdir(s["fixtures_dir"]):
         unusable("fixtures directory is gone: %s" % s["fixtures_dir"])
-    expected_exe = sha16(s["exe"])
+    try:
+        expected_exe = sha16(s["exe"])
+    except OSError as exc:
+        unusable("cannot hash the measurement binary (%s): %s" % (s["exe"], exc))
     expected_fx = ";".join("%s=%s" % (k, s["fixtures"][k]) for k in sorted(s["fixtures"]))
 
     # The settings fingerprint is only a claim until the files are hashed. The
@@ -140,7 +160,10 @@ def main():
         p = os.path.join(s["fixtures_dir"], name)
         if not os.path.isfile(p):
             unusable("fixture is gone: %s" % p)
-        actual = sha16(p)
+        try:
+            actual = sha16(p)
+        except OSError as exc:
+            unusable("cannot hash the fixture %s: %s" % (p, exc))
         if actual != digest:
             pre_problems.append(
                 "fixture %s does not match the settings: expected %s, found %s"

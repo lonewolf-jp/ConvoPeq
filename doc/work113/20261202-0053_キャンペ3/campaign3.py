@@ -199,24 +199,9 @@ def load_settings(path):
 
     if not isinstance(s["fixtures"], dict) or not s["fixtures"]:
         raise SettingsError("fixtures must be a non-empty object of name -> sha16")
-    missing_fixtures = [n for n in REQUIRED_FIXTURES if n not in s["fixtures"]]
-    if missing_fixtures:
-        raise SettingsError(
-            "the fixture definition is missing required file(s): %s"
-            % ", ".join(missing_fixtures))
-    unknown_fixtures = [n for n in s["fixtures"] if n not in REQUIRED_FIXTURES]
-    if unknown_fixtures:
-        raise SettingsError(
-            "unknown fixture name(s) in the definition: %s"
-            % ", ".join(sorted(unknown_fixtures)))
-    for name, digest in s["fixtures"].items():
-        if not isinstance(name, str) or not name:
-            raise SettingsError("fixture names must be non-empty strings")
-        if not isinstance(digest, str) or len(digest) != 16 \
-                or any(c not in "0123456789abcdef" for c in digest):
-            raise SettingsError(
-                "fixture %s must map to a 16-character lowercase sha256 prefix, "
-                "got %r" % (name, digest))
+    fixture_problems = check_fixture_definition(s["fixtures"])
+    if fixture_problems:
+        raise SettingsError("; ".join(fixture_problems))
 
     for key in ("campaign_id", "exe", "fixtures_dir", "work_dir", "out_csv",
                 "log_file", "appdata_dir", "reference_csv"):
@@ -240,6 +225,39 @@ def load_settings(path):
             "the separation rule would not be enforced"
             % (s["earliest_start"], s["reference_end"]))
     return s
+
+
+def check_fixture_definition(fixtures, required=REQUIRED_FIXTURES):
+    """Problems with a fixture map, shared by the runner and verify_provenance.
+
+    Returns a list of messages; empty means the definition is usable. The
+    messages are the ones load_settings has always produced, so existing
+    callers and tests keep their contract.
+    """
+    problems = []
+    if not isinstance(fixtures, dict):
+        return ["fixtures must be an object of name -> sha16, got %s"
+                % type(fixtures).__name__]
+    if not fixtures:
+        return ["fixtures must not be empty"]
+    missing = [n for n in required if n not in fixtures]
+    if missing:
+        problems.append("the fixture definition is missing required file(s): %s"
+                        % ", ".join(missing))
+    unknown = [n for n in fixtures if n not in required]
+    if unknown:
+        problems.append("unknown fixture name(s) in the definition: %s"
+                        % ", ".join(sorted(unknown)))
+    for name, digest in fixtures.items():
+        if not isinstance(name, str) or not name:
+            problems.append("fixture names must be non-empty strings, got %r" % (name,))
+            continue
+        if not isinstance(digest, str) or len(digest) != 16 \
+                or any(c not in "0123456789abcdef" for c in digest):
+            problems.append(
+                "fixture %s must map to a 16-character lowercase sha256 prefix, "
+                "got %r" % (name, digest))
+    return problems
 
 
 def sha16(path):
@@ -513,7 +531,7 @@ def run_once(s, cond, round_idx, pos, qpc_per_ms):
     returncode = run_measured(cmd, env, s["timeout_seconds"], cond, round_idx, pos)
     ended = time.monotonic()
     wall_s = ended - started
-    if not (0.0 < wall_s < s["timeout_seconds"] + 60.0):
+    if not wall_seconds_acceptable(wall_s, s["timeout_seconds"]):
         raise MeasurementError(
             "implausible wall time %.3f s at cond=%s round=%d pos=%d "
             "(timeout %ss); the monotonic clock or the process lifetime is wrong"
@@ -577,7 +595,9 @@ def run_once(s, cond, round_idx, pos, qpc_per_ms):
                 "%s is %r at cond=%s round=%d pos=%d: the interval is empty"
                 % (field, row[field], cond, round_idx + 1, pos + 1))
 
-    row["_wall_s"] = round(wall_s, 2)
+    # Format exactly as the CSV will hold it, so validation sees the same value
+    # the file will contain. A 4 ms measurement becomes 0.004, not 0.00.
+    row["_wall_s"] = float(fmt_wall_s(wall_s))
     row["wall_s"] = row["_wall_s"]
     return row
 
@@ -624,7 +644,7 @@ def run_measured(cmd, env, timeout_seconds, cond, round_idx, pos):
             % (cond, round_idx + 1, pos + 1, exc, close_suffix()))
 
 
-def validate_csv(path, rounds, fixtures):
+def validate_csv(path, rounds, fixtures, timeout_seconds=None):
     """Reject a CSV that a reader could mistake for a complete measurement.
 
     This is the runner's own gate, not the judge: it runs before the file is
@@ -714,9 +734,23 @@ def validate_csv(path, rounds, fixtures):
                     and f not in ("nsl", "ls"):
                 raise SettingsError("CSV row %d has %s=%r; a missing mark is not a timing"
                                     % (n, f, rec[f]))
-        if float(rec["wall_s"]) <= 0.0 or float(rec["wall_s"]) >= 3600.0:
-            raise SettingsError("CSV row %d has an implausible wall_s (%r)"
+        try:
+            wall_value = float(rec["wall_s"])
+        except ValueError:
+            raise SettingsError("CSV row %d has a non-numeric wall_s (%r)"
                                 % (n, rec["wall_s"]))
+        # Same contract as the producer. Without timeout_seconds the upper bound
+        # cannot be known, so only the positive-finite part is enforced; the
+        # runner always passes its setting.
+        if timeout_seconds is None:
+            if not math.isfinite(wall_value) or wall_value <= 0.0:
+                raise SettingsError("CSV row %d has an implausible wall_s (%r)"
+                                    % (n, rec["wall_s"]))
+        elif not wall_seconds_acceptable(wall_value, timeout_seconds):
+            raise SettingsError(
+                "CSV row %d has wall_s=%r, outside (0, %.1f] for a %ss timeout"
+                % (n, rec["wall_s"], wall_upper_bound(timeout_seconds),
+                   timeout_seconds))
 
         for f in ("run_id", "exe_sha", "fixtures_sha"):
             if not rec[f].strip():
@@ -800,6 +834,44 @@ def do_dry_run(s):
     return 0
 
 
+WALL_GRACE_SECONDS = 60.0
+
+
+def wall_upper_bound(timeout_seconds):
+    """The largest wall time a measurement may take, for this timeout."""
+    return float(timeout_seconds) + WALL_GRACE_SECONDS
+
+
+def wall_seconds_acceptable(value, timeout_seconds):
+    """The single wall-time contract, used by both the producer and validate_csv.
+
+    A wall time must be a finite positive number no larger than the timeout plus
+    the grace period. Producer and validator share this function so a value the
+    runner accepts cannot be rejected by its own CSV check.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    value = float(value)
+    if not math.isfinite(value):
+        return False
+    return 0.0 < value <= wall_upper_bound(timeout_seconds)
+
+
+def fmt_wall_s(value):
+    """Wall seconds with three decimals.
+
+    The runner keeps three decimals so a sub-10 ms measurement does not become
+    "0.00". Existing campaigns used two decimals for wall_s, so callers that read
+    it must treat it as seconds with at most three decimals; the judge does not
+    read wall_s at all.
+    """
+    if not math.isfinite(value):
+        raise SettingsError("refusing to write a non-finite wall_s (%r)" % value)
+    if value < 0.0:
+        raise SettingsError("refusing to write a negative wall_s (%r)" % value)
+    return "%.3f" % value
+
+
 def _row_fields(row):
     fields = []
     for col in COLUMNS:
@@ -809,7 +881,7 @@ def _row_fields(row):
         elif col in ("nsl", "ls", "round", "pos"):
             fields.append(str(value))
         elif col == "wall_s":
-            fields.append("%.2f" % value)
+            fields.append(fmt_wall_s(value))
         else:
             fields.append(_fmt_ms(value))
     return fields
@@ -922,7 +994,8 @@ def do_run(s):
 
         fh.close()
         fh = None
-        validate_csv(tmp_out, s["rounds"], s["fixtures"])
+        validate_csv(tmp_out, s["rounds"], s["fixtures"],
+                     s["timeout_seconds"])
     except BaseException as exc:
         # Every path that leaves an unfinished file goes through the same
         # preservation step: a bad measurement, a write failure, an interrupted
