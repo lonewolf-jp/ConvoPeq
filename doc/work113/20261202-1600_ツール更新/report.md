@@ -171,6 +171,8 @@ opencode 本体の再起動はしていない。そのため、このセッシ�
 | ビルドログ（cp932） | 同 `icx-build-main.log` |
 | graphify 更新ログ | 同 `graphify-update.log` |
 | CLI 実行ログ 2 本 | 同 `cli-smoke-a.log`、`cli-smoke-b.log` |
+
+ログ 4 本は `.gitignore` の `*.log` によりコミットされない（前回のツール更新と同じ扱い）。改竄検出用の SHA-256 とバイト数は `environment.json` の `evidence` にコミットしてある。
 | Harness 固有の知見 | `~/.config/agent-instructions/mcp-and-plugins.md`（「ツール更新 2026-12-02」） |
 | プロジェクトの実測知見 | `doc/notes/technical-notes.md`（「main を icx で Release ビルドする手順と落とし穴」） |
 
