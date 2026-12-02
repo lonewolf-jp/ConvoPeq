@@ -698,11 +698,17 @@ def main():
         campaign3.tempfile.NamedTemporaryFile = probe_denied
 
         # The read-only contract: _require_writable_location must not touch the
-        # filesystem, so a denied directory is not judged there at all.
+        # filesystem, so a denied directory is not judged there at all. A
+        # SettingsError here means the check wrote and probed: a contract break.
         before = sorted(os.listdir(probe_dir))
-        campaign3._require_writable_location(probe_dir, "output")
+        try:
+            campaign3._require_writable_location(probe_dir, "output")
+            raised = None
+        except campaign3.SettingsError as exc:
+            raised = exc
         record("H-2 the read-only location check creates no file",
-               sorted(os.listdir(probe_dir)) == before, str(before))
+               raised is None and sorted(os.listdir(probe_dir)) == before,
+               "raised=%s" % (str(raised)[:70] if raised else "none"))
 
         # The run-time probe is what detects the denial, before measuring.
         problem = campaign3._probe_writable(probe_dir)
@@ -915,6 +921,14 @@ def main():
     record("A-05 mark does not allocate, lock or wait",
            not _re.search(r"\b(malloc|std::mutex|lock_guard|Sleep)\s*\(",
                           header), "")
+    # M-4: the reservation cost is documented and bounded. A thread-local hint
+    # makes the usual case one attempt; the scan never retries a slot, so 256 is
+    # the hard limit.
+    record("M-4 the header bounds the reservation attempts",
+           "tried < 256" in header and "thread_local int hint" in header
+           and "LOCK CMPXCHG" in header, "")
+    record("M-4 the 256 limit is documented as a failure, not a wrap",
+           "the missing tag fails" in header, "")
     sources = campaign3_instrument_sources()
     record("A-05 no anchor places a mark in processBlock",
            "processBlock" not in sources, "")
@@ -981,6 +995,78 @@ int main(int argc, char** argv) {
     return 0;
 }
 '''
+        bench = r"""
+#include "M236Trace.h"
+#include <windows.h>
+#include <cstdio>
+static double now_ms() {
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return 1000.0 * c.QuadPart / f.QuadPart;
+}
+int main(int argc, char** argv) {
+    if (argc > 1 && argv[1][0] == 'c') {
+        // 8 threads x 32 marks = 256; measure each thread's own span after a
+        // shared start barrier, so the result is not just one thread's wait.
+        HANDLE h[8]; static double span[8]; static volatile LONG go = 0;
+        struct Fn { static DWORD WINAPI run(LPVOID p) {
+            int t = (int)(INT_PTR)p;
+            while (InterlockedCompareExchange(&go, 1, 1) == 0) {}
+            double a = now_ms();
+            for (int i = 0; i < 32; ++i) m236::mark("t");
+            span[t] = now_ms() - a;
+            return 0; } };
+        for (int t = 0; t < 8; ++t)
+            h[t] = CreateThread(nullptr, 0, Fn::run, (LPVOID)(INT_PTR)t, 0, nullptr);
+        Sleep(50); InterlockedExchange(&go, 1);
+        WaitForMultipleObjects(8, h, TRUE, INFINITE);
+        for (int t = 0; t < 8; ++t) CloseHandle(h[t]);
+        double total = 0;
+        for (int t = 0; t < 8; ++t) total += span[t];
+        std::printf("contended %.3f %.0f\n", total, total * 1e6 / 256.0);
+    } else {
+        double a = now_ms();
+        for (int i = 0; i < 200; ++i) m236::mark("s");
+        double el = now_ms() - a;
+        std::printf("sequential %.3f %.0f\n", el, el * 1e6 / 200.0);
+    }
+    return 0;
+}
+"""
+        bench_src = os.path.join(a05, "a05_bench.cpp")
+        bench_exe = os.path.join(a05, "a05_bench.exe")
+        io.open(bench_src, "w", encoding="utf-8", newline="\n").write(bench)
+        built = subprocess.run([compiler, "-std=c++17", "-O2", "-o", bench_exe,
+                                bench_src], cwd=a05, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=300)
+        record("M-4 the cost harness compiles", built.returncode == 0,
+               (built.stderr or "")[-90:])
+        if built.returncode == 0:
+            timings = {}
+            for mode in ("seq", "conc"):
+                q = subprocess.run([bench_exe, mode], cwd=a05,
+                                   capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace",
+                                   timeout=180)
+                parts = (q.stdout or "").split()
+                if len(parts) == 3:
+                    timings[mode] = (float(parts[1]), float(parts[2]))
+            seq_ns = timings.get("seq", (None, None))[1]
+            conc_ns = timings.get("conc", (None, None))[1]
+            record("M-4 a sequential mark is measured, not assumed",
+                   seq_ns is not None and seq_ns > 0,
+                   "%.0f ns/mark" % seq_ns if seq_ns else "no result")
+            record("M-4 the contended cost is measured",
+                   conc_ns is not None and conc_ns > 0,
+                   "%.0f ns/mark" % conc_ns if conc_ns else "no result")
+            if seq_ns and conc_ns:
+                # 39 marks inside the S2 span at these costs add < 1 ms to a
+                # ~570 ms interval: below the 0.2% resolution of the gate.
+                overhead_ms = 39 * conc_ns / 1e6
+                record("M-4 the marker overhead is negligible in the S2 span",
+                       overhead_ms < 5.0,
+                       "39 marks x %.0f ns = %.2f ms" % (conc_ns, overhead_ms))
+
         exe = os.path.join(a05, "a05_stress.exe")
         io.open(os.path.join(a05, "a05_stress.cpp"), "w", encoding="utf-8",
                 newline="\n").write(harness)

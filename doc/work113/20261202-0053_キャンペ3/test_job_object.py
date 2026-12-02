@@ -234,6 +234,88 @@ def main():
     record("a child created before its claimed parent is not attributed",
            [item["pid"] for item in found] == [3], str(found))
 
+    # ---- M-2: PID handling rejects bool, never expands a seed twice and never
+    # overwrites a remembered creation time
+    bool_cases = (
+        ("root pid", lambda: win_job.find_descendants(True, 100, {},
+                                                      runner=lambda: root_only),
+         "root pid"),
+        ("root creation time", lambda: win_job.find_descendants(1, True, {},
+                                                               runner=lambda: root_only),
+         "root creation time"),
+        ("known pid", lambda: win_job.find_descendants(1, 100, {True: 100},
+                                                       runner=lambda: root_only),
+         "known entry"),
+        ("known creation time", lambda: win_job.find_descendants(1, 100, {2: True},
+                                                                 runner=lambda: root_only),
+         "known entry"),
+    )
+    for label, call, needle in bool_cases:
+        try:
+            call()
+            record("M-2 a bool %s is refused" % label, False, "accepted")
+        except win_job.JobError as exc:
+            record("M-2 a bool %s is refused" % label,
+                   needle in str(exc) and "Traceback" not in str(exc),
+                   str(exc)[:70])
+
+    bool_listing = Reply('[{"ProcessId":true,"ParentProcessId":1,"Name":"x",'
+                         '"CreationDate":"/Date(1)/"}]')
+    record("M-2 a bool pid in the listing is refused",
+           listing_error(bool_listing, "integer pid/parent"))
+    bool_created = Reply('[{"ProcessId":2,"ParentProcessId":1,"Name":"x",'
+                         '"CreationDate":true}]')
+    record("M-2 a bool creation time in the listing is refused",
+           listing_error(bool_created, "invalid creation time"))
+
+    # A remembered PID that is also reachable from the root is one seed, not
+    # two: the result has no duplicates and the walk terminates.
+    twice = Reply('[{"ProcessId":1,"ParentProcessId":0,"Name":"root","CreationDate":"/Date(100)/"},'
+                  '{"ProcessId":2,"ParentProcessId":1,"Name":"a","CreationDate":"/Date(110)/"},'
+                  '{"ProcessId":3,"ParentProcessId":2,"Name":"b","CreationDate":"/Date(120)/"}]')
+    twice_known = {1: 100, 2: 110}
+    twice_found = win_job.find_descendants(1, 100, twice_known,
+                                           runner=lambda: twice)
+    twice_pids = [item["pid"] for item in twice_found]
+    record("M-2 a seed reachable twice is expanded once",
+           twice_pids == [2, 3] and len(twice_pids) == len(set(twice_pids)),
+           str(twice_pids))
+
+    # A remembered time is never overwritten by a different one.
+    keep_known = {1: 100, 3: 120}
+    win_job.find_descendants(1, 100, keep_known,
+                             runner=lambda: Reply(
+                                 '[{"ProcessId":1,"ParentProcessId":0,"Name":"root",'
+                                 '"CreationDate":"/Date(100)/"},'
+                                 '{"ProcessId":3,"ParentProcessId":9,"Name":"other",'
+                                 '"CreationDate":"/Date(900)/"}]'))
+    record("M-2 a remembered creation time is not overwritten",
+           keep_known.get(3) == 120, str(keep_known))
+
+    # A parent missing from the snapshot is still walked, using its remembered
+    # time; its live child is reported.
+    orphan_known = {1: 100, 2: 110}
+    orphans = win_job.find_descendants(
+        1, 100, orphan_known,
+        runner=lambda: Reply(
+            '[{"ProcessId":1,"ParentProcessId":0,"Name":"root",'
+            '"CreationDate":"/Date(100)/"},'
+            '{"ProcessId":4,"ParentProcessId":2,"Name":"child of a dead parent",'
+            '"CreationDate":"/Date(130)/"}]'))
+    record("M-2 a parent missing from the snapshot is still walked",
+           [item["pid"] for item in orphans] == [4], str(orphans))
+
+    # The root's creation time may be unknown; the walk still starts from it.
+    unknown_root = win_job.find_descendants(
+        1, None, {},
+        runner=lambda: Reply(
+            '[{"ProcessId":1,"ParentProcessId":0,"Name":"root",'
+            '"CreationDate":"/Date(100)/"},'
+            '{"ProcessId":2,"ParentProcessId":1,"Name":"a",'
+            '"CreationDate":"/Date(110)/"}]'))
+    record("M-2 an unknown root creation time still walks from the root",
+           [item["pid"] for item in unknown_root] == [2], str(unknown_root))
+
     # ---- R6-01: every poll reports live descendants, not only new ones
     live = Reply('[{"ProcessId":1,"ParentProcessId":0,"Name":"root","CreationDate":"/Date(100)/"},'
                  '{"ProcessId":2,"ParentProcessId":1,"Name":"child","CreationDate":"/Date(110)/"},'
