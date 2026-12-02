@@ -1,0 +1,112 @@
+
+**********************************************************
+ConvoPeq CLI Log
+Log started: 2 Dec 2026 1:53:05pm
+[CLI] Log file: C:\Users\user\AppData\Local\Temp\c3-e2-r8\cli.log
+[CLI] Automation requested: --cli-run --cli-exit-ms 1000 --cli-log-file C:\Users\user\AppData\Local\Temp\c3-e2-r8\cli.log
+[CLI] Auto-exit scheduled in 1000ms
+[VERIFY] EQ createdHash=0x32ef8b016e60b949 gen=4
+[AudioEngine] processLearningCommands: DSPReady state=0
+[DIAG] MainWindow::changeListenerCallback enter (audioEngine)
+[DIAG] MainWindow::changeListenerCallback leave (audioEngine)
+[DIAG] convolverParamsChanged: suppressed while CLI telemetry mode is enabled
+[CLI_PERF_RAW] callbacks=54 procTimeUsLast=556.000 procTimeUsAvg=590.852 procTimeUsMax=781.000 blockSamples=1024 sampleRateHz=192000.0
+[CLI_PERF_RAW] callbacks=94 procTimeUsLast=569.000 procTimeUsAvg=573.213 procTimeUsMax=703.000 blockSamples=1024 sampleRateHz=192000.0
+[CLI] Auto-exit flush: shutting down
+[DIAG] MainApplication::shutdown() enter
+[D123] SHUTDOWN_BEGIN
+[D167] terminal-release intent set (app shutdown)
+[DIAG] ~MainWindow: ENTER (before setLookAndFeel)
+[DIAG] ~MainWindow: after setLookAndFeel
+[DIAG] ~MainWindow: step 1 removeChangeListener
+[DIAG] ~MainWindow: step 2 setAdaptiveAutosaveCallback
+[DIAG] ~MainWindow: step 3 setCliProcessingTelemetryEnabled
+[DIAG] ~MainWindow: step 4 setProcessor(nullptr)
+[DIAG] releaseResources: enter
+[DIAG] releaseResources: terminal pass (terminal intent consumed)
+[DIAG] shutdown phase: RUNNING -> STOP_ACCEPTING_WORK at releaseResources
+[AudioEngine] releaseResources: stopping learner
+[DIAG] shutdown phase: STOP_ACCEPTING_WORK -> STOP_AUDIO at releaseResources
+[AUTO_GAIN_PLAN] eqMaxGainDb=0.00 eqMaxQ=0.0000 irFreqPeakGainDb=0.00 qMargin=0.00 eqBoost=0.0 convBoost=0.0 inputHeadroomDb=-0.00 outputMakeupDb=0.00 convolverInputTrimDb=0.00 clamped=no
+[DIAG] releaseResources: before stopRebuildThread
+[DIAG] shutdown phase: STOP_AUDIO -> STOP_WORKERS at releaseResources
+[DIAG] releaseResources: after stopRebuildThread
+[DIAG] shutdown phase: STOP_WORKERS -> FORCE_EPOCH_ADVANCE at releaseResources
+[DIAG] shutdown phase: FORCE_EPOCH_ADVANCE -> DRAIN_RETIRE at releaseResources
+[DIAG] releaseResources: VerifyDrained -- collecting drain audit
+[XFADE_SUMMARY] completed=0 idlePublishOnCompletion=0 idlePublishObservedOnCompletion=0 pendingRetireTimer=0 registerDeferred=0 retainedAtShutdown=0 deferredFadingActive=0 staleDiscard=0 deferredWake=0 pending=0 lastRetiredUuid=0
+[DIAG] releaseResources: before ui processor release
+[DIAG] releaseResources: before uiConvolverProcessor.releaseResources
+[DIAG] releaseResources: after uiConvolverProcessor.releaseResources
+[DIAG] releaseResources: before uiEqEditor.releaseResources
+[DIAG EQProcessor] releaseResources: before scratchBuffer.reset
+[DIAG EQProcessor] releaseResources: after scratchBuffer.reset
+[DIAG EQProcessor] releaseResources: before dryBypassBuffer.reset
+[DIAG EQProcessor] releaseResources: after dryBypassBuffer.reset
+[DIAG EQProcessor] releaseResources: before parallelInputBuffer.reset
+[DIAG EQProcessor] releaseResources: after parallelInputBuffer.reset
+[DIAG EQProcessor] releaseResources: before parallelWorkBuffer.reset
+[DIAG EQProcessor] releaseResources: after parallelWorkBuffer.reset
+[DIAG EQProcessor] releaseResources: before parallelAccumBuffer.reset
+[DIAG EQProcessor] releaseResources: after parallelAccumBuffer.reset
+[DIAG EQProcessor] releaseResources: before structureOldOutBuffer.reset
+[DIAG EQProcessor] releaseResources: after structureOldOutBuffer.reset
+[DIAG EQProcessor] releaseResources: before structureNewOutBuffer.reset
+[DIAG EQProcessor] releaseResources: after structureNewOutBuffer.reset
+[DIAG EQProcessor] releaseResources: end
+[DIAG] releaseResources: after uiEqEditor.releaseResources
+[DIAG] releaseResources: after ui processor release
+[DIAG] releaseResources: skip deferred reclaim (reconfigure phase)
+[DIAG EQProcessor] ~EQProcessor: enter
+[DIAG EQProcessor] releaseResources: before scratchBuffer.reset
+[DIAG EQProcessor] releaseResources: after scratchBuffer.reset
+[DIAG EQProcessor] releaseResources: before dryBypassBuffer.reset
+[DIAG EQProcessor] releaseResources: after dryBypassBuffer.reset
+[DIAG EQProcessor] releaseResources: before parallelInputBuffer.reset
+[DIAG EQProcessor] releaseResources: after parallelInputBuffer.reset
+[DIAG EQProcessor] releaseResources: before parallelWorkBuffer.reset
+[DIAG EQProcessor] releaseResources: after parallelWorkBuffer.reset
+[DIAG EQProcessor] releaseResources: before parallelAccumBuffer.reset
+[DIAG EQProcessor] releaseResources: after parallelAccumBuffer.reset
+[DIAG EQProcessor] releaseResources: before structureOldOutBuffer.reset
+[DIAG EQProcessor] releaseResources: after structureOldOutBuffer.reset
+[DIAG EQProcessor] releaseResources: before structureNewOutBuffer.reset
+[DIAG EQProcessor] releaseResources: after structureNewOutBuffer.reset
+[DIAG EQProcessor] releaseResources: end
+[DIAG EQProcessor] ~EQProcessor: exit
+[DIAG] releaseResources: ABOUT_TO_EXIT_SCOPE
+[DIAG] ~MainWindow: step 5 stopTimer
+[DIAG] ~MainWindow: step 6 saveSettings
+[DIAG] ~MainWindow: step 7 removeAudioCallback
+[DIAG] ~MainWindow: step 8 closeAudioDevice
+[DIAG] ~MainWindow: step 9 audioEngineProcessor.reset
+[DIAG] ~MainWindow: step 10 UI reset
+[DIAG] ~MainWindow: complete
+[DIAG] ~AudioEngine: enter
+[DIAG] shutdown phase: DRAIN_RETIRE -> STOP_ACCEPTING_WORK at ~AudioEngine
+[DIAG] shutdown phase: STOP_ACCEPTING_WORK -> STOP_AUDIO at ~AudioEngine
+[DIAG] shutdown phase: STOP_AUDIO -> STOP_WORKERS at ~AudioEngine
+[DIAG] shutdown phase: STOP_WORKERS -> FORCE_EPOCH_ADVANCE at ~AudioEngine
+[DIAG] shutdown phase: FORCE_EPOCH_ADVANCE -> DRAIN_RETIRE at ~AudioEngine
+[DIAG] shutdown phase: DRAIN_RETIRE -> DESTROY at ~AudioEngine
+[DIAG] ~AudioEngine: shutdown sequence complete exit
+[DIAG EQProcessor] ~EQProcessor: enter
+[DIAG EQProcessor] releaseResources: before scratchBuffer.reset
+[DIAG EQProcessor] releaseResources: after scratchBuffer.reset
+[DIAG EQProcessor] releaseResources: before dryBypassBuffer.reset
+[DIAG EQProcessor] releaseResources: after dryBypassBuffer.reset
+[DIAG EQProcessor] releaseResources: before parallelInputBuffer.reset
+[DIAG EQProcessor] releaseResources: after parallelInputBuffer.reset
+[DIAG EQProcessor] releaseResources: before parallelWorkBuffer.reset
+[DIAG EQProcessor] releaseResources: after parallelWorkBuffer.reset
+[DIAG EQProcessor] releaseResources: before parallelAccumBuffer.reset
+[DIAG EQProcessor] releaseResources: after parallelAccumBuffer.reset
+[DIAG EQProcessor] releaseResources: before structureOldOutBuffer.reset
+[DIAG EQProcessor] releaseResources: after structureOldOutBuffer.reset
+[DIAG EQProcessor] releaseResources: before structureNewOutBuffer.reset
+[DIAG EQProcessor] releaseResources: after structureNewOutBuffer.reset
+[DIAG EQProcessor] releaseResources: end
+[DIAG EQProcessor] ~EQProcessor: exit
+[D123] SHUTDOWN: mainWindow.reset() completed
+MainApplication shutting down.
+[D123] LOGGER_DETACH / SHUTDOWN_END

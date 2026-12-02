@@ -1,0 +1,120 @@
+# command: C:\Python315\python.exe test_verify_provenance.py
+# cwd: C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3
+# started: 2026-12-02 14:36:08
+# elapsed: 17.6 s
+# exit code: 0
+# ---- output ----
+==============================================================================
+PASS  matching provenance accepted                         rc=0 (provenance   : OK)
+PASS  wrong binary rejected                                rc=1 (exe_sha)
+PASS  wrong fixtures rejected                              rc=1 (fixtures_sha)
+PASS  wrong run id rejected                                rc=1 (run_id)
+PASS  empty exe_sha rejected                               rc=1 (exe_sha has an empty value)
+PASS  two binaries rejected                                rc=1 (different values)
+PASS  S2 column missing is an input error                  rc=3 (missing required column)
+PASS  S4 column missing is an input error                  rc=3 (missing required column)
+PASS  S1 column missing is an input error                  rc=3 (missing required column)
+PASS  run_id column missing is an input error              rc=3 (missing required column)
+PASS  empty S2 rejected                                    rc=1 (empty S2)
+PASS  non-numeric S4 rejected                              rc=1 (S4 is not a number)
+PASS  negative S1 rejected                                 rc=1 (not a timing)
+PASS  duplicate slot rejected                              rc=1 (duplicate measurement slot)
+PASS  a repeated measurement rejected                      rc=1 (repeats every timing)
+PASS  short file rejected                                  rc=1 (expected 20)
+PASS  an empty header name is rejected                     rc=3 (blank column name)
+PASS  a duplicate header name is rejected                  rc=3 (repeats a column name)
+PASS  a missing fixture column is an input error           rc=3 (missing required column)
+PASS  R6-09 S2_noise column missing is an input error      rc=3 (missing required column)
+PASS  R6-09 S2_cpu column missing is an input error        rc=3 (missing required column)
+PASS  R6-09 init_cpu column missing is an input error      rc=3 (missing required column)
+PASS  R6-09 nsl column missing is an input error           rc=3 (missing required column)
+PASS  R6-09 a blank header name is rejected                rc=3 (blank column name)
+PASS  R6-09 nsl negative is rejected                       rc=1 (finite and non-negative)
+PASS  R6-09 ls negative is rejected                        rc=1 (finite and non-negative)
+PASS  R6-09 nsl NaN is rejected                            rc=1 (finite and non-negative)
+PASS  R6-09 ls NaN is rejected                             rc=1 (finite and non-negative)
+PASS  R6-09 nsl Inf is rejected                            rc=1 (finite and non-negative)
+PASS  R6-09 ls Inf is rejected                             rc=1 (finite and non-negative)
+PASS  M-1 a non-numeric S2_init is rejected                rc=1 (S2_init is not a number)
+PASS  M-1 a non-numeric S2_noise is rejected               rc=1 (S2_noise is not a number)
+PASS  M-1 a non-numeric S1 is rejected                     rc=1 (S1 is not a number)
+PASS  M-1 a non-numeric wall_s is rejected                 rc=1 (wall_s is not a number)
+PASS  M-1 a empty S2_init is rejected                      rc=1 (S2_init)
+PASS  M-1 a negative S2_init is rejected                   rc=1 (S2_init)
+PASS  M-1 a NaN S2_init is rejected                        rc=1 (S2_init)
+PASS  M-1 a Inf S2_init is rejected                        rc=1 (S2_init)
+PASS  M-1 a empty S2_noise is rejected                     rc=1 (S2_noise)
+PASS  M-1 a negative S2_noise is rejected                  rc=1 (S2_noise)
+PASS  M-1 a NaN S2_noise is rejected                       rc=1 (S2_noise)
+PASS  M-1 a Inf S2_noise is rejected                       rc=1 (S2_noise)
+PASS  M-1 a empty S1 is rejected                           rc=1 (S1)
+PASS  M-1 a negative S1 is rejected                        rc=1 (S1)
+PASS  M-1 a NaN S1 is rejected                             rc=1 (S1)
+PASS  M-1 a Inf S1 is rejected                             rc=1 (S1)
+PASS  M-1 a empty wall_s is rejected                       rc=1 (wall_s)
+PASS  M-1 a negative wall_s is rejected                    rc=1 (wall_s)
+PASS  M-1 a NaN wall_s is rejected                         rc=1 (wall_s)
+PASS  M-1 a Inf wall_s is rejected                         rc=1 (wall_s)
+PASS  M-1 round='abc' is rejected                          rc=1 (round is not a plain positive integer)
+PASS  M-1 round='0' is rejected                            rc=1 (round is not a plain positive integer)
+PASS  M-1 round='021' is rejected                          rc=1 (round is not a plain positive integer)
+PASS  M-1 round='999' is rejected                          rc=1 (round is 999, outside 1..20)
+PASS  M-1 pos='abc' is rejected                            rc=1 (pos is not a plain positive integer)
+PASS  M-1 pos='-5' is rejected                             rc=1 (pos is not a plain positive integer)
+PASS  M-1 pos='5' is rejected                              rc=1 (pos is 5, outside 1..4)
+PASS  M-1 pos='03' is rejected                             rc=1 (pos is not a plain positive integer)
+PASS  M-1 the audit's combined bad row is rejected         rc=1 (round is not a plain)
+PASS  M-1 wall_s a sub-10 ms value is handled as the CSV contract says rc=0
+PASS  M-1 wall_s the exact upper bound is handled as the CSV contract says rc=0
+PASS  M-1 wall_s just above the upper bound is handled as the CSV contract says rc=1 (wall_s)
+PASS  M-1 wall_s zero is handled as the CSV contract says  rc=1 (wall_s)
+PASS  M-1 wall_s a negative value is handled as the CSV contract says rc=1 (wall_s)
+PASS  M-1 CSV and provenance agree on wall_s=0.0001        csv_ok=True csv_rc=0 verify_rc=0
+PASS  M-1 CSV and provenance agree on wall_s=0.004         csv_ok=True csv_rc=0 verify_rc=0
+PASS  M-1 CSV and provenance agree on wall_s=179.999       csv_ok=True csv_rc=0 verify_rc=0
+PASS  M-1 CSV and provenance agree on wall_s=180.0         csv_ok=True csv_rc=0 verify_rc=0
+PASS  M-1 CSV and provenance agree on wall_s=180.001       csv_ok=False csv_rc=1 verify_rc=1
+PASS  M-1 a missing timeout_seconds is rejected            rc=3 ERROR: settings has no 'timeout_seconds'
+PASS  M-1 a zero timeout_seconds is rejected               rc=3 ERROR: settings 'timeout_seconds' must be an integer in 1..3600, got 0
+PASS  M-1 a bool timeout_seconds is rejected               rc=3 ERROR: settings 'timeout_seconds' must be an integer in 1..3600, got T
+PASS  M-1 a string timeout_seconds is rejected             rc=3 ERROR: settings 'timeout_seconds' must be an integer in 1..3600, got '
+PASS  M-1 a too large timeout_seconds is rejected          rc=3 ERROR: settings 'timeout_seconds' must be an integer in 1..3600, got 3
+PASS  M-1 a NaN timeout_seconds is rejected                rc=3 ERROR: settings is not valid JSON: non-finite value NaN
+PASS  M-1 a Infinity timeout_seconds is rejected           rc=3 ERROR: settings is not valid JSON: non-finite value Infinity
+PASS  M-1 settings JSON NaN is rejected                    rc=3 ERROR: settings is not valid JSON: non-finite value NaN
+PASS  M-1 settings JSON Infinity is rejected               rc=3 ERROR: settings is not valid JSON: non-finite value Infinity
+PASS  M-1 settings JSON -Infinity is rejected              rc=3 ERROR: settings is not valid JSON: non-finite value -Infinity
+PASS  a row with the wrong device hash is rejected         rc=1 (ds_sha)
+PASS  settings that are null are an input error            rc=3
+PASS  settings that are array are an input error           rc=3
+PASS  settings that are string are an input error          rc=3
+PASS  a tampered fixture is a contradiction                rc=1
+PASS  equal S2/S4 with other differences is accepted       rc=0 (provenance   : OK)
+PASS  A-01 one required fixture missing                    rc=3 ERROR: settings fixtures are not usable - the fixture definition is mi
+PASS  A-01 every fixture missing                           rc=3 ERROR: settings fixtures are not usable - fixtures must not be empty
+PASS  A-01 fixtures is null                                rc=3 ERROR: settings fixtures are not usable - fixtures must be an object o
+PASS  A-01 fixtures is an array                            rc=3 ERROR: settings fixtures are not usable - fixtures must be an object o
+PASS  A-01 fixtures is a string                            rc=3 ERROR: settings fixtures are not usable - fixtures must be an object o
+PASS  A-01 fixtures_dir is null                            rc=3 ERROR: settings 'fixtures_dir' must be a non-empty string, got None
+PASS  A-01 fixtures_dir is number                          rc=3 ERROR: settings 'fixtures_dir' must be a non-empty string, got 5
+PASS  A-01 fixtures_dir is empty                           rc=3 ERROR: settings 'fixtures_dir' must be a non-empty string, got ''
+PASS  A-01 a fixture hash is a number                      rc=3 ERROR: settings fixtures are not usable - fixture learned_state.xml mu
+PASS  A-01 a fixture hash is too short                     rc=3 ERROR: settings fixtures are not usable - fixture learned_state.xml mu
+PASS  A-01 a fixture hash is not lowercase hex             rc=3 ERROR: settings fixtures are not usable - fixture learned_state.xml mu
+PASS  A-01 a non-UTF-8 settings file is an input error     rc=3
+PASS  A-01 a missing settings file is an input error       rc=3
+PASS  A-01 a fixture that is not a file is an input error  rc=3
+PASS  A-01 a failing fixture hash is an input error        code=3 uncaught=None ERROR: cannot hash the fixture C:\Users\user\AppDa
+PASS  missing CSV is an input error                        rc=3
+PASS  missing settings is an input error                   rc=3
+PASS  invalid settings JSON is an input error              rc=3
+PASS  settings without fixtures is an input error          rc=3
+PASS  an extra field is refused                            rc=3 (fields, header has)
+PASS  a missing field is refused                           rc=3 (fields, header has)
+PASS  settings rejected: fixtures is a list                rc=3
+PASS  settings rejected: a fixture hash is short           rc=3
+PASS  settings rejected: exe is not a string               rc=3
+PASS  settings rejected: rounds is a string                rc=3
+PASS  settings rejected: rounds is a bool                  rc=3
+==============================================================================
+111 case(s), 0 failure(s)
