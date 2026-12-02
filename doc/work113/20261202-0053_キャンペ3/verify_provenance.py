@@ -64,17 +64,11 @@ REQUIRED_NUMERIC = tuple(c for c in REQUIRED_COLUMNS
                          and c != "cond")
 
 # The same value contract campaign3.validate_csv applies to each numeric column.
-# Keeping the two in step is the point: a CSV that the runner would refuse must
-# not be certified here. The sets are taken from campaign3 so a change there
-# cannot silently leave this script behind.
+# The zero-allowed sets are taken from campaign3, and wall_s uses
+# campaign3.wall_seconds_acceptable, so a change there cannot leave this script
+# silently behind.
 ZERO_ALLOWED = campaign3.ZERO_ALLOWED
 CPU_FIELDS = campaign3.CPU_FIELDS
-NON_NEGATIVE = ("nsl", "ls", "S2_cpu", "init_cpu") + tuple(sorted(ZERO_ALLOWED))
-STRICTLY_POSITIVE = tuple(c for c in SIGNATURE_COLUMNS
-                          if c not in NON_NEGATIVE and c not in TIMING_COLUMNS)
-# wall_s is not part of the signature; it follows the producer's own contract.
-STRICTLY_POSITIVE = STRICTLY_POSITIVE + ("wall_s",)
-# round / pos are integers with an upper bound, checked separately.
 
 
 def _reject_constant(name):
@@ -104,7 +98,7 @@ def _parse_positive_int(raw, low, high):
     return value, None
 
 
-def _check_numbers(row, n, problems, rounds):
+def _check_numbers(row, n, problems, rounds, timeout_seconds):
     """Every numeric cell, with the same contract the runner validates."""
     for column in REQUIRED_NUMERIC:
         raw = (row.get(column) or "").strip()
@@ -121,7 +115,14 @@ def _check_numbers(row, n, problems, rounds):
         if error:
             problems.append("row %d %s %s" % (n, column, error))
             continue
-        if column in ("nsl", "ls"):
+        if column == "wall_s":
+            # The producer's own contract, not a second copy of the bounds.
+            if not campaign3.wall_seconds_acceptable(value, timeout_seconds):
+                problems.append(
+                    "row %d has wall_s=%r, outside (0, %.1f] for a %ss timeout"
+                    % (n, raw, campaign3.wall_upper_bound(timeout_seconds),
+                       timeout_seconds))
+        elif column in ("nsl", "ls"):
             if value < 0.0:
                 problems.append("row %d has %s=%r; a fixture size must be "
                                 "finite and non-negative" % (n, column, raw))
@@ -182,7 +183,10 @@ def main():
 
     try:
         with io.open(args.settings, encoding="utf-8") as fh:
-            s = json.load(fh)
+            # Python's JSON parser accepts NaN / Infinity / -Infinity by
+            # default. A measurement setting must be a real number, so these are
+            # rejected during parsing rather than after the fact.
+            s = json.load(fh, parse_constant=_reject_constant)
     except OSError as exc:
         unusable("settings cannot be read (%s): %s" % (args.settings, exc))
     except UnicodeDecodeError as exc:
@@ -191,7 +195,8 @@ def main():
         unusable("settings is not valid JSON: %s" % exc)
     if not isinstance(s, dict):
         unusable("settings must be a JSON object, got %s" % type(s).__name__)
-    for key in ("campaign_id", "exe", "fixtures", "rounds", "fixtures_dir"):
+    for key in ("campaign_id", "exe", "fixtures", "rounds", "fixtures_dir",
+                "timeout_seconds"):
         if key not in s:
             unusable("settings has no %r" % key)
 
@@ -215,6 +220,12 @@ def main():
             or s["rounds"] <= 0:
         unusable("settings 'rounds' must be a positive integer, got %r"
                  % (s["rounds"],))
+
+    timeout = s.get("timeout_seconds")
+    if isinstance(timeout, bool) or not isinstance(timeout, int) \
+            or not 1 <= timeout <= 3600:
+        unusable("settings 'timeout_seconds' must be an integer in 1..3600, "
+                 "got %r" % (timeout,))
 
     if not os.path.isfile(s["exe"]):
         unusable("measurement binary is gone: %s" % s["exe"])
@@ -313,7 +324,7 @@ def main():
     #    columns must be positive (or non-negative where the runner allows 0),
     #    round/pos must be plain integers in range, and NaN/Inf/text is refused.
     for n, r in enumerate(rows, 2):
-        _check_numbers(r, n, problems, s["rounds"])
+        _check_numbers(r, n, problems, s["rounds"], timeout)
 
     # 3. shape: per-condition counts, unique slots, no repeated measurement
     counts = {cond: 0 for cond in CONDITIONS}

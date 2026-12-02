@@ -120,14 +120,18 @@ def load(path):
 
     data = {}
     provenance = {key: set() for key in PROVENANCE}
-    unknown = sorted({(r.get("cond") or "").strip() for r in rows} - set(CONDITIONS))
+    # The same exact value is used for the unknown-condition check and for the
+    # row selection below. No whitespace normalisation: " E0 " is not "E0",
+    # and accepting it here while the selection ignored it would report the
+    # wrong reason (a short condition instead of the bad value).
+    raw_conds = [r.get("cond") for r in rows]
+    unknown = sorted({c for c in raw_conds if c not in CONDITIONS},
+                     key=lambda c: (c is None, str(c)))
     if unknown:
-        # A row whose condition is not part of the campaign is not ignored:
-        # ignoring it would let a mislabelled row shrink a condition's sample
-        # without changing the verdict.
         unusable("%s: unknown condition(s) in the data: %s"
                  % (path, ", ".join(repr(c) for c in unknown)))
     for cond in CONDITIONS:
+        # Exact match, deliberately without .strip(): see the check above.
         selected = [r for r in rows if r.get("cond") == cond]
         if len(selected) != ROWS_PER_CONDITION:
             unusable("%s: %s has %d rows, expected %d"

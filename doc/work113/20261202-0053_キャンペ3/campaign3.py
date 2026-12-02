@@ -1018,7 +1018,8 @@ def _publish_exclusive(tmp_path, out_path):
                     % (out_path, link_error, tmp_path, exc))
             try:
                 fd = os.open(out_path,
-                             os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_BINARY,
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                             | getattr(os, "O_BINARY", 0),
                              0o666)
             except FileExistsError:
                 raise SettingsError(
@@ -1030,8 +1031,49 @@ def _publish_exclusive(tmp_path, out_path):
                     "could not publish the CSV as %s: hard link failed (%s), and "
                     "an exclusive create also failed (%s). The completed rows "
                     "remain at %s" % (out_path, link_error, exc, tmp_path))
-            # fd is owned by dst only once fdopen succeeds.
-            dst = os.fdopen(fd, "wb")
+            # fd is owned by dst only once fdopen succeeds. If fdopen itself
+            # fails, close fd here and remove the empty file it created: leaving
+            # it would make the next attempt fail with FileExistsError.
+            try:
+                dst = os.fdopen(fd, "wb")
+            except BaseException as exc:
+                # fdopen may have closed the descriptor itself while unwinding.
+                # fstat tells the two cases apart, so a descriptor that was
+                # already released is not closed twice.
+                already_closed = False
+                try:
+                    os.fstat(fd)
+                except OSError:
+                    already_closed = True
+                if not already_closed:
+                    try:
+                        os.close(fd)
+                    except OSError as close_exc:
+                        cleanup_problem = ("closing the unfinished %s failed (%s)"
+                                           % (out_path, close_exc))
+                fd = None
+                try:
+                    os.unlink(out_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as unlink_exc:
+                    cleanup_problem = ((cleanup_problem + "; ")
+                                       if cleanup_problem else "") + \
+                        ("the unfinished %s could not be removed (%s)"
+                         % (out_path, unlink_exc))
+                detail = ("could not publish the CSV as %s: the destination "
+                          "could not be opened for writing (%s) after the hard "
+                          "link was unavailable. The completed rows remain at %s"
+                          % (out_path, exc, tmp_path))
+                if cleanup_problem:
+                    detail += "; " + cleanup_problem
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    if hasattr(exc, "add_note"):
+                        exc.add_note(detail)
+                    else:
+                        setattr(exc, "cleanup_error", detail)
+                    raise
+                raise SettingsError(detail) from exc
             fd = None
             try:
                 while True:

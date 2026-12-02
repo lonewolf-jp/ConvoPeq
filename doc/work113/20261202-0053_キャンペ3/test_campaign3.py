@@ -548,6 +548,53 @@ def main():
                 campaign3.os.fsync = real_fsync
             os.unlink(tmp)
 
+        # 5b. P0: os.fdopen itself fails. The descriptor and the empty final
+        #     file must both be released, or the next publish hits EEXIST.
+        case = os.path.join(h1, "fdopen")
+        os.makedirs(case)
+        tmp = os.path.join(case, "rows.tmp")
+        out = os.path.join(case, "rows.csv")
+        io.open(tmp, "w", encoding="utf-8").write("rows")
+        real_fdopen = os.fdopen
+        captured = {}
+        def fdopen_fails(fd, mode):
+            captured["fd"] = fd
+            raise OSError("descriptor cannot be wrapped")
+        campaign3.os.fdopen = fdopen_fails
+        try:
+            campaign3._publish_exclusive(tmp, out)
+            record("P0 an os.fdopen failure stops the publish", False,
+                   "no error")
+        except (campaign3.SettingsError, OSError) as exc:
+            # The pre-fix code lets the raw OSError escape; catching it here
+            # keeps the failure a recorded result instead of aborting the suite.
+            fd_closed = False
+            if "fd" in captured:
+                try:
+                    os.fstat(captured["fd"])
+                except OSError:
+                    # Any error here means the descriptor is no longer usable;
+                    # the OS no longer associates it with an open file.
+                    fd_closed = True
+            record("P0 an os.fdopen failure stops the publish",
+                   isinstance(exc, campaign3.SettingsError)
+                   and "could not be opened for writing" in str(exc)
+                   and not os.path.exists(out)
+                   and fd_closed
+                   and io.open(tmp, encoding="utf-8").read() == "rows",
+                   "%s | out=%s fd_closed=%s"
+                   % (str(exc)[:60], os.path.exists(out), fd_closed))
+        finally:
+            campaign3.os.fdopen = real_fdopen
+        try:
+            campaign3._publish_exclusive(tmp, out)
+            record("P0 a retry after an os.fdopen failure publishes",
+                   io.open(out, encoding="utf-8").read() == "rows"
+                   and not os.path.exists(tmp), "published")
+        except campaign3.SettingsError as exc:
+            record("P0 a retry after an os.fdopen failure publishes", False,
+                   str(exc)[:80])
+
         # 6-8. KeyboardInterrupt, SystemExit and a plain exception during the
         #      copy: the first two keep their type, all three leave no final
         #      file and no open handle.
@@ -614,6 +661,13 @@ def main():
         campaign3.os.link = real_link
         campaign3.os.open = real_osopen
         campaign3.io.open = real_open
+
+    # 11b. O_BINARY is optional: the code must not assume a Windows-only name.
+    source = io.open(os.path.join(HERE, "campaign3.py"), encoding="utf-8").read()
+    record("O_BINARY is read with a portable fallback",
+           'getattr(os, "O_BINARY", 0)' in source
+           and "os.O_BINARY" not in source.replace(
+               'getattr(os, "O_BINARY", 0)', ""), "")
 
     # 12. The message names the same .incomplete path do_run keeps.
     case = os.path.join(h1, "message")

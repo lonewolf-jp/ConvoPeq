@@ -127,7 +127,6 @@ class CloseFailure(JobError):
     def __init__(self, message, exit_code=None):
         super().__init__(message)
         self.exit_code = exit_code
-    """The job object could not be created, configured or used."""
 
 
 class _IO_COUNTERS(ctypes.Structure):

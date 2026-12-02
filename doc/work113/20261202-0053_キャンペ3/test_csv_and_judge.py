@@ -369,6 +369,22 @@ def main():
     record("L-1 a row with an unknown cond is rejected",
            rc == 3 and "unknown condition" in err, "rc=%d" % rc)
 
+    # L-1: the unknown-condition check and the row selection use the same exact
+    # value. A padded " E0 " must be rejected as unknown, not silently skipped
+    # and reported as a short condition.
+    padded = list(good)
+    padded[1] = padded[1].replace(",E0,", ", E0 ,", 1)
+    rc, out, err = judge(write_case("l1-padded-cond.csv", padded))
+    record("L-1 a padded condition is rejected as unknown",
+           rc == 3 and "unknown condition" in err and "' E0 '" in err,
+           "rc=%d %s" % (rc, err.strip()[:80]))
+
+    empty_cond = list(good)
+    empty_cond[1] = empty_cond[1].replace(",E0,", ",,", 1)
+    rc, out, err = judge(write_case("l1-empty-cond.csv", empty_cond))
+    record("L-1 an empty condition is rejected",
+           rc == 3 and "unknown condition" in err, "rc=%d" % rc)
+
     # L-1: nested evidence (test-logs/smoke/...) is part of the record
     env_source = io.open(os.path.join(HERE, "record_environment.py"),
                          encoding="utf-8").read()

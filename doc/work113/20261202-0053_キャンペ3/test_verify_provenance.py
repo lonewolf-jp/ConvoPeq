@@ -261,6 +261,73 @@ def main():
     expect("M-1 the audit's combined bad row is rejected",
            write_csv("m1-audit.csv", audit_bad), 1, "round is not a plain")
 
+    # ---- M-1: wall_s uses the same upper bound as validate_csv
+    timeout = 120
+    upper = campaign3.wall_upper_bound(timeout)
+    for value, label, wanted in (
+            (0.004, "a sub-10 ms value", 0),
+            (upper, "the exact upper bound", 0),
+            (upper + 0.001, "just above the upper bound", 1),
+            (0.0, "zero", 1),
+            (-1.0, "a negative value", 1)):
+        path = write_csv("m1-wall-%s.csv" % label.replace(" ", "-").replace(".", "_"),
+                         patch(good, 1, "wall_s", repr(value)))
+        expect("M-1 wall_s %s is handled as the CSV contract says" % label,
+               path, wanted, None if wanted == 0 else "wall_s")
+
+    # provenance and CSV validation must agree at the boundary
+    for index, value in enumerate((0.0001, 0.004, upper - 0.001, upper,
+                                   upper + 0.001)):
+        path = write_csv("m1-wall-agree-%d.csv" % index,
+                         patch(good, 1, "wall_s", repr(value)))
+        csv_ok = campaign3.wall_seconds_acceptable(value, timeout)
+        try:
+            campaign3.validate_csv(path, 20, FIXTURE_MAP, timeout)
+            csv_rc = 0
+        except campaign3.SettingsError:
+            csv_rc = 1
+        rc, out, err = verify(path)
+        verify_ok = rc == 0
+        record("M-1 CSV and provenance agree on wall_s=%r" % value,
+               verify_ok == csv_ok and (csv_rc == 0) == csv_ok,
+               "csv_ok=%s csv_rc=%d verify_rc=%d" % (csv_ok, csv_rc, rc))
+
+    # settings timeout_seconds is required and must be a usable integer
+    for label, mutate in (
+            ("missing", lambda d: d.pop("timeout_seconds")),
+            ("zero", lambda d: d.update({"timeout_seconds": 0})),
+            ("bool", lambda d: d.update({"timeout_seconds": True})),
+            ("string", lambda d: d.update({"timeout_seconds": "120"})),
+            ("too large", lambda d: d.update({"timeout_seconds": 3601})),
+            ("NaN", lambda d: d.update({"timeout_seconds": float("nan")})),
+            ("Infinity", lambda d: d.update({"timeout_seconds": float("inf")}))):
+        s2 = json.loads(json.dumps(s))
+        mutate(s2)
+        path = os.path.join(SANDBOX, "m1-timeout-%s.json"
+                            % label.replace(" ", "-"))
+        io.open(path, "w", encoding="utf-8", newline="\n").write(
+            json.dumps(s2, ensure_ascii=False, indent=1))
+        rc, out, err = verify(p, settings=path)
+        # NaN / Infinity are rejected by the JSON parser before the key is
+        # validated, so accept either message as a rejection reason.
+        named = "timeout_seconds" in err or "not valid JSON" in err
+        record("M-1 a %s timeout_seconds is rejected" % label,
+               rc == 3 and named and "Traceback" not in err,
+               "rc=%d %s" % (rc, err.strip()[:70]))
+
+    # JSON constants are rejected during parsing, not accepted as floats
+    for label, token in (("NaN", "NaN"), ("Infinity", "Infinity"),
+                         ("-Infinity", "-Infinity")):
+        text = io.open(SETTINGS, encoding="utf-8").read()
+        text = text.replace('"rounds": %d' % s["rounds"],
+                            '"rounds": %d, "probe": %s' % (s["rounds"], token), 1)
+        path = os.path.join(SANDBOX, "m1-json-%s.json" % label)
+        io.open(path, "w", encoding="utf-8", newline="\n").write(text)
+        rc, out, err = verify(p, settings=path)
+        record("M-1 settings JSON %s is rejected" % label,
+               rc == 3 and "not valid JSON" in err and "Traceback" not in err,
+               "rc=%d %s" % (rc, err.strip()[:80]))
+
     # ---- per-row fixture columns are checked against the files
     expect("a row with the wrong device hash is rejected",
            write_csv("row-ds.csv", patch(good, 1, "ds_sha", "ffffffffffffffff")),
