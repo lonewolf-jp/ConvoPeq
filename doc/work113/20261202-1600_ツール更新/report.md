@@ -126,7 +126,7 @@ skill は 4 つのプラットフォームで同期した。
 | --- | --- |
 | `graphify --version` | `graphify 0.9.124`、警告なし（4 プラットフォーム同期後） |
 | `graphify check-update .` | 終了コード 0、codex / claude の skill を 0.9.124 へ更新 |
-| `graphify update .` | 78,124 ノード / 109,791 エッジ / 3,328 コミュニティ。約 6 分 |
+| `graphify update .` | 78,143 ノード / 109,809 エッジ / 3,198 コミュニティ。約 1 分（2 回目） |
 | `graphify diagnose multigraph --json` | `dangling_endpoint_edges=0`、`exact_duplicate_edges=0`、`self_loop_edges=41`、`post_build_error=""` |
 | `graphify query` | BFS/DFS とも応答。depth と budget の案内が新しい形式 |
 | `graphify god-nodes --top 3` | 応答（1 位は Intel oneAPI マニュアル、2 位 AudioEngine 719 エッジ） |
@@ -135,7 +135,7 @@ skill は 4 つのプラットフォームで同期した。
 | `graphify affected <node id>` | 逆依存を返す |
 | `graphify global list` / `hook status` | 正常（global は空、hook は未導入のまま） |
 
-グラフは 74,303 → 78,124 ノード、102,847 → 109,791 エッジに増えた。`graph_stats` の `Built at commit` は `983e01c5`（セッションの HEAD）と一致する。増分は未コミット文書の取り込みが主で、C++ の再抽出ではない。
+グラフは 74,303 → 78,143 ノード、102,847 → 109,809 エッジに増えた。`graph_stats` の `Built at commit` は `1e49f70e`（セッションの HEAD）と一致する。増分は未コミット文書の取り込みが主で、C++ の再抽出ではない。0.9.124 直後の 1 回目は 78,124 / 109,791 / 3,328 だった。
 
 ### 4-2. MCP
 
@@ -143,7 +143,7 @@ skill は 4 つのプラットフォームで同期した。
 | --- | --- |
 | `graphify-mcp.exe --transport stdio`（直接） | `serverInfo 0.9.124`、13 ツール |
 | `nowin.py` 経由（opencode の設定と同じコマンド） | 13 ツール（`affected` / `get_community` / `get_neighbors` / `get_node` / `get_pr_impact` / `get_section` / `god_nodes` / `graph_stats` / `import_cycles` / `list_prs` / `query_graph` / `shortest_path` / `triage_prs`） |
-| `graph_stats` 呼び出し | `Nodes: 78124 / Edges: 109791 / Communities: 3328`、`Built at commit: 983e01c5 (matches HEAD)` |
+| `graph_stats` 呼び出し | `Nodes: 78143 / Edges: 109809 / Communities: 3198`、`Built at commit: 1e49f70e (matches HEAD)` |
 | `query_graph` 呼び出し | 6 ノードを返す（budget 200） |
 | `import_cycles` 呼び出し | 循環なし |
 

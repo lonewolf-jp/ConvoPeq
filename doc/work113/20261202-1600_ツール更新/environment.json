@@ -36,11 +36,16 @@
    ".copilot/skills/graphify": "0.9.124"
   },
   "graph": {
-   "nodes": 78124,
-   "edges": 109791,
-   "communities": 3328,
-   "graph_json_bytes": 83067777,
-   "built_commit": "983e01c5aad5e6b8dbe4a1e2e8a2f46a8213aa49"
+   "nodes": 78143,
+   "edges": 109809,
+   "communities": 3198,
+   "graph_json_bytes": 83095464,
+   "built_commit": "1e49f70ec16f1b354fde37165de195ed3c4dd40d",
+   "first_build_after_upgrade": {
+    "nodes": 78124,
+    "edges": 109791,
+    "communities": 3328
+   }
   },
   "mcp_tools": 13
  },
@@ -61,7 +66,11 @@
   "cli-smoke-b.log": {
    "bytes": 12799,
    "sha256": "19d682a5050cf4e8b9911c63d6d93a335bf8751cd09909fdacf687f9a98ecc6d"
+  },
+  "graphify-update-2.log": {
+   "bytes": 1052,
+   "sha256": "27cd552ab8888a07153c63c858e55704918ab7f54460d5a643ada204b0d79139"
   }
  },
- "report_sha256": "726340241d8c68e88c5dc13d0862930b2d1fc81028886f971601489f38c00859"
+ "report_sha256": "c368297bc8ece7126a32c6458e9f63d0acd44e0527345857de9b6a156833b119"
 }
