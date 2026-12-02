@@ -1170,7 +1170,7 @@ R 実装は主作業元に無く、隔離ツリー `%TEMP%\ConvoPeq-Phase5-IRFix
   終了コードと生成物に影響しない。
 - 新規の `build-icx` では build-identity ゲートは初回構成時に刻印を書くだけで停止しない。
   既存の別ツリーを使い回すと `compiler_path` の表記差で停止し得る（`clean` で作り直す）。
-- 実測（main `6feb87ef`）: 145/146 ステップ、約 8.5 分、`ConvoPeq.exe` 49,122,816 B、
+- 実測（main `6feb87ef`）: 表示上 145/146 で `[SUCCESS]`、約 8.5 分、`ConvoPeq.exe` 49,122,816 B、
   エラー 0、icx の警告 9 種 414 行。警告の内訳は `-Wbitwise-instead-of-logical` 243、
   `-Wreorder-ctor` 73、`-Winconsistent-missing-override` 71、`-Wmicrosoft-unqualified-friend` 12、
   `-Wunused-*` 14、`-Wsign-compare` 1。
