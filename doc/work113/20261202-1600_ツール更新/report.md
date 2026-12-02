@@ -127,7 +127,7 @@ skill は 4 つのプラットフォームで同期した。
 | `graphify --version` | `graphify 0.9.124`、警告なし（4 プラットフォーム同期後） |
 | `graphify check-update .` | 終了コード 0、codex / claude の skill を 0.9.124 へ更新 |
 | `graphify update .` | 78,143 ノード / 109,809 エッジ / 3,198 コミュニティ。約 1 分（2 回目） |
-| `graphify diagnose multigraph --json` | `dangling_endpoint_edges=0`、`exact_duplicate_edges=0`、`self_loop_edges=41`、`post_build_error=""` |
+| `graphify diagnose multigraph --json` | 78,143 ノード / 109,809 エッジ。`dangling_endpoint_edges=0`、`exact_duplicate_edges=0`、`self_loop_edges=41`、`post_build_error=""` |
 | `graphify query` | BFS/DFS とも応答。depth と budget の案内が新しい形式 |
 | `graphify god-nodes --top 3` | 応答（1 位は Intel oneAPI マニュアル、2 位 AudioEngine 719 エッジ） |
 | `graphify cycles` | `No circular import dependencies detected.` |
