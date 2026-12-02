@@ -310,7 +310,8 @@ def _probe_writable(path):
 
     os.access(path, os.W_OK) on Windows only looks at the read-only attribute;
     an ACL that denies write still returns True. A real create is the only
-    reliable check. The probe is deleted at once, so no lasting file is left.
+    reliable check. This writes, so it is used only by --run (create_dirs=True),
+    never by --check or --dry-run.
     """
     try:
         probe = tempfile.NamedTemporaryFile(dir=path, prefix=".c3-write-",
@@ -322,35 +323,32 @@ def _probe_writable(path):
 
 
 def _require_writable_location(path, what):
-    """A directory that exists or whose nearest ancestor is writable.
+    """Structural check for a path that --check / --dry-run must not create.
 
-    Read-only modes use this instead of creating the directory: `--check` and
-    `--dry-run` leave no new directory or record behind. On Windows an existing
-    directory is probed with a temporary file that is removed immediately,
-    because os.access does not reflect an ACL that denies write.
+    This function performs no write. It checks that an existing path is a
+    directory, or that the nearest existing ancestor is a directory and, on
+    POSIX, that the current user may write there (os.access consults the real
+    permission bits there).
+
+    On Windows os.access does not reflect an ACL, and there is no reliable
+    read-only way to evaluate the ACL of the current token. A real probe would
+    create a file, which the read-only contract forbids, so on Windows this
+    check is structural only and the probe runs at the start of --run. A Windows
+    directory that looks writable here can still fail when --run probes it; that
+    failure is reported before the first measurement.
     """
     if os.path.exists(path):
         if not os.path.isdir(path):
             raise SettingsError("cannot create the %s path: %s is not a "
                                 "directory" % (what, path))
-        if os.name == "nt":
-            problem = _probe_writable(path)
-            if problem is not None:
-                raise SettingsError("the %s path is not writable by this "
-                                    "account: %s (%s)" % (what, path, problem))
+        if os.name != "nt" and not os.access(path, os.W_OK):
+            raise SettingsError("the %s path is not writable: %s" % (what, path))
         return
     ancestor = _existing_ancestor(os.path.dirname(os.path.abspath(path)) or ".")
     if ancestor is None or not os.path.isdir(ancestor):
         raise SettingsError("cannot create the %s path: no directory holds %s"
                             % (what, path))
-    if os.name == "nt":
-        problem = _probe_writable(ancestor)
-        if problem is not None:
-            raise SettingsError("the %s path is not writable by this account: "
-                                "%s (nearest existing directory %s: %s)"
-                                % (what, path, ancestor, problem))
-        return
-    if not os.access(ancestor, os.W_OK):
+    if os.name != "nt" and not os.access(ancestor, os.W_OK):
         raise SettingsError("the %s path is not writable: %s (nearest existing "
                             "directory %s)" % (what, path, ancestor))
 
@@ -359,8 +357,13 @@ def verify_inputs(s, *, require_output_absent, create_dirs=False):
     """Every precondition, checked before a single measurement runs.
 
     create_dirs=False is the read-only contract for --check and --dry-run: no
-    directory, no probe file, no trace is created. create_dirs=True is used by
-    do_run, which is about to write there anyway.
+    directory, file, probe or trace is created, and no timestamp is touched.
+    Only structural checks and read-only reads (hashing inputs) happen there.
+
+    create_dirs=True is used by do_run before the first measurement. It creates
+    the working directories and probes each directory with a temporary file, so
+    a Windows ACL that denies write is discovered before measuring. That write
+    is part of --run, not of --check / --dry-run.
     """
     if not os.path.isfile(s["exe"]):
         raise SettingsError("measurement binary not found: %s" % s["exe"])
@@ -651,15 +654,22 @@ def run_measured(cmd, env, timeout_seconds, cond, round_idx, pos):
     instruction, and only then resumed (see win_job). A timeout terminates the
     job; taskkill is not used and not needed. If the job cannot be established
     the child is never started, so no measurement is taken without containment.
+
+    Outcome classes are kept apart in the message:
+
+      * the measurement ran and only a CloseHandle failed: the exit code is
+        still returned, and the close failure is reported on stderr as a
+        cleanup warning. It does not turn a completed measurement into a
+        failure, because the measured process did finish and its code was read.
+      * the measurement failed (timeout, containment, start): MeasurementError,
+        with any close failure named in the message and chained as the cause.
     """
     close_sink = []
 
     def close_suffix():
         if not close_sink:
             return ""
-        return ("; %d handle(s) also failed to close: %s"
-                % (len(close_sink),
-                   ", ".join(str(f.get("what")) for f in close_sink)))
+        return "; " + win_job._close_detail(close_sink)
 
     def note_suffix(exc):
         notes = " ".join(getattr(exc, "__notes__", []) or [])
@@ -669,10 +679,16 @@ def run_measured(cmd, env, timeout_seconds, cond, round_idx, pos):
         returncode = win_job.spawn_in_job(cmd, env, timeout_seconds,
                                           close_sink=close_sink)
         if close_sink:
-            raise win_job.JobError(
-                "%d handle(s) could not be closed after the measurement"
-                % len(close_sink))
+            print("WARNING: the measurement finished (rc=%d) but %s"
+                  % (returncode, win_job._close_detail(close_sink)),
+                  file=sys.stderr)
         return returncode
+    except win_job.CloseFailure as exc:
+        # The child ran to completion and its exit code was read; only the
+        # handles leaked. That is a cleanup defect, not a failed measurement.
+        print("WARNING: the measurement finished (rc=%s) but %s"
+              % (exc.exit_code, exc), file=sys.stderr)
+        return exc.exit_code
     except TimeoutError as exc:
         raise MeasurementError(
             "measurement timed out after %ss (cond=%s round=%d pos=%d). "
@@ -961,11 +977,21 @@ def _publish_exclusive(tmp_path, out_path):
 
     os.replace would silently replace a CSV that appeared while the campaign
     was running. A hard link fails with FileExistsError instead, and the link is
-    atomic. If the filesystem cannot hard-link (FAT, some network shares), the
-    fallback creates the destination with O_EXCL and copies the bytes into it:
-    the no-overwrite rule still holds, but the published file becomes visible
-    while it is being copied, so that path is not atomic. Any other failure
-    leaves the completed rows in tmp_path and says so.
+    atomic.
+
+    If the filesystem cannot hard-link (FAT, some network shares), the fallback
+    creates the destination with O_EXCL and copies the bytes into it. The
+    no-overwrite rule still holds, but the published file becomes visible while
+    it is being copied, so that path is not atomic. The destination is opened
+    only after the source is open: on every failure the destination handle is
+    closed before it is removed (Windows cannot delete an open file), and the
+    final name is never left as a truncated or 0-byte file. KeyboardInterrupt and
+    SystemExit are re-raised unchanged; their failure to clean up is attached to
+    them rather than replacing them.
+
+    A failure leaves the completed rows in tmp_path and says so. The message
+    names the same path that do_run preserves, so the text and the kept file
+    agree.
     """
     try:
         os.link(tmp_path, out_path)
@@ -973,25 +999,41 @@ def _publish_exclusive(tmp_path, out_path):
     except FileExistsError:
         raise SettingsError(
             "the output CSV appeared while the campaign was running: %s\n"
-            "It was not overwritten. The completed rows remain in %s"
+            "It was not overwritten. The completed rows remain at %s"
             % (out_path, tmp_path))
     except OSError as link_error:
-        # Hard links are not available on every filesystem. Fall back to an
-        # exclusive create, which still refuses to overwrite.
+        src = None
+        fd = None
+        dst = None
+        cleanup_problem = None
         try:
-            fd = os.open(out_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
-        except FileExistsError:
-            raise SettingsError(
-                "the output CSV appeared while the campaign was running: %s\n"
-                "It was not overwritten. The completed rows remain in %s"
-                % (out_path, tmp_path))
-        except OSError as exc:
-            raise SettingsError(
-                "could not publish the CSV as %s: hard link failed (%s), and "
-                "an exclusive create also failed (%s). The completed rows "
-                "remain in %s" % (out_path, link_error, exc, tmp_path))
-        try:
-            with io.open(tmp_path, "rb") as src, os.fdopen(fd, "wb") as dst:
+            # Open the source before creating the destination: a failure here
+            # cannot leave an empty file under the final name.
+            try:
+                src = io.open(tmp_path, "rb")
+            except OSError as exc:
+                raise SettingsError(
+                    "could not publish the CSV as %s: hard link failed (%s) and "
+                    "the completed rows at %s cannot be read (%s)"
+                    % (out_path, link_error, tmp_path, exc))
+            try:
+                fd = os.open(out_path,
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_BINARY,
+                             0o666)
+            except FileExistsError:
+                raise SettingsError(
+                    "the output CSV appeared while the campaign was running: %s\n"
+                    "It was not overwritten. The completed rows remain at %s"
+                    % (out_path, tmp_path))
+            except OSError as exc:
+                raise SettingsError(
+                    "could not publish the CSV as %s: hard link failed (%s), and "
+                    "an exclusive create also failed (%s). The completed rows "
+                    "remain at %s" % (out_path, link_error, exc, tmp_path))
+            # fd is owned by dst only once fdopen succeeds.
+            dst = os.fdopen(fd, "wb")
+            fd = None
+            try:
                 while True:
                     chunk = src.read(1024 * 1024)
                     if not chunk:
@@ -999,20 +1041,66 @@ def _publish_exclusive(tmp_path, out_path):
                     dst.write(chunk)
                 dst.flush()
                 os.fsync(dst.fileno())
-        except BaseException as exc:
-            # Do not leave a truncated file under the final name.
-            try:
-                os.unlink(out_path)
-            except OSError:
-                pass
-            raise SettingsError(
-                "could not publish the CSV as %s: the copy failed (%s) after "
-                "the hard link was unavailable. The completed rows remain in %s"
-                % (out_path, exc, tmp_path))
+                # A close-time failure is still a publish failure, so close
+                # here rather than leaving it to the cleanup block.
+                dst.close()
+                dst = None
+            except BaseException as exc:
+                if dst is not None:
+                    try:
+                        dst.close()
+                    except OSError as close_exc:
+                        cleanup_problem = ("closing the unfinished %s failed (%s)"
+                                           % (out_path, close_exc))
+                    dst = None
+                # Close first: Windows refuses to delete an open file.
+                try:
+                    os.unlink(out_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as unlink_exc:
+                    cleanup_problem = ((cleanup_problem + "; ")
+                                       if cleanup_problem else "") + \
+                        ("the unfinished %s could not be removed (%s)"
+                         % (out_path, unlink_exc))
+                detail = ("could not publish the CSV as %s: the copy failed (%s) "
+                          "after the hard link was unavailable. The completed "
+                          "rows remain at %s" % (out_path, exc, tmp_path))
+                if cleanup_problem:
+                    detail += "; " + cleanup_problem
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    # Keep the interrupt's type: it must not become a
+                    # SettingsError. What could not be cleaned up is attached.
+                    if hasattr(exc, "add_note"):
+                        exc.add_note(detail)
+                    else:
+                        setattr(exc, "cleanup_error", detail)
+                    raise
+                if isinstance(exc, SettingsError):
+                    raise SettingsError("%s; %s" % (str(exc), detail)) from exc
+                raise SettingsError(detail) from exc
+        finally:
+            if dst is not None:
+                try:
+                    dst.close()
+                except OSError:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if src is not None:
+                try:
+                    src.close()
+                except OSError:
+                    pass
         linked = False
 
     try:
         os.unlink(tmp_path)
+    except FileNotFoundError:
+        pass
     except OSError as exc:
         print("WARNING: the CSV is published by %s, but the temporary name %s "
               "could not be removed: %s"

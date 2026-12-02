@@ -255,6 +255,58 @@ def main():
            % (rc, os.path.exists(newdir), os.path.exists(fresh_work),
               os.path.exists(fresh_app)))
 
+    # ---- H-2: --check / --dry-run leave every existing entry unchanged
+    def tree_state(root):
+        state = []
+        for base, dirs, files in os.walk(root):
+            for name in sorted(files):
+                full = os.path.join(base, name)
+                info = os.stat(full)
+                state.append((os.path.relpath(full, root).lower(),
+                              info.st_size, int(info.st_mtime_ns)))
+            for name in sorted(dirs):
+                full = os.path.join(base, name)
+                info = os.stat(full)
+                state.append((os.path.relpath(full, root).lower() + os.sep,
+                              0, int(info.st_mtime_ns)))
+        return sorted(state)
+
+    ro_root = os.path.join(SANDBOX, "h2-readonly")
+    shutil.rmtree(ro_root, ignore_errors=True)
+    os.makedirs(os.path.join(ro_root, "work"))
+    os.makedirs(os.path.join(ro_root, "app"))
+    io.open(os.path.join(ro_root, "work", "keep.txt"), "w",
+            encoding="utf-8").write("x")
+    io.open(os.path.join(ro_root, "app", "keep.txt"), "w",
+            encoding="utf-8").write("y")
+    p = fresh_settings(work_dir=os.path.join(ro_root, "work"),
+                       appdata_dir=os.path.join(ro_root, "app"),
+                       out_csv=os.path.join(ro_root, "out", "c3.csv"),
+                       log_file=os.path.join(ro_root, "logs", "cli.log"))
+    before = tree_state(ro_root)
+    for mode in ("--check", "--dry-run"):
+        rc, out, err = run(["--settings", p, mode])
+        record("H-2 %s leaves the existing tree byte-for-byte unchanged" % mode,
+               rc == 0 and tree_state(ro_root) == before,
+               "rc=%d %s" % (rc, [x[0] for x in
+                                  set(tree_state(ro_root)) ^ set(before)][:4]))
+    record("H-2 no output or log directory was created by the read-only modes",
+           not os.path.exists(os.path.join(ro_root, "out"))
+           and not os.path.exists(os.path.join(ro_root, "logs")), "")
+
+    # The tag "output" is not in the tree, so only the pre-existing entries
+    # matter; the file listing must also be unchanged after a failing check.
+    blocked = os.path.join(SANDBOX, "h2-blocked")
+    shutil.rmtree(blocked, ignore_errors=True)
+    os.makedirs(blocked)
+    io.open(os.path.join(blocked, "only.txt"), "w", encoding="utf-8").write("z")
+    p = fresh_settings(out_csv=os.path.join(blocked, "only.txt", "c3.csv"))
+    before = tree_state(blocked)
+    rc, out, err = run(["--settings", p, "--check"])
+    record("H-2 a failing read-only check creates nothing",
+           rc == 2 and tree_state(blocked) == before,
+           "rc=%d changed=%s" % (rc, tree_state(blocked) != before))
+
     # an output path whose parent is a file is an input error, not a traceback
     p = fresh_settings(out_csv=os.path.join(blocker, "c3.csv"))
     expect_stop("output parent is a file", ["--settings", p, "--check"],
@@ -365,33 +417,255 @@ def main():
     record("a refused publish leaves the temporary rows in place",
            os.path.exists(tmp) and io.open(tmp).read() == "new", "")
 
-    # ---- R6-10: hard-link fallback, stale .tmp isolation, ACL-aware probe
-    no_link_tmp = os.path.join(SANDBOX, "r610-nolink.tmp")
-    no_link_out = os.path.join(SANDBOX, "r610-nolink.csv")
-    io.open(no_link_tmp, "w", encoding="utf-8").write("fallback")
+    # ---- H-1: the exclusive-copy fallback closes what it opens and never
+    # leaves a 0-byte or truncated final file, and never hides an interrupt
+    h1 = os.path.join(SANDBOX, "h1")
+    shutil.rmtree(h1, ignore_errors=True)
+    os.makedirs(h1)
     real_link = os.link
-    try:
-        def link_unavailable(*args, **kwargs):
-            raise OSError("hard links are not supported here")
-        campaign3.os.link = link_unavailable
-        campaign3._publish_exclusive(no_link_tmp, no_link_out)
-        record("R6-10 a filesystem without hard links still publishes",
-               io.open(no_link_out, encoding="utf-8").read() == "fallback"
-               and not os.path.exists(no_link_tmp),
-               "out=%s tmp=%s" % (os.path.exists(no_link_out),
-                                  os.path.exists(no_link_tmp)))
-        io.open(no_link_tmp, "w", encoding="utf-8").write("again")
+    real_open = io.open
+    real_osopen = os.open
+
+    def no_links(*args, **kwargs):
+        raise OSError("hard links are not supported here")
+
+    def fd_of(path):
+        """The descriptor table entry count for a path is not visible; instead
+        the file must be closable, and a still-open handle shows up as a lock."""
         try:
-            campaign3._publish_exclusive(no_link_tmp, no_link_out)
-            record("R6-10 the exclusive-copy fallback never overwrites", False,
+            with io.open(path, "rb") as probe:
+                return probe.read()
+        except OSError as exc:
+            return "LOCKED: %s" % exc
+
+    try:
+        campaign3.os.link = no_links
+
+        # 1. os.link fails, then the source cannot be opened: no final file,
+        #    the temporary rows are intact, the error names the temporary path.
+        case = os.path.join(h1, "srcfail")
+        os.makedirs(case)
+        tmp = os.path.join(case, "rows.tmp")
+        out = os.path.join(case, "rows.csv")
+        io.open(tmp, "w", encoding="utf-8").write("rows")
+        def open_src_fails(path, mode="r", *args, **kwargs):
+            if os.path.abspath(path) == os.path.abspath(tmp) and "r" in mode:
+                raise OSError("source cannot be read")
+            return real_open(path, mode, *args, **kwargs)
+        campaign3.io.open = open_src_fails
+        try:
+            campaign3._publish_exclusive(tmp, out)
+            record("H-1 a source that cannot be read stops the publish", False,
+                   "no error")
+        except campaign3.SettingsError as exc:
+            record("H-1 a source that cannot be read stops the publish",
+                   "cannot be read" in str(exc)
+                   and not os.path.exists(out)
+                   and tmp in str(exc), str(exc)[:100])
+        finally:
+            campaign3.io.open = real_open
+        os.unlink(tmp)
+
+        # 2. os.open fails after the source is open: no final file, no leaked
+        #    descriptor, source still readable.
+        case = os.path.join(h1, "openfail")
+        os.makedirs(case)
+        tmp = os.path.join(case, "rows.tmp")
+        out = os.path.join(case, "rows.csv")
+        io.open(tmp, "w", encoding="utf-8").write("rows")
+        def os_open_fails(*args, **kwargs):
+            raise OSError(13, "cannot create")
+        campaign3.os.open = os_open_fails
+        try:
+            campaign3._publish_exclusive(tmp, out)
+            record("H-1 a failed exclusive create leaves nothing behind", False,
+                   "no error")
+        except campaign3.SettingsError as exc:
+            record("H-1 a failed exclusive create leaves nothing behind",
+                   "exclusive create also failed" in str(exc)
+                   and not os.path.exists(out)
+                   and os.path.getsize(tmp) == 4, str(exc)[:100])
+        finally:
+            campaign3.os.open = real_osopen
+        os.unlink(tmp)
+
+        # 3-5. write / flush / fsync failures: the final name never survives,
+        #      the temporary rows do.
+        class FailingDestination:
+            def __init__(self, inner, mode):
+                self._inner = inner
+                self._mode = mode
+                self.closed = False
+            def write(self, data):
+                if self._mode == "write":
+                    raise OSError("write failed")
+                return self._inner.write(data)
+            def flush(self):
+                if self._mode == "flush":
+                    raise OSError("flush failed")
+                return self._inner.flush()
+            def fileno(self):
+                return self._inner.fileno()
+            def close(self):
+                self.closed = True
+                return self._inner.close()
+
+        for mode, label, needle in (("write", "write", "write failed"),
+                                    ("flush", "flush", "flush failed"),
+                                    ("fsync", "fsync", "fsync failed")):
+            case = os.path.join(h1, label)
+            os.makedirs(case)
+            tmp = os.path.join(case, "rows.tmp")
+            out = os.path.join(case, "rows.csv")
+            io.open(tmp, "w", encoding="utf-8").write("rows")
+            real_fdopen = os.fdopen
+            real_fsync = os.fsync
+            holder = {}
+            def fake_fdopen(fd, fmode, _mode=mode, _holder=holder):
+                inner = real_fdopen(fd, fmode)
+                wrapped = FailingDestination(inner, _mode)
+                _holder["dst"] = wrapped
+                return wrapped
+            campaign3.os.fdopen = fake_fdopen
+            if mode == "fsync":
+                campaign3.os.fsync = lambda fd: (_ for _ in ()).throw(
+                    OSError("fsync failed"))
+            try:
+                campaign3._publish_exclusive(tmp, out)
+                record("H-1 a %s failure stops the publish" % label, False,
+                       "no error")
+            except campaign3.SettingsError as exc:
+                record("H-1 a %s failure stops the publish" % label,
+                       needle in str(exc)
+                       and not os.path.exists(out)
+                       and io.open(tmp, encoding="utf-8").read() == "rows"
+                       and holder["dst"].closed,
+                       "%s | out=%s closed=%s"
+                       % (str(exc)[:70], os.path.exists(out),
+                          holder["dst"].closed))
+            finally:
+                campaign3.os.fdopen = real_fdopen
+                campaign3.os.fsync = real_fsync
+            os.unlink(tmp)
+
+        # 6-8. KeyboardInterrupt, SystemExit and a plain exception during the
+        #      copy: the first two keep their type, all three leave no final
+        #      file and no open handle.
+        for exc_type, label in ((KeyboardInterrupt, "KeyboardInterrupt"),
+                                (SystemExit, "SystemExit"),
+                                (RuntimeError, "RuntimeError")):
+            case = os.path.join(h1, label)
+            os.makedirs(case)
+            tmp = os.path.join(case, "rows.tmp")
+            out = os.path.join(case, "rows.csv")
+            io.open(tmp, "w", encoding="utf-8").write("rows")
+            real_fdopen = os.fdopen
+            def fake_fdopen(fd, fmode, _type=exc_type):
+                inner = real_fdopen(fd, fmode)
+                class Raises(FailingDestination):
+                    def write(self, data):
+                        raise _type("interrupted")
+                return Raises(inner, "none")
+            campaign3.os.fdopen = fake_fdopen
+            try:
+                campaign3._publish_exclusive(tmp, out)
+                record("H-1 a %s during the copy is not hidden" % label, False,
+                       "no exception")
+            except campaign3.SettingsError as exc:
+                record("H-1 a %s during the copy is not hidden" % label,
+                       label == "RuntimeError" and "interrupted" in str(exc),
+                       str(exc)[:80])
+            except BaseException as exc:
+                notes = " ".join(getattr(exc, "__notes__", []) or [])
+                content = fd_of(out) if os.path.exists(out) else None
+                record("H-1 a %s during the copy is not hidden" % label,
+                       isinstance(exc, exc_type)
+                       and not os.path.exists(out)
+                       and io.open(tmp, encoding="utf-8").read() == "rows"
+                       and "could not publish" in notes,
+                       "%s | out=%s notes=%s"
+                       % (type(exc).__name__, os.path.exists(out),
+                          notes[:70]))
+            finally:
+                campaign3.os.fdopen = real_fdopen
+            os.unlink(tmp)
+
+        # 9-11. The fallback still refuses to overwrite, and the temporary file
+        #       it did not publish is left readable (no leaked lock).
+        case = os.path.join(h1, "keep")
+        os.makedirs(case)
+        tmp = os.path.join(case, "rows.tmp")
+        out = os.path.join(case, "rows.csv")
+        io.open(tmp, "w", encoding="utf-8").write("new rows")
+        io.open(out, "w", encoding="utf-8").write("existing")
+        try:
+            campaign3._publish_exclusive(tmp, out)
+            record("H-1 the fallback never overwrites an existing CSV", False,
                    "overwrote")
         except campaign3.SettingsError as exc:
-            record("R6-10 the exclusive-copy fallback never overwrites",
+            record("H-1 the fallback never overwrites an existing CSV",
                    "appeared while" in str(exc)
-                   and io.open(no_link_out, encoding="utf-8").read() == "fallback",
+                   and io.open(out, encoding="utf-8").read() == "existing"
+                   and io.open(tmp, encoding="utf-8").read() == "new rows",
                    str(exc)[:80])
+        os.unlink(tmp)
+        os.unlink(out)
     finally:
         campaign3.os.link = real_link
+        campaign3.os.open = real_osopen
+        campaign3.io.open = real_open
+
+    # 12. The message names the same .incomplete path do_run keeps.
+    case = os.path.join(h1, "message")
+    os.makedirs(case)
+    tmp = os.path.join(case, "rows.tmp")
+    out = os.path.join(case, "rows.csv")
+    io.open(tmp, "w", encoding="utf-8").write("rows")
+    try:
+        campaign3.os.link = no_links
+        campaign3.io.open = lambda *a, **k: (_ for _ in ()).throw(
+            OSError("source cannot be read"))
+        try:
+            campaign3._publish_exclusive(tmp, out)
+        except campaign3.SettingsError:
+            pass
+    finally:
+        campaign3.os.link = real_link
+        campaign3.io.open = real_open
+    kept = campaign3._preserve_partial(out, tmp, "publish failed", 1)
+    record("H-1 the publish error and the kept file name the same path",
+           kept is not None and os.path.exists(kept)
+           and kept.startswith(out + ".incomplete")
+           and os.path.dirname(kept) == os.path.dirname(out),
+           str(kept))
+
+    # 13. A rerun after a failed publish is not blocked by its leftovers.
+    case = os.path.join(h1, "rerun")
+    os.makedirs(case)
+    tmp = os.path.join(case, "rows.tmp")
+    out = os.path.join(case, "rows.csv")
+    io.open(tmp, "w", encoding="utf-8").write("rows")
+    try:
+        campaign3.os.link = no_links
+        campaign3.io.open = lambda *a, **k: (_ for _ in ()).throw(
+            OSError("source cannot be read"))
+        try:
+            campaign3._publish_exclusive(tmp, out)
+        except campaign3.SettingsError:
+            pass
+    finally:
+        campaign3.os.link = real_link
+        campaign3.io.open = real_open
+    campaign3._preserve_partial(out, tmp, "publish failed", 1)
+    io.open(tmp, "w", encoding="utf-8").write("rows again")
+    try:
+        campaign3._publish_exclusive(tmp, out)
+        record("H-1 a rerun publishes after an earlier failed publish",
+               io.open(out, encoding="utf-8").read() == "rows again"
+               and not os.path.exists(tmp), "published")
+    except campaign3.SettingsError as exc:
+        record("H-1 a rerun publishes after an earlier failed publish", False,
+               str(exc)[:90])
 
     stale_tmp = os.path.join(SANDBOX, "r610-stale.tmp")
     stale_out = os.path.join(SANDBOX, "r610-stale.csv")
@@ -414,6 +688,7 @@ def main():
     finally:
         campaign3.os.replace = real_replace
 
+    # ---- R6-10 / H-2: the read-only check performs no write; --run probes
     probe_dir = os.path.join(SANDBOX, "r610-probe")
     os.makedirs(probe_dir, exist_ok=True)
     real_ntf = campaign3.tempfile.NamedTemporaryFile
@@ -421,13 +696,20 @@ def main():
         def probe_denied(*args, **kwargs):
             raise PermissionError("ACL denies write")
         campaign3.tempfile.NamedTemporaryFile = probe_denied
-        try:
-            campaign3._require_writable_location(probe_dir, "output")
-            record("R6-10 an ACL that denies write is detected", False,
-                   "accepted a denied directory")
-        except campaign3.SettingsError as exc:
-            record("R6-10 an ACL that denies write is detected",
-                   "not writable" in str(exc), str(exc)[:80])
+
+        # The read-only contract: _require_writable_location must not touch the
+        # filesystem, so a denied directory is not judged there at all.
+        before = sorted(os.listdir(probe_dir))
+        campaign3._require_writable_location(probe_dir, "output")
+        record("H-2 the read-only location check creates no file",
+               sorted(os.listdir(probe_dir)) == before, str(before))
+
+        # The run-time probe is what detects the denial, before measuring.
+        problem = campaign3._probe_writable(probe_dir)
+        record("H-2 the --run probe detects a denied directory",
+               isinstance(problem, PermissionError)
+               and "ACL denies write" in str(problem),
+               repr(problem)[:70])
     finally:
         campaign3.tempfile.NamedTemporaryFile = real_ntf
 

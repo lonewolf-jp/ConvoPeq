@@ -18,6 +18,7 @@ Exit:   0 every case behaved as required, 1 otherwise
 """
 import ctypes
 import io
+import json
 import os
 import subprocess
 import sys
@@ -191,12 +192,41 @@ def main():
     record("the root is never its own descendant",
            win_job.find_descendants(1, 100, runner=lambda: root_only) == [])
 
+    # M-3: a real cycle through the root. Edges are 1 -> 4, 4 -> 2, 2 -> 3,
+    # 3 -> 1. Creation times rise along the walk (100, 110, 120, 130), so the
+    # creation-order rule cannot be what stops it; only the root rule does.
     cycle = Reply('[{"ProcessId":4,"ParentProcessId":1,"Name":"a","CreationDate":"/Date(110)/"},'
-                  '{"ProcessId":2,"ParentProcessId":4,"Name":"c","CreationDate":"/Date(120)/"},'
-                  '{"ProcessId":3,"ParentProcessId":2,"Name":"b","CreationDate":"/Date(130)/"}]')
+                  '{"ProcessId":2,"ParentProcessId":4,"Name":"b","CreationDate":"/Date(120)/"},'
+                  '{"ProcessId":3,"ParentProcessId":2,"Name":"c","CreationDate":"/Date(130)/"},'
+                  '{"ProcessId":1,"ParentProcessId":3,"Name":"root","CreationDate":"/Date(100)/"}]')
     found = win_job.find_descendants(1, 100, runner=lambda: cycle)
-    record("a parent cycle terminates and is walked once",
+    record("M-3 a cycle back to the root terminates and is walked once",
            sorted(item["pid"] for item in found) == [2, 3, 4], str(found))
+    record("M-3 the root is not reported inside its own cycle",
+           1 not in [item["pid"] for item in found], str([i["pid"] for i in found]))
+    record("M-3 the cycle edges are closed",
+           all(any(r["ProcessId"] == p and r["ParentProcessId"] == q
+                   for r in json.loads(cycle.stdout))
+               for p, q in ((4, 1), (2, 4), (3, 2), (1, 3))), "")
+
+    # M-3: a cycle that does not contain the root: 5 -> 6 -> 7 -> 5, entered
+    # from the root's child 5. All creation times are taken from one snapshot,
+    # so every edge has parent_created < child_created and ordering cannot stop
+    # the walk. Only `visited` can.
+    seed_cycle = Reply('[{"ProcessId":1,"ParentProcessId":0,"Name":"root","CreationDate":"/Date(100)/"},'
+                       '{"ProcessId":5,"ParentProcessId":7,"Name":"z","CreationDate":"/Date(110)/"},'
+                       '{"ProcessId":6,"ParentProcessId":5,"Name":"x","CreationDate":"/Date(120)/"},'
+                       '{"ProcessId":7,"ParentProcessId":6,"Name":"y","CreationDate":"/Date(130)/"}]')
+    seed_known = {1: 100, 5: 110}
+    seed_found = sorted(item["pid"] for item in
+                        win_job.find_descendants(1, 100, seed_known,
+                                                 runner=lambda: seed_cycle))
+    record("M-3 a cycle not through the root terminates via visited",
+           seed_found == [5, 6, 7], str(seed_found))
+    record("M-3 the non-root cycle edges are closed",
+           all(any(r["ProcessId"] == p and r["ParentProcessId"] == q
+                   for r in json.loads(seed_cycle.stdout))
+               for p, q in ((5, 7), (6, 5), (7, 6))), "")
 
     reuse = Reply('[{"ProcessId":2,"ParentProcessId":1,"Name":"old","CreationDate":"/Date(900)/"},'
                   '{"ProcessId":3,"ParentProcessId":1,"Name":"new","CreationDate":"/Date(1100)/"}]')
@@ -647,26 +677,36 @@ def main():
            len(partial.failed) == 1 and partial.calls == 6,
            "calls=%d failed=%s" % (partial.calls, partial.failed))
 
-    # ---- the campaign runner does not overlook a close failure
+    # ---- M-5: a close failure after a completed run is a warning, not a
+    # failed measurement, and it is reported once
     win_job.reset_stats()
     win_job._FORCE_WIN32_FAILURE = "close_process"
     raised = None
+    rc = None
+    buf_out, buf_err = io.StringIO(), io.StringIO()
+    real_stdout, real_stderr = sys.stdout, sys.stderr
     try:
-        campaign3.run_measured(["cmd.exe", "/c", "exit 0"], dict(os.environ),
-                               20, "E0", 0, 0)
+        sys.stdout, sys.stderr = buf_out, buf_err
+        rc = campaign3.run_measured(["cmd.exe", "/c", "exit 0"],
+                                    dict(os.environ), 20, "E0", 0, 0)
     except BaseException as exc:  # noqa: BLE001
         raised = exc
     finally:
+        sys.stdout, sys.stderr = real_stdout, real_stderr
         win_job._FORCE_WIN32_FAILURE = None
-    record("the campaign runner reports a close failure",
-           isinstance(raised, campaign3.MeasurementError)
-           and ("failed to close" in str(raised)
-                or "could not be closed" in str(raised)),
-           str(raised)[:90])
+    err = buf_err.getvalue()
+    record("M-5 a completed run with a close failure still returns its code",
+           raised is None and rc == 0, "rc=%s raised=%s"
+           % (rc, type(raised).__name__ if raised else None))
+    record("M-5 the close failure is reported once, as a warning",
+           err.count("could not be closed") == 1
+           and "WARNING" in err and "rc=0" in err, err.strip()[:110])
+    record("M-5 the global statistics still record the close failure",
+           [f["what"] for f in win_job.stats()["close_failures"]] == ["process"], "")
 
-    # ---- R6-07: run_measured uses this call's sink and keeps the cause
+    # ---- M-5: run_measured keeps the cause of a failed measurement
     win_job.reset_stats()
-    win_job._FORCE_WIN32_FAILURE = "close_process"
+    win_job._FORCE_WIN32_FAILURE = "resume"
     raised = None
     try:
         campaign3.run_measured(["cmd.exe", "/c", "exit 0"], dict(os.environ),
@@ -675,10 +715,10 @@ def main():
         raised = exc
     finally:
         win_job._FORCE_WIN32_FAILURE = None
-    record("R6-07 run_measured keeps the original JobError as its cause",
+    record("M-5 a failed measurement keeps the original JobError as its cause",
            isinstance(raised, campaign3.MeasurementError)
            and isinstance(raised.__cause__, win_job.JobError)
-           and "could not be closed" in str(raised),
+           and "ResumeThread" in str(raised),
            "%s <- %s" % (type(raised).__name__,
                          type(getattr(raised, "__cause__", None)).__name__))
 
@@ -699,6 +739,44 @@ def main():
            and "close" in text.lower(),
            "%s | %s" % (type(getattr(raised, "__cause__", None)).__name__,
                         text[:100]))
+
+    # ---- M-5 / L-2: a close failure during JobObject construction reaches the
+    # caller's sink instead of only the global statistics
+    class CloseFailsOnce:
+        def __init__(self, real, nth):
+            self._real = real
+            self._nth = nth
+            self.calls = 0
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def CloseHandle(self, handle):
+            self.calls += 1
+            if self.calls == self._nth:
+                ctypes.set_last_error(6)
+                return 0
+            return self._real.CloseHandle(handle)
+
+    win_job.reset_stats()
+    win_job._FORCE_WIN32_FAILURE = "setinfo"
+    sink = []
+    kernel = CloseFailsOnce(win_job._bind_kernel32(), 1)
+    raised = None
+    try:
+        win_job.spawn_in_job(["cmd.exe", "/c", "exit 0"], dict(os.environ),
+                             20, kernel32=kernel, close_sink=sink)
+    except BaseException as exc:  # noqa: BLE001
+        raised = exc
+    finally:
+        win_job._FORCE_WIN32_FAILURE = None
+    record("L-2 a close failure during job construction reaches the sink",
+           isinstance(raised, win_job.JobError)
+           and "SetInformationJobObject" in str(raised)
+           and [f["what"] for f in sink] == ["job"]
+           and "could not be closed" in " ".join(getattr(raised, "__notes__", []) or []),
+           "%s | sink=%s" % (str(raised)[:50],
+                             [f["what"] for f in sink]))
 
     # ---- a failed close leaves an explicit state; a second close is not success
     class FakeKernel:

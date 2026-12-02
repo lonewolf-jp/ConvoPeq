@@ -114,6 +114,19 @@ def reset_stats():
 
 
 class JobError(Exception):
+    """A Win32 step failed, or a cleanup could not be confirmed."""
+
+
+class CloseFailure(JobError):
+    """A run finished, but some handle could not be closed.
+
+    `exit_code` is the child's exit code, so a caller can tell a completed
+    measurement with a cleanup defect from a measurement that did not complete.
+    """
+
+    def __init__(self, message, exit_code=None):
+        super().__init__(message)
+        self.exit_code = exit_code
     """The job object could not be created, configured or used."""
 
 
@@ -472,7 +485,7 @@ class JobObject:
     original error is available in close_error.
     """
 
-    def __init__(self, kernel32=None):
+    def __init__(self, kernel32=None, close_sink=None):
         self._kernel32 = kernel32 or _bind_kernel32()
         self.handle = None
         self.close_state = "open"
@@ -490,7 +503,7 @@ class JobObject:
         _stats["jobs_created"] += 1
 
         if _FORCE_WIN32_FAILURE == "setinfo":
-            self.close()
+            self.close(close_sink)
             raise JobError("SetInformationJobObject failed (forced for test)")
 
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
@@ -500,7 +513,10 @@ class JobObject:
             ctypes.byref(info), ctypes.sizeof(info))
         if not ok:
             err = ctypes.get_last_error()
-            self.close()
+            # The handle exists but the job is unusable. Close it through the
+            # caller's sink, so a close failure is part of the same call's
+            # report instead of being visible only in the global statistics.
+            self.close(close_sink)
             raise JobError("SetInformationJobObject failed (win32 error %d)" % err)
 
     def _require_open(self, what):
@@ -600,12 +616,25 @@ def _environment_block(env):
 
 
 def _note(exc, text):
-    """Attach a cleanup failure to the original exception without replacing it."""
-    print("ERROR: %s" % text, file=sys.stderr)
+    """Attach a cleanup failure to the original exception without replacing it.
+
+    The text is only attached, never also printed here: the caller prints the
+    exception once, and printing in both places showed the same close failure
+    twice.
+    """
     if hasattr(exc, "add_note"):
         exc.add_note(text)
     else:
         setattr(exc, "cleanup_error", text)
+
+
+def _close_detail(failures):
+    """One line describing this call's close failures, with no prefix."""
+    return ("%d handle(s) could not be closed: %s"
+            % (len(failures),
+               "; ".join("%s (handle %s, win32 error %s)"
+                         % (f.get("what"), f.get("handle"), f.get("win32_error"))
+                         for f in failures)))
 
 
 def _abort_child(k, job, owns_job, pid, process_handle, reason, assigned=True):
@@ -675,21 +704,35 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
 
     Returns the child's exit code. Every failure after CreateProcessW succeeds
     goes through cleanup: the root is terminated, its exit is confirmed, and
-    only then are handles closed. A failure to close a handle is raised after
-    the child is gone; it is never hidden.
+    only then are handles closed.
+
+    A failure to close a handle after the child is gone is attached to the
+    pending exception when there is one (add_note), or raised as JobError when
+    the run otherwise succeeded. `close_sink` holds exactly this call's
+    records; the global statistics are a separate, for-inspection copy.
 
     `on_spawned(pid)` is called as soon as the pid is known. If it raises, the
     child is still terminated: the callback runs inside the same cleanup scope
     as the rest of the spawn.
 
     `close_sink`, when given, is the list that receives this call's CloseHandle
-    failures. A caller that must decide from its own failures passes one; it is
-    never mixed with another call's list.
+    failures, including one during the job's own construction. A caller that
+    must decide from its own failures passes one; it is never mixed with
+    another call's list.
     """
     kernel32 = kernel32 or _bind_kernel32()
     owns_job = job is None
+    if close_sink is None:
+        close_sink = []
     if owns_job:
-        job = JobObject(kernel32)
+        try:
+            job = JobObject(kernel32, close_sink)
+        except BaseException as exc:
+            # Construction can fail after the job handle exists. Its close
+            # failure belongs to this call, not only to the global statistics.
+            if close_sink:
+                _note(exc, _close_detail(close_sink))
+            raise
 
     info = _PROCESS_INFORMATION()
     nul_handles = []
@@ -874,17 +917,15 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
         # (add_note) instead of replacing it. With no pending exception, the
         # close failure is the only error and is raised as such.
         if close_sink:
-            detail = ("%d handle(s) could not be closed after the child exited: "
-                      "%s" % (len(close_sink),
-                              "; ".join("%s (handle %s, win32 error %s)"
-                                        % (f.get("what"), f.get("handle"),
-                                           f.get("win32_error"))
-                                        for f in close_sink)))
+            detail = _close_detail(close_sink)
             pending = pending_exc
             if isinstance(pending, BaseException):
+                # The measurement already failed: keep its type and reason, and
+                # record the cleanup failure as a note on it. The caller prints
+                # the exception once.
                 _note(pending, detail)
             else:
-                raise JobError(detail)
+                raise CloseFailure(detail, outcome)
     return outcome
 
 
@@ -967,6 +1008,24 @@ def find_descendants(root_pid, root_created=None, known=None, runner=None):
     list, and a remembered PID is returned only while it is still present with
     the same creation time.
 
+    Membership rules:
+
+      * The walk starts from the root and from every remembered PID whose
+        snapshot entry is the same process (same creation time). Seeds are
+        expanded once; a PID reached twice from two parents is walked once.
+      * A child is accepted when it is new, or when the snapshot still shows
+        the creation time already recorded. A different creation time means the
+        PID was reused: the child is not reported and the remembered time is
+        kept, so a later snapshot of the original process is still recognised.
+      * A remembered time is filled in when it was unknown, never overwritten
+        with a different one.
+      * Windows keeps the ParentProcessId of a parent that has exited. A parent
+        missing from the snapshot is therefore still walked, and its own
+        remembered creation time (if any) is used for the reuse comparison; we
+        never compare against a time of unknown origin.
+      * PID, parent PID and creation time must be integers. bool is a subclass
+        of int in Python and is refused explicitly.
+
     Limits, stated rather than hidden:
 
       * An intermediate that was never observed while alive cannot be linked:
@@ -987,11 +1046,25 @@ def find_descendants(root_pid, root_created=None, known=None, runner=None):
     removes it. An empty list therefore means "no live descendant in this
     snapshot", not "nothing new since last time".
     """
+    if isinstance(root_pid, bool) or not isinstance(root_pid, int):
+        raise JobError("root pid must be an integer, got %r" % (root_pid,))
     root_pid = int(root_pid)
+    if root_created is not None:
+        if isinstance(root_created, bool) or not isinstance(root_created, int):
+            raise JobError("root creation time must be an integer, got %r"
+                           % (root_created,))
+        root_created = int(root_created)
     if known is None:
         known = {}
+    for pid, created in list(known.items()):
+        if isinstance(pid, bool) or not isinstance(pid, int) \
+                or (created is not None
+                    and (isinstance(created, bool)
+                         or not isinstance(created, int))):
+            raise JobError("known entry must be an integer pid and creation "
+                           "time, got %r: %r" % (pid, created))
     if root_created is not None:
-        known[int(root_pid)] = int(root_created)
+        known[root_pid] = root_created
 
     p = (runner or _list_processes)()
     if getattr(p, "returncode", 0) != 0:
@@ -1026,10 +1099,15 @@ def find_descendants(root_pid, root_created=None, known=None, runner=None):
                            % (proc,))
         pid = proc.get("ProcessId")
         ppid = proc.get("ParentProcessId")
-        if not isinstance(pid, int) or not isinstance(ppid, int):
+        if isinstance(pid, bool) or isinstance(ppid, bool) \
+                or not isinstance(pid, int) or not isinstance(ppid, int):
             raise JobError("process listing entry has no integer pid/parent: %r"
                            % (proc,))
         created = _wmi_created_ms(proc.get("CreationDate"))
+        if isinstance(created, bool) or (created is not None
+                                        and not isinstance(created, int)):
+            raise JobError("process listing entry has an invalid creation "
+                           "time: %r" % (proc,))
         records.append({"pid": pid, "parent": ppid,
                         "name": proc.get("Name"),
                         "created": created})
@@ -1044,35 +1122,46 @@ def find_descendants(root_pid, root_created=None, known=None, runner=None):
     for record in records:
         children.setdefault(record["parent"], []).append(record)
 
-    def not_reused(pid):
-        """False only when the snapshot holds a different process for `pid`.
-
-        A PID missing from the snapshot is either gone or was never listed;
-        walking from it is still useful because Windows children keep the
-        ParentProcessId of a parent that has exited.
-        """
+    def live_same_process(pid):
+        """The snapshot entry for pid, or None when it is gone or reused."""
         record = current.get(pid)
         if record is None:
-            return True
+            return None
         remembered = known.get(pid)
         if remembered is None or record["created"] is None:
             # No creation time to compare; the snapshot cannot show reuse.
-            return True
-        return record["created"] == remembered
+            return record
+        if record["created"] != remembered:
+            return None
+        return record
 
-    # Seed the walk from the root, and from every remembered member that has
-    # not been reused. Walking past a remembered PID whose parent has exited
-    # keeps a grandchild visible; the remembered PID itself is reported only
-    # while it is still present in the snapshot.
+    # Seeds: the root while it is still the same process, plus every remembered
+    # member whose snapshot entry is still that process. Expanding a remembered
+    # member keeps a grandchild visible after its parent exited and it was
+    # reparented away from the root. Each seed appears once.
     seeds = []
-    if not_reused(root_pid):
+    seen_seeds = set()
+    if live_same_process(root_pid) is not None or root_pid not in current:
+        # A missing root is still walked: Windows children keep the
+        # ParentProcessId of a parent that has exited.
         seeds.append(root_pid)
-    for pid in list(known):
-        if pid != root_pid and pid not in seeds and not_reused(pid):
-            seeds.append(pid)
+        seen_seeds.add(root_pid)
+    for pid in known:
+        if pid in seen_seeds:
+            continue
+        if pid in current:
+            if live_same_process(pid) is None:
+                continue
+        # Not in the snapshot: walk it anyway, because a child may still name it
+        # as parent. Its own remembered time is used for the comparison.
+        seeds.append(pid)
+        seen_seeds.add(pid)
 
     found = {}
-    visited = {root_pid}
+    # Seeds are marked visited: a cycle that returns to a seed must not expand
+    # it a second time. visited is the only thing that ends such a cycle when
+    # the creation times are equal, so it must contain every seed.
+    visited = set(seeds) | {root_pid}
     pending = list(seeds)
     while pending:
         parent = pending.pop()
@@ -1082,12 +1171,19 @@ def find_descendants(root_pid, root_created=None, known=None, runner=None):
             if pid == root_pid or pid in visited:
                 continue
             created = child["created"]
+            remembered = known.get(pid)
+            if remembered is not None and created is not None \
+                    and created != remembered:
+                # The PID now belongs to a different process. Do not report it
+                # and do not overwrite the remembered time.
+                continue
             if parent_created is not None and created is not None \
                     and created < parent_created:
                 # The PID was reused by a process created before the parent.
                 continue
             visited.add(pid)
-            known[pid] = created
+            if remembered is None and created is not None:
+                known[pid] = created
             found[pid] = {"pid": pid, "name": child["name"],
                           "created": created}
             pending.append(pid)

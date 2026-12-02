@@ -88,7 +88,9 @@ def parse_args(argv):
 def load(path):
     """Read a CSV and return its timings plus its provenance, or exit 3."""
     try:
-        with open(path, encoding="utf-8") as fh:
+        # newline="" is the csv module's contract: without it a CRLF file can
+        # leave a stray \r in the last field read in text mode.
+        with open(path, encoding="utf-8", newline="") as fh:
             reader = csv.DictReader(fh)
             rows = list(reader)
             columns = reader.fieldnames or []
@@ -118,6 +120,13 @@ def load(path):
 
     data = {}
     provenance = {key: set() for key in PROVENANCE}
+    unknown = sorted({(r.get("cond") or "").strip() for r in rows} - set(CONDITIONS))
+    if unknown:
+        # A row whose condition is not part of the campaign is not ignored:
+        # ignoring it would let a mislabelled row shrink a condition's sample
+        # without changing the verdict.
+        unusable("%s: unknown condition(s) in the data: %s"
+                 % (path, ", ".join(repr(c) for c in unknown)))
     for cond in CONDITIONS:
         selected = [r for r in rows if r.get("cond") == cond]
         if len(selected) != ROWS_PER_CONDITION:

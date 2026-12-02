@@ -177,16 +177,27 @@ namespace m236
     // mark() may run on more than one Non-RT thread (see the contract above).
     // Reservation and publication are separate: compare_exchange gives this
     // writer sole ownership of one slot, and only that writer sets it ready.
-    // No lock, no allocation and no wait is used, so no RT path is involved and
-    // D-02 holds.
+    //
+    // Cost, stated so it is not mistaken for free: one successful
+    // compare_exchange is a locked instruction (LOCK CMPXCHG). The loop makes
+    // at most 256 attempts in total (one per slot) and never retries the same
+    // slot, so a mark cannot spin. A thread-local hint starts the scan at the
+    // slot after that thread's previous mark, which makes the usual case one
+    // attempt; the hint is plain thread-local storage (no allocation, no lock,
+    // no system call). 256 is the hard ceiling: once every slot is taken, the
+    // mark is dropped rather than overwriting a slot, and the missing tag fails
+    // the run in campaign3.parse_trace().
     inline void mark (const char* tag) noexcept
     {
         LARGE_INTEGER c;
         QueryPerformanceCounter (&c);
 
+        thread_local int hint = 0;
         std::atomic<int>* const state = states();
         int index = -1;
-        for (int i = 0; i < 256; ++i)
+        int tried = 0;
+        int i = hint;
+        while (tried < 256)
         {
             int expected = 0;
             if (state[i].compare_exchange_strong (expected, 1,
@@ -196,9 +207,13 @@ namespace m236
                 index = i;
                 break;
             }
+            ++tried;
+            if (++i == 256)
+                i = 0;
         }
         if (index < 0)
             return;   // full: dropped, and the missing tag fails the run
+        hint = (index + 1) % 256;
 
         Mark& slot = buffer()[index];
         slot.tag = tag;

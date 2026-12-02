@@ -207,10 +207,12 @@ def main():
 
     logs_dir = os.path.join(HERE, "test-logs")
     if os.path.isdir(logs_dir):
-        for name in sorted(os.listdir(logs_dir)):
-            p = os.path.join(logs_dir, name)
-            if os.path.isfile(p):
-                env["test_logs"][name] = {
+        for base, dirs, files in os.walk(logs_dir):
+            dirs.sort()
+            for name in sorted(files):
+                p = os.path.join(base, name)
+                rel = os.path.relpath(p, logs_dir).replace(os.sep, "/")
+                env["test_logs"][rel] = {
                     "sha256": sha256(p),
                     "bytes": os.path.getsize(p),
                 }

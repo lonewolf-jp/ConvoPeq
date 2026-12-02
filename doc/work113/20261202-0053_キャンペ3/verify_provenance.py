@@ -27,6 +27,7 @@ import io
 import json
 import math
 import os
+import re
 import sys
 
 CONDITIONS = ("E0", "E1", "E2", "E3")
@@ -53,19 +54,89 @@ SIGNATURE_COLUMNS = (
 # The docstring promises that every column read is required; the signature
 # columns are read, so they are required too. dict.fromkeys keeps the order and
 # drops the overlap with CORE_COLUMNS.
-REQUIRED_COLUMNS = tuple(dict.fromkeys(CORE_COLUMNS + SIGNATURE_COLUMNS))
+REQUIRED_COLUMNS = tuple(dict.fromkeys(
+    CORE_COLUMNS + SIGNATURE_COLUMNS + ("round", "pos", "wall_s")))
 PROVENANCE_COLUMNS = ("run_id", "exe_sha", "fixtures_sha")
 TIMING_COLUMNS = ("S1", "S2", "S3", "S4")
+# round / pos / wall_s plus every signature column is numeric.
+REQUIRED_NUMERIC = tuple(c for c in REQUIRED_COLUMNS
+                         if c not in PROVENANCE_COLUMNS + FIXTURE_COLUMNS
+                         and c != "cond")
+
+# The same value contract campaign3.validate_csv applies to each numeric column.
+# Keeping the two in step is the point: a CSV that the runner would refuse must
+# not be certified here. The sets are taken from campaign3 so a change there
+# cannot silently leave this script behind.
+ZERO_ALLOWED = campaign3.ZERO_ALLOWED
+CPU_FIELDS = campaign3.CPU_FIELDS
+NON_NEGATIVE = ("nsl", "ls", "S2_cpu", "init_cpu") + tuple(sorted(ZERO_ALLOWED))
+STRICTLY_POSITIVE = tuple(c for c in SIGNATURE_COLUMNS
+                          if c not in NON_NEGATIVE and c not in TIMING_COLUMNS)
+# wall_s is not part of the signature; it follows the producer's own contract.
+STRICTLY_POSITIVE = STRICTLY_POSITIVE + ("wall_s",)
+# round / pos are integers with an upper bound, checked separately.
+
+
+def _reject_constant(name):
+    """float() accepts 'nan'/'inf'; a measurement column must not."""
+    raise ValueError("non-finite value %s" % name)
+
+
+def _parse_finite_number(raw):
+    """(value, error). Only a finite float is accepted; bool-like text is not."""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None, "is not a number (%r)" % (raw,)
+    if not math.isfinite(value):
+        return None, "is not finite (%r)" % (raw,)
+    return value, None
+
+
+def _parse_positive_int(raw, low, high):
+    """A plain decimal integer in low..high, without a sign or leading zero."""
+    text = (raw or "").strip()
+    if not re.match(r"^[1-9][0-9]*$", text):
+        return None, "is not a plain positive integer (%r)" % (raw,)
+    value = int(text)
+    if not low <= value <= high:
+        return None, "is %d, outside %d..%d" % (value, low, high)
+    return value, None
+
+
+def _check_numbers(row, n, problems, rounds):
+    """Every numeric cell, with the same contract the runner validates."""
+    for column in REQUIRED_NUMERIC:
+        raw = (row.get(column) or "").strip()
+        if not raw:
+            problems.append("row %d has an empty %s" % (n, column))
+            continue
+        if column in ("round", "pos"):
+            value, error = _parse_positive_int(
+                raw, 1, rounds if column == "round" else 4)
+            if error:
+                problems.append("row %d %s %s" % (n, column, error))
+            continue
+        value, error = _parse_finite_number(raw)
+        if error:
+            problems.append("row %d %s %s" % (n, column, error))
+            continue
+        if column in ("nsl", "ls"):
+            if value < 0.0:
+                problems.append("row %d has %s=%r; a fixture size must be "
+                                "finite and non-negative" % (n, column, raw))
+        elif column in ZERO_ALLOWED or column in CPU_FIELDS:
+            if value < 0.0:
+                problems.append("row %d has a negative %s (%r)"
+                                % (n, column, raw))
+        elif value <= 0.0:
+            problems.append("row %d has %s=%r; a missing mark is not a timing"
+                            % (n, column, raw))
 
 
 def sha16(path):
     with open(path, "rb") as fh:
         return hashlib.sha256(fh.read()).hexdigest()[:16]
-
-
-def fail(message):
-    print("FAIL: %s" % message, file=sys.stderr)
-    raise SystemExit(1)
 
 
 def unusable(message):
@@ -173,7 +244,9 @@ def main():
                 % (name, digest, actual))
 
     try:
-        with io.open(args.csv, encoding="utf-8") as fh:
+        # newline="" is what the csv module requires: without it a CRLF file
+        # read in text mode can hide a stray \r inside the last field.
+        with io.open(args.csv, encoding="utf-8", newline="") as fh:
             text = fh.read()
     except OSError as exc:
         unusable("CSV cannot be read: %s" % exc)
@@ -236,21 +309,11 @@ def main():
         problems.append("fixtures_sha %s does not match the campaign definition %s"
                         % (sorted(fx_shas), expected_fx))
 
-    # 2. every timing cell is a real positive number
+    # 2. every numeric cell, with the runner's contract: signature and timing
+    #    columns must be positive (or non-negative where the runner allows 0),
+    #    round/pos must be plain integers in range, and NaN/Inf/text is refused.
     for n, r in enumerate(rows, 2):
-        for column in TIMING_COLUMNS:
-            raw = (r.get(column) or "").strip()
-            if not raw:
-                problems.append("row %d has an empty %s" % (n, column))
-                continue
-            try:
-                value = float(raw)
-            except ValueError:
-                problems.append("row %d has a non-numeric %s (%r)" % (n, column, raw))
-                continue
-            if not math.isfinite(value) or value <= 0.0:
-                problems.append("row %d has %s=%r, which is not a timing"
-                                % (n, column, raw))
+        _check_numbers(r, n, problems, s["rounds"])
 
     # 3. shape: per-condition counts, unique slots, no repeated measurement
     counts = {cond: 0 for cond in CONDITIONS}

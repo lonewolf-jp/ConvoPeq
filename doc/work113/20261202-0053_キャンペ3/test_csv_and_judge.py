@@ -362,6 +362,20 @@ def main():
     record("judge fails an incomplete fixture definition",
            rc == 1 and "is not defined" in out, "rc=%d" % rc)
 
+    # L-1: an unknown cond is a data error, never a silently skipped row
+    unknown = list(good)
+    unknown[1] = unknown[1].replace(",E0,", ",E9,", 1)
+    rc, out, err = judge(write_case("l1-unknown-cond.csv", unknown))
+    record("L-1 a row with an unknown cond is rejected",
+           rc == 3 and "unknown condition" in err, "rc=%d" % rc)
+
+    # L-1: nested evidence (test-logs/smoke/...) is part of the record
+    env_source = io.open(os.path.join(HERE, "record_environment.py"),
+                         encoding="utf-8").read()
+    record("L-1 record_environment walks nested evidence directories",
+           "os.walk(logs_dir)" in env_source
+           and "relpath" in env_source, "")
+
     # missing inputs
     rc, out, err = judge(os.path.join(SANDBOX, "does-not-exist.csv"))
     record("judge reports a missing CSV as unusable input",

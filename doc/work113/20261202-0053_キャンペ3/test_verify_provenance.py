@@ -163,7 +163,7 @@ def main():
     expect("empty S2 rejected",
            write_csv("emptys2.csv", patch(good, 1, "S2", "")), 1, "empty S2")
     expect("non-numeric S4 rejected",
-           write_csv("nans4.csv", patch(good, 1, "S4", "abc")), 1, "non-numeric S4")
+           write_csv("nans4.csv", patch(good, 1, "S4", "abc")), 1, "S4 is not a number")
     expect("negative S1 rejected",
            write_csv("negs1.csv", patch(good, 1, "S1", "-5")), 1, "not a timing")
 
@@ -224,6 +224,42 @@ def main():
         expect("R6-09 ls %s is rejected" % label,
                write_csv("r609-ls-%s.csv" % label, patch(good, 1, "ls", raw)),
                1, "finite and non-negative")
+
+    # ---- M-1: every numeric column is validated, not merely present
+    for column in ("S2_init", "S2_noise", "S1", "wall_s"):
+        expect("M-1 a non-numeric %s is rejected" % column,
+               write_csv("m1-text-%s.csv" % column,
+                         patch(good, 1, column, "NOT_A_NUMBER")),
+               1, "%s is not a number" % column)
+
+    for column in ("S2_init", "S2_noise", "S1", "wall_s"):
+        for label, raw in (("empty", ""), ("negative", "-1"),
+                           ("NaN", "nan"), ("Inf", "inf")):
+            expect("M-1 a %s %s is rejected" % (label, column),
+                   write_csv("m1-%s-%s.csv" % (label, column),
+                             patch(good, 1, column, raw)),
+                   1, column)
+
+    # round / pos: shape, range, leading zero and non-integer text
+    for column, raw, needle in (
+            ("round", "abc", "round is not a plain positive integer"),
+            ("round", "0", "round is not a plain positive integer"),
+            ("round", "021", "round is not a plain positive integer"),
+            ("round", "999", "round is 999, outside 1..20"),
+            ("pos", "abc", "pos is not a plain positive integer"),
+            ("pos", "-5", "pos is not a plain positive integer"),
+            ("pos", "5", "pos is 5, outside 1..4"),
+            ("pos", "03", "pos is not a plain positive integer")):
+        expect("M-1 %s=%r is rejected" % (column, raw),
+               write_csv("m1-%s-%s.csv" % (column, raw.replace("-", "neg")),
+                         patch(good, 1, column, raw)), 1, needle)
+
+    # the S2_init text and round/pos bad values the audit reported
+    audit_bad = patch(good, 1, "S2_init", "NOT_A_NUMBER")
+    audit_bad = patch(audit_bad, 1, "round", "abc")
+    audit_bad = patch(audit_bad, 1, "pos", "-5")
+    expect("M-1 the audit's combined bad row is rejected",
+           write_csv("m1-audit.csv", audit_bad), 1, "round is not a plain")
 
     # ---- per-row fixture columns are checked against the files
     expect("a row with the wrong device hash is rejected",
