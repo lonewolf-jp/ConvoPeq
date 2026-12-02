@@ -60,9 +60,7 @@
     "nodes": 78124,
     "edges": 109791,
     "communities": 3328
-   },
-   "graph_json_sha256": "034137ff0370925b4116e580e886f3607376adc5d34ceef7ee36ef15a60241de",
-   "built_commit_note": "HEAD at rebuild time (see rebuild.run_at)"
+   }
   },
   "mcp_tools": 13,
   "update_runs": {
@@ -94,10 +92,8 @@
   },
   "rebuild": {
    "command": "graphify update .",
-   "run_at": "2026-12-02 18:49",
-   "elapsed_seconds": 60.4,
-   "changed_files": 3,
-   "note": "run as the last action so built_at_commit matches HEAD; a later docs commit shows as one commit behind by design"
+   "note": "run as the last action, after the docs commit; built_at_commit then equals HEAD. graphify-out/ is gitignored, so a rebuild never changes the work tree",
+   "changed_files_last_run": 2
   }
  },
  "evidence": {
