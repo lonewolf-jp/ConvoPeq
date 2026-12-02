@@ -5,7 +5,7 @@
   "head": "983e01c5aad5e6b8dbe4a1e2e8a2f46a8213aa49",
   "branch": "impl/p0-20261129",
   "head_at_recording": "983e01c5aad5e6b8dbe4a1e2e8a2f46a8213aa49",
-  "head_now": "e8e7f0ed5e7900e99b0fb6a888616592cfeef8db",
+  "head_now": "668390d026b484f7b36b954f611a4624fe7ac57b",
   "commits": {
    "report_and_environment": "727c2a04",
    "report_corrections": [
@@ -52,16 +52,17 @@
    ".copilot/skills/graphify": "0.9.124"
   },
   "graph": {
-   "nodes": 78143,
-   "edges": 109809,
-   "communities": 3198,
-   "graph_json_bytes": 83095464,
-   "built_commit": "1e49f70ec16f1b354fde37165de195ed3c4dd40d",
+   "nodes": 78144,
+   "edges": 109810,
+   "communities": 3318,
+   "graph_json_bytes": 83039094,
+   "built_commit": "668390d026b484f7b36b954f611a4624fe7ac57b",
    "first_build_after_upgrade": {
     "nodes": 78124,
     "edges": 109791,
     "communities": 3328
-   }
+   },
+   "graph_json_sha256": "034137ff0370925b4116e580e886f3607376adc5d34ceef7ee36ef15a60241de"
   },
   "mcp_tools": 13,
   "update_runs": {
@@ -80,7 +81,24 @@
    "3": {
     "topology_changes": false,
     "note": "'No code-graph topology changes detected; outputs left untouched'"
+   },
+   "4": {
+    "nodes": 78144,
+    "edges": 109810,
+    "communities": 3318,
+    "built_commit": "668390d0",
+    "rebuilt_at": "2026-12-02 18:49",
+    "elapsed_seconds": 60.4,
+    "note": "full rebuild so built_at_commit matches HEAD; 3 changed files re-extracted"
    }
+  },
+  "rebuild": {
+   "command": "graphify update .",
+   "run_at": "2026-12-02 18:49",
+   "head": "668390d026b484f7b36b954f611a4624fe7ac57b",
+   "graph_stats": "Built at commit: 668390d0 (matches HEAD)",
+   "diagnose": "dangling=0, duplicate=0, self_loops=41, post_build_error empty",
+   "mcp_reconnect": "204, graphify connected, 13 tools"
   }
  },
  "evidence": {
@@ -103,9 +121,13 @@
   "graphify-update-2.log": {
    "bytes": 1052,
    "sha256": "27cd552ab8888a07153c63c858e55704918ab7f54460d5a643ada204b0d79139"
+  },
+  "graphify-rebuild.log": {
+   "bytes": 1052,
+   "sha256": "26ef7eb2252d79bc806b12d80d0cdce682e67c1c15145f8453b21cd21ae1a8d1"
   }
  },
- "report_sha256": "bdeb569408b36c9804240a637797ad906abdcfe438f6779625aae1f63f2e1357",
+ "report_sha256": "8b64c74a8569777366bb1bab3d4f8f0cd65516417de1238ee005ea0883d3bcc9",
  "knowledge_placement": {
   "global_AGENTS_bytes": 4987,
   "project_AGENTS_bytes": 6936,
@@ -116,9 +138,10 @@
   "action": "POST /api/experimental/mcp/graphify/connect?location[directory]=<project>",
   "http_status": 204,
   "tools": 13,
-  "graph_nodes": 78143,
-  "graph_edges": 109809,
+  "graph_nodes": 78144,
+  "graph_edges": 109810,
   "opencode_server_pid": 23440,
   "note": "server survived the app restart; the failed state was cached there"
- }
+ },
+ "rebuilt_at": "2026-12-02 18:49"
 }
