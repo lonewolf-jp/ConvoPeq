@@ -1,7 +1,7 @@
 {
  "report": "report.md",
- "report_sha256": "f2a23c164f6786643ce78a7117546eb89951e52ea8a6b6bd21671b605e1307bf",
- "report_bytes": 20602,
+ "report_sha256": "52736e8b54adc98194b1440e1a1621149b15a6ea6ea38a6e8ea08e62cf327d01",
+ "report_bytes": 20798,
  "corrected_files": {
   "r8-reaudit-response.md": {
    "bytes": 37426,
@@ -26,10 +26,9 @@
  "phase_b": "not started",
  "pushed": false,
  "merged": false,
- "commit": "cd7e2537d59c9aa6a7cca2d81b389fbc6c170a8b",
  "gitignore_finding": ".gitignore line 38 is '*.log', which is the structural reason the suite logs were never tracked",
  "commits": {
-  "correction": "cd7e2537",
-  "report_followup": "b4ac7cfd"
- }
+  "correction": "cd7e2537"
+ },
+ "note": "this report's own commit hash is deliberately not embedded, to avoid a permanently stale self-reference"
 }

@@ -1,7 +1,7 @@
 # R8 報告書の訂正と Phase A 判断材料の整理
 
 作業日: 2026-12-02
-コミット: `cd7e2537`（本体）、`b4ac7cfd`（本報告の追記）
+コミット: R8 報告書の訂正は `cd7e2537`。本報告書自身のコミットは `git log -- doc/work113/20261202-2002_R8訂正監査` で確認する（自分のハッシュを本文に埋めると必ず 1 コミットずれるため）
 対象 Issue: #252（キャンペーン 3 Phase A）
 対象ブランチ: `impl/p0-20261129`
 作業ディレクトリ: `C:\VSC_Project\integ\ConvoPeq`
@@ -67,7 +67,7 @@ git diff --stat 6444e5b4..HEAD -- doc/work113/20261202-0053_キャンペ3
 
 | 項目 | 値 |
 |---|---|
-| HEAD | `b4ac7cfd`（本報告の追記後。R8 報告書の訂正は `cd7e2537`） |
+| HEAD | 本報告書の最終コミット（`git log -1 --oneline`）。R8 報告書の訂正は `cd7e2537` |
 | ahead / behind | 56 / 0 |
 | tracked の変更 | 開始時の 5 件 + 本作業の 2 件（`r8-reaudit-response.md`、`environment.json`） |
 | untracked | 開始時 + `phase-a-state-after-correction.json`、`r8-test-run-20261202.log` |
