@@ -38,7 +38,7 @@ Phase B / 正式 80 回 / `campaign3.csv` 正式生成 / push / main merge: **�
 | 報告 commit | 本コミット（`git log -1 --oneline` で確認） |
 | upstream | `gh/impl/p0-20261129` @ `27f838cf` |
 | ahead / behind | 26 / 0 |
-| キャンペーン 3 の未コミット | 報告コミット後に `test-logs/` のみ（未追跡） |
+| キャンペーン 3 の未コミット | 報告コミット後に `test-logs/` と各 `test-*-sandbox/`（いずれも未追跡） |
 | push | なし |
 | main merge | なし |
 
