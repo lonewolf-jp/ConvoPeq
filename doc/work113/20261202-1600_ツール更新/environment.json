@@ -56,13 +56,13 @@
    "edges": 109810,
    "communities": 3318,
    "graph_json_bytes": 83039094,
-   "built_commit": "668390d026b484f7b36b954f611a4624fe7ac57b",
    "first_build_after_upgrade": {
     "nodes": 78124,
     "edges": 109791,
     "communities": 3328
    },
-   "graph_json_sha256": "034137ff0370925b4116e580e886f3607376adc5d34ceef7ee36ef15a60241de"
+   "graph_json_sha256": "034137ff0370925b4116e580e886f3607376adc5d34ceef7ee36ef15a60241de",
+   "built_commit_note": "HEAD at rebuild time (see rebuild.run_at)"
   },
   "mcp_tools": 13,
   "update_runs": {
@@ -95,10 +95,9 @@
   "rebuild": {
    "command": "graphify update .",
    "run_at": "2026-12-02 18:49",
-   "head": "668390d026b484f7b36b954f611a4624fe7ac57b",
-   "graph_stats": "Built at commit: 668390d0 (matches HEAD)",
-   "diagnose": "dangling=0, duplicate=0, self_loops=41, post_build_error empty",
-   "mcp_reconnect": "204, graphify connected, 13 tools"
+   "elapsed_seconds": 60.4,
+   "changed_files": 3,
+   "note": "run as the last action so built_at_commit matches HEAD; a later docs commit shows as one commit behind by design"
   }
  },
  "evidence": {
@@ -127,7 +126,7 @@
    "sha256": "26ef7eb2252d79bc806b12d80d0cdce682e67c1c15145f8453b21cd21ae1a8d1"
   }
  },
- "report_sha256": "8b64c74a8569777366bb1bab3d4f8f0cd65516417de1238ee005ea0883d3bcc9",
+ "report_sha256": "f8dde92d789372b7a850d54e2f03aefb0a897f5aa2718c77cc821ab58a131958",
  "knowledge_placement": {
   "global_AGENTS_bytes": 4987,
   "project_AGENTS_bytes": 6936,

@@ -135,7 +135,7 @@ skill は 4 つのプラットフォームで同期した。
 | `graphify affected <node id>` | 逆依存を返す |
 | `graphify global list` / `hook status` | 正常（global は空、hook は未導入のまま） |
 
-グラフは 74,303 → 78,144 ノード、102,847 → 109,810 エッジに増えた。2026-12-02 18:49 に再構築し、`built_at_commit` をその時点の HEAD `668390d0` に合わせた。`graph_stats` の `Built at commit` は `668390d0`（再構築時点の HEAD）と一致し、「graph may be stale」の表示は消えた。増分は文書の取り込みが主で、C++ の再抽出ではない。0.9.124 直後の 1 回目は 78,124 / 109,791 / 3,328 だった。
+グラフは 74,303 → 78,144 ノード、102,847 → 109,810 エッジに増えた。2026-12-02 18:49 に再構築し、`built_at_commit` をその時点の HEAD に合わせた。`graph_stats` の `Built at commit` は `668390d0`（再構築時点の HEAD）と一致し、「graph may be stale」の表示は消えた。増分は文書の取り込みが主で、C++ の再抽出ではない。0.9.124 直後の 1 回目は 78,124 / 109,791 / 3,328 だった。
 
 ### 4-2. MCP
 
@@ -143,7 +143,7 @@ skill は 4 つのプラットフォームで同期した。
 | --- | --- |
 | `graphify-mcp.exe --transport stdio`（直接） | `serverInfo 0.9.124`、13 ツール |
 | `nowin.py` 経由（opencode の設定と同じコマンド） | 13 ツール（`affected` / `get_community` / `get_neighbors` / `get_node` / `get_pr_impact` / `get_section` / `god_nodes` / `graph_stats` / `import_cycles` / `list_prs` / `query_graph` / `shortest_path` / `triage_prs`） |
-| `graph_stats` 呼び出し | `Nodes: 78144 / Edges: 109810 / Communities: 3318`、`Built at commit: 668390d0 (matches HEAD)` |
+| `graph_stats` 呼び出し | `Nodes: 78144 / Edges: 109810 / Communities: 3318`、`Built at commit: <再構築時点の HEAD>` |
 | `query_graph` 呼び出し | 6 ノードを返す（budget 200） |
 | `import_cycles` 呼び出し | 循環なし |
 
@@ -203,9 +203,11 @@ POST http://127.0.0.1:63621/api/experimental/mcp/graphify/connect
 - ビルド用 worktree `C:\VSC_Project\ConvoPeq-main-icx-20261202` は残してある（`build-icx` 0.35 GB）。不要になったら `git worktree remove` で消す。
 - ビルドの警告 414 行は既存コード由来で、本作業では手を入れていない。`-Wbitwise-instead-of-logical` が 243 行と多い。
 - graphify の LLM ラベリングは未設定（`.graphify_labels.json` は `{}`）。コミュニティ名はハブ名のまま。
-- **グラフは 2026-12-02 18:49 に再構築済み。** `graphify update .` が変更 3 ファイルを再抽出し、
-  `built_at_commit` を `668390d0` に更新した。`graph_stats` は `matches HEAD` を返す。
-  再構築は約 60 秒、`graph.html` と `GRAPH_REPORT.md` も同時に更新される。
+- **グラフの再構築は文書コミットの後に置く。** `built_at_commit` は再構築時の HEAD を刻むため、
+  先にコミットしてから `graphify update .` を実行すると `graph_stats` が `matches HEAD` を返す。
+  `graphify-out/` は `.gitignore` 対象なので、再構築しても作業ツリーは汚れない。
+  逆順にすると 1 コミット分だけ古く表示され、`graph may be stale` が出続ける。再構築は約 60 秒で、
+  `graph.html` と `GRAPH_REPORT.md` も同時に更新される。
 
 ## 7. コミット
 
