@@ -233,15 +233,15 @@ graphify は除外されたファイルのノードを `pruned 48241 node(s) fro
 - **過去の作業ログは検索対象から外した。** `.graphifyignore` の `doc/work*/` で 1,866 ファイル・48,241 ノードを除外。
   対象は 3,573 → 1,138 ファイル、全再抽出は 52 秒、変更なしの増分は 3.2 秒。旧グラフは
   `graphify-out/2026-12-02/` に退避してある（不要なら削除）。
-- **グラフの再構築は文書コミットの後に置く。** `built_at_commit` は再構築時の HEAD を刻むため、
-  先にコミットしてから `graphify update .` を実行すると `graph_stats` が `matches HEAD` を返す。
-  `graphify-out/` は `.gitignore` 対象なので、再構築しても作業ツリーは汚れない。
-  逆順にすると 1 コミット分だけ古く表示され、`graph may be stale` が出続ける。
-- **通常の `graphify update` は `built_at_commit` を書き換えない。** コードのトポロジが変わらない回は
-  「No code-graph topology changes detected; outputs left untouched」を返し、graph.json を触らない。
-  スタンプを HEAD に合わせたいときだけ `--force` を使う。ただし `--force` は AST だけで作り直すので、
-  以前のセマンティック抽出の INFERRED エッジは引き継がれない（今回は約 3,500 本減った）。
-  戻すには AI アシスタント側で `/graphify --update` を実行する。
+- **`built_at_commit` はコードのトポロジが変わったときしか進まない。** `graphify update` も
+  `--force` も、ノードとエッジが前回と同じなら
+  「No code-graph topology changes detected; outputs left untouched」を返して graph.json を書かない。
+  文書だけをコミットしたあとは、この状態が普通である。`graph_stats` が `HEAD is <new>, graph may be stale`
+  と出しても、コードのグラフは変わっていない。スタンプを合わせるためだけに再構築を繰り返すのは無駄で、
+  実測でも 8 回中 3 回はこの理由で空振りした。コードが変わったときに `graphify update .` を 1 回走らせる。
+- **`--force` は AST だけで作り直す。** 全ファイルを再抽出するのでスタンプは進むが、以前のセマンティック
+  抽出で付いた INFERRED エッジは引き継がれない（実測で約 3,500 本減、16% → 13%）。
+  セマンティックを戻すには AI アシスタント側で `/graphify --update` を実行する。
 
 ## 7. コミット
 
