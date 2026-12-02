@@ -239,5 +239,80 @@
   "--cli-log-file",
   "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\raw\\campaign3_cli.log"
  ],
- "self_hashing": "environment.json is excluded from scripts{}; its own sha256 is recorded in phase-a-report.md"
+ "self_hashing": "environment.json is excluded from scripts{}; its own sha256 is recorded in phase-a-report.md",
+ "corrections": {
+  "recorded_at": "2026-12-02",
+  "round": "R8 report correction (post-R9)",
+  "implementation_changed": false,
+  "tests_changed": false,
+  "items": [
+   {
+    "what": "wall_s=180.001 expected exit code",
+    "was": 3,
+    "now": 1,
+    "evidence": "verify_provenance.py L416 SystemExit(0 if not problems else 1); test-logs/test_verify_provenance.log records verify_rc=1"
+   },
+   {
+    "what": "ahead count",
+    "was": "26 stated without time point",
+    "now": "26 at 6444e5b4; 28 at 983e01c5; 55 at 32afcf84",
+    "evidence": "git rev-list --left-right --count gh/impl/p0-20261129...<commit>"
+   },
+   {
+    "what": "JSON strictness scope",
+    "was": "read as applying to all JSON input",
+    "now": "verify_provenance.py only; campaign3.load_settings() uses plain json.load and rejects NaN via type checks",
+    "evidence": "campaign3.py L183; measured with injected NaN/Infinity"
+   },
+   {
+    "what": "M-4 measurement scope",
+    "was": "numbers could read as product-wide concurrency",
+    "now": "M236Trace.h header-only microbenchmark; 39 marks x 7005 ns = 0.27 ms",
+    "evidence": "test-logs/test_campaign3.log; test-logs/smoke/e2-trace.txt (39 marks, 570.853 ms S2 span)"
+   },
+   {
+    "what": "B-14..B-17 original text",
+    "was": "not obtained",
+    "now": "searched repo, history, issue #252 comments, temp files, session index; absent. Separate B-numbering schemes documented.",
+    "evidence": "git grep; gh issue view 252 --comments; %TEMP% glob; ctx_search"
+   },
+   {
+    "what": "residual risks",
+    "was": "flat table of 6",
+    "now": "classified A (blocking) / B (owner acceptance) / C (before Phase B) / D (follow-up)",
+    "evidence": "r8-reaudit-response.md section 9.7"
+   }
+  ],
+  "verification_this_round": {
+   "suites": 7,
+   "cases": 488,
+   "failures": 0,
+   "elapsed_seconds": 81.3,
+   "test_logs_checked": 18,
+   "test_logs_mismatch": 0,
+   "test_logs_missing": 0,
+   "hardlink_fallback": "exclusive but non-atomic; 0-byte destination visible during copy (measured)",
+   "s2_span_ms": 570.853,
+   "marks_in_s2": 39,
+   "runs": 2,
+   "run1_seconds": 81.3,
+   "run2_seconds": 62.7,
+   "rerun_log": {
+    "path": "r8-test-run-20261202.txt",
+    "bytes": 1767,
+    "sha256": "15be10ad699c73fcc29a1d3cc32de669a905fce534b4110523ac8ea38515b062"
+   }
+  },
+  "artifacts": {
+   "report": "r8-reaudit-response.md",
+   "report_sha256": "7bebd0ba4c97b5bd659571ce9cdab62ce7baccb6e74cdd78066f71d3151bb45a",
+   "state_snapshot": "phase-a-state-after-correction.json",
+   "rerun_log": {
+    "path": "r8-test-run-20261202.txt",
+    "bytes": 1767,
+    "sha256": "15be10ad699c73fcc29a1d3cc32de669a905fce534b4110523ac8ea38515b062"
+   }
+  },
+  "note_ignore": "*.log is in .gitignore line 38, which is why the suite logs were never committed; this rerun log uses .txt so it can be tracked"
+ }
 }

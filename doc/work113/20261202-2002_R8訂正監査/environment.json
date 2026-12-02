@@ -1,0 +1,29 @@
+{
+ "report": "report.md",
+ "report_sha256": "01d36be28e2010782a3caa1e3ee7fb015d6836aadee7e5d76bd2c491fabee93f",
+ "report_bytes": 20157,
+ "corrected_files": {
+  "r8-reaudit-response.md": {
+   "bytes": 37426,
+   "sha256": "3d9aedd7114d768081a1adde09c8c25ea6bfc5ab2374421e2c9a8a700c547549"
+  },
+  "environment.json": {
+   "bytes": 11578,
+   "sha256": "fcc8449ce0126daae1e3546ee793a3f7cd9028647f7c8e6bf333e6a59e4e383f"
+  },
+  "phase-a-state-after-correction.json": {
+   "bytes": 2408,
+   "sha256": "4a7cf32538878ac0d10f2b115a61d02b18d5b8aa5694b637c049091407861998"
+  },
+  "r8-test-run-20261202.log": {
+   "bytes": 1767,
+   "sha256": "15be10ad699c73fcc29a1d3cc32de669a905fce534b4110523ac8ea38515b062"
+  }
+ },
+ "implementation_changed": false,
+ "tests_changed": false,
+ "phase_a": "not approved",
+ "phase_b": "not started",
+ "pushed": false,
+ "merged": false
+}
