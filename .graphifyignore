@@ -32,5 +32,8 @@ JUCE/
 # Large data / generated
 doc/BIGDATA/
 
+# Historical work logs (kept out of graph search on purpose)
+doc/work*/
+
 # Graphify output (don't re-index the output itself)
 graphify-out/

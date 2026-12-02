@@ -169,7 +169,31 @@ POST http://127.0.0.1:63621/api/experimental/mcp/graphify/connect
 `location` は deepObject 形式で渡す必要があり、`directory=` では無視される。
 手順と落とし穴は `mcp-and-plugins.md` の「MCP が『失敗』のまま戻らないとき」に記録した。
 
-### 4-3. Graphify Cloud（無料プラン）
+### 4-3. 過去の作業ログを検索対象から外す（2026-12-02 追加）
+
+2 秒だった増分更新が 60〜100 秒かかっていたのは、コーパスの 72% が過去の作業ログだったため。
+`.graphifyignore` に `doc/work*/` を 1 行足し、`graphify update . --force` で作り直した。
+
+| 項目 | 変更前 | 変更後 |
+| --- | --- | --- |
+| 対象ファイル（manifest） | 3,573 | 1,138 |
+| ノード | 78,108 | 29,652 |
+| エッジ | 106,343 | 47,153 |
+| コミュニティ | 3,397 | 1,271 |
+| `graph.json` | 78.1 MB | 29.5 MB |
+| `graph.html` | 3.4 MB | 1.21 MB |
+| 全再抽出（`--force`） | 67〜100 秒 | 52 秒 |
+| 変更なしの増分更新 | 31〜60 秒 | 3.2 秒 |
+
+`doc/work*/` の 1 行で 1,866 ファイル・48,241 ノードが外れた。残したのは `doc/notes/`（45 ノード）、
+`doc/audit/`（118）、`doc/residual-20261101/`（1,338）、`doc/` 直下の設計文書（2,345）、
+`doc/INTEL-ICX-COMPILER-MANUAL/`（6,616）である。作業ログを外したことで、コード（`src/` 13,953 ノード）の
+比率が 18% から 47% に上がり、検索結果が実装に寄る。
+
+graphify は除外されたファイルのノードを `pruned 48241 node(s) from 1866 newly-ignored file(s)` として
+自動で消し、旧グラフは `graphify-out/2026-12-02/` に 5 ファイル（82 MB）退避した。不要なら削除してよい。
+
+### 4-4. Graphify Cloud（無料プラン）
 
 | 項目 | 値 |
 | --- | --- |
@@ -180,7 +204,7 @@ POST http://127.0.0.1:63621/api/experimental/mcp/graphify/connect
 | 構築 commit | `6feb87e`（main） |
 | ツール数 | 23 |
 
-無料プランの範囲内で、リポジトリは 1 件だけ索引されている。ローカル（78,108 ノード）とは別系統で、Cloud はコード中心の軽量版である。
+無料プランの範囲内で、リポジトリは 1 件だけ索引されている。ローカル（29,652 ノード）とは別系統で、Cloud はコード中心の軽量版である。
 
 ## 5. 記録した場所
 
@@ -206,6 +230,9 @@ POST http://127.0.0.1:63621/api/experimental/mcp/graphify/connect
 - ビルド用 worktree `C:\VSC_Project\ConvoPeq-main-icx-20261202` は残してある（`build-icx` 0.35 GB）。不要になったら `git worktree remove` で消す。
 - ビルドの警告 414 行は既存コード由来で、本作業では手を入れていない。`-Wbitwise-instead-of-logical` が 243 行と多い。
 - graphify の LLM ラベリングは未設定（`.graphify_labels.json` は `{}`）。コミュニティ名はハブ名のまま。
+- **過去の作業ログは検索対象から外した。** `.graphifyignore` の `doc/work*/` で 1,866 ファイル・48,241 ノードを除外。
+  対象は 3,573 → 1,138 ファイル、全再抽出は 52 秒、変更なしの増分は 3.2 秒。旧グラフは
+  `graphify-out/2026-12-02/` に退避してある（不要なら削除）。
 - **グラフの再構築は文書コミットの後に置く。** `built_at_commit` は再構築時の HEAD を刻むため、
   先にコミットしてから `graphify update .` を実行すると `graph_stats` が `matches HEAD` を返す。
   `graphify-out/` は `.gitignore` 対象なので、再構築しても作業ツリーは汚れない。

@@ -52,10 +52,10 @@
    ".copilot/skills/graphify": "0.9.124"
   },
   "graph": {
-   "nodes": 78108,
-   "edges": 106343,
-   "communities": 3397,
-   "graph_json_bytes": 81833821,
+   "nodes": 29652,
+   "edges": 47153,
+   "communities": 1271,
+   "graph_json_bytes": 30889542,
    "first_build_after_upgrade": {
     "nodes": 78124,
     "edges": 109791,
@@ -99,6 +99,34 @@
     "communities": 3318
    },
    "elapsed_seconds_range": "67-100"
+  },
+  "corpus_scope": {
+   "change": ".graphifyignore += doc/work*/",
+   "before": {
+    "manifest_files": 3573,
+    "nodes": 78108,
+    "edges": 106343,
+    "communities": 3397
+   },
+   "after": {
+    "manifest_files": 1138,
+    "nodes": 29652,
+    "edges": 47153,
+    "communities": 1271
+   },
+   "pruned_nodes": 48241,
+   "pruned_files": 1866,
+   "force_rebuild_seconds": 52.3,
+   "noop_incremental_seconds": 3.2,
+   "kept": [
+    "doc/notes",
+    "doc/audit",
+    "doc/residual-20261101",
+    "doc/*.md",
+    "doc/INTEL-ICX-COMPILER-MANUAL",
+    "doc/Intel-IPP-Manual"
+   ],
+   "backup": "graphify-out/2026-12-02/ (5 files, 82 MB)"
   }
  },
  "evidence": {
@@ -127,7 +155,7 @@
    "sha256": "26ef7eb2252d79bc806b12d80d0cdce682e67c1c15145f8453b21cd21ae1a8d1"
   }
  },
- "report_sha256": "7f6eca7abe17068bedb4355bc7d3ca23755538a3c2ca6f159073d07bb72c68bc",
+ "report_sha256": "f0b52b542d4faf9c679067ed474234b70db5e49d4dd8a23467b93dad9ebaef3a",
  "knowledge_placement": {
   "global_AGENTS_bytes": 4987,
   "project_AGENTS_bytes": 6936,
