@@ -8,7 +8,7 @@
 
 | 問い | 答え |
 | --- | --- |
-| main を icx で Release ビルドできたか | **できた**。`build.bat Release icx app nopause`、エラー 0、145/146 ステップ、約 8.5 分 |
+| main を icx で Release ビルドできたか | **できた**。`build.bat Release icx app nopause`、エラー 0、約 8.5 分 |
 | `ConvoPeq.exe` を生成したか | **生成した**。49,122,816 B、SHA-256 `539288fd…5730b` |
 | テスト用実行ファイルを作ったか | **作っていない**。`app` 指定により `ConvoPeq` ターゲットのみ |
 | graphify を最新版にしたか | **0.9.123 → 0.9.124**（PyPI / GitHub の最新） |
@@ -49,7 +49,7 @@ build.bat Release icx app nopause
 | SHA-256 | `539288fdda3c87f6cac79035b75cc6a0acd3150324722a3cc350725b4695730b` |
 | テスト用実行ファイル | なし（`*Tests.exe` は 0 件） |
 
-インポート DLL は旧ビルド（`4d476d5c`、2026-11-22）と同じ 19 個で、icx のランタイム DLL に依存しない静的リンク構成である。
+インポート DLL はセッション側にあった旧ビルド（2026-11-22）と同じ 19 個で、icx のランタイム DLL に依存しない静的リンク構成である。
 
 ### 2-3. ビルドで踏んだ点
 
@@ -160,7 +160,7 @@ opencode 本体の再起動はしていない。そのため、このセッシ�
 | 構築 commit | `6feb87e`（main） |
 | ツール数 | 23 |
 
-無料プランの範囲内で、リポジトリは 1 件だけ索引されている。ローカル（78,124 ノード）とは別系統で、Cloud はコード中心の軽量版である。
+無料プランの範囲内で、リポジトリは 1 件だけ索引されている。ローカル（78,143 ノード）とは別系統で、Cloud はコード中心の軽量版である。
 
 ## 5. 記録した場所
 
@@ -171,10 +171,10 @@ opencode 本体の再起動はしていない。そのため、このセッシ�
 | ビルドログ（cp932） | 同 `icx-build-main.log` |
 | graphify 更新ログ | 同 `graphify-update.log` |
 | CLI 実行ログ 2 本 | 同 `cli-smoke-a.log`、`cli-smoke-b.log` |
-
-ログ 4 本は `.gitignore` の `*.log` によりコミットされない（前回のツール更新と同じ扱い）。改竄検出用の SHA-256 とバイト数は `environment.json` の `evidence` にコミットしてある。
 | Harness 固有の知見 | `~/.config/agent-instructions/mcp-and-plugins.md`（「ツール更新 2026-12-02」） |
 | プロジェクトの実測知見 | `doc/notes/technical-notes.md`（「main を icx で Release ビルドする手順と落とし穴」） |
+
+ログ 5 本は `.gitignore` の `*.log` によりコミットされない（前回のツール更新と同じ扱い）。改竄検出用の SHA-256 とバイト数は `environment.json` の `evidence` にコミットしてある。
 
 ## 6. 未解決・注意
 
