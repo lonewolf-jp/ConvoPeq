@@ -23,12 +23,13 @@
 | 追加: バイナリ退避 | 開始前に複数コピーを作る | 必須 |
 | 追加: 単一起動 | 開始前と終了後に確認する | 必須 |
 
-開始前に必要なのは、この 2 点だけである。
+開始前に必要なのは、次の 3 点である。
 
 1. 計測バイナリ `adff800327e322b7…` を複数箇所へ退避し、SHA-256 を再確認する。
 2. 測定中に `ConvoPeq.exe` が 1 プロセスだけであることを開始前・終了後に確認する。
+3. 判定が UNDECIDED でも実装の失敗としないことを、Owner と合意する。
 
-判定ゲートは reference 自身でも UNDECIDED になる。結果が UNDECIDED でも実装の失敗ではないことを、開始前に Owner と合意しておく必要がある（§7.2）。
+判定ゲートは reference 自身でも UNDECIDED になるため、PASS を必須としない合意が要る（§7.2）。
 
 ## 1. Git 状態 — 開始時 HEAD は f70e9033、作業対象の変更は本書だけ
 
@@ -242,7 +243,7 @@ reference の分布からリサンプルした試算では、PASS 2.1%、UNDECID
 | hard-link fallback（B-3） | Phase B のパスは NTFS で hard link 成立 | なし | Owner のリスク受容 | 案 A |
 | M-4（B-5） | ヘッダ単体、45 marks は単一スレッド | なし | Owner のリスク受容 | 案 A（R7 訂正） |
 | 同時実行の混在 | 80 行混在が全ゲートを通過 | 重大（運用で回避） | Phase B 開始前必須 | 単一起動 |
-| 判定 UNDECIDED | reference 自身で UNDECIDED、試算で 97.9% | 結果の解釈に影響 | Phase B 中に確認 | 事前合意 |
+| 判定 UNDECIDED | reference 自身で UNDECIDED、試算で 97.9% | 結果の解釈に影響 | Owner のリスク受容（結果は Phase B 中に確認） | 事前合意 |
 | バイナリ単一コピー（C-1） | 1 個だけ、再ビルド再現不可 | 重大（消失で中止） | Phase B 開始前必須 | 複数コピー |
 | CLI ログの追記 | `OPEN_ALWAYS` + `FILE_END` | 記録の混在 | Phase B 開始前必須 | 開始前に削除 |
 | `environment.json` の R8 記載 | 現在 `72dd4ee2…`、R8 は `1ef3f628…` | なし | Phase B 後でよい | 文書訂正 |
