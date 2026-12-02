@@ -1,5 +1,5 @@
 {
- "recorded_at": "2026-12-02 08:42:55",
+ "recorded_at": "2026-12-02 09:34:25",
  "campaign_id": "campaign3-20261202",
  "os": {
   "platform": "Windows-11-10.0.26300-SP0",
@@ -14,8 +14,8 @@
  },
  "binary": {
   "path": "C:\\Users\\user\\AppData\\Local\\Temp\\c3-build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
-  "size": 48206336,
-  "sha256": "fd908309ca5928b1aaac863106395213f16c268424115d83845fceb172b25a94"
+  "size": 48205824,
+  "sha256": "a292fc5d29abf38966023126b9c0db59ed6cf989d1b082b420a0ee8337ee1d09"
  },
  "fixtures": {
   "device_settings.xml": {
@@ -39,7 +39,7 @@
  },
  "git": {
   "repo": "C:\\VSC_Project\\integ\\ConvoPeq",
-  "commit": "9eb79c5452a42aeca4ea4700c0be18d7b0b413b9",
+  "commit": "48d1a703781b636b9545834913fcaf7f03fb8d99",
   "branch": "impl/p0-20261129",
   "worktree_dirty": true,
   "campaign_files_dirty": [],
@@ -61,24 +61,24 @@
  },
  "scripts": {
   "campaign3.py": {
-   "sha256": "48d67140e24c16fa496d68646c69f05938180353502bdbc6f37a7c0ccf83d0ec",
-   "bytes": 44757
+   "sha256": "9d4edb9e7cd3e245c676b647809a2fc96ef0789115b10c84f3d51a6b22b2edb9",
+   "bytes": 47805
   },
   "win_job.py": {
-   "sha256": "c7093eb8b070e2866f8ea4c45872575f4bd714abc53d9bfb603f3541dbb32161",
-   "bytes": 36992
+   "sha256": "f654f173263cc40bf979af6a6bd37c908d077454ae4ad1c4178a085315efe11b",
+   "bytes": 41178
   },
   "judge_campaign3.py": {
    "sha256": "98a652e35722a5789a22a580961268c5fce488f83c7c509fa8239ca9604979cc",
    "bytes": 15793
   },
   "verify_provenance.py": {
-   "sha256": "cd216f0bc6744dc2026a93800e9819fc0b2ffdb2267587c8ec16285e063ce439",
-   "bytes": 12371
+   "sha256": "ccc00098cb533ea3a29a2cc331267a1f34e1dba237b9b8f5abd8fd2558e966d3",
+   "bytes": 13465
   },
   "instrument_c3.py": {
-   "sha256": "310f4519c395b7f38a2e575f29543c89e99d1e0d7ffbfbb5138e41e5d7706665",
-   "bytes": 10857
+   "sha256": "d06fab6e7bcda5428650312359f5f98e4776541b368f1d0ec2f1ff25c0b450fe",
+   "bytes": 12146
   },
   "build_instrumented.bat": {
    "sha256": "ca209cd282ebffbb9c6ca3809383c795beadc9dc7c0d703100533d3d0025ea44",
@@ -95,24 +95,24 @@
  },
  "tests": {
   "test_campaign3.py": {
-   "sha256": "292dc91ff6bba64644e6b727feef6c071d786d78123a12aad6dcef95f74aaa77",
-   "bytes": 15740
+   "sha256": "abfca2ca3252a6b7741427009a1118ae089d56efc72cdf55d4679f0ccbabfad0",
+   "bytes": 22883
   },
   "test_csv_and_judge.py": {
    "sha256": "38a4e455984fcd812395a0b99e5d67b43c1a2bf8f666e9f8eb39d4eb4ffa384e",
    "bytes": 16328
   },
   "test_verify_provenance.py": {
-   "sha256": "ece7771f60e221cfa7ae2f70cb079da655908c03b09cc8cd52f98da0d5c0c9ff",
-   "bytes": 12473
+   "sha256": "467914d49a0a73a121f6af074c417754b3f965373e997f44942adc91c888513e",
+   "bytes": 17275
   },
   "test_process_failures.py": {
    "sha256": "928f5b6f9cd5069d85f0c800ff15e31c0ebc56eb47335511d6f6370a4970213b",
    "bytes": 15997
   },
   "test_job_object.py": {
-   "sha256": "815f11dfa315f4b0eeb79e16239f6001b2057c68933bf1dd435e7fd69490538f",
-   "bytes": 25817
+   "sha256": "a225f8955f736b1c64038826f6b3c2981db5d6d1eac34a0e463eff993b9522ce",
+   "bytes": 30406
   },
   "test_success_path.py": {
    "sha256": "c5aa347b4b202e20135ece23ec56454688e1f10f5f6a4e0a0b37968f92064f7c",
@@ -125,36 +125,36 @@
  },
  "test_logs": {
   "summary.json": {
-   "sha256": "3402832c22192951fcfe17a7656148029a41e726bb2ff88057bf311c6e8be435",
-   "bytes": 2615
+   "sha256": "87cf0e5a6abd75431adb71694a06988bd288b0083ffa9bb7a027bb824568ccf0",
+   "bytes": 2616
   },
   "test_abnormal_exit.log": {
-   "sha256": "34d06c0fb9db83440b588700406a15401776e5f0e4a7ac5f0e1cf436c4c5a7ac",
+   "sha256": "105e2206cc30c35e4eb92c0285c4740436230322ace75f5d9c3c8cf7acc9ea42",
    "bytes": 1964
   },
   "test_campaign3.log": {
-   "sha256": "b826602818bcd72c257dd87bdee28f495053592c2bcf9b648a93af2e86f92ae4",
-   "bytes": 5452
+   "sha256": "9a12a67d52760645c9c251d9c85f5b1b1556ca1f5083b9b4d75e4f77321a265d",
+   "bytes": 6491
   },
   "test_csv_and_judge.log": {
-   "sha256": "d1cc954b7f46437fb34d5b42a701b17271ad06d7d918cbc11e3354a4821fb2fa",
+   "sha256": "55b735b3c7feeff15554ccf7157c889523fb29c5eeb6c2571b91235c06ddb32e",
    "bytes": 4554
   },
   "test_job_object.log": {
-   "sha256": "b313acef1c9e6c66e7a44e2045eabaf09d9e250e7aa9e0a87367dcf4bec54b12",
-   "bytes": 7063
+   "sha256": "55c020936fe747738c98f318040d73d084dcab515cac290ca3bb56d0a0a4e7c0",
+   "bytes": 8105
   },
   "test_process_failures.log": {
-   "sha256": "40f42731fbb9554582a152d6f74dcbbae55048eb81b1e226f12d107e018d9efe",
+   "sha256": "8b83ac3b594075761630c0c69452d0dae5945a4f1f99b64cddab24929e193556",
    "bytes": 2406
   },
   "test_success_path.log": {
-   "sha256": "45c896222477f13ca3fac9ed62704a4f5c0aaa2143246d1e84e58844400891b7",
-   "bytes": 3016
+   "sha256": "68553dfdc1a793ccb8ce84bac8df491194afb56d08c1652ca7d1a7d7ef216a04",
+   "bytes": 3019
   },
   "test_verify_provenance.log": {
-   "sha256": "c25338e1c58bd928285cc7e8d7edad166fe633d38721437436a74ce3eec15ac8",
-   "bytes": 3163
+   "sha256": "31428620b488aa4807dbfc0efb9d5bdbe7122a192b9324ddb5924929ce002565",
+   "bytes": 4955
   }
  },
  "environment_variables": {
