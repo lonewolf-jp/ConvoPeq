@@ -68,7 +68,7 @@ build.bat Release icx app nopause
 
 いずれも 192 kHz / `blockSamples=1920` で、`procTimeUsAvg` は 1,430〜2,107 µs、`procTimeUsMax` は 1,761〜3,473 µs。`[D123] SHUTDOWN_END` まで到達している。`error` / `ERROR` 行は 0。
 
-生成物はセッション側の `build-icx` を汚さないよう worktree の中に置いたままにした。セッション側 `C:\VSC_Project\ConvoPeq\build-icx` の既存 exe（`302d935c`、2026-11-22）は、コピーしたあと元に戻してある。
+生成物は作業対象の main ツリー `C:\VSC_Project\ConvoPeq-main-icx-20261202\build-icx\ConvoPeq_artefacts\Release\ConvoPeq.exe` に残した。セッション側の `C:\VSC_Project\ConvoPeq` は別ブランチ（`impl/p0-20261129`）で未コミット変更も多いため、そのビルドディレクトリには触れていない（既存 exe は `302d935c`、2026-11-22 のまま）。
 
 ## 3. graphify の更新と変更点
 
