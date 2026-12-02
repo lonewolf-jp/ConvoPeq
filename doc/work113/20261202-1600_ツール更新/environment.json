@@ -160,7 +160,7 @@
   "global_AGENTS_bytes": 4987,
   "project_AGENTS_bytes": 6936,
   "mcp_and_plugins_section_bytes": 3324,
-  "technical_notes_section_bytes": 1835
+  "technical_notes_section_bytes": 1660
  },
  "mcp_recovery": {
   "action": "POST /api/experimental/mcp/graphify/connect?location[directory]=<project>",

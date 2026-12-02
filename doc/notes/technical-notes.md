@@ -1183,3 +1183,20 @@ R 実装は主作業元に無く、隔離ツリー `%TEMP%\ConvoPeq-Phase5-IRFix
   いきなり全ターゲットをビルドすると `fatal error C1083: 'JuceHeader.h'` で落ちる。
   `ninja -f build-Release.ninja ConvoPeq_artefacts/JuceLibraryCode/JuceHeader.h` を先に実行する。
 - `ctest --test-dir build -C Release` は **79 テスト**（main `8aa03abb` 時点）。
+
+## graphify の対象範囲を絞る（2026-12-02 実測）
+
+- 既定の `.graphifyignore` はビルド成果物と依存だけを除外していたため、**コーパスの 72% が
+  `doc/work*/` の過去作業ログ**になっていた（3,573 ファイル中 1,968 が Markdown、111 MB）。
+  ノード 78,108 のうち 56,326 が `.md` で、コードは `src/` + `tests/` の 7.9 MB しかなかった。
+- `.graphifyignore` に `doc/work*/` を 1 行足すだけで、1,866 ファイル・48,241 ノードが外れる。
+  3,573 → 1,138 ファイル、78,108 → 29,652 ノード、`graph.json` 78.1 → 29.5 MB。
+  全再抽出（`graphify update . --force`）は 52 秒 → 29〜52 秒、変更なしの増分は 31〜60 秒 → 3.2 秒。
+- 除外したファイルのノードは `pruned N node(s) from M newly-ignored file(s)` として自動で消え、
+  旧グラフは `graphify-out/<日付>/` に 5 ファイル退避される。
+- 残した文書は `doc/notes/`（45 ノード）、`doc/audit/`（118）、`doc/residual-20261101/`（1,338）、
+  `doc/` 直下の設計文書（2,345）。`doc/INTEL-ICX-COMPILER-MANUAL/` の 1 ファイルだけで 6,616 ノードあり、
+  いまも最大のハブ（6,615 エッジ）である。コード中心の検索にしたいなら、これも除外候補になる。
+- `built_at_commit` は**コードのトポロジが変わったときしか進まない**。文書だけをコミットしたあとに
+  再構築しても「No code-graph topology changes detected」で graph.json は書かれず、
+  `graph_stats` の `graph may be stale` は消えない。スタンプ合わせの再構築は無駄なのでしない。
