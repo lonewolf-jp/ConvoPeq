@@ -270,7 +270,7 @@ Phase A の `environment.json` は旧 `settings.json` のハッシュを保持�
 | 追加 | `doc/work113/20261202-2200_PhaseB準備/binary-backup.json` | バイナリ 3 コピーの記録 |
 | 追加 | `doc/work113/20261202-2200_PhaseB準備/failed-attempt-20261202-2248/` | 最初の試行の証拠コピーと設定変更記録 |
 | 追加 | `doc/work113/20261202-2300_PhaseB実行/report.md` | 本書 |
-| 変更 | `.gitattributes` | `test-logs/** -text` を追加（§13） |
+| 変更 | `.gitattributes` | `test-logs`、`raw`、`failed-attempt` の証拠ファイルに `-text -eol` を追加（EOL 正規化を防ぐ。§13） |
 | 追加 | `doc/work113/20261202-0053_キャンペ3/test-logs/` 18 ファイル | Owner 判断 A によるコミット（§13） |
 
 変更していないものは次のとおり。
@@ -297,6 +297,8 @@ Owner 判断 A に従い、18 ファイルをコミットした。
 | 対象外 | `test-*-sandbox/`、`environment.json`、既存の tracked 5 件は含めていない |
 
 コミット直前に `git diff --cached --name-status` で 19 ファイルだけがステージされていることを確認した。
+
+Phase B の証拠ファイル（`raw/` と `failed-attempt-20261202-2248/`）にも `-text -eol` を追加した。`.gitattributes` の既存行の改行コード（CRLF）は維持している。
 
 ## 14. 第三者再実行
 
