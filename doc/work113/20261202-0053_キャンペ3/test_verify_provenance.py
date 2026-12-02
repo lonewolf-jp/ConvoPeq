@@ -193,7 +193,7 @@ def main():
     empty_header[0] = ""
     expect("an empty header name is rejected",
            write_csv("empty-header.csv", [",".join(empty_header)] + good[1:]),
-           3, "empty column name")
+           3, "blank column name")
 
     duplicate_header = list(header)
     duplicate_header[1] = duplicate_header[0]
@@ -204,6 +204,26 @@ def main():
     expect("a missing fixture column is an input error",
            write_csv("no-ls_sha.csv", drop_column(good, "ls_sha")),
            3, "missing required column")
+
+    # ---- R6-09: signature columns are required, and a blank header is not empty
+    for column in ("S2_noise", "S2_cpu", "init_cpu", "nsl"):
+        expect("R6-09 %s column missing is an input error" % column,
+               write_csv("r609-no-%s.csv" % column, drop_column(good, column)),
+               3, "missing required column")
+
+    blank_header = list(header)
+    blank_header[0] = " "
+    expect("R6-09 a blank header name is rejected",
+           write_csv("r609-blank-header.csv", [",".join(blank_header)] + good[1:]),
+           3, "blank column name")
+
+    for label, raw in (("negative", "-1"), ("NaN", "nan"), ("Inf", "inf")):
+        expect("R6-09 nsl %s is rejected" % label,
+               write_csv("r609-nsl-%s.csv" % label, patch(good, 1, "nsl", raw)),
+               1, "finite and non-negative")
+        expect("R6-09 ls %s is rejected" % label,
+               write_csv("r609-ls-%s.csv" % label, patch(good, 1, "ls", raw)),
+               1, "finite and non-negative")
 
     # ---- per-row fixture columns are checked against the files
     expect("a row with the wrong device hash is rejected",

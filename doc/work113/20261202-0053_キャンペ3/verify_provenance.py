@@ -39,9 +39,8 @@ import campaign3  # noqa: E402
 # Every column this script touches. S2 and S4 are read for the repeated-value
 # check, so they are required here; the old list omitted them and would have
 # raised KeyError on a CSV that lacked them.
-REQUIRED_COLUMNS = (
+CORE_COLUMNS = (
     "round", "pos", "cond",
-    "S1", "S2", "S3", "S4",
     "nsl", "nsl_sha", "ls", "ls_sha", "ds_sha",
     "run_id", "exe_sha", "fixtures_sha",
 )
@@ -51,6 +50,10 @@ SIGNATURE_COLUMNS = (
     "S2_init", "S2_prep", "S2_channel", "S2_restore", "S2_final_rebuild",
     "S2_cpu", "init_cpu", "nsl", "ls",
 )
+# The docstring promises that every column read is required; the signature
+# columns are read, so they are required too. dict.fromkeys keeps the order and
+# drops the overlap with CORE_COLUMNS.
+REQUIRED_COLUMNS = tuple(dict.fromkeys(CORE_COLUMNS + SIGNATURE_COLUMNS))
 PROVENANCE_COLUMNS = ("run_id", "exe_sha", "fixtures_sha")
 TIMING_COLUMNS = ("S1", "S2", "S3", "S4")
 
@@ -194,8 +197,8 @@ def main():
     if not rows:
         unusable("CSV has no data rows")
 
-    if None in columns or "" in columns:
-        unusable("the CSV header has an empty column name")
+    if None in columns or any(not c.strip() for c in columns):
+        unusable("the CSV header has an empty or blank column name")
     if len(set(columns)) != len(columns):
         unusable("the CSV header repeats a column name")
 
@@ -293,10 +296,16 @@ def main():
         except ValueError:
             problems.append("row %d has a non-numeric fixture size" % n)
         else:
-            if (cond in ("E2", "E3")) != (nsl > 0.0):
+            if not math.isfinite(nsl) or nsl < 0.0:
+                problems.append("row %d has nsl=%r; a fixture size must be "
+                                "finite and non-negative" % (n, nsl))
+            elif (cond in ("E2", "E3")) != (nsl > 0.0):
                 problems.append("row %d (%s) nsl does not match the fixture set"
                                 % (n, cond))
-            if (cond in ("E1", "E3")) != (ls > 0.0):
+            if not math.isfinite(ls) or ls < 0.0:
+                problems.append("row %d has ls=%r; a fixture size must be "
+                                "finite and non-negative" % (n, ls))
+            elif (cond in ("E1", "E3")) != (ls > 0.0):
                 problems.append("row %d (%s) ls does not match the fixture set"
                                 % (n, cond))
 

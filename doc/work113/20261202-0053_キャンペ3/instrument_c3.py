@@ -28,6 +28,11 @@ Two further changes, both because of design decision D-02:
   * `threadCpu100ns()` used to return 0 when `GetThreadTimes` failed, which is
     indistinguishable from a real 0. It now returns -1, and the reader treats a
     negative endpoint as a measurement failure.
+  * The marks are Non-RT but not all on one thread: `AudioEngine::prepareToPlay`
+    has a Non-MT branch (`PrepareToPlayNonMt`), and `ASSERT_NON_RT_THREAD()` does
+    not promise the message thread. The generated header therefore reserves and
+    publishes each slot separately, which is safe for concurrent writers without
+    a lock (see HEADER).
 
 Usage:
     python instrument_c3.py --tree <scratch copy> --dry-run
@@ -78,6 +83,22 @@ OVERRIDES = {
         if (xml != nullptr)
         {
 '''),
+    # instrument.py guarded this block with CONVOPEQ_M236_REINIT, which no
+    # campaign sets: it was dead code that still changed the instrumented tree.
+    # The marks it inserted (reinit_begin/reinit_end) are not read by campaign 3,
+    # so the block is dropped instead of being carried along.
+    "file branch end": (
+        '''
+            return;
+        }
+    }
+''',
+        '''            m236::mark("convolver_end");
+            m236::mark("restore_end");
+            return;
+        }
+    }
+'''),
 }
 
 
@@ -93,15 +114,27 @@ HEADER = r'''// Measurement-only QPC marks for issue #236. Not committed.
 // -1 in the cpu column when the value cannot be read, which the campaign reader
 // treats as a measurement failure rather than as zero.
 //
-// Threading contract (verified at the call sites, see instrument_c3.py anchors):
-// every mark() and the single dump() run on the message thread, inside the
-// JUCE message loop that DeviceSettings, MainWindow, MainApplication and
-// AudioEngineProcessor use. No audio thread calls mark(). dump() runs from one
-// static AutoDump destructor at process exit, after juce::JUCEApplicationBase
-// has stopped the message loop, so it cannot overlap a mark(). Because that is a
-// real single-writer/single-reader sequence, the header does not take a lock; it
-// publishes each slot with a release store and dump() reads only published
-// slots, so even a future overlap would never print a half-filled slot.
+// Threading contract (re-checked against the real call paths, see
+// instrument_c3.py anchors):
+//
+//   * mark() is Non-RT only: D-02 forbids GetThreadTimes in the RT callback and
+//     no processBlock anchor exists. It is NOT message-thread-only, however.
+//     AudioEngine::prepareToPlay() branches to PrepareToPlayNonMt, and
+//     ASSERT_NON_RT_THREAD() does not promise the message thread. The 43 anchors
+//     can therefore run on more than one Non-RT thread, so mark() is written for
+//     concurrent writers rather than assuming a single one.
+//   * A writer reserves a slot with compare_exchange (0 -> 1), fills it, then
+//     stores 2 with release. Two writers can never hold the same slot, and a
+//     slot is read only after its own completion flag is set.
+//   * dump() runs from one static AutoDump destructor at process exit, after
+//     juce::JUCEApplicationBase has stopped the loops. It prints a slot only
+//     when that slot is ready (acquire), so a writer that overlapped dump would
+//     leave an incomplete slot unprinted, never printed half-filled. Completion
+//     order may differ from reservation order; each slot is decided on its own.
+//   * No lock, allocation or wait is used on any mark() path.
+//   * 256 slots exist. A mark that finds every slot reserved is dropped; the
+//     required tags are then missing from the trace and the measurement fails,
+//     so the limit is never reported as success.
 #pragma once
 #include <atomic>
 #include <cstdio>
@@ -129,52 +162,79 @@ namespace m236
 
     inline Mark* buffer() noexcept
     {
-        static Mark marks[256];
+        // Static storage is zero-initialised before any mark() runs.
+        static Mark marks[256] = {};
         return marks;
     }
 
-    // mark() is called from the message thread only (see the contract below).
-    // The slot is filled before `published` is incremented, and dump() reads
-    // exactly `published` slots: a slot below the counter is always complete.
-    // No lock, no allocation and no wait is used, so the message thread is
-    // never blocked, and no RT path is involved (D-02).
-    inline std::atomic<int>& published() noexcept
+    // Slot lifecycle: 0 = free, 1 = reserved and being written, 2 = ready.
+    inline std::atomic<int>* states() noexcept
     {
-        static std::atomic<int> n { 0 };
-        return n;
+        static std::atomic<int> state[256] = {};
+        return state;
     }
 
+    // mark() may run on more than one Non-RT thread (see the contract above).
+    // Reservation and publication are separate: compare_exchange gives this
+    // writer sole ownership of one slot, and only that writer sets it ready.
+    // No lock, no allocation and no wait is used, so no RT path is involved and
+    // D-02 holds.
     inline void mark (const char* tag) noexcept
     {
         LARGE_INTEGER c;
         QueryPerformanceCounter (&c);
-        const int n = published().load (std::memory_order_relaxed);
-        if (n >= 256)
-            return;
 
-        Mark& slot = buffer()[n];
+        std::atomic<int>* const state = states();
+        int index = -1;
+        for (int i = 0; i < 256; ++i)
+        {
+            int expected = 0;
+            if (state[i].compare_exchange_strong (expected, 1,
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_relaxed))
+            {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0)
+            return;   // full: dropped, and the missing tag fails the run
+
+        Mark& slot = buffer()[index];
         slot.tag = tag;
         slot.qpc = c.QuadPart;
         slot.cpu = threadCpu100ns();
 
-        // Release: every field above is visible to a reader that observes this
-        // counter value. Nothing reads a slot at or above it.
-        published().store (n + 1, std::memory_order_release);
+        // Release: all three fields are visible to a reader that sees "ready".
+        state[index].store (2, std::memory_order_release);
     }
 
     inline void dump() noexcept
     {
-        const char* path = std::getenv ("CONVOPEQ_M236_TRACE");
-        if (path == nullptr)
+        // The trace path comes from the campaign, whose directories can contain
+        // non-ASCII names. The narrow getenv/fopen pair would go through the
+        // ANSI code page and fail there, so the wide API is used throughout.
+        wchar_t path[32768];
+        const DWORD capacity = (DWORD)(sizeof path / sizeof path[0]);
+        const DWORD length = GetEnvironmentVariableW (L"CONVOPEQ_M236_TRACE",
+                                                      path, capacity);
+        if (length == 0 || length >= capacity)
             return;
 
         FILE* f = nullptr;
-        if (fopen_s (&f, path, "w") != 0 || f == nullptr)
+        if (_wfopen_s (&f, path, L"w") != 0 || f == nullptr)
             return;
 
-        const int n = published().load (std::memory_order_acquire);
-        for (int i = 0; i < n && i < 256; ++i)
+        std::atomic<int>* const state = states();
+        for (int i = 0; i < 256; ++i)
+        {
+            // Acquire: print only a slot whose writer has finished. A slot still
+            // being written (or one that completed out of order) is decided on
+            // its own flag, never on a shared counter.
+            if (state[i].load (std::memory_order_acquire) != 2)
+                continue;
             std::fprintf (f, "%s %lld %lld\n", buffer()[i].tag, buffer()[i].qpc, buffer()[i].cpu);
+        }
 
         std::fclose (f);
     }
@@ -255,6 +315,17 @@ def sub1(text, old, new, label):
     return text.replace(old, new, 1)
 
 
+def _is_within(child, parent):
+    """True when child is parent or lies under it, after resolving links."""
+    child = os.path.normcase(os.path.realpath(child))
+    parent = os.path.normcase(os.path.realpath(parent))
+    try:
+        return os.path.commonpath([child, parent]) == parent
+    except ValueError:
+        # different drives
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tree", required=True, help="scratch copy of the repository")
@@ -264,8 +335,13 @@ def main():
     args = ap.parse_args()
 
     tree = os.path.abspath(args.tree)
-    if os.path.normcase(tree) == os.path.normcase(os.path.abspath(REPO)):
-        raise SystemExit("STOP: --tree must be a scratch copy, not the repository itself")
+    # The repository must not be instrumented, and neither may a directory that
+    # contains it. realpath resolves junctions and symlinked parents, so a
+    # subdirectory of the repository or a junction to it is refused too.
+    if _is_within(tree, REPO) or _is_within(REPO, tree):
+        raise SystemExit(
+            "STOP: --tree must be a scratch copy outside the repository; %s "
+            "and %s overlap" % (tree, REPO))
 
     original = load_original()
     edits = anchors(original)
@@ -288,13 +364,7 @@ def main():
         else:
             applied.setdefault(rel, []).append(label)
 
-    # the header must exist before anything can compile
     header = os.path.join(tree, HEADER_PATH)
-    header_ok = True
-    if args.apply:
-        io.open(header, "w", encoding="utf-8", newline="\n").write(HEADER)
-    else:
-        header_ok = "os.path.exists"  # a dry run does not create it
 
     print("=" * 78)
     for rel, labels in sorted(applied.items()):
@@ -304,10 +374,14 @@ def main():
     print("header  : %s" % (header if args.apply else "%s (not written in a dry run)" % header))
 
     if failures:
-        print("\nThe instrumented build is NOT usable. Nothing was written.", file=sys.stderr)
+        print("\nThe instrumented build is NOT usable. No source or header was "
+              "written.", file=sys.stderr)
         return 1
 
     if args.apply:
+        # The header is written only after every anchor succeeded, so a failed
+        # run leaves the tree exactly as it was.
+        io.open(header, "w", encoding="utf-8", newline="\n").write(HEADER)
         for rel, text in texts.items():
             p = os.path.join(tree, rel)
             io.open(p, "w", encoding="utf-8", newline="\n").write(text)

@@ -43,7 +43,14 @@ def alive(pid):
                         "(Get-Process -Id %d -ErrorAction SilentlyContinue) -ne $null" % pid],
                        capture_output=True, text=True, encoding="utf-8",
                        errors="replace", timeout=60)
-    return (p.stdout or "").strip().lower() == "true"
+    if p.returncode != 0:
+        # A failed query is not "the process is gone"; never turn it into False.
+        raise RuntimeError("Get-Process for pid %d failed (rc=%d): %s"
+                           % (pid, p.returncode, (p.stderr or "").strip()[:200]))
+    value = (p.stdout or "").strip().lower()
+    if value not in ("true", "false"):
+        raise RuntimeError("Get-Process for pid %d returned %r" % (pid, value))
+    return value == "true"
 
 
 def wait_gone(pid, seconds=10):
@@ -197,6 +204,74 @@ def main():
     record("a child created before its claimed parent is not attributed",
            [item["pid"] for item in found] == [3], str(found))
 
+    # ---- R6-01: every poll reports live descendants, not only new ones
+    live = Reply('[{"ProcessId":1,"ParentProcessId":0,"Name":"root","CreationDate":"/Date(100)/"},'
+                 '{"ProcessId":2,"ParentProcessId":1,"Name":"child","CreationDate":"/Date(110)/"},'
+                 '{"ProcessId":3,"ParentProcessId":2,"Name":"grand","CreationDate":"/Date(120)/"}]')
+
+    def pids(items):
+        return [item["pid"] for item in items]
+
+    known = {}
+    first = pids(win_job.find_descendants(1, 100, known, runner=lambda: live))
+    second = pids(win_job.find_descendants(1, 100, known, runner=lambda: live))
+    record("the same snapshot twice still misses no live descendant",
+           first == [2, 3] and second == [2, 3],
+           "first=%s second=%s" % (first, second))
+    record("two-hop descendants are found in one poll",
+           first == [2, 3], str(first))
+
+    # A grandchild is still seen after its parent exits, because `known`
+    # recorded it. The dead parent is not reported.
+    reparented = Reply(
+        '[{"ProcessId":1,"ParentProcessId":0,"Name":"root","CreationDate":"/Date(100)/"},'
+        '{"ProcessId":3,"ParentProcessId":9,"Name":"grand","CreationDate":"/Date(120)/"}]')
+    survivors = pids(win_job.find_descendants(1, 100, known,
+                                              runner=lambda: reparented))
+    record("an observed grandchild survives its parent's exit",
+           survivors == [3], str(survivors))
+
+    gone = Reply('[{"ProcessId":1,"ParentProcessId":0,"Name":"root","CreationDate":"/Date(100)/"}]')
+    after = pids(win_job.find_descendants(1, 100, known, runner=lambda: gone))
+    record("a descendant is dropped only after it exits", after == [], str(after))
+
+    # The remembered PID 3 now belongs to another process (different creation
+    # time). It must not be mistaken for the earlier descendant.
+    reused_desc = Reply(
+        '[{"ProcessId":1,"ParentProcessId":0,"Name":"root","CreationDate":"/Date(100)/"},'
+        '{"ProcessId":3,"ParentProcessId":9,"Name":"other","CreationDate":"/Date(900)/"}]')
+    reused_known = {1: 100, 3: 120}
+    reused_found = pids(win_job.find_descendants(1, 100, reused_known,
+                                                 runner=lambda: reused_desc))
+    record("a reused descendant PID is not treated as the same process",
+           reused_found == [], str(reused_found))
+
+    # A reused root PID must not make another process's children descendants.
+    reused_root = Reply(
+        '[{"ProcessId":1,"ParentProcessId":0,"Name":"newroot","CreationDate":"/Date(900)/"},'
+        '{"ProcessId":5,"ParentProcessId":1,"Name":"stranger","CreationDate":"/Date(910)/"}]')
+    root_found = pids(win_job.find_descendants(1, 100, {1: 100},
+                                               runner=lambda: reused_root))
+    record("a reused root PID is not walked as the root", root_found == [],
+           str(root_found))
+
+    # Polling with the same live snapshot must never fall to an empty result.
+    poll_known = {}
+    polls = [pids(win_job.find_descendants(1, 100, poll_known, runner=lambda: live))
+             for _ in range(4)]
+    record("polling four times never loses a live descendant",
+           polls == [[2, 3]] * 4, str(polls))
+
+    # Malformed entries are refused rather than skipped.
+    record("an entry that is not an object is an error",
+           listing_error(Reply('[42]'), "not an object"))
+    record("an entry without integer pid/parent is an error",
+           listing_error(Reply('[{"ProcessId":"2","ParentProcessId":1}]'),
+                         "integer pid/parent"))
+    record("null fields in an entry are an error",
+           listing_error(Reply('[{"ProcessId":null,"ParentProcessId":1}]'),
+                         "integer pid/parent"))
+
     # ---- every Win32 failure before CreateProcess is raised, no child starts
     for mode, label in (("create", "CreateJobObjectW"),
                         ("setinfo", "SetInformationJobObject")):
@@ -317,14 +392,24 @@ def main():
     class NullHandleKernel:
         """Delegates to the real kernel32, but returns a chosen NULL handle."""
 
-        def __init__(self, real, null_process=False, null_thread=False):
+        def __init__(self, real, null_process=False, null_thread=False,
+                     open_process_fails=False):
             self._real = real
             self._null_process = null_process
             self._null_thread = null_thread
+            self._open_process_fails = open_process_fails
             self.saved = []
+            self.open_process_calls = []
 
         def __getattr__(self, name):
             return getattr(self._real, name)
+
+        def OpenProcess(self, access, inherit, pid):
+            self.open_process_calls.append((access, inherit, pid))
+            if self._open_process_fails:
+                ctypes.set_last_error(5)  # ERROR_ACCESS_DENIED
+                return None
+            return self._real.OpenProcess(access, inherit, pid)
 
         def CreateProcessW(self, *args):
             ok = self._real.CreateProcessW(*args)
@@ -340,6 +425,7 @@ def main():
                 info.contents.hThread = None
             return ok
 
+    recovery_calls = []
     for label, kwargs, expect in (
             ("NULL hProcess", {"null_process": True}, "no process handle"),
             ("NULL hThread", {"null_thread": True}, "no thread handle")):
@@ -352,6 +438,8 @@ def main():
                                  dict(os.environ), 15, kernel32=wrapper)
         except BaseException as exc:  # noqa: BLE001
             raised = exc
+        if kwargs.get("null_process"):
+            recovery_calls = list(wrapper.open_process_calls)
         # clean up the real handles the wrapper hid from the module
         pid, process_handle, thread_handle = wrapper.saved[0]
         killed = False
@@ -373,6 +461,79 @@ def main():
                killed and not win_job.stats()["close_failures"],
                "alive=%s close_failures=%s"
                % (not killed, win_job.stats()["close_failures"]))
+
+    # The recovery request must be enough for GetExitCodeProcess as well as
+    # TerminateProcess/WaitForSingleObject.
+    record("A-03 the recovered handle asks for query and synchronize",
+           bool(recovery_calls)
+           and all(access & win_job.PROCESS_QUERY_LIMITED_INFORMATION
+                   and access & win_job.PROCESS_TERMINATE
+                   and access & win_job.SYNCHRONIZE
+                   for access, _, _ in recovery_calls),
+           str(recovery_calls))
+
+    # NULL hProcess and OpenProcess fails: the exit cannot be confirmed. The
+    # module must say so, must not pass NULL to Wait/Terminate, and must not
+    # terminate an empty job or claim the child is gone.
+    real = win_job._bind_kernel32()
+    failing = NullHandleKernel(real, null_process=True, open_process_fails=True)
+    win_job.reset_stats()
+    raised = None
+    try:
+        win_job.spawn_in_job(["cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul"],
+                             dict(os.environ), 15, kernel32=failing)
+    except BaseException as exc:  # noqa: BLE001
+        raised = exc
+    s = win_job.stats()
+    pid, process_handle, thread_handle = failing.saved[0]
+    was_alive = alive(pid)
+    record("A-03 a failed OpenProcess reports an unconfirmed exit",
+           isinstance(raised, win_job.JobError)
+           and "could not recover one" in str(raised)
+           and "unconfirmed" in str(raised)
+           and "Traceback" not in str(raised), str(raised)[:110])
+    record("A-03 a failed OpenProcess does not terminate an empty job",
+           s["job_terminations"] == 0 and s["jobs_assigned"] == 0,
+           "terminations=%d assigned=%d"
+           % (s["job_terminations"], s["jobs_assigned"]))
+    record("A-03 a failed OpenProcess leaves the child to be cleaned outside",
+           was_alive, "alive=%s" % was_alive)
+    if process_handle:
+        real.TerminateProcess(process_handle, 1)
+        real.WaitForSingleObject(process_handle, 5000)
+    if thread_handle:
+        real.CloseHandle(thread_handle)
+    if process_handle:
+        real.CloseHandle(process_handle)
+    record("A-03 a failed OpenProcess leaves no handle-close failure",
+           not s["close_failures"], str(s["close_failures"]))
+
+    # TerminateProcess fails and the process does not exit: the failure names
+    # both the terminate result and the wait result.
+    class TerminateFails:
+        def __init__(self):
+            self.waits = 0
+
+        def WaitForSingleObject(self, handle, ms):
+            self.waits += 1
+            return win_job.WAIT_TIMEOUT
+
+        def TerminateProcess(self, handle, code):
+            ctypes.set_last_error(5)
+            return 0
+
+    win_job.reset_stats()
+    raised = None
+    try:
+        win_job._ensure_exit(TerminateFails(), 4244, 1, "test")
+    except win_job.JobError as exc:
+        raised = exc
+    record("A-03 a failed TerminateProcess is reported, not assumed",
+           isinstance(raised, win_job.JobError)
+           and "TerminateProcess ok=False" in str(raised)
+           and "win32 error 5" in str(raised)
+           and win_job.stats()["children_terminated"] == 0,
+           str(raised)[:120])
 
     # ---- A-04: a concurrent writer's failure is not this call's failure
     class ForeignFailureKernel:
@@ -420,6 +581,72 @@ def main():
            isinstance(raised, TimeoutError) and "close" in text.lower(),
            text[:100])
 
+    # ---- R6-04: the caller's own except block does not absorb the failure
+    outer = ValueError("outer failure")
+    raised = None
+    win_job.reset_stats()
+    win_job._FORCE_WIN32_FAILURE = "close_process"
+    try:
+        try:
+            raise outer
+        except ValueError:
+            try:
+                win_job.spawn_in_job(["cmd.exe", "/c", "exit 0"],
+                                     dict(os.environ), 20)
+            except BaseException as exc:  # noqa: BLE001
+                raised = exc
+    finally:
+        win_job._FORCE_WIN32_FAILURE = None
+    record("R6-04 a close failure inside a caller's except is still raised",
+           isinstance(raised, win_job.JobError)
+           and "could not be closed" in str(raised)
+           and not getattr(outer, "__notes__", None),
+           "%s / outer notes=%s" % (type(raised).__name__,
+                                    getattr(outer, "__notes__", None)))
+
+    # ---- R6-04: a JobError keeps its identity and gains the close failure
+    class FailNthClose:
+        """Delegates to the real kernel32; fails the nth CloseHandle call."""
+
+        def __init__(self, real, nth):
+            self._real = real
+            self._nth = nth
+            self.calls = 0
+            self.failed = []
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def CloseHandle(self, handle):
+            self.calls += 1
+            if self.calls == self._nth:
+                self.failed.append(int(handle))
+                ctypes.set_last_error(6)
+                return 0
+            return self._real.CloseHandle(handle)
+
+    win_job.reset_stats()
+    win_job._FORCE_WIN32_FAILURE = "resume"
+    partial = FailNthClose(win_job._bind_kernel32(), 4)
+    raised = None
+    try:
+        win_job.spawn_in_job(["cmd.exe", "/c", "exit 0"], dict(os.environ),
+                             20, kernel32=partial)
+    except BaseException as exc:  # noqa: BLE001
+        raised = exc
+    finally:
+        win_job._FORCE_WIN32_FAILURE = None
+    notes = " ".join(getattr(raised, "__notes__", []) or [])
+    record("R6-04 a JobError keeps the original failure and the close failure",
+           isinstance(raised, win_job.JobError)
+           and "ResumeThread failed" in str(raised)
+           and "could not be closed" in notes
+           and "thread" in notes,
+           "%s | notes=%s" % (str(raised)[:60], notes[:90]))
+    record("R6-04 only the handle that failed is named",
+           len(partial.failed) == 1 and partial.calls == 6,
+           "calls=%d failed=%s" % (partial.calls, partial.failed))
+
     # ---- the campaign runner does not overlook a close failure
     win_job.reset_stats()
     win_job._FORCE_WIN32_FAILURE = "close_process"
@@ -436,6 +663,42 @@ def main():
            and ("failed to close" in str(raised)
                 or "could not be closed" in str(raised)),
            str(raised)[:90])
+
+    # ---- R6-07: run_measured uses this call's sink and keeps the cause
+    win_job.reset_stats()
+    win_job._FORCE_WIN32_FAILURE = "close_process"
+    raised = None
+    try:
+        campaign3.run_measured(["cmd.exe", "/c", "exit 0"], dict(os.environ),
+                               20, "E0", 0, 0)
+    except BaseException as exc:  # noqa: BLE001
+        raised = exc
+    finally:
+        win_job._FORCE_WIN32_FAILURE = None
+    record("R6-07 run_measured keeps the original JobError as its cause",
+           isinstance(raised, campaign3.MeasurementError)
+           and isinstance(raised.__cause__, win_job.JobError)
+           and "could not be closed" in str(raised),
+           "%s <- %s" % (type(raised).__name__,
+                         type(getattr(raised, "__cause__", None)).__name__))
+
+    win_job.reset_stats()
+    win_job._FORCE_WIN32_FAILURE = "close_process"
+    raised = None
+    try:
+        campaign3.run_measured(["cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul"],
+                               dict(os.environ), 2, "E0", 0, 0)
+    except BaseException as exc:  # noqa: BLE001
+        raised = exc
+    finally:
+        win_job._FORCE_WIN32_FAILURE = None
+    text = str(raised) + " " + " ".join(getattr(raised, "__notes__", []) or [])
+    record("R6-07 a timeout keeps the cleanup failure in its message",
+           isinstance(raised, campaign3.MeasurementError)
+           and isinstance(raised.__cause__, TimeoutError)
+           and "close" in text.lower(),
+           "%s | %s" % (type(getattr(raised, "__cause__", None)).__name__,
+                        text[:100]))
 
     # ---- a failed close leaves an explicit state; a second close is not success
     class FakeKernel:
@@ -553,12 +816,40 @@ def main():
         win_job._FORCE_WIN32_FAILURE = None
     notes = " ".join(getattr(raised, "__notes__", []) or [])
     record("an external job is not terminated",
-           raised is not None and "external job" in notes
-           and win_job.stats()["external_job_untouched"] == 1,
-           notes[:100])
+           isinstance(raised, win_job.JobError)
+           and "AssignProcessToJobObject" in str(raised)
+           and "external job" not in notes
+           and win_job.stats()["external_job_untouched"] == 0,
+           "%s | notes=%s" % (str(raised)[:60], notes[:80]))
+    record("an unassigned child does not claim descendants remain",
+           raised is not None and "descendants" not in (str(raised) + notes),
+           (str(raised) + " " + notes)[:100])
     record("the root is still killed under an external job",
            len(seen) == 1 and not alive(seen[0]), str(seen))
     record("the external job is left open", caller_job.handle is not None, "")
+    caller_job.close()
+
+    # An assigned external job must say descendants may remain, without
+    # terminating the caller's job.
+    caller_job = win_job.JobObject()
+    seen, created = [], []
+    win_job.reset_stats()
+    raised = None
+    try:
+        win_job.spawn_in_job(["cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul"],
+                             dict(os.environ), 2, job=caller_job,
+                             on_spawned=record_pid(seen, created))
+    except BaseException as exc:  # noqa: BLE001
+        raised = exc
+    notes = " ".join(getattr(raised, "__notes__", []) or [])
+    record("an assigned external job is not terminated on timeout",
+           isinstance(raised, TimeoutError)
+           and "external job" in notes
+           and win_job.stats()["external_job_untouched"] == 1
+           and caller_job.handle is not None,
+           "%s | notes=%s" % (type(raised).__name__, notes[:90]))
+    record("the root of an assigned external job is still killed",
+           len(seen) == 1 and not alive(seen[0]), str(seen))
     caller_job.close()
 
     # ---- the child is in the job before it runs a single instruction
@@ -611,23 +902,31 @@ def main():
     helper = os.path.join(SANDBOX, "stdio_probe.py")
     open(helper, "w", encoding="utf-8", newline="\n").write(
         "import ctypes, msvcrt, os, subprocess, sys\n"
+        "from ctypes import wintypes\n"
         "sys.path.insert(0, __HERE__)\n"
         "import win_job\n"
         "child = os.environ['C3_CHILD']\n"
         "env = dict(os.environ)\n"
+        "k = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+        "k.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD,\n"
+        "                                  wintypes.DWORD]\n"
+        "k.SetHandleInformation.restype = wintypes.BOOL\n"
+        "def make_inheritable(handle):\n"
+        "    if not k.SetHandleInformation(handle, 1, 1):\n"
+        "        raise OSError(ctypes.get_last_error(), 'SetHandleInformation')\n"
         "# stdin: the child must see EOF, not this process's pipe\n"
         "win_job.spawn_in_job([sys.executable, child, 'stdin',\n"
         "                     os.environ['C3_STDIN_RESULT']], env, 30)\n"
         "# fd control: without a handle list the inheritable handle IS inherited\n"
         "fh = open(os.environ['C3_FD_LEAK_CTRL'], 'wb')\n"
         "handle = msvcrt.get_osfhandle(fh.fileno())\n"
-        "ctypes.windll.kernel32.SetHandleInformation(handle, 1, 1)\n"
+        "make_inheritable(handle)\n"
         "subprocess.run([sys.executable, child, 'fd', str(handle),\n"
         "                os.environ['C3_FD_CONTROL']], close_fds=False)\n"
         "fh.close()\n"
         "fh = open(os.environ['C3_FD_LEAK_GUARD'], 'wb')\n"
         "handle = msvcrt.get_osfhandle(fh.fileno())\n"
-        "ctypes.windll.kernel32.SetHandleInformation(handle, 1, 1)\n"
+        "make_inheritable(handle)\n"
         "win_job.spawn_in_job([sys.executable, child, 'fd', str(handle),\n"
         "                     os.environ['C3_FD_GUARDED']], env, 30)\n"
         "fh.close()\n"
@@ -676,6 +975,17 @@ def main():
            "guarded=%r leak=%r" % (guarded_text, guard_leak[:40]))
 
     failures = [r for r in results if not r[1]]
+    # Remove the test's own residue. On a failure the sandbox is kept so the
+    # logs and state can be inspected.
+    for path in (marker, leak_ctrl, leak_guard, ctrl, guarded):
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+    if not failures:
+        import shutil
+        shutil.rmtree(SANDBOX, ignore_errors=True)
     print("=" * 78)
     for name, ok, detail in results:
         print("%s  %-58s %s" % ("PASS" if ok else "FAIL", name, detail))

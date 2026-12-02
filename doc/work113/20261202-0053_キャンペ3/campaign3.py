@@ -52,6 +52,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # names another script is rejected, because the old judge_gate.py ignores
 # provenance and cannot tell a broken input from a failed condition.
 JUDGE_SCRIPT = os.path.join(HERE, "judge_campaign3.py")
+# The four --expect-* values do_judge passes. record_environment.py reads this
+# tuple instead of keeping a second copy that could drift from the command.
+JUDGE_EXPECTATIONS = ("exe_sha", "fixtures_sha", "run_id", "rows")
 
 # The four conditions are part of the measurement definition and are fixed.
 CONDITIONS = ("E0", "E1", "E2", "E3")
@@ -302,21 +305,51 @@ def _existing_ancestor(path):
         p = parent
 
 
+def _probe_writable(path):
+    """Create and remove a zero-byte file, so Windows ACLs are actually tested.
+
+    os.access(path, os.W_OK) on Windows only looks at the read-only attribute;
+    an ACL that denies write still returns True. A real create is the only
+    reliable check. The probe is deleted at once, so no lasting file is left.
+    """
+    try:
+        probe = tempfile.NamedTemporaryFile(dir=path, prefix=".c3-write-",
+                                           delete=True)
+        probe.close()
+        return None
+    except OSError as exc:
+        return exc
+
+
 def _require_writable_location(path, what):
     """A directory that exists or whose nearest ancestor is writable.
 
-    Read-only modes use this instead of creating the directory and writing a
-    probe file: `--check` and `--dry-run` must leave the filesystem alone.
+    Read-only modes use this instead of creating the directory: `--check` and
+    `--dry-run` leave no new directory or record behind. On Windows an existing
+    directory is probed with a temporary file that is removed immediately,
+    because os.access does not reflect an ACL that denies write.
     """
     if os.path.exists(path):
         if not os.path.isdir(path):
             raise SettingsError("cannot create the %s path: %s is not a "
                                 "directory" % (what, path))
+        if os.name == "nt":
+            problem = _probe_writable(path)
+            if problem is not None:
+                raise SettingsError("the %s path is not writable by this "
+                                    "account: %s (%s)" % (what, path, problem))
         return
     ancestor = _existing_ancestor(os.path.dirname(os.path.abspath(path)) or ".")
     if ancestor is None or not os.path.isdir(ancestor):
         raise SettingsError("cannot create the %s path: no directory holds %s"
                             % (what, path))
+    if os.name == "nt":
+        problem = _probe_writable(ancestor)
+        if problem is not None:
+            raise SettingsError("the %s path is not writable by this account: "
+                                "%s (nearest existing directory %s: %s)"
+                                % (what, path, ancestor, problem))
+        return
     if not os.access(ancestor, os.W_OK):
         raise SettingsError("the %s path is not writable: %s (nearest existing "
                             "directory %s)" % (what, path, ancestor))
@@ -596,9 +629,18 @@ def run_once(s, cond, round_idx, pos, qpc_per_ms):
                 % (field, row[field], cond, round_idx + 1, pos + 1))
 
     # Format exactly as the CSV will hold it, so validation sees the same value
-    # the file will contain. A 4 ms measurement becomes 0.004, not 0.00.
-    row["_wall_s"] = float(fmt_wall_s(wall_s))
-    row["wall_s"] = row["_wall_s"]
+    # the file will contain. A value too small for three decimals keeps enough
+    # of them to stay positive, and the text that will be written is checked
+    # against the same contract before the row is used.
+    formatted = fmt_wall_s(wall_s)
+    written = float(formatted)
+    if not wall_seconds_acceptable(written, s["timeout_seconds"]):
+        raise MeasurementError(
+            "wall time %r was formatted as %r and no longer satisfies the "
+            "wall-time contract at cond=%s round=%d pos=%d"
+            % (wall_s, formatted, cond, round_idx + 1, pos + 1))
+    row["_wall_s"] = written
+    row["wall_s"] = written
     return row
 
 
@@ -610,38 +652,45 @@ def run_measured(cmd, env, timeout_seconds, cond, round_idx, pos):
     job; taskkill is not used and not needed. If the job cannot be established
     the child is never started, so no measurement is taken without containment.
     """
-    close_before = len(win_job.stats()["close_failures"])
+    close_sink = []
 
     def close_suffix():
-        new = win_job.stats()["close_failures"][close_before:]
-        if not new:
+        if not close_sink:
             return ""
         return ("; %d handle(s) also failed to close: %s"
-                % (len(new), ", ".join(str(f.get("what")) for f in new)))
+                % (len(close_sink),
+                   ", ".join(str(f.get("what")) for f in close_sink)))
+
+    def note_suffix(exc):
+        notes = " ".join(getattr(exc, "__notes__", []) or [])
+        return ("; cleanup: %s" % notes) if notes else ""
 
     try:
-        returncode = win_job.spawn_in_job(cmd, env, timeout_seconds)
-        new_close_failures = win_job.stats()["close_failures"][close_before:]
-        if new_close_failures:
+        returncode = win_job.spawn_in_job(cmd, env, timeout_seconds,
+                                          close_sink=close_sink)
+        if close_sink:
             raise win_job.JobError(
                 "%d handle(s) could not be closed after the measurement"
-                % len(new_close_failures))
+                % len(close_sink))
         return returncode
-    except TimeoutError:
+    except TimeoutError as exc:
         raise MeasurementError(
             "measurement timed out after %ss (cond=%s round=%d pos=%d). "
             "The job object terminated the process tree; a timeout is not a "
-            "measurement.%s"
-            % (timeout_seconds, cond, round_idx + 1, pos + 1, close_suffix()))
+            "measurement.%s%s"
+            % (timeout_seconds, cond, round_idx + 1, pos + 1, close_suffix(),
+               note_suffix(exc))) from exc
     except win_job.JobError as exc:
         raise MeasurementError(
             "process containment failed (cond=%s round=%d pos=%d): %s. "
-            "The measurement was not taken.%s"
-            % (cond, round_idx + 1, pos + 1, exc, close_suffix()))
+            "The measurement was not taken.%s%s"
+            % (cond, round_idx + 1, pos + 1, exc, close_suffix(),
+               note_suffix(exc))) from exc
     except OSError as exc:
         raise MeasurementError(
-            "could not start the measurement process (cond=%s round=%d pos=%d): %s%s"
-            % (cond, round_idx + 1, pos + 1, exc, close_suffix()))
+            "could not start the measurement process (cond=%s round=%d pos=%d): %s%s%s"
+            % (cond, round_idx + 1, pos + 1, exc, close_suffix(),
+               note_suffix(exc))) from exc
 
 
 def validate_csv(path, rounds, fixtures, timeout_seconds=None):
@@ -652,8 +701,14 @@ def validate_csv(path, rounds, fixtures, timeout_seconds=None):
     requires the exact header, and checks the Latin-square position of every
     row, the per-row fixture hashes, and that provenance is one value per
     column. `fixtures` is the settings fixture map; it is mandatory because a
-    per-row fixture check without the declared hashes would be a guess.
+    per-row fixture check without the declared hashes would be a guess. It is
+    validated with the runner's own definition check, so a caller cannot pass a
+    partial map that turns the per-row comparison into a KeyError.
     """
+    fixture_problems = check_fixture_definition(fixtures)
+    if fixture_problems:
+        raise SettingsError("CSV fixture definition is not usable - "
+                            + "; ".join(fixture_problems))
     try:
         with io.open(path, encoding="utf-8", newline="") as fh:
             reader = csv.reader(fh)
@@ -858,18 +913,28 @@ def wall_seconds_acceptable(value, timeout_seconds):
 
 
 def fmt_wall_s(value):
-    """Wall seconds with three decimals.
+    """Wall seconds as a decimal that a positive value survives unchanged.
 
-    The runner keeps three decimals so a sub-10 ms measurement does not become
-    "0.00". Existing campaigns used two decimals for wall_s, so callers that read
-    it must treat it as seconds with at most three decimals; the judge does not
-    read wall_s at all.
+    Three decimals are the minimum (the campaign-2 files used two, and a value
+    below 0.0005 would become "0.000"). More decimals are used when three would
+    round a positive value to zero, so the CSV never turns an accepted value
+    into one the validator rejects. The value written is the value validated:
+    run_once parses the formatted text back and checks the contract before the
+    row is used.
     """
     if not math.isfinite(value):
         raise SettingsError("refusing to write a non-finite wall_s (%r)" % value)
     if value < 0.0:
         raise SettingsError("refusing to write a negative wall_s (%r)" % value)
-    return "%.3f" % value
+    if value == 0.0:
+        return "0.000"
+    for decimals in range(3, 18):
+        text = "%.*f" % (decimals, value)
+        if float(text) > 0.0:
+            return text
+    # Only subnormal magnitudes reach here; the exponent form still round-trips
+    # to a positive float.
+    return "%.17g" % value
 
 
 def _row_fields(row):
@@ -896,23 +961,63 @@ def _publish_exclusive(tmp_path, out_path):
 
     os.replace would silently replace a CSV that appeared while the campaign
     was running. A hard link fails with FileExistsError instead, and the link is
-    atomic. The temporary name is removed only after the link exists.
+    atomic. If the filesystem cannot hard-link (FAT, some network shares), the
+    fallback creates the destination with O_EXCL and copies the bytes into it:
+    the no-overwrite rule still holds, but the published file becomes visible
+    while it is being copied, so that path is not atomic. Any other failure
+    leaves the completed rows in tmp_path and says so.
     """
     try:
         os.link(tmp_path, out_path)
+        linked = True
     except FileExistsError:
         raise SettingsError(
             "the output CSV appeared while the campaign was running: %s\n"
             "It was not overwritten. The completed rows remain in %s"
             % (out_path, tmp_path))
-    except OSError as exc:
-        raise SettingsError("could not publish the CSV as %s: %s"
-                            % (out_path, exc))
+    except OSError as link_error:
+        # Hard links are not available on every filesystem. Fall back to an
+        # exclusive create, which still refuses to overwrite.
+        try:
+            fd = os.open(out_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        except FileExistsError:
+            raise SettingsError(
+                "the output CSV appeared while the campaign was running: %s\n"
+                "It was not overwritten. The completed rows remain in %s"
+                % (out_path, tmp_path))
+        except OSError as exc:
+            raise SettingsError(
+                "could not publish the CSV as %s: hard link failed (%s), and "
+                "an exclusive create also failed (%s). The completed rows "
+                "remain in %s" % (out_path, link_error, exc, tmp_path))
+        try:
+            with io.open(tmp_path, "rb") as src, os.fdopen(fd, "wb") as dst:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                dst.flush()
+                os.fsync(dst.fileno())
+        except BaseException as exc:
+            # Do not leave a truncated file under the final name.
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+            raise SettingsError(
+                "could not publish the CSV as %s: the copy failed (%s) after "
+                "the hard link was unavailable. The completed rows remain in %s"
+                % (out_path, exc, tmp_path))
+        linked = False
+
     try:
         os.unlink(tmp_path)
     except OSError as exc:
-        print("WARNING: the CSV is published, but the temporary name %s could "
-              "not be removed: %s" % (tmp_path, exc), file=sys.stderr)
+        print("WARNING: the CSV is published by %s, but the temporary name %s "
+              "could not be removed: %s"
+              % ("hard link" if linked else "exclusive copy", tmp_path, exc),
+              file=sys.stderr)
 
 
 def _unique_name(path):
@@ -949,6 +1054,26 @@ def _preserve_partial(out, tmp_out, reason, completed):
     return kept
 
 
+def _stash_stale_tmp(tmp_out, out):
+    """Move an earlier run's .tmp aside, or stop without touching it.
+
+    Returns the path it was kept at, or None when there was none. A failure is a
+    SettingsError raised before this run opens its own .tmp, so the older file
+    can never be reported as this run's .incomplete.
+    """
+    if not os.path.exists(tmp_out):
+        return None
+    kept = _unique_name(out + ".tmp.previous")
+    try:
+        os.replace(tmp_out, kept)
+    except OSError as exc:
+        raise SettingsError(
+            "a stale .tmp from an earlier run could not be moved aside (%s). "
+            "It remains at %s and was not used for this run."
+            % (exc, tmp_out))
+    return kept
+
+
 def do_run(s):
     qpc_per_ms = _qpc_per_ms()
     rows = [SQUARE[i] for i in ROW_ORDER[:s["rounds"]]]
@@ -965,13 +1090,15 @@ def do_run(s):
 
     completed = 0
     fh = None
-    try:
-        # A stale .tmp is itself evidence of an interrupted run. Keep it.
-        if os.path.exists(tmp_out):
-            kept = _unique_name(out + ".tmp.previous")
-            os.replace(tmp_out, kept)
-            print("NOTE: a stale .tmp was kept as %s" % kept, file=sys.stderr)
 
+    # A stale .tmp is itself evidence of an interrupted run. Keep it, and stop
+    # if it cannot be moved: the handler below would otherwise mislabel that
+    # earlier file as this run's .incomplete.
+    kept_stale = _stash_stale_tmp(tmp_out, out)
+    if kept_stale is not None:
+        print("NOTE: a stale .tmp was kept as %s" % kept_stale, file=sys.stderr)
+
+    try:
         fh = io.open(tmp_out, "w", encoding="utf-8", newline="")
         writer = csv.writer(fh, lineterminator="\n")
         writer.writerow(COLUMNS)

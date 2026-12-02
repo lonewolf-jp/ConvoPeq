@@ -19,9 +19,10 @@ What is different from judge_gate.py, and why:
 
 Exit codes:
     0 all conditions pass
-    1 a measured condition fails
-    2 a condition is undecidable (drift), or provenance does not match
-    3 the input data is not usable (missing file, missing column, bad number)
+    1 a measured condition or a provenance claim fails
+    2 a condition is undecidable (drift)
+    3 the input data is not usable (missing file, missing column, bad number,
+      malformed fixture fingerprint)
 
 Usage:
     python judge_campaign3.py <reference.csv> <campaign3.csv>
@@ -102,6 +103,19 @@ def load(path):
     if missing:
         unusable("%s: missing column(s) %s" % (path, ", ".join(missing)))
 
+    if not columns:
+        unusable("%s: the CSV has no header" % path)
+    if any(not (c or "").strip() for c in columns):
+        unusable("%s: the CSV header has a blank column name" % path)
+    if len(set(columns)) != len(columns):
+        unusable("%s: the CSV header repeats a column name" % path)
+
+    for n, r in enumerate(rows, 2):
+        if None in r:
+            unusable("%s: row %d has more fields than the header" % (path, n))
+        if any(v is None for v in r.values()):
+            unusable("%s: row %d has fewer fields than the header" % (path, n))
+
     data = {}
     provenance = {key: set() for key in PROVENANCE}
     for cond in CONDITIONS:
@@ -178,13 +192,31 @@ def report(name, data):
 
 
 def parse_fixture_fingerprint(text):
-    """'a=0123456789abcdef;b=...' -> {'a': '0123456789abcdef', ...}."""
+    """'a=0123456789abcdef;b=...' -> {'a': '0123456789abcdef', ...}.
+
+    Every part must be name=16 lowercase hex digits. A part without '=', an
+    empty name, a short/long or non-hex digest, or a repeated name is rejected:
+    accepting it would let a malformed claim skip the fixture comparison.
+    """
     out = {}
+    problems = []
     for part in (text or "").split(";"):
         if not part.strip():
             continue
-        name, _, digest = part.partition("=")
-        out[name.strip()] = digest.strip()
+        name, sep, digest = part.partition("=")
+        name = name.strip()
+        digest = digest.strip()
+        if not sep or not name:
+            problems.append("no name=digest form in %r" % part.strip())
+        elif len(digest) != 16 or any(c not in "0123456789abcdef" for c in digest):
+            problems.append("%s has %r, not 16 lowercase hex digits"
+                            % (name, digest))
+        elif name in out:
+            problems.append("%s is defined more than once" % name)
+        else:
+            out[name] = digest
+    if problems:
+        raise ValueError("; ".join(problems))
     return out
 
 
@@ -355,7 +387,11 @@ def main():
         if len(observed) == 1:
             declared = next(iter(observed))
     if declared:
-        expected_fixtures = parse_fixture_fingerprint(declared)
+        try:
+            expected_fixtures = parse_fixture_fingerprint(declared)
+        except ValueError as exc:
+            unusable("fixtures_sha is not a name=sha16;name=sha16 fingerprint: %s"
+                     % exc)
         if not expected_fixtures:
             usage("fixtures_sha is not a name=sha16;name=sha16 fingerprint")
         row_problems = check_row_fixtures(campaign_path, b_rows,

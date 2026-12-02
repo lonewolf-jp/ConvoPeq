@@ -45,7 +45,15 @@ from ctypes import wintypes
 # callers that need to open the process again.
 PROCESS_TERMINATE = 0x0001
 PROCESS_SET_QUOTA = 0x0100
-PROCESS_ALL_ACCESS_BITS = PROCESS_TERMINATE | PROCESS_SET_QUOTA
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SYNCHRONIZE = 0x00100000
+
+# Rights needed to clean up a child whose process handle was NULL: terminate it
+# (TerminateProcess), wait for it (SYNCHRONIZE), and read its exit code
+# (GetExitCodeProcess needs PROCESS_QUERY_LIMITED_INFORMATION). Assign is not
+# attempted on a recovered handle, so PROCESS_SET_QUOTA is not requested.
+PROCESS_CLEANUP_BITS = (PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+                        | SYNCHRONIZE)
 
 CREATE_SUSPENDED = 0x00000004
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
@@ -64,8 +72,6 @@ WAIT_TIMEOUT = 0x00000102
 WAIT_FAILED = 0xFFFFFFFF
 INFINITE = 0xFFFFFFFF
 
-PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-SYNCHRONIZE = 0x00100000
 JobObjectBasicAccountingInformation = 1
 
 GENERIC_READ = 0x80000000
@@ -385,7 +391,7 @@ def _ensure_exit(k, pid, process_handle, reason, what="cleanup"):
     return True
 
 
-def _open_nul_handles(k):
+def _open_nul_handles(k, sink=None):
     """Three inheritable handles on NUL, used for the child's stdio."""
     attributes = _SECURITY_ATTRIBUTES()
     attributes.nLength = ctypes.sizeof(_SECURITY_ATTRIBUTES)
@@ -404,8 +410,10 @@ def _open_nul_handles(k):
                                % ctypes.get_last_error())
             handles.append(handle)
     except BaseException:
+        # A close failure while unwinding must reach this call's sink, not be
+        # lost behind the CreateFileW failure.
         for label, handle in zip(labels, handles):
-            _close(k, handle, label)
+            _close(k, handle, label, sink)
         raise
     return handles
 
@@ -570,7 +578,9 @@ class JobObject:
         else:
             self.close_state = "failed"
             self.closed = False
-            failures = _stats["close_failures"]
+            # Prefer this call's sink; fall back to the global list only for
+            # callers that pass no sink.
+            failures = sink if sink else _stats["close_failures"]
             self.close_error = failures[-1] if failures else None
         return ok
 
@@ -598,16 +608,21 @@ def _note(exc, text):
         setattr(exc, "cleanup_error", text)
 
 
-def _abort_child(k, job, owns_job, pid, process_handle, reason):
+def _abort_child(k, job, owns_job, pid, process_handle, reason, assigned=True):
     """Terminate the child, and its tree only when this module owns the job.
 
     An external job belongs to the caller. Terminating it could kill processes
     the caller put there, so it is never touched: only the root is terminated,
     and the caller is told that descendants may remain. The campaign owns its
     job, so its path always terminates the tree.
+
+    `assigned` is False when the child never reached the job (on_spawned or
+    AssignProcessToJobObject failed). Terminating an empty job would be a lie
+    about what was cleaned up, and an external job has no member from this call,
+    so neither case reports remaining descendants.
     """
     job_problem = None
-    if owns_job:
+    if owns_job and assigned:
         try:
             job.terminate()
         except JobError as exc:
@@ -619,11 +634,16 @@ def _abort_child(k, job, owns_job, pid, process_handle, reason):
                                    "TerminateJobObject")
             except JobError as exc:
                 job_problem = "could not query the job after termination: %s" % exc
-    else:
+    elif owns_job:
+        # Nothing was assigned: there is no tree to terminate, only the root.
+        pass
+    elif assigned:
         _stats["external_job_untouched"] += 1
 
     _ensure_exit(k, pid, process_handle, reason)
     if not owns_job:
+        if not assigned:
+            return
         raise JobError(
             "the external job was supplied by the caller and was not "
             "terminated; only the root (pid %d) was killed. Descendants may "
@@ -636,7 +656,7 @@ def _abort_child(k, job, owns_job, pid, process_handle, reason):
 
 
 def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
-                 on_spawned=None):
+                 on_spawned=None, close_sink=None):
     """Start cmd in a job, wait, and kill the tree on timeout.
 
     Ownership contract:
@@ -661,6 +681,10 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
     `on_spawned(pid)` is called as soon as the pid is known. If it raises, the
     child is still terminated: the callback runs inside the same cleanup scope
     as the rest of the spawn.
+
+    `close_sink`, when given, is the list that receives this call's CloseHandle
+    failures. A caller that must decide from its own failures passes one; it is
+    never mixed with another call's list.
     """
     kernel32 = kernel32 or _bind_kernel32()
     owns_job = job is None
@@ -673,14 +697,16 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
     created = False
     reaped = False
     aborted = False
+    assigned = False
     process_handle_is_recovered = False
     pid = None
-    close_before = len(_stats["close_failures"])
-    close_sink = []
+    if close_sink is None:
+        close_sink = []
     outcome = None
+    pending_exc = None
 
     try:
-        nul_handles = _open_nul_handles(kernel32)
+        nul_handles = _open_nul_handles(kernel32, close_sink)
 
         startup = _STARTUPINFOEXW()
         startup.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
@@ -697,6 +723,11 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
         cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
         env_block = ctypes.create_unicode_buffer(_environment_block(env))
 
+        # lpApplicationName is NULL and the module is the first token of the
+        # command line. This is deliberate: subprocess.list2cmdline already
+        # quotes the executable, and Windows resolves a NULL application name by
+        # the documented search order, then passes the rest as argv. Naming the
+        # module twice would make a mismatch between the two spellings possible.
         ok = kernel32.CreateProcessW(
             None, cmdline, None, None, True, flags,
             ctypes.cast(env_block, wintypes.LPVOID), None,
@@ -718,17 +749,23 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
                 # The child exists and is suspended, so it must be terminated.
                 # A NULL handle cannot be waited on or terminated: recover a
                 # handle by pid for the cleanup, then report the anomaly. The
-                # recovered handle is used only to kill and wait, never to
-                # continue the measurement. No NULL handle reaches
-                # WaitForSingleObject or TerminateProcess.
-                recovered = kernel32.OpenProcess(
-                    PROCESS_TERMINATE | PROCESS_SET_QUOTA | SYNCHRONIZE,
-                    False, pid)
+                # recovered handle is used only to kill, wait for and read the
+                # exit code; it is never assigned to a job or used to continue
+                # the measurement. No NULL handle reaches WaitForSingleObject,
+                # TerminateProcess or GetExitCodeProcess.
+                recovered = kernel32.OpenProcess(PROCESS_CLEANUP_BITS, False, pid)
                 if not recovered:
+                    # OpenProcess failed, so the child cannot be terminated or
+                    # waited for here. Passing NULL to _abort_child would only
+                    # add a secondary error and cannot stop the child. Report
+                    # the exit as unconfirmed, do not terminate an empty job,
+                    # and let the original failure be the one the caller sees.
+                    aborted = True
                     raise JobError(
                         "CreateProcessW returned no process handle for pid %s "
                         "and OpenProcess could not recover one (win32 error %d); "
-                        "the suspended child may still be running"
+                        "the child's exit is unconfirmed and the suspended "
+                        "process may still be running"
                         % (pid, ctypes.get_last_error()))
                 info.hProcess = recovered
                 process_handle_is_recovered = True
@@ -747,6 +784,7 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
                 on_spawned(pid)
 
             job.assign(info.hProcess)
+            assigned = True
 
             if _FORCE_WIN32_FAILURE == "resume":
                 raise JobError("ResumeThread failed (forced for test)")
@@ -771,7 +809,7 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
                     aborted = True
                     try:
                         _abort_child(kernel32, job, owns_job, pid, info.hProcess,
-                                     "timeout")
+                                     "timeout", assigned=assigned)
                     except BaseException as cleanup_error:
                         _note(timeout_error,
                               "cleanup after the timeout also failed; pid %s may "
@@ -796,13 +834,19 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
             if created and not reaped and not aborted:
                 try:
                     _abort_child(kernel32, job, owns_job, pid, info.hProcess,
-                                 "spawn failure")
+                                 "spawn failure", assigned=assigned)
                 except BaseException as cleanup_error:
                     _note(exc, "cleanup after the original failure also failed; "
                                "pid %s may still be running: %s"
                                % (pid, cleanup_error))
                 aborted = True
             raise
+    except BaseException as exc:
+        # Keep this call's own in-flight exception. sys.exc_info() in the
+        # finally block would also see an exception that the caller is already
+        # handling, and would attach a close failure to that unrelated one.
+        pending_exc = exc
+        raise
     finally:
         if attribute is not None:
             kernel32.DeleteProcThreadAttributeList(attribute[0])
@@ -836,7 +880,7 @@ def spawn_in_job(cmd, env, timeout_seconds, kernel32=None, job=None,
                                         % (f.get("what"), f.get("handle"),
                                            f.get("win32_error"))
                                         for f in close_sink)))
-            pending = sys.exc_info()[1]
+            pending = pending_exc
             if isinstance(pending, BaseException):
                 _note(pending, detail)
             else:
@@ -916,10 +960,12 @@ def find_descendants(root_pid, root_created=None, known=None, runner=None):
     """PIDs that descend from root_pid, by ParentProcessId and creation order.
 
     `known` is the accumulated membership from earlier calls: a dict of
-    pid -> creation-ms. It lets a grandchild whose intermediate parent has
-    already exited still be attributed, because the intermediate was observed
-    while it was alive. Entries in `known` are trusted as members; pass only
-    the root and PIDs this function returned.
+    pid -> creation-ms. It records which PIDs this function has already
+    attributed, so a descendant that has since been reparented (its parent
+    exited) can still be recognised. It must not be used to skip the current
+    snapshot: every call rebuilds the live descendant set from today's process
+    list, and a remembered PID is returned only while it is still present with
+    the same creation time.
 
     Limits, stated rather than hidden:
 
@@ -928,13 +974,18 @@ def find_descendants(root_pid, root_created=None, known=None, runner=None):
         time. The function does not guess. Poll repeatedly and pass `known` to
         close that window.
       * PID reuse is rejected when both creation times are known: a child
-        created before its claimed parent cannot be that parent's child.
+        created before its claimed parent cannot be that parent's child, and a
+        remembered PID whose creation time changed is a different process.
       * The root is never returned as its own descendant.
       * A process listing that fails, returns null, returns an empty array, or
         is not valid JSON raises JobError. "Cannot verify" is never reported as
         "no descendants".
 
-    Returns a list of {"pid", "name", "created"} dicts.
+    Returns every descendant that is alive in the snapshot passed to this
+    call, as a list of {"pid", "name", "created"} dicts. A PID returned by an
+    earlier call is returned again while it remains alive; only its exit
+    removes it. An empty list therefore means "no live descendant in this
+    snapshot", not "nothing new since last time".
     """
     root_pid = int(root_pid)
     if known is None:
@@ -983,32 +1034,73 @@ def find_descendants(root_pid, root_created=None, known=None, runner=None):
                         "name": proc.get("Name"),
                         "created": created})
 
+    current = {}
+    for record in records:
+        # First occurrence wins; duplicate PIDs in one listing are not trusted
+        # to be different processes.
+        current.setdefault(record["pid"], record)
+
     children = {}
     for record in records:
         children.setdefault(record["parent"], []).append(record)
 
-    # known members are trusted: start from them so a descendant observed in a
-    # previous snapshot is still walked after its own parent has exited.
-    seen = set(known) | {root_pid}
-    pending = list(seen)
-    found = []
+    def not_reused(pid):
+        """False only when the snapshot holds a different process for `pid`.
+
+        A PID missing from the snapshot is either gone or was never listed;
+        walking from it is still useful because Windows children keep the
+        ParentProcessId of a parent that has exited.
+        """
+        record = current.get(pid)
+        if record is None:
+            return True
+        remembered = known.get(pid)
+        if remembered is None or record["created"] is None:
+            # No creation time to compare; the snapshot cannot show reuse.
+            return True
+        return record["created"] == remembered
+
+    # Seed the walk from the root, and from every remembered member that has
+    # not been reused. Walking past a remembered PID whose parent has exited
+    # keeps a grandchild visible; the remembered PID itself is reported only
+    # while it is still present in the snapshot.
+    seeds = []
+    if not_reused(root_pid):
+        seeds.append(root_pid)
+    for pid in list(known):
+        if pid != root_pid and pid not in seeds and not_reused(pid):
+            seeds.append(pid)
+
+    found = {}
+    visited = {root_pid}
+    pending = list(seeds)
     while pending:
         parent = pending.pop()
         parent_created = known.get(parent)
         for child in children.get(parent, []):
             pid = child["pid"]
-            if pid == root_pid or pid in seen:
+            if pid == root_pid or pid in visited:
                 continue
             created = child["created"]
             if parent_created is not None and created is not None \
                     and created < parent_created:
                 # The PID was reused by a process created before the parent.
                 continue
-            seen.add(pid)
+            visited.add(pid)
             known[pid] = created
-            found.append({"pid": pid, "name": child["name"],
-                          "created": created})
+            found[pid] = {"pid": pid, "name": child["name"],
+                          "created": created}
             pending.append(pid)
 
-    found.sort(key=lambda item: item["pid"])
-    return found
+    # A remembered member that is still alive is a live descendant even when
+    # this snapshot no longer links it to the root (its parent has exited).
+    for pid in seeds:
+        if pid == root_pid or pid in found:
+            continue
+        record = current.get(pid)
+        if record is None:
+            continue
+        found[pid] = {"pid": pid, "name": record["name"],
+                      "created": record["created"]}
+
+    return sorted(found.values(), key=lambda item: item["pid"])

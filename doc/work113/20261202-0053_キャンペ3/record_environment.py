@@ -19,6 +19,13 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import campaign3  # noqa: E402
+
+# The anchor source is what instrument_c3.py edits a scratch copy of. It is
+# part of the measurement's provenance too, so it is hashed below.
+ANCHOR_SOURCE = os.path.join(os.path.dirname(HERE), "20261122-1652_236原因分析",
+                             "instrument.py")
 
 # Every file whose behaviour shapes a campaign-3 result.
 SCRIPTS = (
@@ -33,9 +40,9 @@ SCRIPTS = (
 )
 
 # The four --expect-* values campaign3.do_judge always passes to
-# judge_campaign3.py. This list must stay in step with do_judge: it is a claim
-# about what the verdict actually verified.
-JUDGE_EXPECTATIONS = ("exe_sha", "fixtures_sha", "run_id", "rows")
+# judge_campaign3.py. The tuple lives in campaign3, so the record cannot claim a
+# different contract from the one the judge was actually called with.
+JUDGE_EXPECTATIONS = campaign3.JUDGE_EXPECTATIONS
 
 TESTS = (
     "test_campaign3.py",
@@ -54,12 +61,24 @@ def sha256(path):
 
 
 def sh(args, cwd):
+    """Run a command and return its stdout; a non-zero exit is an error.
+
+    An empty string from a failed command used to be recorded as though it were
+    the real value (an empty branch, an empty commit). Now the failure stops the
+    record instead of making it look complete.
+    """
     try:
         p = subprocess.run(args, cwd=cwd, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=120)
-        return p.stdout.strip()
-    except Exception as exc:
-        return "<unavailable: %s>" % exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit("ERROR: could not run %s: %s"
+                         % (subprocess.list2cmdline(args), exc))
+    if p.returncode != 0:
+        raise SystemExit(
+            "ERROR: %s failed (rc=%d): %s"
+            % (subprocess.list2cmdline(args), p.returncode,
+               (p.stderr or "").strip()[:300]))
+    return p.stdout.strip()
 
 
 def main():
@@ -126,6 +145,19 @@ def main():
             "fallback_allowed": False,
             "reference_csv": s["reference_csv"],
             "expectations_passed": list(JUDGE_EXPECTATIONS),
+        },
+        "instrumentation": {
+            "script": "instrument_c3.py",
+            "anchor_source": ANCHOR_SOURCE,
+            "anchor_source_sha256": (sha256(ANCHOR_SOURCE)
+                                     if os.path.isfile(ANCHOR_SOURCE) else None),
+            "anchor_source_bytes": (os.path.getsize(ANCHOR_SOURCE)
+                                    if os.path.isfile(ANCHOR_SOURCE) else None),
+            "generated_header": "src/M236Trace.h",
+            "writer_model": ("per-slot compare_exchange reservation and a "
+                             "release ready flag; safe for concurrent Non-RT "
+                             "writers"),
+            "rt_marks": "none (D-02)",
         },
         "scripts": {},
         "tests": {},

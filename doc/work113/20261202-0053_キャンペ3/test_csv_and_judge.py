@@ -368,6 +368,49 @@ def main():
            rc == 3 and "cannot be read" in err and "Traceback" not in err,
            "rc=%d" % rc)
 
+    # ---- B-14: row shape, blank/duplicate header, malformed fingerprint
+    extra = list(good)
+    extra[1] = extra[1] + ",extra"
+    rc, out, err = judge(write_case("b14-extra.csv", extra))
+    record("B-14 a row with an extra field is unusable",
+           rc == 3 and "more fields" in err, "rc=%d" % rc)
+
+    fewer = list(good)
+    fewer[1] = ",".join(fewer[1].split(",")[:-1])
+    rc, out, err = judge(write_case("b14-fewer.csv", fewer))
+    record("B-14 a row with a missing field is unusable",
+           rc == 3 and "fewer fields" in err, "rc=%d" % rc)
+
+    blank_hdr = list(good)
+    parts = blank_hdr[0].split(",")
+    parts[0] = " "
+    blank_hdr[0] = ",".join(parts)
+    rc, out, err = judge(write_case("b14-blankhdr.csv", blank_hdr))
+    record("B-14 a blank header name is unusable",
+           rc == 3 and "blank column name" in err, "rc=%d" % rc)
+
+    dup_hdr = list(good)
+    parts = dup_hdr[0].split(",")
+    parts[1] = parts[0]
+    dup_hdr[0] = ",".join(parts)
+    rc, out, err = judge(write_case("b14-duphdr.csv", dup_hdr))
+    record("B-14 a repeated header name is unusable",
+           rc == 3 and "repeats a column name" in err, "rc=%d" % rc)
+
+    rc, out, err = judge(p, "--expect-fixtures",
+                         "device_settings.xml=NOTHEX")
+    record("B-14 a malformed expected fingerprint is unusable",
+           rc == 3 and "not a name=sha16" in err and "Traceback" not in err,
+           "rc=%d" % rc)
+
+    bad_fx_row = list(good)
+    for index in range(1, len(bad_fx_row)):
+        bad_fx_row = patch_row(bad_fx_row, index, "fixtures_sha",
+                               "only-an-unkeyed-value")
+    rc, out, err = judge(write_case("b14-badfp.csv", bad_fx_row))
+    record("B-14 a malformed fixtures_sha in the CSV is unusable",
+           rc == 3 and "not a name=sha16" in err, "rc=%d" % rc)
+
     failures = [r for r in results if not r[1]]
     print("=" * 78)
     for name, ok, detail in results:
