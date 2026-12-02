@@ -1,0 +1,115 @@
+{
+ "recorded_at": "2026-12-02 13:34:38",
+ "head": "47aa24ca635665f5ccfc52d3a28b2e31f8265e1a",
+ "branch": "impl/p0-20261129",
+ "ahead": "22",
+ "behind": "0",
+ "campaign_tracked": "",
+ "campaign_untracked": "\"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test-logs/smoke/e2-trace.txt\"\n\"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test-logs/summary.json\"",
+ "files": {
+  "additional-audit-response.md": {
+   "size": 12562,
+   "sha256": "4b82b3de858cd29014fd0e40aacdcb0d29f4790e2febd598cd81acd4b1d30c3f"
+  },
+  "build_instrumented.bat": {
+   "size": 955,
+   "sha256": "ca209cd282ebffbb9c6ca3809383c795beadc9dc7c0d703100533d3d0025ea44"
+  },
+  "campaign3.py": {
+   "size": 53526,
+   "sha256": "85b658428494dea02752b1388c32794a262eb34ebc6904ae88daf565debbaa36"
+  },
+  "environment.json": {
+   "size": 6702,
+   "sha256": "180c111979a4d9a8c4f91afaeed455cc9901e071c6765828ccff5665ba746b09"
+  },
+  "instrument_c3.py": {
+   "size": 15611,
+   "sha256": "64812472d6c22f9ee220a03ca1f123714f942ca6f460bf17a3f99b7beacff16c"
+  },
+  "judge_campaign3.py": {
+   "size": 17332,
+   "sha256": "f9c845cdcb296e46bb21861a970acfa5cee0591e68c9a6b5fcaab69ae8370954"
+  },
+  "phase-a-report.md": {
+   "size": 42442,
+   "sha256": "885e5e8dbb0aebdba449c0e58220dc7ee54df1f47ef0fbe0a818f16999c7b347"
+  },
+  "phase-a-state-after-r7.json": {
+   "size": 5167,
+   "sha256": "097d4f88f65e3e73815d3ae0f42ba402e6e24e02b3085c1987c07d47f9425027"
+  },
+  "phase-a-state-before-r3.json": {
+   "size": 10581,
+   "sha256": "eef8c2565524e995594b80f5f8da9ce47c534925a78936e16d2eac702b6c113f"
+  },
+  "phase-a-state-before-r5.json": {
+   "size": 10905,
+   "sha256": "c3c85dce51c5cd0f636b163adfd4817d9e034319c9732af306ab371702ab58ad"
+  },
+  "phase-a-state-before-r6.json": {
+   "size": 4423,
+   "sha256": "43793b8ea1b22aec8ab1e47652d2df90a3e8969b6bfb5535817d9f3158d13cbf"
+  },
+  "phase-a-state-before-r7.json": {
+   "size": 4482,
+   "sha256": "4d144375082431561063632ac6dd02954b3d270a836bd3446ef9eca53abcab39"
+  },
+  "phase-a-state-before.json": {
+   "size": 9876,
+   "sha256": "588b3f78f2a758b15da5f6f9130701c2d33f9207222bda076493e45bdcfcde9e"
+  },
+  "r6-reaudit-response.md": {
+   "size": 25641,
+   "sha256": "076b4287a596398f63d0a5fd75f09dcd112161b77d912c6ab649dc8302768b69"
+  },
+  "record_environment.py": {
+   "size": 9123,
+   "sha256": "5be858d4dbb74e755529f4d8df4d73de18b222133e02a254bc9b2911daff332e"
+  },
+  "settings.json": {
+   "size": 1062,
+   "sha256": "02078ff6c59594af8be1792fd312df0e1501383169ef8747ca26f6e95f5c56e6"
+  },
+  "static-analysis-a-response.md": {
+   "size": 24740,
+   "sha256": "d1d9394c04b569e785268a934f805ec50bf4d861eea588ad99b0693948f99fa8"
+  },
+  "test_abnormal_exit.py": {
+   "size": 13208,
+   "sha256": "663fd57e304cdb682146d12b9401d1028cb589bb9b66594b7eafe865215d8b39"
+  },
+  "test_campaign3.py": {
+   "size": 39918,
+   "sha256": "5277fac5a9ef50ca7fb630c6f40bb24caa243079a39b689cc9a2aa812ebeee1a"
+  },
+  "test_csv_and_judge.py": {
+   "size": 18160,
+   "sha256": "cc2be4807ac7f83f61cc8033541dfaf6b9c746a16aa944b87e117ea994134be9"
+  },
+  "test_job_object.py": {
+   "size": 44704,
+   "sha256": "15a045dacad35a859af215085c2055b4f653e18d7a466bcee4fcf6a4f97c82f7"
+  },
+  "test_process_failures.py": {
+   "size": 15997,
+   "sha256": "928f5b6f9cd5069d85f0c800ff15e31c0ebc56eb47335511d6f6370a4970213b"
+  },
+  "test_success_path.py": {
+   "size": 15399,
+   "sha256": "c5aa347b4b202e20135ece23ec56454688e1f10f5f6a4e0a0b37968f92064f7c"
+  },
+  "test_verify_provenance.py": {
+   "size": 18271,
+   "sha256": "95a978a54e0e74027ff4a895a7bb578e9a96e6871b4c5b6404ead76495a0b2db"
+  },
+  "verify_provenance.py": {
+   "size": 14130,
+   "sha256": "644ae044f636a72e10cf5026cd61559c1a9cc80fa19a1e702cd52f787de6ecbb"
+  },
+  "win_job.py": {
+   "size": 45949,
+   "sha256": "0ac95abb8fac7fd4889d89c4f363e160d3358e8088557fbdb87c621b1a5c5e29"
+  }
+ }
+}

@@ -37,12 +37,13 @@ Phase B / 正式 80 回 / push / main merge: **未実施**
 | R6-03 | 成立 | `OpenProcess` 失敗時は終了未確認として失敗。NULL を後続 API に渡さない | `win_job.spawn_in_job` / `_ensure_exit` |
 | R6-04 | 成立 | `sys.exc_info()` をやめ、呼び出し自身の進行中例外をローカルで保持 | `win_job.spawn_in_job` |
 | R6-05 | 成立 | 固定 3 桁をやめ、正値が往復後も正になる桁数を選ぶ | `campaign3.fmt_wall_s` / `run_once` |
-| R6-06 | 対象外 | 指示に項目がない | — |
+| R6-06 | 対象外 | 前回指示の番号が R6-05 から R6-07 へ飛んでおり、R6-06 は存在しない | — |
 | R6-07 | 成立 | 呼び出し単位 sink を `run_measured` まで伝播し、原因と注記を保持 | `campaign3.run_measured` / `win_job.spawn_in_job` |
 | R6-08 | 成立 | Job 未割当て段階を分離し、空 Job の終了と誤報をやめる | `win_job._abort_child` / `_open_nul_handles` / `JobObject.close` |
 | R6-09 | 成立 | `nsl` / `ls` の非有限・負値、空白ヘッダ、署名列欠落を拒否 | `verify_provenance.py` |
 | R6-10 | 成立 | ACL を実書き込みで検査。公開の代替経路と stale `.tmp` の分離 | `campaign3.py` |
 | R6-11 | 成立 | `alive()` の終了コード、`SetHandleInformation` の型、C++ 実行、CSV 追加 | 各テスト |
+| A-05 | 一部成立 | 複数 writer 対応は入れたが、CAS のコスト評価が欠けていた（R7 の M-4 で追加） | `instrument_c3.py` |
 | R6-12 | 一部成立 | B-14〜B-17 のうち指示に列挙された項目を修正。監査全文は未取得 | `judge_campaign3.py` ほか |
 
 A-01〜A-05 は前回の修正が維持されていることを、今回の全テストで再確認した（削除・撤回なし）。
@@ -113,7 +114,7 @@ NULL `hProcess` + `OpenProcess` 成功（権限の実値も検査）、`OpenProc
 
 | | 修正前 | 修正後 |
 |---|---|---|
-| 復旧権限 | 1048833（照会権限なし） | 1052689（照会権限あり） |
+| 復旧権限 | 1048833（`TERMINATE\|SET_QUOTA\|SYNCHRONIZE`） | 1052673（`TERMINATE\|QUERY_LIMITED\|SYNCHRONIZE`） |
 | `OpenProcess` 失敗時の Job 終了 | 1 回 | 0 回 |
 | 失敗メッセージ | 「may still be running」 | 「exit is unconfirmed」 |
 
@@ -276,7 +277,7 @@ NULL `hProcess` + `OpenProcess` 成功（権限の実値も検査）、`OpenProc
 - A-05 は文字列検査だけでなく、g++ でコンパイルして実行する
 - 0.1 ms 未満を含む 80 行 CSV を追加
 - 重複していた `failures = ...` 行を削除
-- 循環テストは実データ（4→2→3→4）で実施（既存を維持）
+- 循環テストは実データで実施（既存を維持）。ただし当時のデータは 1→4→2→3 の一本道で、閉路ではなかった（R7 の M-3 で修正）
 
 ### R6-12 B-14〜B-17
 
