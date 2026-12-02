@@ -41,7 +41,7 @@ build.bat Release icx app nopause
 | CMake / Ninja / ジェネレータ | 4.4.5 / 1.13.2 / Ninja Multi-Config |
 | Windows SDK | 10.0.26100.0 |
 | ビルド構成 | Release、PGO off |
-| ステップ | 145/146（146 は最終の集約） |
+| ステップ | ログの最終表示は `[145/146] Linking`。その後 `[SUCCESS]` と `Build Complete` が出ている |
 | 所要 | 15:39:58 → 15:48:25（約 8.5 分） |
 | エラー | 0 |
 | 警告 | 414 行、9 種（`-Wbitwise-instead-of-logical` 243、`-Wreorder-ctor` 73、`-Winconsistent-missing-override` 71、`-Wmicrosoft-unqualified-friend` 12、`-Wunused-*` 14、`-Wsign-compare` 1） |
