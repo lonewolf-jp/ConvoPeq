@@ -281,6 +281,13 @@
     "was": "flat table of 6",
     "now": "classified A (blocking) / B (owner acceptance) / C (before Phase B) / D (follow-up)",
     "evidence": "r8-reaudit-response.md section 9.7"
+   },
+   {
+    "what": "Phase A status",
+    "was": "not approved (classification A: B-14..B-17 original text missing)",
+    "now": "approved by the owner on 2026-12-02; the 13 enumerated B-14..B-17 items are treated as the full set",
+    "evidence": "owner statement recorded in r8-reaudit-response.md section 9.4 and 9.2b; the original text was not found and the search record stays",
+    "note": "the approval rests on the owner's determination, not on a recovered document"
    }
   ],
   "verification_this_round": {
@@ -305,7 +312,7 @@
   },
   "artifacts": {
    "report": "r8-reaudit-response.md",
-   "report_sha256": "7bebd0ba4c97b5bd659571ce9cdab62ce7baccb6e74cdd78066f71d3151bb45a",
+   "report_sha256": "2380f317b4a357dd2c7576071e218798889e65021022e25531c16536aaec94c1",
    "state_snapshot": "phase-a-state-after-correction.json",
    "rerun_log": {
     "path": "r8-test-run-20261202.txt",
@@ -314,5 +321,6 @@
    }
   },
   "note_ignore": "*.log is in .gitignore line 38, which is why the suite logs were never committed; this rerun log uses .txt so it can be tracked"
- }
+ },
+ "phase_a_status": "approved (2026-12-02, owner)"
 }

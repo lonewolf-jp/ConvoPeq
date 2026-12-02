@@ -12,17 +12,18 @@
   "JSON strictness: scope limited to verify_provenance.py",
   "M-4: measured scope stated as header-only",
   "B-14..B-17: search record, separate B-numbering noted",
-  "residual risks classified into A/B/C/D"
+  "residual risks classified into A/B/C/D",
+  "Phase A approved by owner: B-14..B-17 = the 13 enumerated items"
  ],
  "implementation_changed": false,
  "files": {
   "r8-reaudit-response.md": {
-   "size": 37426,
-   "sha256": "7bebd0ba4c97b5bd659571ce9cdab62ce7baccb6e74cdd78066f71d3151bb45a"
+   "size": 39503,
+   "sha256": "2380f317b4a357dd2c7576071e218798889e65021022e25531c16536aaec94c1"
   },
   "environment.json": {
-   "size": 11726,
-   "sha256": "3bf669bc55b851c2c18f398b368c8ba1b372eaeb8debc438dcd4570303ed2262"
+   "size": 12255,
+   "sha256": "72dd4ee24018735d78f2a8fad578c9db70e2e48f6c9954c89e89d8a48974cc54"
   },
   "campaign3.py": {
    "size": 59905,
@@ -54,7 +55,7 @@
   "report_sha256_at_that_time": "89a77b3e56b3b298489746e68d3745bd2697e00b93f950db0e48168a67598569",
   "note": "that snapshot is left unchanged; it records the state at 6444e5b4 time"
  },
- "report_sha256": "7bebd0ba4c97b5bd659571ce9cdab62ce7baccb6e74cdd78066f71d3151bb45a",
+ "report_sha256": "2380f317b4a357dd2c7576071e218798889e65021022e25531c16536aaec94c1",
  "verification": {
   "suites": 7,
   "cases": 488,
@@ -69,5 +70,6 @@
    62.7
   ]
  },
- "environment_sha256": "3bf669bc55b851c2c18f398b368c8ba1b372eaeb8debc438dcd4570303ed2262"
+ "environment_sha256": "72dd4ee24018735d78f2a8fad578c9db70e2e48f6c9954c89e89d8a48974cc54",
+ "phase_a": "approved 2026-12-02 by owner (13 enumerated items = full set)"
 }
