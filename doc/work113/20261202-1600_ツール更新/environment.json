@@ -1,0 +1,66 @@
+{
+ "recorded_at": "2026-12-02 16:14:25",
+ "session_repo": {
+  "path": "C:\\VSC_Project\\integ\\ConvoPeq",
+  "head": "983e01c5aad5e6b8dbe4a1e2e8a2f46a8213aa49",
+  "branch": "impl/p0-20261129"
+ },
+ "build_worktree": {
+  "path": "C:\\VSC_Project\\ConvoPeq-main-icx-20261202",
+  "head": "6feb87eff0b92ca259ef079189dc04384c3cf477",
+  "upstream_main": "6feb87eff0b92ca259ef079189dc04384c3cf477",
+  "detached": true,
+  "source_revision_stamp": "6feb87ef"
+ },
+ "binary": {
+  "path": "C:\\VSC_Project\\ConvoPeq-main-icx-20261202\\build-icx\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+  "size": 49122816,
+  "sha256": "539288fdda3c87f6cac79035b75cc6a0acd3150324722a3cc350725b4695730b"
+ },
+ "toolchain": {
+  "icx": "Intel(R) oneAPI DPC++/C++ Compiler 2026.2.0 (2026.2.0.20261001)",
+  "cmake": "4.4.5",
+  "ninja": "1.13.2",
+  "generator": "Ninja Multi-Config",
+  "windows_sdk": "10.0.26100.0",
+  "architecture": "x64"
+ },
+ "graphify": {
+  "before": "0.9.123",
+  "after": "0.9.124",
+  "install_command": "uv tool install \"graphifyy[mcp]@latest\"",
+  "skill_versions": {
+   ".config/opencode/skills/graphify": "0.9.124",
+   ".codex/skills/graphify": "0.9.124",
+   ".claude/skills/graphify": "0.9.124",
+   ".copilot/skills/graphify": "0.9.124"
+  },
+  "graph": {
+   "nodes": 78124,
+   "edges": 109791,
+   "communities": 3328,
+   "graph_json_bytes": 83067777,
+   "built_commit": "983e01c5aad5e6b8dbe4a1e2e8a2f46a8213aa49"
+  },
+  "mcp_tools": 13
+ },
+ "artifacts": {},
+ "evidence": {
+  "icx-build-main.log": {
+   "bytes": 370600,
+   "sha256": "3646fc802cf13e1edbe9e63613104cb7f07e1bc74101c5e9ceab925c2b23780c"
+  },
+  "graphify-update.log": {
+   "bytes": 5722,
+   "sha256": "8a30339620dbb94cf8a2cc79c9b1c123fc0270bfbf6f1deaee89c7ab51b9586c"
+  },
+  "cli-smoke-a.log": {
+   "bytes": 12659,
+   "sha256": "beece4e77c6479b721c444d31878364595b69eb158e2919e499bc8ba5ddeddac"
+  },
+  "cli-smoke-b.log": {
+   "bytes": 12799,
+   "sha256": "19d682a5050cf4e8b9911c63d6d93a335bf8751cd09909fdacf687f9a98ecc6d"
+  }
+ }
+}

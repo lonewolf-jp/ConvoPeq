@@ -1157,6 +1157,26 @@ R 実装は主作業元に無く、隔離ツリー `%TEMP%\ConvoPeq-Phase5-IRFix
   `CONVOPEQ_CLANG_TIDY_PATH` を優先するため直ちに機能障害は起きていなかった。
 - 根拠: `doc/work113/20261201-1913_次段階調査/report.md`。
 
+## main を icx で Release ビルドする手順と落とし穴（2026-12-02 実測）
+
+- 作業ツリーは `git worktree add --detach <path> gh/main` で作る。`gh/main` が GitHub の main
+  （実測 `6feb87ef`）。ローカルの `main`（`d5f26926`）と `origin/main`（`4d476d5c`）は古い。
+- 実行は `build.bat Release icx app nopause`。`app` で `ConvoPeq` ターゲットだけを作り、
+  テスト用実行ファイルは生成しない（実測: `ConvoPeq_artefacts/Release/` は `ConvoPeq.exe` のみ）。
+- **`DETACHED_PROCESS`（`creationflags=0x8`）で起動すると `setvars.bat` が
+  `advisor -- latest` で止まる。** コンソールが無いと oneAPI の初期化が完了しないため。
+  `CREATE_NEW_CONSOLE`（0x10）か、通常の `subprocess.run(capture_output=True)` なら 4 秒で完了する。
+- ログ先頭の `'M' is not recognized` は UTF-8 の REM 行が OEM コードページで分割される既知のノイズ。
+  終了コードと生成物に影響しない。
+- 新規の `build-icx` では build-identity ゲートは初回構成時に刻印を書くだけで停止しない。
+  既存の別ツリーを使い回すと `compiler_path` の表記差で停止し得る（`clean` で作り直す）。
+- 実測（main `6feb87ef`）: 145/146 ステップ、約 8.5 分、`ConvoPeq.exe` 49,122,816 B、
+  エラー 0、icx の警告 9 種 414 行。警告の内訳は `-Wbitwise-instead-of-logical` 243、
+  `-Wreorder-ctor` 73、`-Winconsistent-missing-override` 71、`-Wmicrosoft-unqualified-friend` 12、
+  `-Wunused-*` 14、`-Wsign-compare` 1。
+- 動作確認は `--cli-run --cli-exit-ms <ms> --cli-log-file <path>` と `CONVOPEQ_APPDATA_DIR` の隔離。
+  実測 2 回とも終了コード 0、`[CLI_PERF_RAW]` が出力され、192 kHz / blockSamples 1920。
+
 ## ローカルの検証構成メモ（2026-12-01 実測）
 
 - **`AudioEngineHarness` を main から新規ビルドするときは `JuceHeader.h` を先に作る。**
