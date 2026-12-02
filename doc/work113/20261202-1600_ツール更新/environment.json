@@ -72,5 +72,11 @@
    "sha256": "27cd552ab8888a07153c63c858e55704918ab7f54460d5a643ada204b0d79139"
   }
  },
- "report_sha256": "2f0ef3dc311a11987b3c026c611b86637f5227cff738aff66569a97701228da0"
+ "report_sha256": "99b24fe7f2e9e9b2fc7f4c7c97148025b1818b22a0958a29fa3ba4bb4b1c2dd1",
+ "knowledge_placement": {
+  "global_AGENTS_bytes": 4987,
+  "project_AGENTS_bytes": 6936,
+  "mcp_and_plugins_section_bytes": 3324,
+  "technical_notes_section_bytes": 1835
+ }
 }

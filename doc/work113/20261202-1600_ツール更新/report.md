@@ -114,8 +114,8 @@ skill は 4 つのプラットフォームで同期した。
 ### 3-3. AGENTS.md を肥大化させない扱い
 
 - 常時読み込みの `~/.config/opencode/AGENTS.md`（4,987 B）と `ConvoPeq/AGENTS.md`（6,936 B）は**変更していない**。
-- 学習結果は Harness 固有の詳細 `~/.config/agent-instructions/mcp-and-plugins.md` に 1 節（約 2.2 KB）追加した。このファイルは AGENTS.md から参照されるだけの資料で、常時読み込みではない。
-- プロジェクトの実測知見は `doc/notes/technical-notes.md` に 1 節追加した。こちらも必要時に検索して読むファイルである。
+- 学習結果は Harness 固有の詳細 `~/.config/agent-instructions/mcp-and-plugins.md` に 1 節（3,324 B）追加した。このファイルは AGENTS.md から参照されるだけの資料で、常時読み込みではない。
+- プロジェクトの実測知見は `doc/notes/technical-notes.md` に 1 節（1,835 B）追加した。こちらも必要時に検索して読むファイルである。
 - skill 本体（`~/.config/opencode/skills/graphify/SKILL.md`）は graphify が管理する。手で追記していない。
 
 ## 4. 動作確認
