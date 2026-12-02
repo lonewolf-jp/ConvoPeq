@@ -3,7 +3,23 @@
  "session_repo": {
   "path": "C:\\VSC_Project\\integ\\ConvoPeq",
   "head": "983e01c5aad5e6b8dbe4a1e2e8a2f46a8213aa49",
-  "branch": "impl/p0-20261129"
+  "branch": "impl/p0-20261129",
+  "head_at_recording": "983e01c5aad5e6b8dbe4a1e2e8a2f46a8213aa49",
+  "head_now": "e8e7f0ed5e7900e99b0fb6a888616592cfeef8db",
+  "commits": {
+   "report_and_environment": "727c2a04",
+   "report_corrections": [
+    "1e49f70e",
+    "c75e25c3",
+    "3a2d762e",
+    "6d542790",
+    "f5906c2c",
+    "a6b23cb1",
+    "938ab041",
+    "e8e7f0ed"
+   ],
+   "note": "all are docs-only commits on impl/p0-20261129"
+  }
  },
  "build_worktree": {
   "path": "C:\\VSC_Project\\ConvoPeq-main-icx-20261202",
@@ -47,9 +63,26 @@
     "communities": 3328
    }
   },
-  "mcp_tools": 13
+  "mcp_tools": 13,
+  "update_runs": {
+   "1": {
+    "nodes": 78124,
+    "edges": 109791,
+    "communities": 3328,
+    "note": "after the 0.9.124 install"
+   },
+   "2": {
+    "nodes": 78143,
+    "edges": 109809,
+    "communities": 3198,
+    "note": "after the first docs commit"
+   },
+   "3": {
+    "topology_changes": false,
+    "note": "'No code-graph topology changes detected; outputs left untouched'"
+   }
+  }
  },
- "artifacts": {},
  "evidence": {
   "icx-build-main.log": {
    "bytes": 370600,
@@ -72,7 +105,7 @@
    "sha256": "27cd552ab8888a07153c63c858e55704918ab7f54460d5a643ada204b0d79139"
   }
  },
- "report_sha256": "5706118591063ed9199a135f71293967e9517afe4eec4c37ea2c232f6447a4f8",
+ "report_sha256": "ccf779995dad418f71d358821d7a5acab7190d05fcd209dbd2e74bcba5142489",
  "knowledge_placement": {
   "global_AGENTS_bytes": 4987,
   "project_AGENTS_bytes": 6936,

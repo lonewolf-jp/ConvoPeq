@@ -187,3 +187,20 @@ opencode 本体の再起動はしていない。そのため、このセッシ�
 - グラフの `Built at commit` は `1e49f70e` のまま。その後の報告書の修正は docs のみで、`graphify update` は
   「No code-graph topology changes detected」を返し、code graph を書き換えない。したがって `graph_stats` は
   `HEAD is <newer>, graph may be stale` と表示するが、コードのグラフは変わっていない。
+
+
+## 7. コミット
+
+| commit | 内容 |
+| --- | --- |
+| `727c2a04` | 報告書と environment.json |
+| `1e49f70e` | ログが未追跡である旨の追記 |
+| `c75e25c3` | グラフ数値の更新（2 回目の update 後） |
+| `3a2d762e` | `Built at commit` の説明を修正 |
+| `6d542790` | 学習結果の置き場所を明記 |
+| `f5906c2c` | ビルドのステップ表記を実ログに合わせる |
+| `a6b23cb1` | 生成物の置き場所の記述を修正 |
+| `938ab041` | 記録表の崩れとノード数の修正 |
+| `e8e7f0ed` | diagnose 行に最終ノード数を追記 |
+
+いずれも docs のみ。コードとビルドには触れていない。branch は `impl/p0-20261129`、push はしていない。
