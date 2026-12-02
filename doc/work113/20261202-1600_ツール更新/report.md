@@ -126,7 +126,7 @@ skill は 4 つのプラットフォームで同期した。
 | --- | --- |
 | `graphify --version` | `graphify 0.9.124`、警告なし（4 プラットフォーム同期後） |
 | `graphify check-update .` | 終了コード 0、codex / claude の skill を 0.9.124 へ更新 |
-| `graphify update . --force` | 78,108 ノード / 106,343 エッジ / 3,397 コミュニティ。84〜100 秒（全再抽出） |
+| `graphify update . --force` | 78,108 ノード / 106,343 エッジ / 3,397 コミュニティ。約 1〜2 分（全再抽出） |
 | `graphify diagnose multigraph --json` | 78,108 ノード / 106,343 エッジ。`dangling_endpoint_edges=0`、`exact_duplicate_edges=0`、`self_loop_edges=79`、`post_build_error=""` |
 | `graphify query` | BFS/DFS とも応答。depth と budget の案内が新しい形式 |
 | `graphify god-nodes --top 3` | 応答（1 位は Intel oneAPI マニュアル、2 位 AudioEngine 719 エッジ） |
@@ -146,7 +146,7 @@ skill は 4 つのプラットフォームで同期した。
 | --- | --- |
 | `graphify-mcp.exe --transport stdio`（直接） | `serverInfo 0.9.124`、13 ツール |
 | `nowin.py` 経由（opencode の設定と同じコマンド） | 13 ツール（`affected` / `get_community` / `get_neighbors` / `get_node` / `get_pr_impact` / `get_section` / `god_nodes` / `graph_stats` / `import_cycles` / `list_prs` / `query_graph` / `shortest_path` / `triage_prs`） |
-| `graph_stats` 呼び出し | `Nodes: 78108 / Edges: 106343 / Communities: 3397`。`Built at commit` は再構築時点の HEAD と一致（`matches HEAD`） |
+| `graph_stats` 呼び出し | `Nodes: 78108 / Edges: 106343 / Communities: 3397`。`Built at commit` は再構築時点の HEAD |
 | `query_graph` 呼び出し | 6 ノードを返す（budget 200） |
 | `import_cycles` 呼び出し | 循環なし |
 

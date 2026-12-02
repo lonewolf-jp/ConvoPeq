@@ -92,16 +92,13 @@
   },
   "rebuild": {
    "command": "graphify update . --force",
-   "elapsed_seconds": [
-    99.5,
-    84.2
-   ],
    "note": "forced full AST rebuild, run after the docs commit so built_at_commit equals HEAD; it drops INFERRED edges from earlier semantic extraction",
    "before_force": {
     "nodes": 78144,
     "edges": 109810,
     "communities": 3318
-   }
+   },
+   "elapsed_seconds_range": "67-100"
   }
  },
  "evidence": {
@@ -130,7 +127,7 @@
    "sha256": "26ef7eb2252d79bc806b12d80d0cdce682e67c1c15145f8453b21cd21ae1a8d1"
   }
  },
- "report_sha256": "534589ba10f1693f0f71ad8ae2bdbed3702adb347be392f2fa5837e2d03b7e24",
+ "report_sha256": "7f6eca7abe17068bedb4355bc7d3ca23755538a3c2ca6f159073d07bb72c68bc",
  "knowledge_placement": {
   "global_AGENTS_bytes": 4987,
   "project_AGENTS_bytes": 6936,
