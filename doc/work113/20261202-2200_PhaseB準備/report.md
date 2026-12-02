@@ -357,7 +357,7 @@ push と main merge はしていない。
 | 項目 | 値 |
 |---|---|
 | 作業開始 HEAD | `f70e9033` |
-| 本書の初版を含むコミット | （コミット後に記入） |
+| 本書の初版を含むコミット | `de429a474ab8e4284a0f15328ace0686c9ca5f2b` |
 | 本書の最新コミット | `git log -1 --format=%H -- "doc/work113/20261202-2200_PhaseB準備/report.md"` で確認 |
 | push | なし |
 | main merge | なし |
