@@ -29,15 +29,8 @@ JUCE/
 .continue/
 .github/tmp/
 
-# Large data / generated
-doc/BIGDATA/
-
-# Files sitting directly in doc/ (keep the subdirectories)
-doc/*
-!doc/*/
-
-# Historical work logs (kept out of graph search on purpose)
-doc/work*/
+# Documentation tree (design notes, work logs, vendor manuals, generated docs)
+doc/
 
 # Graphify output (don't re-index the output itself)
 graphify-out/
