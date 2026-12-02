@@ -126,8 +126,8 @@ skill は 4 つのプラットフォームで同期した。
 | --- | --- |
 | `graphify --version` | `graphify 0.9.124`、警告なし（4 プラットフォーム同期後） |
 | `graphify check-update .` | 終了コード 0、codex / claude の skill を 0.9.124 へ更新 |
-| `graphify update .` | 78,144 ノード / 109,810 エッジ / 3,318 コミュニティ。60.4 秒（18:49 の再構築。変更 3 ファイルを再抽出） |
-| `graphify diagnose multigraph --json` | 78,144 ノード / 109,810 エッジ。`dangling_endpoint_edges=0`、`exact_duplicate_edges=0`、`self_loop_edges=41`、`post_build_error=""` |
+| `graphify update . --force` | 78,108 ノード / 106,343 エッジ / 3,397 コミュニティ。99.5 秒（全再抽出） |
+| `graphify diagnose multigraph --json` | 78,108 ノード / 106,343 エッジ。`dangling_endpoint_edges=0`、`exact_duplicate_edges=0`、`self_loop_edges=79`、`post_build_error=""` |
 | `graphify query` | BFS/DFS とも応答。depth と budget の案内が新しい形式 |
 | `graphify god-nodes --top 3` | 応答（1 位は Intel oneAPI マニュアル、2 位 AudioEngine 719 エッジ） |
 | `graphify cycles` | `No circular import dependencies detected.` |
@@ -135,7 +135,10 @@ skill は 4 つのプラットフォームで同期した。
 | `graphify affected <node id>` | 逆依存を返す |
 | `graphify global list` / `hook status` | 正常（global は空、hook は未導入のまま） |
 
-グラフは 74,303 → 78,144 ノード、102,847 → 109,810 エッジに増えた。2026-12-02 18:49 に再構築し、`built_at_commit` をその時点の HEAD に合わせた。`graph_stats` の `Built at commit` は `668390d0`（再構築時点の HEAD）と一致し、「graph may be stale」の表示は消えた。増分は文書の取り込みが主で、C++ の再抽出ではない。0.9.124 直後の 1 回目は 78,124 / 109,791 / 3,328 だった。
+グラフは 0.9.124 直後が 78,124 / 109,791 / 3,328、増分更新の繰り返しで 78,144 / 109,810 / 3,318 まで増えた。
+最終的に `graphify update . --force` で全再抽出し、78,108 / 106,343 / 3,397 になった。`--force` は AST だけで
+グラフを作り直すため、以前のセマンティック抽出で付いていた INFERRED エッジ（約 3,500 本）は引き継がれない。
+その代わり、`built_at_commit` が再構築時点の HEAD に一致し、`graph_stats` の「may be stale」は消えた。
 
 ### 4-2. MCP
 
@@ -143,7 +146,7 @@ skill は 4 つのプラットフォームで同期した。
 | --- | --- |
 | `graphify-mcp.exe --transport stdio`（直接） | `serverInfo 0.9.124`、13 ツール |
 | `nowin.py` 経由（opencode の設定と同じコマンド） | 13 ツール（`affected` / `get_community` / `get_neighbors` / `get_node` / `get_pr_impact` / `get_section` / `god_nodes` / `graph_stats` / `import_cycles` / `list_prs` / `query_graph` / `shortest_path` / `triage_prs`） |
-| `graph_stats` 呼び出し | `Nodes: 78144 / Edges: 109810 / Communities: 3318`、`Built at commit: <再構築時点の HEAD>` |
+| `graph_stats` 呼び出し | `Nodes: 78108 / Edges: 106343 / Communities: 3397`、`Built at commit: <再構築時点の HEAD> (matches HEAD)` |
 | `query_graph` 呼び出し | 6 ノードを返す（budget 200） |
 | `import_cycles` 呼び出し | 循環なし |
 
@@ -162,7 +165,7 @@ POST http://127.0.0.1:63621/api/experimental/mcp/graphify/connect
 ```
 
 204 が返り、直後に `/api/mcp` は `connected`、エージェント側にも 13 ツールが現れた。
-`graph_stats` は 78,144 ノード / 109,810 エッジを返し、`query_graph` と `affected` も応答した。
+`graph_stats` は 78,108 ノード / 106,343 エッジを返し、`query_graph` と `affected` も応答した。
 `location` は deepObject 形式で渡す必要があり、`directory=` では無視される。
 手順と落とし穴は `mcp-and-plugins.md` の「MCP が『失敗』のまま戻らないとき」に記録した。
 
@@ -177,7 +180,7 @@ POST http://127.0.0.1:63621/api/experimental/mcp/graphify/connect
 | 構築 commit | `6feb87e`（main） |
 | ツール数 | 23 |
 
-無料プランの範囲内で、リポジトリは 1 件だけ索引されている。ローカル（78,144 ノード）とは別系統で、Cloud はコード中心の軽量版である。
+無料プランの範囲内で、リポジトリは 1 件だけ索引されている。ローカル（78,108 ノード）とは別系統で、Cloud はコード中心の軽量版である。
 
 ## 5. 記録した場所
 
@@ -206,8 +209,12 @@ POST http://127.0.0.1:63621/api/experimental/mcp/graphify/connect
 - **グラフの再構築は文書コミットの後に置く。** `built_at_commit` は再構築時の HEAD を刻むため、
   先にコミットしてから `graphify update .` を実行すると `graph_stats` が `matches HEAD` を返す。
   `graphify-out/` は `.gitignore` 対象なので、再構築しても作業ツリーは汚れない。
-  逆順にすると 1 コミット分だけ古く表示され、`graph may be stale` が出続ける。再構築は約 60 秒で、
-  `graph.html` と `GRAPH_REPORT.md` も同時に更新される。
+  逆順にすると 1 コミット分だけ古く表示され、`graph may be stale` が出続ける。
+- **通常の `graphify update` は `built_at_commit` を書き換えない。** コードのトポロジが変わらない回は
+  「No code-graph topology changes detected; outputs left untouched」を返し、graph.json を触らない。
+  スタンプを HEAD に合わせたいときだけ `--force` を使う。ただし `--force` は AST だけで作り直すので、
+  以前のセマンティック抽出の INFERRED エッジは引き継がれない（今回は約 3,500 本減った）。
+  戻すには AI アシスタント側で `/graphify --update` を実行する。
 
 ## 7. コミット
 

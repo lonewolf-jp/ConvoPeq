@@ -52,10 +52,10 @@
    ".copilot/skills/graphify": "0.9.124"
   },
   "graph": {
-   "nodes": 78144,
-   "edges": 109810,
-   "communities": 3318,
-   "graph_json_bytes": 83039094,
+   "nodes": 78108,
+   "edges": 106343,
+   "communities": 3397,
+   "graph_json_bytes": 81833821,
    "first_build_after_upgrade": {
     "nodes": 78124,
     "edges": 109791,
@@ -91,9 +91,14 @@
    }
   },
   "rebuild": {
-   "command": "graphify update .",
-   "note": "run as the last action, after the docs commit; built_at_commit then equals HEAD. graphify-out/ is gitignored, so a rebuild never changes the work tree",
-   "changed_files_last_run": 2
+   "command": "graphify update . --force",
+   "elapsed_seconds": 99.5,
+   "note": "forced full AST rebuild, run after the docs commit so built_at_commit equals HEAD; it drops INFERRED edges from earlier semantic extraction",
+   "before_force": {
+    "nodes": 78144,
+    "edges": 109810,
+    "communities": 3318
+   }
   }
  },
  "evidence": {
@@ -122,7 +127,7 @@
    "sha256": "26ef7eb2252d79bc806b12d80d0cdce682e67c1c15145f8453b21cd21ae1a8d1"
   }
  },
- "report_sha256": "f8dde92d789372b7a850d54e2f03aefb0a897f5aa2718c77cc821ab58a131958",
+ "report_sha256": "6c56e716997e632f1b03eb498c99add2aaa0777a179c897d7e9cc26e3b80382d",
  "knowledge_placement": {
   "global_AGENTS_bytes": 4987,
   "project_AGENTS_bytes": 6936,
