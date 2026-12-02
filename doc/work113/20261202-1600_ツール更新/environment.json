@@ -105,11 +105,20 @@
    "sha256": "27cd552ab8888a07153c63c858e55704918ab7f54460d5a643ada204b0d79139"
   }
  },
- "report_sha256": "6a4f878f7943094f3775e5f0896efdab59eb133e674d1a42a89473ef21fe55b5",
+ "report_sha256": "bdeb569408b36c9804240a637797ad906abdcfe438f6779625aae1f63f2e1357",
  "knowledge_placement": {
   "global_AGENTS_bytes": 4987,
   "project_AGENTS_bytes": 6936,
   "mcp_and_plugins_section_bytes": 3324,
   "technical_notes_section_bytes": 1835
+ },
+ "mcp_recovery": {
+  "action": "POST /api/experimental/mcp/graphify/connect?location[directory]=<project>",
+  "http_status": 204,
+  "tools": 13,
+  "graph_nodes": 78143,
+  "graph_edges": 109809,
+  "opencode_server_pid": 23440,
+  "note": "server survived the app restart; the failed state was cached there"
  }
 }

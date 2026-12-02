@@ -147,7 +147,24 @@ skill は 4 つのプラットフォームで同期した。
 | `query_graph` 呼び出し | 6 ノードを返す（budget 200） |
 | `import_cycles` 呼び出し | 循環なし |
 
-opencode 本体の再起動はしていない。そのため、このセッションの MCP ツール一覧には新しい graphify が反映されていない（ツール名前空間が消えたまま）。CLI と設定と同じコマンドでの MCP 応答は上記のとおり確認済みで、次回のサーバー起動で 13 ツールが戻る。復帰手順は `mcp-and-plugins.md` の既存記述（opencode.exe をツリーごと停止 → 再起動）どおり。
+**再起動後にプロジェクトスコープが「失敗」になった件（2026-12-02 追記）**
+
+OpenChamber を再起動しても graphify が「失敗（Connection closed: MCP server process exited with code 1）」の
+ままだった。原因は、アプリを再起動しても opencode サーバー（PID 23440、11-30 21:26 起動）が生き続け、
+**06:42 にアップグレードのため graphify の子プロセスを止めたときの失敗状態をサーバーが保持していた**こと。
+アプリはそのサーバーへ再接続するだけなので、失敗状態は消えない。
+
+全プロセスは殺さず、サーバーの再接続 API で復旧した。
+
+```
+POST http://127.0.0.1:63621/api/experimental/mcp/graphify/connect
+     ?location%5Bdirectory%5D=C%3A%2FVSC_Project%2Finteg%2FConvoPeq
+```
+
+204 が返り、直後に `/api/mcp` は `connected`、エージェント側にも 13 ツールが現れた。
+`graph_stats` は 78,143 ノード / 109,809 エッジを返し、`query_graph` と `affected` も応答した。
+`location` は deepObject 形式で渡す必要があり、`directory=` では無視される。
+手順と落とし穴は `mcp-and-plugins.md` の「MCP が『失敗』のまま戻らないとき」に記録した。
 
 ### 4-3. Graphify Cloud（無料プラン）
 
@@ -179,7 +196,8 @@ opencode 本体の再起動はしていない。そのため、このセッシ�
 
 ## 6. 未解決・注意
 
-- **MCP の反映には opencode サーバーの再起動が要る。** 本作業では再起動していないため、セッションのツール一覧は旧状態のまま。CLI と設定コマンドでの応答は確認済み。
+- **MCP の失敗状態は opencode サーバーが保持する。** アプリ再起動では消えない。再接続は
+  `POST /api/experimental/mcp/<name>/connect?location[directory]=...`（204）で行う。今回はこれで復旧した。
 - **`uv tool upgrade` では版が上がらない。** この環境の graphifyy は exact pin。更新は `uv tool install "graphifyy[mcp]@latest"`。
 - **`[mcp]` extra を忘れると MCP が死ぬ。** 再インストール時は必ず付ける。
 - ビルド用 worktree `C:\VSC_Project\ConvoPeq-main-icx-20261202` は残してある（`build-icx` 0.35 GB）。不要になったら `git worktree remove` で消す。
