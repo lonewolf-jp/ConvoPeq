@@ -5,7 +5,7 @@
  "work_dir": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\raw",
  "out_csv": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\campaign3.csv",
  "log_file": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\raw\\campaign3_cli.log",
- "appdata_dir": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\appdata",
+ "appdata_dir": "C:\\VSC_Project\\ConvoPeq-evidence\\20261202_phase-b\\appdata",
  "fixtures": {
   "device_settings.xml": "a101915f8ae34a1b",
   "learned_state.xml": "af93fe777ff9ef59",

@@ -1,0 +1,21 @@
+{
+ "changed_at": "2026-12-02 22:52:25",
+ "file": "settings.json",
+ "key": "appdata_dir",
+ "old": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\appdata",
+ "new": "C:\\VSC_Project\\ConvoPeq-evidence\\20261202_phase-b\\appdata",
+ "reason": "The app resolves CONVOPEQ_APPDATA_DIR with std::getenv (ANSI); a non-ASCII path is mis-decoded, device_settings.xml is not seen, and the trace falls to default_init_begin (29 marks instead of 45).",
+ "measured": "ASCII appdata -> 45 marks with parse_begin/init_begin; Japanese appdata -> 29 marks with default_init_begin",
+ "unchanged": [
+  "exe",
+  "fixtures",
+  "rounds",
+  "exit_ms",
+  "timeout_seconds",
+  "reference_csv",
+  "out_csv",
+  "log_file",
+  "work_dir",
+  "campaign_id"
+ ]
+}

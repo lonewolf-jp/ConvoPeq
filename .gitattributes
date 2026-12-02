@@ -58,4 +58,6 @@ build.bat text eol=crlf working-tree-encoding=UTF-8
 *.tgz binary
 
 # ── Phase B 証拠ログ（バイト一致を保つ。EOL 正規化しない）──
-doc/work113/20261202-0053_キャンペ3/test-logs/** -text
+doc/work113/20261202-0053_キャンペ3/test-logs/** -text -eol
+doc/work113/20261202-0053_キャンペ3/raw/** -text -eol
+doc/work113/20261202-2200_PhaseB準備/failed-attempt-20261202-2248/** -text -eol
