@@ -32,6 +32,10 @@ JUCE/
 # Large data / generated
 doc/BIGDATA/
 
+# Files sitting directly in doc/ (keep the subdirectories)
+doc/*
+!doc/*/
+
 # Historical work logs (kept out of graph search on purpose)
 doc/work*/
 
