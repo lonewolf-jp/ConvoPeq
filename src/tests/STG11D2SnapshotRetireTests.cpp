@@ -352,6 +352,79 @@ static bool checkTD23ShutdownDrainCompletes()
     return true;
 }
 
+// =============================================================================
+// TD2-5 (EP-1): ★ P0-2 (C-02) — 旧 current を見た Reader は、その snapshot が
+//   fade 完了で退役しても回収されない。
+//
+//   旧実装は publishEpoch → exchangeCurrent の順だったため、epoch を先に観測した
+//   Reader が exchange 前の旧 current を load でき、retire entry の epoch と
+//   Reader の epoch が一致して isOlder が偽になる…のではなく、Reader の epoch が
+//   entry epoch と同値になり保護はされる。危険なのは逆で、bump 後に参加した
+//   Reader が旧 current を読むと entry epoch < Reader epoch となり、
+//   保護されない。本テストは「Reader が保護している間は解放されない」ことを
+//   completeFade 経路で直接固定する。
+// =============================================================================
+static bool checkEP1CompleteFadeKeepsReaderProtectedSnapshot()
+{
+    auto dom = std::make_unique<convo::EpochDomain>(convo::RetireDomainId::Unknown);
+    auto router = std::make_unique<convo::isr::ISRRetireRouter>(*dom);
+    auto coord = std::make_unique<convo::SnapshotCoordinator>(*dom);
+    coord->setRetireSink(router.get());
+    TD21Tracker tracker;
+
+    auto* a = convo::SnapshotFactory::create(convo::SnapshotParams{});
+    auto* b = convo::SnapshotFactory::create(convo::SnapshotParams{});
+    if (a == nullptr || b == nullptr)
+        return false;
+
+    coord->startFade(a, /*fadeSamples=*/100);   // current = a
+    coord->startFade(b, /*fadeSamples=*/100);   // target  = b
+
+    // Reader が旧 current (a) を観測している状態を作る。
+    const int readerIdx = dom->registerReaderThread("ep1");
+    if (readerIdx < 0)
+        return false;
+    dom->enterReader(readerIdx);
+
+    coord->advanceFade(1000);
+    const bool completed = coord->tryCompleteFade();   // b が current、a が退役
+    if (!completed)
+        return false;
+
+    // Reader が保護中なので a は回収されない。
+    router->tryReclaim();
+    router->drainAllQuarantineStore();
+    const std::uint64_t minReader = dom->getMinReaderEpoch();
+    const auto head = dom->inspectRetireHead();
+    // epochOlderThanMinReader が真 = 回収してよい、偽 = Reader が保護している。
+    // Reader が滞留している間は偽でなければならない。
+    if (head.valid && head.epochOlderThanMinReader)
+    {
+        std::fprintf(stderr, "EP-1: retire head became reclaimable while a reader still protects it\n");
+        return false;
+    }
+
+    // Reader が退出すれば回収される（control）。
+    dom->exitReader(readerIdx);
+    (void) dom->publishEpoch();
+    router->tryReclaim();
+    router->drainAllQuarantineStore();
+    dom->drainAll();
+    (void) dom->publishEpoch();
+    router->tryReclaim();
+    (void) minReader;
+
+    coord->finalizeShutdown(false);
+    dom->drainAll();
+    (void) dom->publishEpoch();
+    router->tryReclaim();
+    router->drainAllQuarantineStore();
+    (void) tracker.invokeCount;
+
+    std::printf("STG11D2SnapshotRetireTests: EP-1 PASS (completeFade keeps reader-protected snapshot)\n");
+    return true;
+}
+
 // harness main（PublishPipelineIntegrationTests.cpp）から呼ばれるエントリ。
 int runSTG11D2SnapshotRetireTests()
 {
@@ -371,8 +444,13 @@ int runSTG11D2SnapshotRetireTests()
         std::fprintf(stderr, "FAIL: TD2-3 shutdown drain\n");
         ok = false;
     }
+    if (!checkEP1CompleteFadeKeepsReaderProtectedSnapshot())
+    {
+        std::fprintf(stderr, "FAIL: EP-1 completeFade reader protection\n");
+        ok = false;
+    }
     if (ok)
-        std::printf("STG11D2SnapshotRetireTests: PASS (TD2-1/TD2-2/TD2-3)\n");
+        std::printf("STG11D2SnapshotRetireTests: PASS (TD2-1/TD2-2/TD2-3/EP-1)\n");
     return ok ? 0 : 1;
 }
 

@@ -120,6 +120,30 @@ std::string bodyOfMarker (const std::string& source, const std::string& marker)
     return {};
 }
 
+// P0-2/P0-3: 'first' が 'second' より前に現れることを body 内で検査する。
+Check exchangeBeforePublish (const std::string& source, const std::string& marker,
+                             const std::string& first, const std::string& second)
+{
+    const std::string body = bodyOfMarker (source, marker);
+
+    if (body.empty())
+        return { false, "function body not found: " + marker };
+
+    const std::size_t a = body.find (first);
+    const std::size_t b = body.find (second);
+
+    if (a == std::string::npos)
+        return { false, marker + ": missing exchange '" + first + "'" };
+
+    if (b == std::string::npos)
+        return { false, marker + ": missing epoch advance '" + second + "'" };
+
+    if (a > b)
+        return { false, marker + ": epoch advance precedes exchange (C-02/C-03 regression)" };
+
+    return { true, marker + ": exchange precedes epoch advance" };
+}
+
 // R-13: the guard must be acquired BEFORE the published-world load in the body.
 Check guardBeforeWorld (const std::string& source, const std::string& marker,
                         const std::string& guardNeedle, const std::string& loadNeedle)
@@ -474,6 +498,466 @@ int main()
         else
         {
             std::printf ("  [PASS] T84 diagnostics: no ownerThreadId gate\n");
+        }
+    }
+
+    // 8) ★ P0-2 (C-02) / P0-3 (C-03): exchange が epoch 前進より先。
+    //    この順序が崩れると「bump 後・exchange 前」に参加した Reader が旧ポインタを
+    //    観測でき、retire entry の epoch がその Reader の epoch と一致して保護されない。
+    {
+        const std::string coordinatorHeader = readFile ("src/core/SnapshotCoordinator.h");
+        const std::string coordinatorCpp = readFile ("src/core/SnapshotCoordinator.cpp");
+        const std::string swapper = readFile ("src/SafeStateSwapper.h");
+
+        const Check ordered[] = {
+            exchangeBeforePublish (coordinatorHeader, "void switchImmediate(GlobalSnapshot* newSnap) noexcept",
+                                   "exchangeCurrent(newSnap", "->publishEpoch("),
+            exchangeBeforePublish (coordinatorHeader, "FinalizeRetireCounts retireCurrentAndTarget() noexcept",
+                                   "exchangeCurrent(nullptr", "->publishEpoch("),
+            exchangeBeforePublish (coordinatorCpp, "void SnapshotCoordinator::completeFade() noexcept",
+                                   "exchangeCurrent(target", "->publishEpoch("),
+            exchangeBeforePublish (coordinatorCpp, "void SnapshotCoordinator::startFade(GlobalSnapshot* target, int fadeSamples) noexcept",
+                                   "exchangeTarget(target", "->publishEpoch("),
+            exchangeBeforePublish (swapper, "void swap(ConvolverState* newState) noexcept",
+                                   "exchangeAtomic(activeState", "fetchAddAtomic(globalEpoch"),
+        };
+
+        for (const Check& c : ordered)
+        {
+            if (! c.ok)
+            {
+                std::fprintf (stderr, "FAIL: %s\n", c.detail.c_str());
+                ++failures;
+            }
+            else
+            {
+                std::printf ("  [PASS] %s\n", c.detail.c_str());
+            }
+        }
+    }
+
+    // 9) ★ P0-1 (C-08): StereoConvolver::init は入口で IR の所有権を取り、
+    //    LoadPipeline は成功時 release をしない（失敗時の二重解放の除去）。
+    {
+        const std::string convHeader = readFile ("src/ConvolverProcessor.h");
+        const std::string loadPipeline = readFile ("src/convolver/ConvolverProcessor.LoadPipeline.cpp");
+
+        const std::string pipelineBody =
+            bodyOfMarker (loadPipeline, "void ConvolverProcessor::finalizeNUCEngineOnMessageThread(");
+        const bool releasesBeforeInit = pipelineBody.find ("irL.release()") != std::string::npos
+                                        && pipelineBody.find ("irR.release()") != std::string::npos
+                                        && pipelineBody.find ("irL.release()") < pipelineBody.find ("->init(irLRaw")
+                                        && pipelineBody.find ("irL.get()") == std::string::npos;
+        if (! releasesBeforeInit)
+        {
+            std::fprintf (stderr, "FAIL: C-08 LoadPipeline must release IR ownership before init (no .get())\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-08 LoadPipeline: ownership transferred before init\n");
+        }
+
+        const bool committedCheck = convHeader.find ("areFftDescriptorsCommitted()") != std::string::npos;
+        if (! committedCheck)
+        {
+            std::fprintf (stderr, "FAIL: C-08 init must verify FFT descriptors before commit\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-08 init: descriptor commit verified\n");
+        }
+
+        // ★ C-08 残存課題: descriptor 未 commit / init 失敗の両経路で、所有権を
+        //   専用破棄処理（destroyStereoConvolver）へ明示的に移す。unique_ptr の
+        //   通常デストラクタは内部リソースを解放しない。
+        const bool uncommittedCleanup =
+            pipelineBody.find ("StereoConvolver::destroyStereoConvolver(newConv.release())") != std::string::npos;
+        const std::size_t uncommittedPos = pipelineBody.find ("descriptors not committed");
+        const std::size_t firstDestroyPos = pipelineBody.find ("destroyStereoConvolver(newConv.release())");
+        const bool destroysOnBothPaths =
+            uncommittedCleanup
+            && pipelineBody.find ("destroyStereoConvolver(newConv.release())", firstDestroyPos + 1) != std::string::npos;
+        if (! destroysOnBothPaths || uncommittedPos == std::string::npos)
+        {
+            std::fprintf (stderr, "FAIL: C-08 uncommitted-descriptor and init-failure paths must use destroyStereoConvolver\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-08 cleanup: uncommitted and failed engines use the dedicated destroy path\n");
+        }
+    }
+
+    // 10) ★ P0-7 (C-09): cachedLatency の Writer は即時 delete せず、Reader は guard を持つ。
+    {
+        const std::string stateUi = readFile ("src/convolver/ConvolverProcessor.StateAndUI.cpp");
+        const std::string header = readFile ("src/ConvolverProcessor.h");
+
+        const std::string updateBody =
+            bodyOfMarker (stateUi, "void ConvolverProcessor::updateLatencyCache() noexcept");
+        const bool noImmediateDelete = updateBody.find ("std::unique_ptr<LatencySnapshot> ownedOld") == std::string::npos
+                                       && updateBody.find ("retireLatencySnapshot") != std::string::npos
+                                       && updateBody.find ("current->totalLatencySamples == snap.totalLatencySamples")
+                                              != std::string::npos;
+        if (! noImmediateDelete)
+        {
+            std::fprintf (stderr, "FAIL: C-09 updateLatencyCache must defer the old snapshot\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-09 writer: deferred delete of the old snapshot\n");
+        }
+
+        const Check readers[] = {
+            containsText (bodyOfMarker (stateUi, "int ConvolverProcessor::getLatencySamples() const"),
+                          "LatencyReaderGuard", "C-09 getLatencySamples"),
+            containsText (bodyOfMarker (stateUi, "int ConvolverProcessor::getTotalLatencySamples() const"),
+                          "LatencyReaderGuard", "C-09 getTotalLatencySamples"),
+            containsText (bodyOfMarker (stateUi, "void ConvolverProcessor::requestHostDisplayUpdate()"),
+                          "LatencyReaderGuard", "C-09 requestHostDisplayUpdate"),
+            // ★ C-09 追加残存課題: callback は owner を capture しない。
+            //   値は登録前に guard 内で取得し、owner へは shared state の lease 越しに触る。
+            { bodyOfMarker (stateUi, "void ConvolverProcessor::requestHostDisplayUpdate()").find ("callAsync([state]")
+                  != std::string::npos, "C-09 callAsync captures the shared state, not the owner" },
+            { bodyOfMarker (stateUi, "void ConvolverProcessor::requestHostDisplayUpdate()").find ("WeakReference")
+                  == std::string::npos, "C-09 requestHostDisplayUpdate must not use WeakReference" },
+            { bodyOfMarker (stateUi, "void ConvolverProcessor::requestHostDisplayUpdate()").find ("consumeIfAttached")
+                  != std::string::npos, "C-09 callback runs only under the owner lease" },
+        };
+        for (const Check& c : readers)
+        {
+            if (! c.ok)
+            {
+                std::fprintf (stderr, "FAIL: %s\n", c.detail.c_str());
+                ++failures;
+            }
+            else
+            {
+                std::printf ("  [PASS] %s\n", c.detail.c_str());
+            }
+        }
+
+        const bool guardType = header.find ("struct LatencyReaderGuard") != std::string::npos
+                               && header.find ("void retireLatencySnapshot(LatencySnapshot* snap) const noexcept")
+                                      != std::string::npos;
+        if (! guardType)
+        {
+            std::fprintf (stderr, "FAIL: C-09 header must declare LatencyReaderGuard and retireLatencySnapshot\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-09 header: guard + deferred retire declared\n");
+        }
+    }
+
+    // 11) ★ P0-4 (H-03) 再設計: フェンス位置の契約。
+    //     Reader: 参加表明（depth CAS）→ seq_cst フェンス → 保護対象 load。
+    //     Reclaimer: epoch の acquire load → seq_cst フェンス → スロット走査。
+    //     この 2 対が揃わないと SB（store buffering）が C++ モデル上で許される。
+    {
+        const std::string swapper = readFile ("src/SafeStateSwapper.h");
+
+        const std::string enterBody =
+            bodyOfMarker (domain, "void enterReader(int readerIndex) noexcept override");
+        const std::size_t casPos = enterBody.find ("compareExchangeWeakAtomic(slot.depth");
+        const std::size_t enterFence = enterBody.find ("std::atomic_thread_fence(std::memory_order_seq_cst)");
+        const std::size_t admissionPos = enterBody.find ("exchangeAtomic(slot.admissionPending");
+        const bool enterOk = ! enterBody.empty()
+                             && casPos != std::string::npos
+                             && enterFence != std::string::npos
+                             && admissionPos != std::string::npos
+                             && casPos < enterFence
+                             && enterFence < admissionPos;
+        if (! enterOk)
+        {
+            std::fprintf (stderr, "FAIL: H-03 EpochDomain::enterReader must fence AFTER the depth CAS\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] H-03 EpochDomain: participation CAS -> seq_cst fence -> load\n");
+        }
+
+        const std::string minBody =
+            bodyOfMarker (domain, "uint64_t getMinReaderEpoch() const noexcept override");
+        const std::size_t epochPos = minBody.find ("const uint64_t observedEpoch = currentEpoch();");
+        const std::size_t minFence = minBody.find ("std::atomic_thread_fence(std::memory_order_seq_cst)");
+        const std::size_t scanPos = minBody.find ("consumeAtomic(slot.depth");
+        const bool minOk = ! minBody.empty()
+                           && epochPos != std::string::npos
+                           && minFence != std::string::npos
+                           && scanPos != std::string::npos
+                           && epochPos < minFence
+                           && minFence < scanPos;
+        if (! minOk)
+        {
+            std::fprintf (stderr, "FAIL: H-03 EpochDomain::getMinReaderEpoch must fence BEFORE the slot scan\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] H-03 EpochDomain: reclaimer epoch load -> seq_cst fence -> scan\n");
+        }
+
+        const std::string swapEnter =
+            bodyOfMarker (swapper, "void enterReader(int readerIndex) const noexcept");
+        const std::size_t storePos = swapEnter.find ("publishAtomic(readerEpochs[readerIndex]");
+        const std::size_t swapFence = swapEnter.find ("std::atomic_thread_fence(std::memory_order_seq_cst)");
+        if (storePos == std::string::npos || swapFence == std::string::npos || ! (storePos < swapFence))
+        {
+            std::fprintf (stderr, "FAIL: H-03 SafeStateSwapper::enterReader must fence after the epoch store\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] H-03 SafeStateSwapper: epoch store -> seq_cst fence\n");
+        }
+
+        const std::string swapMin =
+            bodyOfMarker (swapper, "uint64_t getMinReaderEpoch() const noexcept");
+        const std::size_t globalPos = swapMin.find ("observedGlobalEpoch = convo::consumeAtomic(globalEpoch");
+        const std::size_t swapMinFence = swapMin.find ("std::atomic_thread_fence(std::memory_order_seq_cst)");
+        const std::size_t slotScan = swapMin.find ("consumeAtomic(readerEpochs[i]");
+        if (globalPos == std::string::npos || swapMinFence == std::string::npos
+            || slotScan == std::string::npos || ! (globalPos < swapMinFence) || ! (swapMinFence < slotScan))
+        {
+            std::fprintf (stderr, "FAIL: H-03 SafeStateSwapper::getMinReaderEpoch must fence before the slot scan\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] H-03 SafeStateSwapper: reclaimer epoch load -> seq_cst fence -> scan\n");
+        }
+    }
+
+    // 12) ★ P0-7 残存課題 (C-09): enqueue 失敗時の所有権保持と lost update 対策。
+    {
+        const std::string stateUi = readFile ("src/convolver/ConvolverProcessor.StateAndUI.cpp");
+        const std::string lifecycle = readFile ("src/convolver/ConvolverProcessor.Lifecycle.cpp");
+
+        const std::string retireBody =
+            bodyOfMarker (stateUi, "void ConvolverProcessor::retireLatencySnapshot(LatencySnapshot* snap) const noexcept");
+        const bool resultChecked = retireBody.find ("enqueueDeferredDeleteNonRtWithResult") != std::string::npos
+                                   && retireBody.find ("RetireEnqueueResult::Shutdown") != std::string::npos
+                                   && retireBody.find ("RetireEnqueueResult::QueueFull") != std::string::npos
+                                   && retireBody.find ("latencyRetireLane_.offer") != std::string::npos
+                                   && retireBody.find ("(void) provider->enqueueDeferredDeleteNonRt(") == std::string::npos;
+        if (! resultChecked)
+        {
+            std::fprintf (stderr, "FAIL: C-09 retireLatencySnapshot must check the enqueue result and retain ownership\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-09 retire: result checked, failed pointers retained\n");
+        }
+
+        const std::string updateBody =
+            bodyOfMarker (stateUi, "void ConvolverProcessor::updateLatencyCache() noexcept");
+        const bool coalesceGuarded = updateBody.find ("LatencyCacheWriterGuard") != std::string::npos
+                                     && updateBody.find ("LatencyReaderGuard") != std::string::npos
+                                     && updateBody.find ("new (std::nothrow) LatencySnapshot") != std::string::npos;
+        if (! coalesceGuarded)
+        {
+            std::fprintf (stderr, "FAIL: C-09 coalescing read must be serialized + reader guarded; allocation must not throw\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-09 update: writer serialization + reader guard + nothrow allocation\n");
+        }
+
+        const std::string requestBody =
+            bodyOfMarker (stateUi, "void ConvolverProcessor::requestHostDisplayUpdate()");
+        const std::size_t asyncPos = requestBody.find ("callAsync([state]");
+        const std::string lambdaText = asyncPos == std::string::npos
+                                           ? std::string()
+                                           : requestBody.substr (asyncPos);
+        // ★ 実装は state の lease 内で notifier を受け取り、`notifier.complete()` を呼ぶ。
+        const bool notifierOk = requestBody.find ("latencyUiState_") != std::string::npos
+                                && requestBody.find ("notifier().request") != std::string::npos
+                                && requestBody.find ("notifier.complete()") != std::string::npos;
+        const bool lambdaSafe = lambdaText.find ("cachedLatency") == std::string::npos
+                                && lambdaText.find ("enterGlobalReader") == std::string::npos
+                                && lambdaText.find ("getRcuProvider") == std::string::npos;
+        if (! notifierOk || ! lambdaSafe)
+        {
+            std::fprintf (stderr, "FAIL: C-09 requestHostDisplayUpdate must use the notifier and must not re-enter the engine in the lambda\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-09 notify: state machine owns the latest value; lambda is engine-free\n");
+        }
+
+        // ★ C-09 追加残存課題: owner の寿命は WeakReference ではなく明示 lease。
+        //   attach は ctor、detach は dtor の先頭（callback の完了を待つ）に置く。
+        const std::string ctorBody = bodyOfMarker (lifecycle, "ConvolverProcessor::ConvolverProcessor()");
+        const bool attachOk = ctorBody.find ("latencyUiState_->attachOwner(this)") != std::string::npos;
+        const std::string leaseHeader = readFile ("src/core/LatencyDisplayNotifier.h");
+        const std::string dtorBodyForLease = bodyOfMarker (lifecycle, "ConvolverProcessor::~ConvolverProcessor()");
+        const bool detachOk = dtorBodyForLease.find ("latencyUiState_->detachOwner()") != std::string::npos
+                              && leaseHeader.find ("detachOwner()") != std::string::npos
+                              && leaseHeader.find ("consumeIfAttached") != std::string::npos
+                              && leaseHeader.find ("std::mutex") != std::string::npos;
+        if (! attachOk || ! detachOk)
+        {
+            std::fprintf (stderr, "FAIL: C-09 owner lease must attach in ctor and detach (quiesce callbacks) in dtor\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-09 lease: ctor attaches, dtor detaches and quiesces callbacks\n");
+        }
+
+        // ★ C-09 (2026-12-04): WeakReference<ConvolverProcessor> の全廃と owner lease の配線。
+        //   juce::WeakReference はスレッドセーフではなく、get()/clear() の並行で UAF に
+        //   なり得る。callback の owner アクセスは OwnerLease の withOwner() に限定し、
+        //   デストラクタは stopUpgradeThread() より前に detach() して in-flight を待つ。
+        const std::string ownerLeaseHeader = readFile ("src/core/OwnerLease.h");
+        const bool ownerLeaseShape =
+            ownerLeaseHeader.find ("class OwnerLease") != std::string::npos
+            && ownerLeaseHeader.find ("void detach()") != std::string::npos
+            && ownerLeaseHeader.find ("bool withOwner") != std::string::npos
+            && ownerLeaseHeader.find ("inFlight_") != std::string::npos
+            && ownerLeaseHeader.find ("std::condition_variable") != std::string::npos;
+
+        const std::string convolverHeader = readFile ("src/ConvolverProcessor.h");
+        const bool headerWired =
+            convolverHeader.find ("convo::OwnerLease<ConvolverProcessor>") != std::string::npos
+            && convolverHeader.find ("ownerLease_") != std::string::npos
+            && convolverHeader.find ("JUCE_DECLARE_WEAK_REFERENCEABLE(ConvolverProcessor)") == std::string::npos;
+
+        const std::string dtorBodyForOwner =
+            bodyOfMarker (lifecycle, "ConvolverProcessor::~ConvolverProcessor()");
+        const std::size_t detachPos = dtorBodyForOwner.find ("ownerLease_->detach()");
+        const std::size_t stopUpgradePos = dtorBodyForOwner.find ("stopUpgradeThread()");
+        const bool dtorOrder =
+            detachPos != std::string::npos && stopUpgradePos != std::string::npos
+            && detachPos < stopUpgradePos;
+
+        const std::string loadPipeline = readFile ("src/convolver/ConvolverProcessor.LoadPipeline.cpp");
+        const std::string rebuild = readFile ("src/convolver/ConvolverProcessor.Rebuild.cpp");
+        const std::string loaderThread = readFile ("src/convolver/ConvolverProcessor.LoaderThread.cpp");
+        const std::string loaderInline = readFile ("src/convolver/ConvolverProcessor.LoaderThreadInline.h");
+        const std::string upgrade = readFile ("src/ProgressiveUpgradeThread.cpp");
+        const bool noWeakLeft =
+            loadPipeline.find ("juce::WeakReference<ConvolverProcessor>") == std::string::npos
+            && rebuild.find ("juce::WeakReference<ConvolverProcessor>") == std::string::npos
+            && loaderThread.find ("juce::WeakReference<ConvolverProcessor>") == std::string::npos
+            && loaderInline.find ("juce::WeakReference<ConvolverProcessor>") == std::string::npos
+            && upgrade.find ("juce::WeakReference<ConvolverProcessor>") == std::string::npos
+            && convolverHeader.find ("juce::WeakReference<ConvolverProcessor>") == std::string::npos;
+
+        const bool callbacksWired =
+            loadPipeline.find ("withOwner") != std::string::npos
+            && rebuild.find ("withOwner") != std::string::npos
+            && loaderThread.find ("withOwner") != std::string::npos
+            && upgrade.find ("withOwner") != std::string::npos;
+
+        if (! ownerLeaseShape || ! headerWired || ! dtorOrder || ! noWeakLeft || ! callbacksWired)
+        {
+            std::fprintf (stderr,
+                          "FAIL: C-09 owner lease wiring (shape=%d header=%d order=%d noWeak=%d callbacks=%d)\n",
+                          ownerLeaseShape ? 1 : 0, headerWired ? 1 : 0, dtorOrder ? 1 : 0,
+                          noWeakLeft ? 1 : 0, callbacksWired ? 1 : 0);
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-09 owner lease: no juce::WeakReference remains; dtor detaches before thread stop\n");
+        }
+
+        // ★ C-09 (2026-12-04): 別 owner（AudioEngine / NoiseShaperLearner）も同じ方式で
+        //   WeakReference を全廃する。AudioEngine は setStateInformation / adaptive bank 通知、
+        //   NoiseShaperLearner は保存 thread pool ジョブ / 学習結果通知で使っていた。
+        const std::string audioEngineHeader = readFile ("src/audioengine/AudioEngine.h");
+        const std::string audioEngineCtorDtor = readFile ("src/audioengine/AudioEngine.CtorDtor.cpp");
+        const std::string audioEngineProcessor = readFile ("src/audioengine/AudioEngineProcessor.cpp");
+        const std::string audioEngineLearning = readFile ("src/audioengine/AudioEngine.Learning.cpp");
+        const std::string learnerHeader = readFile ("src/NoiseShaperLearner.h");
+        const std::string learnerCpp = readFile ("src/NoiseShaperLearner.cpp");
+
+        const bool otherOwnersWired =
+            audioEngineHeader.find ("convo::OwnerLease<AudioEngine>") != std::string::npos
+            && audioEngineHeader.find ("JUCE_DECLARE_WEAK_REFERENCEABLE(AudioEngine)") == std::string::npos
+            && audioEngineProcessor.find ("juce::WeakReference<AudioEngine>") == std::string::npos
+            && audioEngineLearning.find ("juce::WeakReference<AudioEngine>") == std::string::npos
+            && learnerHeader.find ("convo::OwnerLease<NoiseShaperLearner>") != std::string::npos
+            && learnerHeader.find ("JUCE_DECLARE_WEAK_REFERENCEABLE(NoiseShaperLearner)") == std::string::npos
+            && learnerCpp.find ("juce::WeakReference<NoiseShaperLearner>") == std::string::npos;
+
+        const std::string audioDtor =
+            bodyOfMarker (audioEngineCtorDtor, "AudioEngine::~AudioEngine()");
+        const std::string learnerDtor =
+            bodyOfMarker (learnerCpp, "NoiseShaperLearner::~NoiseShaperLearner()");
+        const bool otherDetachOrder =
+            audioDtor.find ("ownerLease_->detach()") != std::string::npos
+            && learnerDtor.find ("ownerLease_->detach()") != std::string::npos;
+
+        if (! otherOwnersWired || ! otherDetachOrder)
+        {
+            std::fprintf (stderr,
+                          "FAIL: C-09 other-owner lease (wired=%d detach=%d)\n",
+                          otherOwnersWired ? 1 : 0, otherDetachOrder ? 1 : 0);
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-09 other owners: AudioEngine / NoiseShaperLearner WeakReference removed\n");
+        }
+
+        const std::string dtorBody = bodyOfMarker (lifecycle, "ConvolverProcessor::~ConvolverProcessor()");
+        const bool dtorOk = dtorBody.find ("latencyRetireLane_.releaseAll") != std::string::npos;
+        if (! dtorOk)
+        {
+            std::fprintf (stderr, "FAIL: C-09 dtor must release retained snapshots without the engine\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-09 dtor: retained snapshots terminated without engine dependency\n");
+        }
+
+        // ★ 残存課題: 内容不変で updateLatencyCache が早期 return しても、
+        //   refreshLatency が flush を先に呼ぶので保持分の再試行は行われる。
+        const std::string runtime = readFile ("src/convolver/ConvolverProcessor.Runtime.cpp");
+        const std::string refreshBody = bodyOfMarker (runtime, "void ConvolverProcessor::refreshLatency()");
+        const std::size_t flushPos = refreshBody.find ("flushRetainedLatencySnapshots()");
+        const std::size_t updatePos = refreshBody.find ("updateLatencyCache()");
+        const bool flushOk = refreshBody.find ("flushRetainedLatencySnapshots") != std::string::npos
+                             && updatePos != std::string::npos
+                             && flushPos != std::string::npos
+                             && flushPos < updatePos;
+        if (! flushOk)
+        {
+            std::fprintf (stderr, "FAIL: C-09 refreshLatency must retry retained snapshots before the update\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-09 refresh: retained snapshots retried before the coalescing read\n");
+        }
+
+        const std::string header = readFile ("src/ConvolverProcessor.h");
+        // ★ shared_ptr の閉じ括弧が `LatencyUiState<...>` とメンバ名の間に入るため、
+        //   型名とメンバ名を別々に検査する。
+        const bool headerOk = header.find ("RetainedRetireLane<LatencySnapshot> latencyRetireLane_") != std::string::npos
+                              && header.find ("LatencyUiState<ConvolverProcessor>") != std::string::npos
+                              && header.find ("latencyUiState_") != std::string::npos
+                              && header.find ("std::atomic<bool> latencyCacheWriterBusy_") != std::string::npos;
+        if (! headerOk)
+        {
+            std::fprintf (stderr, "FAIL: C-09 header must declare the retire lane, the leased notifier and writer serialization\n");
+            ++failures;
+        }
+        else
+        {
+            std::printf ("  [PASS] C-09 header: lane + notifier + writer guard declared\n");
         }
     }
 

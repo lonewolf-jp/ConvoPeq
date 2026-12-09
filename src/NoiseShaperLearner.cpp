@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -17,12 +18,86 @@
 #include <xmmintrin.h>  // _MM_SET_FLUSH_ZERO_MODE
 #include <pmmintrin.h>  // _MM_SET_DENORMALS_ZERO_MODE
 
+// ★ C09S-7 (2026-12-04): 純粋ヘッダの定数が AudioEngine.h の実定数と一致することを
+//   固定する。RollbackSessionMatch.h は RT 依存を避けるため AudioEngine.h を
+//   include しないため、値の一致はここでコンパイル時に落とす（設計 §6.9）。
+static_assert(convo::kRollbackCoeffBankCount == kNumAdaptiveCoeffBanks,
+              "C09S-7: kRollbackCoeffBankCount must equal kNumAdaptiveCoeffBanks");
+static_assert(convo::kRollbackSampleRateBankCount == kAdaptiveNoiseShaperSampleRateBankCount,
+              "C09S-7: sample rate bank count mismatch");
+static_assert(convo::kRollbackBitDepthCount == kAdaptiveBitDepthCount,
+              "C09S-7: bit depth count mismatch");
+static_assert(convo::kRollbackLearningModeCount == kLearningModeCount,
+              "C09S-7: learning mode count mismatch");
+
 namespace
 {
     constexpr double kOutputHeadroom = 0.8912509381337456;
     constexpr int kSegmentHop = AudioSegment::kLength / 2;
     constexpr int kRecentSampleRequest = AudioSegment::kLength + (kSegmentHop * (NoiseShaperLearner::kMaxTrainingSegments - 1));
     juce::ThreadPool g_saveThreadPool(1);
+
+    // ★ C09S-7 (2026-12-06): captureSessionSignature() と engineRateHz() が共有する
+    //   唯一の変換規則。変換不能は「実測値 0」ではなく「取得失敗」として返す
+    //   （設計 §6.2.4）。NaN / ±無限 / 0 以下 / int 範囲外を未定義動作にしない。
+    [[nodiscard]] int checkedRateHz(double hz) noexcept
+    {
+        if (! std::isfinite(hz))
+            return convo::kRateCaptureFailed;
+        if (hz <= 0.0)
+            return convo::kRateCaptureFailed;
+        // llround の定義域へ入る前に、int で表せない大きさを弾く（2^31）。
+        if (hz >= 2147483648.0)
+            return convo::kRateCaptureFailed;
+        const long long rounded = std::llround(hz);
+        if (rounded <= 0 || rounded > static_cast<long long>(std::numeric_limits<int>::max()))
+            return convo::kRateCaptureFailed;
+        return static_cast<int>(rounded);
+    }
+
+    [[nodiscard]] int engineRateHz(const AudioEngine& engine) noexcept
+    {
+        return checkedRateHz(engine.getSampleRate());
+    }
+
+    [[nodiscard]] std::uint64_t steadyClockMs() noexcept
+    {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    // テスト専用カウンタ（製品ビルドでは宣言も加算も存在しない。RB-31）。
+    int g_configureCallCount = 0;
+    int g_initialCoeffCallCount = 0;
+#endif
+}   // namespace (checkedRateHz を c09s7test から呼ぶため、ここで一度閉じる)
+
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+namespace convo::c09s7test
+{
+    // ★ C09S-7 段階6 (RB-41): checkedRateHz() の薄いラッパー。
+    //   変換規則の実装は 1 か所（上の無名 namespace）だけに置き、ここは呼ぶだけ
+    //   である（RB-32 B-20 が「定義が 1 か所」であることを構造で検査する）。
+    int checkedRateHzForTest(double hz) noexcept
+    {
+        return checkedRateHz(hz);
+    }
+
+    // ★ C09S-7 段階6: カウンタの読み取り・リセット（定義はこの TU のみ）。
+    int configureCallCountForTest() noexcept { return g_configureCallCount; }
+    int initialCoeffCallCountForTest() noexcept { return g_initialCoeffCallCount; }
+    void resetCallCountsForTest() noexcept
+    {
+        g_configureCallCount = 0;
+        g_initialCoeffCallCount = 0;
+    }
+}   // namespace convo::c09s7test
+#endif
+
+namespace
+{
 
     uint64_t hashLearningSeed(uint64_t seed, uint64_t value) noexcept
     {
@@ -54,6 +129,10 @@ NoiseShaperLearner::NoiseShaperLearner(AudioEngine& engineRef,
       rcuReader(engineRef.getRetireRouter(),
                 convo::readerTagTable().resolve("NoiseShaperLearner"))
 {
+    // ★ C-09 (2026-12-04): callback 用の owner lease を確立する。
+    if (ownerLease_ != nullptr)
+        ownerLease_->attach(this);
+
     const size_t populationCount = static_cast<size_t>(CmaEsOptimizer::kPopulation * CmaEsOptimizer::kDim);
     const size_t fitnessCount = static_cast<size_t>(CmaEsOptimizer::kPopulation);
 
@@ -100,7 +179,19 @@ NoiseShaperLearner::NoiseShaperLearner(AudioEngine& engineRef,
 
 NoiseShaperLearner::~NoiseShaperLearner()
 {
+    // ★ C-09 (2026-12-04): 保存 thread pool ジョブ / Message Thread 通知が
+    //   owner を触り終えるまで待つ。以後の callback は withOwner() が no-op になる。
+    if (ownerLease_ != nullptr)
+        ownerLease_->detach();
+
     // ★ Bug#8: shutdownWorkerThread に一本化。デストラクタでは Idle に遷移しない。
+    //   ★ C09S-7 段階10 r4 (Owner 指示 5): デストラクタ経由の停止でも、公開側の
+    //   線形化 RMW (linearizeSnapshotPublish) が停止を観測できるよう、必ず
+    //   停止境界 bit0 を立てる。ここを落とすと「~NoiseShaperLearner で Stopping に
+    //   したが token は立っていない」窓ができ、b3 の RMW が停止前に線形化してしまう。
+    //   stopLearning() と同じ 1 回の RMW であり、順序は既存のまま（RMW → publish）。
+    (void) convo::fetchOrAtomic(sessionRunToken_, kRunStopBoundaryBit,
+                                std::memory_order_acq_rel);
     convo::publishAtomic(workerState, WorkerState::Stopping, std::memory_order_release);
     shutdownWorkerThread();
 }
@@ -144,6 +235,15 @@ void NoiseShaperLearner::startLearning(bool resume)
     }
 
     convo::publishAtomic(pendingResume, resume, std::memory_order_release);
+
+    // ★ C09S-7 段階10 r3: 新しい run の世代を開始する。この時点より前に
+    //   capture した Snapshot は、以後の公開で世代不一致として捨てられる
+    //   （設計 §7.4.4）。Starting を一律に拒否しない契約は変えない
+    //   （isSnapshotSourceLive() は Starting を除外しない）。
+    //   ★ r4: 停止境界ビットを落として世代を +1 する（1 回の RMW）。
+    //   停止境界は「停止開始から次の start まで」を表す。新しい run の開始で
+    //   境界を解除するため、再開後の capture は再び公開対象になる。
+    beginSessionRun();
 
     convo::publishAtomic(progress.status, Status::WaitingForAudio, std::memory_order_release);
     convo::publishAtomic(progress.iteration, 0, std::memory_order_release);
@@ -195,6 +295,16 @@ void NoiseShaperLearner::startLearning(bool resume)
 
 void NoiseShaperLearner::stopLearning()
 {
+    // ★ C09S-7 段階10 r3: 停止開始で run 世代を進める。この時点で capture 済みの
+    //   Snapshot は、join 完了後に公開されても世代不一致になり空へ落ちる
+    //   （設計 §7.4.4）。
+    //   ★ r4: 停止開始は「token の bit0 を 1 にする 1 回の RMW」であり、
+    //   これが唯一の線形化点である（設計 §7.4.4.2）。世代加算と Stopping 公開を
+    //   別々の atomic に分けない。分けると、その間に始まった capture が
+    //   「新世代 + 旧 Session」を組み合わせ、live 判定を通過し得る（Owner 指摘）。
+    (void) convo::fetchOrAtomic(sessionRunToken_, kRunStopBoundaryBit,
+                                std::memory_order_acq_rel);
+
     // ★ Bug#8: shutdownWorkerThread に一本化。joinable 判定は内部で行う。
     convo::publishAtomic(workerState, WorkerState::Stopping, std::memory_order_release);
     shutdownWorkerThread();
@@ -216,6 +326,12 @@ void NoiseShaperLearner::shutdownWorkerThread() noexcept
     if (std::this_thread::get_id() == workerThread.get_id())
         std::terminate();
     convo::publishAtomic(stopRequested, true, std::memory_order_release);
+    // ★ C09S-7 段階5: 停止要求の発行時刻（E9 の stop_req_ms）。0 は未発行。
+    convo::publishAtomic(stopRequestedAtMs_,
+                         static_cast<std::uint64_t>(
+                             std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch()).count()),
+                         std::memory_order_release);
     workerThread.request_stop();
     // 全 Condition Variable を通知
     evaluationDispatchCv.notify_all();
@@ -390,6 +506,29 @@ void NoiseShaperLearner::handleModeSwitch() noexcept
 
 bool NoiseShaperLearner::isRunning() const noexcept
 {
+    return convo::consumeAtomic(progress.status, std::memory_order_acquire) == Status::Running
+        || convo::consumeAtomic(progress.status, std::memory_order_acquire) == Status::WaitingForAudio;
+}
+
+bool NoiseShaperLearner::isSnapshotSourceLive() const noexcept
+{
+    // ★ C09S-7 段階10 r2（是正 #3）: 停止の「開始」と「完了」の両方で false。
+    //   - stopLearning() は最初に workerState = Stopping を publish し、join の後に
+    //     progress.status = Idle を publish する。
+    //   - progress.status だけを見ると、join 中（停止処理の途中）は WaitingForAudio の
+    //     ままなので true を返し得る。これが r1 の穴だった。workerState を見れば
+    //     停止開始時点で Stopping になり、以降は false に落ちる。
+    //   - 停止完了後は progress.status が Idle になり、isRunning() が false を返す。
+    //     したがって「Stopping でない」だけでは足りず、isRunning() との論理積を取る。
+    //   - Starting は除外しない。startLearning() 直後は progress.status が
+    //     WaitingForAudio になり、worker スレッドがセッションを確定する前でも
+    //     既存のセッション（Active のまま残っている）は有効である。r2.3 の
+    //     valid 契約（sessionId != 0 かつ学習中）を変えない。
+    //   - atomic 2 個の読みであり、sessionMutex を取らない。呼び出し側は
+    //     learnerSnapshotMutex_ の外でも内側でも呼べる。
+    if (convo::consumeAtomic(workerState, std::memory_order_acquire) == WorkerState::Stopping)
+        return false;
+
     return convo::consumeAtomic(progress.status, std::memory_order_acquire) == Status::Running
         || convo::consumeAtomic(progress.status, std::memory_order_acquire) == Status::WaitingForAudio;
 }
@@ -793,106 +932,155 @@ void NoiseShaperLearner::workerThreadMain(std::stop_token stopToken)
         {
             // 後処理で一貫して終了させる
         }
-        SessionSignature activeSession = captureSessionSignature();
-        bool resume = convo::exchangeAtomic(pendingResume, false, std::memory_order_acquire);
-        juce::Logger::writeToLog("[NoiseShaperLearner] worker: resume=" + juce::String(static_cast<int>(resume))
-            + " sampleRate=" + juce::String(activeSession.sampleRateHz)
-            + " bank=" + juce::String(activeSession.adaptiveCoeffBankIndex)
-            + " sessionId=" + juce::String(static_cast<juce::int64>(activeSession.sessionId)));
-        resetLearningSession(activeSession, resume);
+        const bool initialResume =
+            convo::exchangeAtomic(pendingResume, false, std::memory_order_acquire);
 
-        // ============================================================================
-        // 【追加】Multi-start ロジック
-        // 初回起動時（resumeでない場合）かつ設定が有効な場合、複数のシードで試行
-        // ============================================================================
-        if (!resume && convo::consumeAtomic(settings.cmaesRestarts, std::memory_order_acquire) > 1)
+        // ★ C09S-7 段階5: ログ有効フラグをここで 1 回だけコピーする。
+        //   学習開始より前に MainWindow が設定済み（--cli-log-file 指定時のみ true）。
+        //   以後は切り替わらない。RT スレッドはこの値を読まない。
+        convo::publishAtomic(diagnosticLogEnabled_,
+                             engine.isC09S7DiagnosticLogEnabled(),
+                             std::memory_order_release);
+        // 前回 Worker の停止時刻を引き継がない（E9 の stop_req_ms）。
+        convo::publishAtomic(stopRequestedAtMs_, static_cast<std::uint64_t>(0),
+                             std::memory_order_release);
+        // ★ C09S-7 段階5 r3 (Owner 決定 §3.3): 評価回数は「周回単位」で測る。
+        //   0 に戻すのは各周回の開始であり、Worker 開始時ではない。
+        //   初期化は 0 のままでよい（最初の周回開始で改めて 0 になる）。
+
+        // ★ C09S-7 (2026-12-06): 初回の初期化。成功判定は lifecycle で行い、
+        //   sampleRateHz != 0 では判定しない（問題 A-8）。
+        const SignatureCaptureResult firstCapture = captureSessionSignature();
+        bool multiStartPending = ! initialResume
+            && convo::consumeAtomic(settings.cmaesRestarts, std::memory_order_acquire) > 1;
+        std::optional<SessionSignature> activeSession;
+        convo::SessionInitRetryState retryState;
+        convo::DrainSessionState drainState {};
+
+        // ★ C09S-7 段階5 (2026-12-06): 観測ログのシリアルと Unstable 集計。
+        //   Worker ローカル。クラスメンバにしない。
+        convo::C09S7SequenceState sequenceState;
+        sequenceState.beginRun (juce::Time::getCurrentTime().formatted ("%Y%m%d").toRawUTF8(),
+                                juce::Uuid().toString().toRawUTF8());
+        convo::C09S7UnstableStreak unstableStreak;
+
+        // 初回ワーカーログ（既存）。★ 段階5 §3.5: Captured のときだけ署名値を読む。
+        //   Unstable の署名は SessionSignature{}（全 0）であり、実測値として出してはならない。
         {
-            convo::publishAtomic(progress.status, Status::WaitingForAudio, std::memory_order_release);
+            const bool capturedOk =
+                firstCapture.status == SignatureCaptureStatus::Captured;
+            const auto displayRate = capturedOk
+                ? convo::formatRetryRate (firstCapture.signature.sampleRateHz)
+                : std::string (convo::kC09S7Unavailable);
+            const auto displayBank = capturedOk
+                ? convo::formatRetryBank (firstCapture.signature.adaptiveCoeffBankIndex)
+                : std::string (convo::kC09S7Unavailable);
+            const auto displaySid = capturedOk
+                ? convo::formatRetrySessionId (firstCapture.signature.sessionId)
+                : std::string (convo::kC09S7Unavailable);
 
-            // 評価に必要なセグメントが溜まるまで待機
-            while (segmentBuffer && segmentBuffer->getNumAvailableSamples() < kRecentSampleRequest
-                   && !convo::consumeAtomic(stopRequested, std::memory_order_acquire)
-                   && !stopToken.stop_requested())
+            juce::Logger::writeToLog("[NoiseShaperLearner] worker: resume=" + juce::String(static_cast<int>(initialResume))
+                + " capture=" + juce::String(static_cast<int>(firstCapture.status))
+                + " sampleRate=" + juce::String(displayRate)
+                + " bank=" + juce::String(displayBank)
+                + " sessionId=" + juce::String(displaySid));
+        }
+
+        // ★ C09S-7 段階5: E0（初回初期化の開始）。seq=none idx=none。
+        {
+            const std::uint64_t e0Ms = steadyClockMs();
+            std::string body = "pid=" + std::to_string (processIdForLog());
+            body += " runId=" + sequenceState.runId();
+            body += " captureStatus=";
+            body += (firstCapture.status == SignatureCaptureStatus::Captured) ? "Captured" : "Unstable";
+            body += ' ';
+            // Owner 決定 §4: Unstable の signature は全 0 であり、実測値として
+            // 整形してはならない。4 要素すべて unavailable にする。
+            body += convo::formatCapturedCandidate (
+                toKey (firstCapture.signature),
+                firstCapture.status == SignatureCaptureStatus::Captured);
+            body += " resume=";
+            body += initialResume ? "1" : "0";
+            writeC09S7Log ("E0", e0Ms, nullptr, nullptr, body);
+        }
+
+        if (initializeSession(firstCapture, initialResume))
+        {
+            SessionSignature active;
+            if (currentActiveSignature(active))
+                activeSession = active;   // 正規化済み署名を保持
+        }
+        else
+        {
+            // 初回失敗。activeSession には何も入れない（nullopt のまま）。
+            // 初回失敗時は Multi-start へ進まない（multiStartPending は維持する）。
+            // ★ C09S-7 (2026-12-06) 修正1: 取得が Unstable でも時刻・resume・
+            //   実デバイスレートは再試行状態に必要である。retryInput を
+            //   Captured のときだけ作ると nowMs が 0 のままになり、
+            //   次回のゲート評価が直ちに期限到達と誤認する。
+            const convo::SessionInitRetryInput retryInput =
+                makeSessionInitRetryInput(engine, firstCapture, steadyClockMs(), initialResume);
+
+            retryState = makeInitialRetryState(retryInput, firstCapture,
+                                              lastInitFailureReason());
+
+            // ★ C09S-7 段階5: E1（初期化失敗）で新しい系列を開く。
+            //   Owner 決定 §2.2: 系列開始は E1 だけ。E7 は開始契機にしない。
+            const std::string seqId = sequenceState.openOnFailure (retryInput.candidate);
+            const std::uint64_t e1Ms = steadyClockMs();
+            const std::uint64_t e1Idx = sequenceState.attemptIndex();   // 0
             {
-                drainCaptureQueue(activeSession);
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                std::string body = "pid=" + std::to_string (processIdForLog());
+                body += " runId=" + sequenceState.runId();
+                body += " reason=";
+                body += convo::failureReasonName (retryState.reason);
+                body += ' ';
+                body += convo::formatCapturedCandidate (
+                    retryInput.candidate,
+                    firstCapture.status == SignatureCaptureStatus::Captured);
+                writeC09S7Log ("E1", e1Ms, &seqId, &e1Idx, body);
             }
 
-            if (!convo::consumeAtomic(stopRequested, std::memory_order_acquire) && !stopToken.stop_requested())
+            // ★ C09S-7 段階5: E3 / E4（バックオフ決定と次回予定）。
+            //   同じ計算の 2 出力なので t_ms は同一値になる（設計 R2 §7.3）。
             {
-                const int segmentCount = buildTrainingSegments();
-                if (segmentCount >= 2)
-                {
-                    double bestRestartScore = std::numeric_limits<double>::max();
-                    State bestRestartState;
-                    State initialState;
-                    getState(bestRestartState);
-                    initialState = bestRestartState;   // 初期状態を保存
+                const std::uint64_t e3Ms = steadyClockMs();
+                std::string body3 = "pid=" + std::to_string (processIdForLog());
+                body3 += " runId=" + sequenceState.runId();
+                body3 += " backoff_ms=" + std::to_string (retryState.backoffMs);
+                writeC09S7Log ("E3", e3Ms, &seqId, &e1Idx, body3);
 
-                    const int evaluationBitDepth = engine.getDitherBitDepth() > 0 ? engine.getDitherBitDepth() : 24;
+                std::string body4 = "pid=" + std::to_string (processIdForLog());
+                body4 += " runId=" + sequenceState.runId();
+                body4 += " next_ms=" + std::to_string (retryState.nextAttemptMs);
+                writeC09S7Log ("E4", e3Ms, &seqId, &e1Idx, body4);
+            }
 
-                    int restarts = convo::consumeAtomic(settings.cmaesRestarts, std::memory_order_acquire);
-                    for (int restartIdx = 0; restartIdx < restarts; ++restartIdx)
-                    {
-                        if (convo::consumeAtomic(stopRequested) || stopToken.stop_requested()) break;
-
-                        // 初期状態に戻してからシードを変える
-                        setState(initialState);
-                        {
-                            std::lock_guard<std::mutex> optimizerLock(optimizerMutex);
-                            optimizer.setSeed(makeDeterministicRestartSeed(activeSession.sampleRateHz,
-                                                                           activeSession.bitDepth,
-                                                                           activeSession.adaptiveCoeffBankIndex,
-                                                                           activeSession.sessionId,
-                                                                           restartIdx));
-                        }
-
-                        // 数世代だけ回して良し悪しを判断
-                        for (int g = 0; g < 3; ++g)
-                        {
-                            const std::uint64_t epochAtSample =
-                                convo::consumeAtomic(optimizerStateEpoch, std::memory_order_acquire);
-                            {
-                                std::lock_guard<std::mutex> optimizerLock(optimizerMutex);
-                                optimizer.sample(candidatePopulationMatrix());
-                            }
-                            int dummyIdx = 0;
-                            double currentBestScore = 0.0;
-                            const double restartMargin =
-                                convo::consumeAtomic(settings.coeffSafetyMargin, std::memory_order_acquire);
-                            evaluatePopulation(segmentCount,
-                                               evaluationBitDepth,
-                                               dummyIdx,
-                                               currentBestScore,
-                                               stopToken,
-                                               restartMargin);
-                            bool restartUpdated = false;
-                            {
-                                std::lock_guard<std::mutex> optimizerLock(optimizerMutex);
-                                if (convo::consumeAtomic(optimizerStateEpoch, std::memory_order_relaxed)
-                                    == epochAtSample)
-                                {
-                                    optimizer.update(candidatePopulationMatrix(), candidateFitnessData());
-                                    restartUpdated = true;
-                                }
-                            }
-                            // ★ review: a restore replaced the optimizer state between the
-                            //   sample and the update; discard this generation.
-                            if (!restartUpdated)
-                                continue;
-
-                            if (currentBestScore < bestRestartScore)
-                            {
-                                bestRestartScore = currentBestScore;
-                                getState(bestRestartState);
-                            }
-                        }
-                    }
-                    // 最も良かった状態に復元
-                    setState(bestRestartState);
-                }
+            // Unstable で失敗した場合は Streak の開始として記録する。
+            if (firstCapture.status != SignatureCaptureStatus::Captured)
+            {
+                // 初回失敗で Unstable だったので、この時点で必ず新しい Streak が始まる
+                // （直前まで Streak は無い）。戻り値は使わない。
+                (void) unstableStreak.observeUnstable();
+                unstableStreak.markStreakStartMs (e1Ms);
+                std::string body = "pid=" + std::to_string (processIdForLog());
+                body += " runId=" + sequenceState.runId();
+                body += " streak=" + std::to_string (unstableStreak.streakNumber());
+                body += " streakUnstableCount=" + std::to_string (unstableStreak.streakUnstableCount());
+                body += " totalUnstableCount=" + std::to_string (unstableStreak.totalUnstableCount());
+                body += " activeSession=0";
+                writeC09S7Log ("U_START", e1Ms, nullptr, nullptr, body);
             }
         }
+
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+        // ★ C09S-7 段階10 r3: 初回 initializeSession() の完了をテストへ通知する。
+        //   activeSession は確定した Session を表す。テストはこの通知を待ってから
+        //   resetLearningSession() で Session を差し替えるため、worker の初回
+        //   初期化とテストの Session 設定の競合が消える（設計 §5.4.1）。
+        //   製品ビルドでは宣言も呼び出しも存在しない（RB-31）。
+        convo::c09s7test::onWorkerInitialSessionInitialized(activeSession.has_value());
+#endif
 
         double parcor[CmaEsOptimizer::kDim] = {};
         double bestScore = std::numeric_limits<double>::max();
@@ -932,6 +1120,48 @@ void NoiseShaperLearner::workerThreadMain(std::stop_token stopToken)
                 break;
             }
             ++mainLoopIter;
+
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+            // ★ C09S-7 段階6: この周の観測（テスト専用）。
+            //   continue / break の前に必ず 1 回だけ発火させるため、スコープガードで持つ。
+            convo::C09S7CyclePath observedPath = convo::C09S7CyclePath::SameAsActive;
+            int observedAttemptIndex = 0;
+            struct CycleObservationGuard
+            {
+                const NoiseShaperLearner* self;
+                const convo::C09S7CyclePath* path;
+                const int* attemptIndex;
+                ~CycleObservationGuard() noexcept
+                {
+                    convo::c09s7test::CycleObservation observation;
+                    observation.path = static_cast<int>(*path);
+                    observation.evaluations = static_cast<int>(
+                        convo::consumeAtomic(self->c09s7CycleEvaluationCount_,
+                                             std::memory_order_acquire));
+                    observation.attemptIndex = *attemptIndex;
+                    convo::c09s7test::onWorkerCycleCompleted(observation);
+                }
+            };
+            const CycleObservationGuard cycleGuard { this, &observedPath, &observedAttemptIndex };
+            const auto emitCycleObservation =
+                [&observedPath, &observedAttemptIndex](convo::C09S7CyclePath p, int idx)
+                {
+                    observedPath = p;
+                    observedAttemptIndex = idx;
+                };
+#else
+            const auto emitCycleObservation = [](auto, int) {};
+#endif
+
+            // ★ C09S-7 (2026-12-06): Multi-start は「pending かつ有効セッション」の
+            //   ときだけ 1 回実行対象になる。判断は純粋関数に集約する（RB-36）。
+            {
+                const convo::MultiStartDecision ms =
+                    convo::decideMultiStartRun(multiStartPending, activeSession.has_value());
+                multiStartPending = ms.nextPending;
+                if (ms.shouldRun)
+                    runMultiStart(*activeSession, stopToken);
+            }
             const auto thisGenerationStart = std::chrono::steady_clock::now();
 
             // インターバル待機（start-to-start、condition_variable 使用）
@@ -955,23 +1185,368 @@ void NoiseShaperLearner::workerThreadMain(std::stop_token stopToken)
                 applyPhaseParams(activeMode, newPhase);
             }
 
-            const SessionSignature currentSession = captureSessionSignature();
-            if (activeSession.sampleRateHz != currentSession.sampleRateHz
-                || activeSession.adaptiveCoeffBankIndex != currentSession.adaptiveCoeffBankIndex)
+            // ★ C09S-7 段階5 r3 (Owner 決定 §3.3): 周回の開始で評価回数を 0 に戻す。
+            //   評価直前ではなく周回の開始で戻すことで、同一周回の
+            //   二重評価（2 以上）を検出できる。次の周回で再び 0 から。
+            convo::publishAtomic(c09s7CycleEvaluationCount_, std::uint32_t { 0 },
+                                 std::memory_order_release);
+
+            // ★ C09S-7 (2026-12-06): 1 周分の取得・比較・再試行判定。
+            //   Unstable は署名として扱わない（問題 A）。正規化は
+            //   evaluateSessionInitRetry() の内部で 1 回だけ行い、その戻り値
+            //   normalizedCandidate を比較・HardReset 判定・失敗記録で共有する
+            //   （是正 A / 二重正規化の禁止）。
+            const SignatureCaptureResult captured = captureSessionSignature();
+
+            // ★ C09S-7 段階5: Unstable の Streak 集計。毎周は出力しない。
+            //   開始と終了の 2 点だけである（設計 R2 §4）。
+            if (captured.status != SignatureCaptureStatus::Captured)
             {
-                activeSession = currentSession;
-                resetLearningSession(activeSession, true);
-                bestScore = std::numeric_limits<double>::max();
-                generation = 0;
+                if (unstableStreak.observeUnstable())
+                {
+                    const std::uint64_t uStartMs = steadyClockMs();
+                    unstableStreak.markStreakStartMs (uStartMs);
+                    std::string body = "pid=" + std::to_string (processIdForLog());
+                    body += " runId=" + sequenceState.runId();
+                    body += " streak=" + std::to_string (unstableStreak.streakNumber());
+                    body += " streakUnstableCount=" + std::to_string (unstableStreak.streakUnstableCount());
+                    body += " totalUnstableCount=" + std::to_string (unstableStreak.totalUnstableCount());
+                    body += " activeSession=";
+                    body += activeSession.has_value() ? "1" : "0";
+                    writeC09S7Log ("U_START", uStartMs, nullptr, nullptr, body);
+                }
+            }
+            else if (unstableStreak.observeCaptured())
+            {
+                const std::uint64_t uEndMs = steadyClockMs();
+                std::string body = "pid=" + std::to_string (processIdForLog());
+                body += " runId=" + sequenceState.runId();
+                body += " streak=" + std::to_string (unstableStreak.streakNumber());
+                body += " len_ms=" + std::to_string (
+                    uEndMs >= unstableStreak.streakStartMs()
+                        ? uEndMs - unstableStreak.streakStartMs() : 0);
+                body += " streakUnstableCount=" + std::to_string (unstableStreak.streakUnstableCount());
+                body += " totalUnstableCount=" + std::to_string (unstableStreak.totalUnstableCount());
+                writeC09S7Log ("U_END", uEndMs, nullptr, nullptr, body);
+            }
+
+            // ★ C09S-7 段階5 r2: 事前評価（preview）は削除した。
+            //   1 周 1 回の評価・正規化という契約を守るため、
+            //   以下の retryEval だけを使い、その normalizedCandidate を
+            //   比較・系列管理・ログで共有する。
+
+            convo::SessionInitRetryEvaluation retryEval {};
+            convo::SessionInitRetryInput retryInput {};
+            bool sameAsActive = false;
+
+            if (captured.status == SignatureCaptureStatus::Captured)
+            {
+                // resume は「この試行が何を意味するか」で決める（§4.7.3.1）。
+                const bool retryResume = convo::nextAttemptResume(
+                    activeSession.has_value(), retryState, initialResume);
+
+                // ★ 1 周 1 回の評価。この周期で何回評価したかを数える。
+                //   二重評価（preview）が再発したら 2 以上になるため、
+                //   テストから検出できる（Owner 決定 §1）。
+                convo::fetchAddAtomic(c09s7CycleEvaluationCount_, std::uint32_t { 1 },
+                                      std::memory_order_acq_rel);
+
+                retryInput = makeSessionInitRetryInput(engine, captured,
+                                                       steadyClockMs(), retryResume);
+                retryEval = convo::evaluateSessionInitRetry(retryState, retryInput);
+
+                sameAsActive = activeSession.has_value()
+                    && convo::sameSessionForCompare(toKey(*activeSession),
+                                                    retryEval.normalizedCandidate);
+
+                // ★ C09S-7 段階5 r2 (Owner 決定 §2): 系列を閉じる前に、
+                //   旧系列に属するイベント（E2 / E5 / E6）を確定・出力する。
+                //   closeOnSessionChange() はこのブロックの後で行う。
+                //
+                //   E2 は armed == true のときだけ。未武装の初回評価（条件 1）は
+                //   再試行判定ではない（Owner 決定 §2.4）。
+                const std::string* e2Seq = nullptr;
+                const std::uint64_t* e2Idx = nullptr;
+                const std::uint64_t e2IdxValue = sequenceState.pendingAttemptIndex();
+                const bool gateAllowsAttempt =
+                    retryEval.decision == convo::SessionInitRetryDecision::Attempt;
+                const convo::C09S7CyclePlan cyclePlan =
+                    convo::planCycle (retryState.armed, sequenceState.opened(),
+                                      activeSession.has_value(), sameAsActive,
+                                      retryEval.matchedCondition, gateAllowsAttempt);
+                const convo::C09S7CycleEvents& cycleEvents = cyclePlan.events;
+                if (cycleEvents.emitE2)
+                {
+                    e2Seq = &sequenceState.currentId();
+                    e2Idx = &e2IdxValue;
+
+                    std::string body = "pid=" + std::to_string (processIdForLog());
+                    body += " runId=" + sequenceState.runId();
+                    body += " decision=";
+                    body += convo::retryDecisionName (retryEval.decision);
+                    body += " matched=";
+                    body += convo::retryConditionName (retryEval.matchedCondition);
+                    body += ' ';
+                    body += convo::formatRetryCandidate (retryEval.normalizedCandidate);
+                    writeC09S7Log ("E2", retryInput.nowMs, e2Seq, e2Idx, body);
+
+                    // ★ 条件 3（侯補の変化）なら E5。
+                    //   観測情報は 4 要素（sid を含む）、changed 判定は 3 要素。
+                    if (cycleEvents.emitE5)
+                    {
+                        std::string body5 = "pid=" + std::to_string (processIdForLog());
+                        body5 += " runId=" + sequenceState.runId();
+                        body5 += " changed=";
+                        body5 += convo::formatChangedElements (retryState.failedKey,
+                                                               retryEval.normalizedCandidate);
+                        body5 += ' ';
+                        body5 += convo::formatRetryCandidateWithSession (retryEval.normalizedCandidate);
+                        writeC09S7Log ("E5", retryInput.nowMs, e2Seq, e2Idx, body5);
+                    }
+
+                    // ★ 条件 2 / 4（回復）なら E6。
+                    if (cycleEvents.emitE6)
+                    {
+                        std::string body6 = "pid=" + std::to_string (processIdForLog());
+                        body6 += " runId=" + sequenceState.runId();
+                        body6 += " recovered=";
+                        body6 += (retryEval.matchedCondition == convo::SessionInitRetryCondition::UnstableRecovered)
+                                     ? "unstable_capture" : "engine_rate";
+
+                        // remaining_wait_ms = max(0, T_next - T_obs_recover)。
+                        //   有効な next_ms が無いときは null（0 を入れない）。
+                        if (retryState.nextAttemptMs > 0)
+                        {
+                            const std::uint64_t remaining =
+                                retryState.nextAttemptMs > retryInput.nowMs
+                                    ? retryState.nextAttemptMs - retryInput.nowMs : 0;
+                            body6 += " remaining_wait_ms=" + std::to_string (remaining);
+                        }
+                        else
+                        {
+                            body6 += " remaining_wait_ms=null";
+                        }
+                        body6 += ' ';
+                        body6 += convo::formatRetryCandidateWithSession (retryEval.normalizedCandidate);
+                        writeC09S7Log ("E6", retryInput.nowMs, e2Seq, e2Idx, body6);
+                    }
+                }
+
+                emitCycleObservation (cyclePlan.path, static_cast<int>(sequenceState.pendingAttemptIndex()));
+                if (cyclePlan.path == convo::C09S7CyclePath::Wait)
+                {
+                    if (! waitForRetryOrStop(retryState.nextAttemptMs, stopToken))
+                    {
+                        logStopResponse (sequenceState, retryState);
+                        break;
+                    }
+                    continue;
+                }
+
+                if (cyclePlan.path == convo::C09S7CyclePath::SessionChange)
+                {
+                    // ★ C09S-7 段階5 r2 (Owner 決定 §2): 旧系列はここで閉じる。
+                    //   E2 / E5 / E6 はすでに旧系列の ID で出力済み。
+                    //   この後、旧系列の ID や attemptIndex を使ってはならない。
+                    if (cyclePlan.closesOldSequence)
+                        sequenceState.closeOnSessionChange();
+
+                    // ★ この直接初期化は「新しい論理セッションの初期化」であり、
+                    //   旧系列の再試行（E7）ではない。E7 / E8 を出さない。
+                    if (initializeSession(captured, retryResume))
+                    {
+                        SessionSignature active;
+                        if (currentActiveSignature(active))
+                            activeSession = active;
+                        bestScore = std::numeric_limits<double>::max();
+                        generation = 0;
+                        drainState = {};   // 論理セッションが変わった
+
+                        // 成功したので新しい再試行系列は作らない。
+                        convo::clearSessionInitRetry(retryState);
+                        continue;          // 次の周で Multi-start と学習へ
+                    }
+
+                    activeSession.reset();   // Failed。旧セッションも無効
+                    bestScore = std::numeric_limits<double>::max();
+                    generation = 0;
+                    drainState = {};         // 学習対象が消えた
+
+                    retryState = advanceRetryAfterFailure(
+                        retryState, retryInput, retryEval.normalizedCandidate,
+                        lastInitFailureReason());
+
+                    // ★ C09S-7 段階5 r2 (Owner 決定 §3): 直接初期化の失敗は
+                    //   E1 で新しい系列を開く。既に開いている場合は
+                    //   重複して E1 を出さない（系列は維持する）。
+                    //
+                    //   期待する系列: E1(idx=0) -> E3(idx=0) -> E4(idx=0)
+                    //                    -> 次の E2(idx=1) -> E7(idx=1)
+                    std::uint64_t failedIdx = 0;
+                    const std::string* failedSeq = nullptr;
+                    // 判定は純粋関数に委ねる（テストと同じ関数を通る）。
+                    const convo::C09S7DirectInitFailure failurePlan =
+                        convo::planDirectInitFailure (sequenceState.opened());
+                    if (failurePlan.reusesSequence)
+                    {
+                        // 既存系列の再失敗。新しい E1 は出さない。
+                        failedIdx = sequenceState.attemptIndex();
+                        failedSeq = &sequenceState.currentId();
+                    }
+                    else
+                    {
+                        (void) sequenceState.openOnFailure (retryEval.normalizedCandidate);
+                        failedIdx = sequenceState.attemptIndex();   // 0
+                        failedSeq = &sequenceState.currentId();
+
+                        std::string body = "pid=" + std::to_string (processIdForLog());
+                        body += " runId=" + sequenceState.runId();
+                        body += " reason=";
+                        body += convo::failureReasonName (retryState.reason);
+                        body += ' ';
+                        body += convo::formatCapturedCandidate (
+                            retryEval.normalizedCandidate,
+                            captured.status == SignatureCaptureStatus::Captured);
+                        writeC09S7Log ("E1", steadyClockMs(), failedSeq, &failedIdx, body);
+                    }
+
+                    // 再失敗でも系列は維持する（counter を増やさない）。
+                    sequenceState.bindIfUnbound (retryEval.normalizedCandidate);
+
+                    // ★ E3 / E4。系列が開いていることが前提（Owner 決定 §3-5）。
+                    const std::uint64_t e3Ms = steadyClockMs();
+                    {
+                        std::string body3 = "pid=" + std::to_string (processIdForLog());
+                        body3 += " runId=" + sequenceState.runId();
+                        body3 += " backoff_ms=" + std::to_string (retryState.backoffMs);
+                        writeC09S7Log ("E3", e3Ms, failedSeq, &failedIdx, body3);
+
+                        std::string body4 = "pid=" + std::to_string (processIdForLog());
+                        body4 += " runId=" + sequenceState.runId();
+                        body4 += " next_ms=" + std::to_string (retryState.nextAttemptMs);
+                        writeC09S7Log ("E4", e3Ms, failedSeq, &failedIdx, body4);
+                    }
+                    continue;
+                }
+
+                // ★ C09S-7 段階5 r2: 有効セッションが無い状態での再試行。
+                //   はじめて初期化に成功するまでは系列内の再試行であり、
+                //   E7 / E8 を出す。（セッション変更の直接初期化とは別。）
+                //
+                // ★ r3 (Owner 決定 §3.1): RetrySequence のときだけ実行する。
+                //   この条件がないと SameAsActive もここへ落ち、
+                //   学習中のセッションを不要に再初期化する。
+                if (cyclePlan.path == convo::C09S7CyclePath::RetrySequence)
+                {
+                    // E7 は「系列内の再試行」だけ。planCycle が path を見て決める。
+                    const bool logRetry = cyclePlan.events.emitE7;
+                    std::uint64_t e7Idx = 0;
+                    std::uint64_t e8Idx = 0;
+                    std::string e8Seq;
+                    if (logRetry)
+                    {
+                        e7Idx = sequenceState.beginAttempt();
+                        std::string body = "pid=" + std::to_string (processIdForLog());
+                        body += " runId=" + sequenceState.runId();
+                        body += " resume=";
+                        body += retryResume ? "1" : "0";
+                        writeC09S7Log ("E7", steadyClockMs(), &sequenceState.currentId(), &e7Idx, body);
+                    }
+
+                    if (initializeSession(captured, retryResume))
+                    {
+                        SessionSignature active;
+                        if (currentActiveSignature(active))
+                            activeSession = active;
+                        bestScore = std::numeric_limits<double>::max();
+                        generation = 0;
+                        drainState = {};   // 論理セッションが変わった
+
+                        if (logRetry)
+                        {
+                            e8Seq = sequenceState.currentId();
+                            e8Idx = e7Idx;
+                            std::string body = "pid=" + std::to_string (processIdForLog());
+                            body += " runId=" + sequenceState.runId();
+                            body += " result=success";
+                            body += " generation=" + std::to_string (sessionGeneration());
+                            writeC09S7Log ("E8", steadyClockMs(), &e8Seq, &e8Idx, body);
+                        }
+
+                        sequenceState.close();   // 成功で系列を閉じる
+                        convo::clearSessionInitRetry(retryState);
+                        continue;          // 次の周で Multi-start と学習へ
+                    }
+
+                    activeSession.reset();   // Failed。旧セッションも無効
+                    bestScore = std::numeric_limits<double>::max();
+                    generation = 0;
+                    drainState = {};         // 学習対象が消えた
+
+                    if (logRetry)
+                    {
+                        e8Seq = sequenceState.currentId();
+                        e8Idx = e7Idx;
+                        std::string body = "pid=" + std::to_string (processIdForLog());
+                        body += " runId=" + sequenceState.runId();
+                        body += " result=failed generation=null";
+                        writeC09S7Log ("E8", steadyClockMs(), &e8Seq, &e8Idx, body);
+                    }
+
+                    retryState = advanceRetryAfterFailure(
+                        retryState, retryInput, retryEval.normalizedCandidate,
+                        lastInitFailureReason());
+
+                    // 再失敗でも系列は維持する（counter を増やさない）。
+                    sequenceState.bindIfUnbound (retryEval.normalizedCandidate);
+
+                    // ★ E3 / E4。系列が開いていることが前提。
+                    {
+                        const std::uint64_t e3Ms = steadyClockMs();
+                        const std::uint64_t backoffIdx = sequenceState.attemptIndex();
+                        std::string body3 = "pid=" + std::to_string (processIdForLog());
+                        body3 += " runId=" + sequenceState.runId();
+                        body3 += " backoff_ms=" + std::to_string (retryState.backoffMs);
+                        writeC09S7Log ("E3", e3Ms, &sequenceState.currentId(), &backoffIdx, body3);
+
+                        std::string body4 = "pid=" + std::to_string (processIdForLog());
+                        body4 += " runId=" + sequenceState.runId();
+                        body4 += " next_ms=" + std::to_string (retryState.nextAttemptMs);
+                        writeC09S7Log ("E4", e3Ms, &sequenceState.currentId(), &backoffIdx, body4);
+                    }
+                    continue;
+                }
+            }
+
+
+            // ここへ到達するのは経路 A（Captured + 同一）または経路 B
+            // （Unstable + activeSession あり）。Unstable では取得結果を
+            // 正規化も参照もしない（I-2）。
+            if (! activeSession.has_value())
+            {
+                // 経路 C: まだ初期化できていない。取得の回復を待つだけ。
+                if (! waitForRetryOrStop(
+                        steadyClockMs() + convo::kSessionInitRetryPollIntervalMs,
+                        stopToken))
+                {
+                    logStopResponse (sequenceState, retryState);
+                    break;
+                }
                 continue;
             }
-            // When only sessionId changes (e.g. DSP replaced by HardReset), update
-            // the sessionId to 0 (accept any) without resetting accumulated data,
-            // so blocks from both old and new DSP are compatible.
-            if (activeSession.sessionId != currentSession.sessionId)
-                activeSession.sessionId = 0;
 
-            const DrainStats latestDrainStats = drainCaptureQueue(activeSession);
+            // HardReset 後の drain wildcard（§4.7.3.2）。状態は周をまたいで保持し、
+            // activeSession は書き換えない。候補は Captured のときだけ参照される。
+            const convo::DrainSessionDecision drainDecision =
+                convo::advanceDrainSession(drainState, toKey(*activeSession),
+                                           captured.status == SignatureCaptureStatus::Captured,
+                                           retryEval.normalizedCandidate);
+            drainState = drainDecision.nextState;
+
+            SessionSignature drainSession = *activeSession;
+            drainSession.sessionId = drainDecision.drainSessionId;
+
+            const DrainStats latestDrainStats = drainCaptureQueue(drainSession);
             cumulativeDrainStats.acceptedBlocks += latestDrainStats.acceptedBlocks;
             cumulativeDrainStats.droppedBySession += latestDrainStats.droppedBySession;
             cumulativeDrainStats.droppedBySampleRate += latestDrainStats.droppedBySampleRate;
@@ -994,9 +1569,9 @@ void NoiseShaperLearner::workerThreadMain(std::stop_token stopToken)
                         + " dropSampleRate=" + juce::String(cumulativeDrainStats.droppedBySampleRate)
                         + " dropBank=" + juce::String(cumulativeDrainStats.droppedByBank)
                         + " bufferedSamples=" + juce::String(segmentBuffer ? segmentBuffer->getNumAvailableSamples() : -1)
-                        + " sessionId=" + juce::String(static_cast<juce::int64>(activeSession.sessionId))
-                        + " sampleRateHz=" + juce::String(activeSession.sampleRateHz)
-                        + " bankIndex=" + juce::String(activeSession.adaptiveCoeffBankIndex)
+                        + " sessionId=" + juce::String(static_cast<juce::int64>(drainSession.sessionId))
+                        + " sampleRateHz=" + juce::String(drainSession.sampleRateHz)
+                        + " bankIndex=" + juce::String(drainSession.adaptiveCoeffBankIndex)
                         + " generation=" + juce::String(curGen)
                         + " queueDepthBlocks=" + juce::String(static_cast<int>(captureQueue.size())));
                     cumulativeDrainStats = {};
@@ -1151,6 +1726,25 @@ void NoiseShaperLearner::workerThreadMain(std::stop_token stopToken)
         } // end for(;;)
         juce::Logger::writeToLog("[NoiseShaperLearner] worker: AFTER MAIN LOOP (iter=" + juce::String(mainLoopIter) + ")");
 
+        // ★ C09S-7 段階5: Worker 終了時に Streak が継続していれば U_OPEN を出す。
+        //   Unstable の各周では出力していないので、ここが最後の記録になる。
+        if (unstableStreak.closeOnWorkerExit())
+        {
+            const std::uint64_t uOpenMs = steadyClockMs();
+            std::string body = "pid=" + std::to_string (processIdForLog());
+            body += " runId=" + sequenceState.runId();
+            body += " streak=" + std::to_string (unstableStreak.streakNumber());
+            body += " open_ms=" + std::to_string (
+                uOpenMs >= unstableStreak.streakStartMs()
+                    ? uOpenMs - unstableStreak.streakStartMs() : 0);
+            body += " streakUnstableCount=" + std::to_string (unstableStreak.streakUnstableCount());
+            body += " totalUnstableCount=" + std::to_string (unstableStreak.totalUnstableCount());
+            writeC09S7Log ("U_OPEN", uOpenMs, nullptr, nullptr, body);
+        }
+
+        // 系列は Worker 終了で閉じる（明示出力はしない。設計 R2 §6.3）。
+        sequenceState.close();
+
         } // end inner try
         catch (const std::exception& e)
         {
@@ -1185,12 +1779,20 @@ void NoiseShaperLearner::workerThreadMain(std::stop_token stopToken)
     convo::publishAtomic(workerState, WorkerState::Idle, std::memory_order_release);
 }
 
-NoiseShaperLearner::SessionSignature NoiseShaperLearner::captureSessionSignature() noexcept
+//==============================================================================
+// ★ C09S-7 (2026-12-04): セッション署名の取得・正規化・遷移（設計 §4.5.2 / §4.6）
+//==============================================================================
+
+NoiseShaperLearner::SessionSignature NoiseShaperLearner::readSessionSignatureAtomics() noexcept
 {
     SessionSignature session;
-    session.sampleRateHz = static_cast<int>(convo::consumeAtomic(engine.currentSampleRate, std::memory_order_acquire) + 0.5);
+    // レートは checkedRateHz() に集約する（NaN / ±無限 / 0 以下 / int 範囲外を
+    // 未定義動作にしない。設計 §6.2.4）。失敗は kRateCaptureFailed。
+    session.sampleRateHz = checkedRateHz(engine.getSampleRate());
     session.bitDepth = engine.getDitherBitDepth();
-    session.adaptiveCoeffBankIndex = convo::consumeAtomic(engine.currentAdaptiveCoeffBankIndex, std::memory_order_acquire);
+    session.adaptiveCoeffBankIndex =
+        convo::consumeAtomic(engine.currentAdaptiveCoeffBankIndex, std::memory_order_acquire);
+
     const auto ctx = convo::makeWorkerReaderContext(rcuReader, 0);
     const auto runtimeReadHandle = engine.makeRuntimeReadHandle(ctx);
     auto* dsp = engine.resolveActiveRuntimeDSPFromRuntimeWorldOnly(runtimeReadHandle);
@@ -1199,7 +1801,472 @@ NoiseShaperLearner::SessionSignature NoiseShaperLearner::captureSessionSignature
     return session;
 }
 
-void NoiseShaperLearner::resetLearningSession(const SessionSignature& session, bool resume) noexcept
+bool NoiseShaperLearner::sameThreeFields(const SessionSignature& a,
+                                         const SessionSignature& b) noexcept
+{
+    // sessionId は DSP の RCU 読みであり、DSP 差し替え中は 0 になり得る。
+    // 取得の安定性判定には使わない（設計 §4.5.4 の 2）。
+    return a.sampleRateHz == b.sampleRateHz
+        && a.bitDepth == b.bitDepth
+        && a.adaptiveCoeffBankIndex == b.adaptiveCoeffBankIndex;
+}
+
+NoiseShaperLearner::SignatureCaptureResult
+NoiseShaperLearner::captureSessionSignature() noexcept
+{
+    for (int attempt = 0; attempt < kSignatureCaptureAttempts; ++attempt)
+    {
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+        convo::c09s7test::onSignatureCaptureStage(attempt * 2);
+#endif
+        const SessionSignature first = readSessionSignatureAtomics();
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+        convo::c09s7test::onSignatureCaptureStage(attempt * 2 + 1);
+#endif
+        const SessionSignature second = readSessionSignatureAtomics();
+        if (! sameThreeFields(first, second))
+            continue;   // 読みの途中で更新された
+        return { SignatureCaptureStatus::Captured, first };
+    }
+    return { SignatureCaptureStatus::Unstable, SessionSignature {} };
+}
+
+convo::SessionInitRetryInput NoiseShaperLearner::makeSessionInitRetryInput(
+    const AudioEngine& engineRef, const SignatureCaptureResult& captured,
+    std::uint64_t nowMs, bool resume) const noexcept
+{
+    convo::SessionInitRetryInput input;
+    input.candidate = toKey(captured.signature);   // 実測のまま（正規化しない）
+    input.engineRateHz = engineRateHz(engineRef);
+    input.captureIsStable = captured.status == SignatureCaptureStatus::Captured;
+    input.resume = resume;
+    input.nowMs = nowMs;
+    return input;
+}
+
+// ★ C09S-7 段階5 (2026-12-06): E9（停止応答）。
+//   Owner 決定 §2.3 / §6 により RB-35 測定時だけ出力する。
+//    汎用のロールバックテストマクロだけで判定しない。
+//   RB-35 測定であることを C09S7Rb35Measurement で明示的に表し、
+//   測定の開始と終了で必ず切り替える（残留させない）。
+//   製品ビルドではマクロで閉じるため、フックも文字列も残らない。
+void NoiseShaperLearner::logStopResponse (const convo::C09S7SequenceState& sequenceState,
+                                          const convo::SessionInitRetryState& retryState) const
+{
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    // RB-35 測定中でなければ出力しない（Owner 決定 §6-3 / §6-4）。
+    if (! convo::shouldEmitStopResponse())
+        return;
+
+    if (! convo::consumeAtomic(diagnosticLogEnabled_, std::memory_order_acquire))
+        return;
+
+    const std::uint64_t nowMs = steadyClockMs();
+    const std::uint64_t reqMs = convo::consumeAtomic(stopRequestedAtMs_, std::memory_order_acquire);
+
+    std::string body = "pid=" + std::to_string (processIdForLog());
+    body += " runId=" + sequenceState.runId();
+    if (reqMs == 0)
+    {
+        body += " stop_req_ms=null stop_ret_ms=null delta_ms=null";
+    }
+    else
+    {
+        body += " stop_req_ms=" + std::to_string (reqMs);
+        body += " stop_ret_ms=" + std::to_string (nowMs);
+        body += " delta_ms=" + std::to_string (nowMs >= reqMs ? nowMs - reqMs : 0);
+    }
+
+    const std::string* seq = sequenceState.opened() ? &sequenceState.currentId() : nullptr;
+    std::uint64_t idx = sequenceState.attemptIndex();
+    writeC09S7Log ("E9", nowMs, seq, seq != nullptr ? &idx : nullptr, body);
+
+    (void) retryState;   // 将来の拡張用。現在は使わない。
+#else
+    (void) sequenceState;
+    (void) retryState;
+#endif
+}
+
+// ★ C09S-7 段階5 (2026-12-06): 観測ログの出力口。
+//   有効フラグが偽なら整形せずに戻る（通常 GUI と、--cli-log-file 無しの CLI）。
+//   出力先は current logger（CLI 指定時は SizeCappedFileLogger）。
+//   RT スレッドからは呼ばない。呼ぶのは学習ワーカーの非 RT 経路だけである。
+void NoiseShaperLearner::writeC09S7Log (const char* event, std::uint64_t tMs,
+                                        const std::string* sequenceId,
+                                        const std::uint64_t* attemptIndex,
+                                        const std::string& body) const
+{
+    if (! convo::consumeAtomic(diagnosticLogEnabled_, std::memory_order_acquire))
+        return;
+
+    convo::C09S7LineParts parts;
+    parts.ev = event;
+    parts.tMs = tMs;
+    parts.seq = sequenceId;
+    parts.idx = attemptIndex;
+    parts.body = body;
+
+    juce::Logger::writeToLog (juce::String (convo::makeC09S7Line (parts)));
+}
+
+// プロセス ID。ログの診断用であり runId には含めない（設計 R2 §5.3）。
+int NoiseShaperLearner::processIdForLog() noexcept
+{
+#if JUCE_WINDOWS
+    return static_cast<int> (::GetCurrentProcessId());
+#else
+    return static_cast<int> (::getpid());
+#endif
+}
+
+void NoiseShaperLearner::runMultiStart(const SessionSignature& activeSession,
+                                       const std::stop_token& stopToken) noexcept
+{
+    convo::publishAtomic(progress.status, Status::WaitingForAudio, std::memory_order_release);
+
+    // 評価に必要なセグメントが溜まるまで待機
+    while (segmentBuffer && segmentBuffer->getNumAvailableSamples() < kRecentSampleRequest
+           && ! convo::consumeAtomic(stopRequested, std::memory_order_acquire)
+           && ! stopToken.stop_requested())
+    {
+        drainCaptureQueue(activeSession);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    if (convo::consumeAtomic(stopRequested, std::memory_order_acquire) || stopToken.stop_requested())
+        return;
+
+    const int segmentCount = buildTrainingSegments();
+    if (segmentCount < 2)
+        return;
+
+    double bestRestartScore = std::numeric_limits<double>::max();
+    State bestRestartState;
+    State initialState;
+    getState(bestRestartState);
+    initialState = bestRestartState;   // 初期状態を保存
+
+    const int evaluationBitDepth = engine.getDitherBitDepth() > 0 ? engine.getDitherBitDepth() : 24;
+
+    const int restarts = convo::consumeAtomic(settings.cmaesRestarts, std::memory_order_acquire);
+    for (int restartIdx = 0; restartIdx < restarts; ++restartIdx)
+    {
+        if (convo::consumeAtomic(stopRequested) || stopToken.stop_requested()) break;
+
+        // 初期状態に戻してからシードを変える
+        setState(initialState);
+        {
+            std::lock_guard<std::mutex> optimizerLock(optimizerMutex);
+            optimizer.setSeed(makeDeterministicRestartSeed(activeSession.sampleRateHz,
+                                                           activeSession.bitDepth,
+                                                           activeSession.adaptiveCoeffBankIndex,
+                                                           activeSession.sessionId,
+                                                           restartIdx));
+        }
+
+        // 数世代だけ回して良し悪しを判断
+        for (int g = 0; g < 3; ++g)
+        {
+            const std::uint64_t epochAtSample =
+                convo::consumeAtomic(optimizerStateEpoch, std::memory_order_acquire);
+            {
+                std::lock_guard<std::mutex> optimizerLock(optimizerMutex);
+                optimizer.sample(candidatePopulationMatrix());
+            }
+            int dummyIdx = 0;
+            double currentBestScore = 0.0;
+            const double restartMargin =
+                convo::consumeAtomic(settings.coeffSafetyMargin, std::memory_order_acquire);
+            evaluatePopulation(segmentCount,
+                               evaluationBitDepth,
+                               dummyIdx,
+                               currentBestScore,
+                               stopToken,
+                               restartMargin);
+            bool restartUpdated = false;
+            {
+                std::lock_guard<std::mutex> optimizerLock(optimizerMutex);
+                if (convo::consumeAtomic(optimizerStateEpoch, std::memory_order_relaxed)
+                    == epochAtSample)
+                {
+                    optimizer.update(candidatePopulationMatrix(), candidateFitnessData());
+                    restartUpdated = true;
+                }
+            }
+            // ★ review: a restore replaced the optimizer state between the
+            //   sample and the update; discard this generation.
+            if (! restartUpdated)
+                continue;
+
+            if (currentBestScore < bestRestartScore)
+            {
+                bestRestartScore = currentBestScore;
+                getState(bestRestartState);
+            }
+        }
+    }
+    // 最も良かった状態に復元
+    setState(bestRestartState);
+}
+
+NoiseShaperLearner::SessionSignature NoiseShaperLearner::normalizeSessionSignature(
+    const SessionSignature& raw) const noexcept
+{
+    SessionSignature normalized = raw;
+
+    // bitDepth の補完。現行 resetLearningSession() と同じ fallback を維持する。
+    if (normalized.bitDepth <= 0)
+        normalized.bitDepth = kAdaptiveBitDepthValues[0];
+
+    // bank は変更しない（範囲外値はそのまま保持し、照合で無効と判定させる）。
+    // クランプすると壊れた snapshot が別の有効バンクへ化ける（設計 §6.2）。
+    if (raw.sampleRateHz > 0)
+    {
+        normalized.sampleRateHz = raw.sampleRateHz;   // 段 1
+        return normalized;
+    }
+
+    if (raw.adaptiveCoeffBankIndex >= 0
+        && raw.adaptiveCoeffBankIndex < kNumAdaptiveCoeffBanks)
+    {
+        // 段 2: 複合番号を成分分解し、srBank の代表値を渡す。
+        //   現行コードは複合番号をそのまま getAdaptiveSampleRateBankHz() へ渡して
+        //   内部 clamp により 768000 Hz になっていた（設計 §6.5 の指摘）。
+        const int srBank = raw.adaptiveCoeffBankIndex / convo::kRollbackBanksPerSampleRate;
+        normalized.sampleRateHz = convo::kRollbackSampleRatesHz[srBank];
+        return normalized;
+    }
+
+    // 段 3: 実デバイスレート。releaseResources() 後は 0.0 になり得るため検査する。
+    const int engineHz = checkedRateHz(engine.getSampleRate());
+    if (engineHz > 0 && engineHz != convo::kRateCaptureFailed)
+    {
+        normalized.sampleRateHz = engineHz;
+        return normalized;
+    }
+
+    normalized.sampleRateHz = 0;   // 段 4: 確定できない
+    return normalized;
+}
+
+void NoiseShaperLearner::beginSessionSwitch() noexcept
+{
+    // ★ C09S-7 段階10 r3: Session 切替でも run 世代を進める。sessionMutex の
+    //   内側だが、これは atomic の加算だけでありロック順序を変えない。
+    //   capture は sessionMutex の内側で世代を読むため、切替と capture は
+    //   この mutex で直列化される（設計 §7.4.4）。
+    //   ★ r4: 停止境界ビットは落とさない（停止中の Session 切替でも
+    //   停止は続いている）。世代だけ進める。
+    (void) convo::fetchAddAtomic(sessionRunToken_, std::uint64_t { 2 },
+                                 std::memory_order_acq_rel);
+
+    const int from = static_cast<int>(currentSession_.lifecycle);
+    currentSession_.lifecycle = SessionLifecycle::Initializing;
+    currentSession_.signature = {};
+    currentSession_.lastFailure = convo::SessionInitFailureReason::None;
+    ++currentSession_.generation;
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    convo::c09s7test::onSessionLifecycleChanged(from, static_cast<int>(currentSession_.lifecycle));
+#endif
+}
+
+void NoiseShaperLearner::commitSessionInitialized(const SessionSignature& normalized) noexcept
+{
+    const int from = static_cast<int>(currentSession_.lifecycle);
+    currentSession_.lifecycle = SessionLifecycle::Active;
+    currentSession_.signature = normalized;
+    currentSession_.lastFailure = convo::SessionInitFailureReason::None;
+    ++currentSession_.generation;
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    convo::c09s7test::onSessionLifecycleChanged(from, static_cast<int>(currentSession_.lifecycle));
+#endif
+}
+
+void NoiseShaperLearner::abortSessionInitialization(
+    convo::SessionInitFailureReason reason) noexcept
+{
+    const int from = static_cast<int>(currentSession_.lifecycle);
+    currentSession_.lifecycle = SessionLifecycle::Failed;
+    currentSession_.signature = {};
+    currentSession_.lastFailure = reason;
+    ++currentSession_.generation;
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    convo::c09s7test::onSessionLifecycleChanged(from, static_cast<int>(currentSession_.lifecycle));
+#endif
+}
+
+bool NoiseShaperLearner::isCurrentSessionActive() const noexcept
+{
+    std::lock_guard<std::mutex> sessionLock(sessionMutex);
+    return currentSession_.lifecycle == SessionLifecycle::Active;
+}
+
+bool NoiseShaperLearner::currentActiveSignature(SessionSignature& out) const noexcept
+{
+    std::lock_guard<std::mutex> sessionLock(sessionMutex);
+    if (currentSession_.lifecycle != SessionLifecycle::Active)
+        return false;
+    out = currentSession_.signature;
+    return true;
+}
+
+convo::SessionInitFailureReason NoiseShaperLearner::lastInitFailureReason() const noexcept
+{
+    std::lock_guard<std::mutex> sessionLock(sessionMutex);
+    return currentSession_.lastFailure;
+}
+
+std::uint64_t NoiseShaperLearner::sessionGeneration() const noexcept
+{
+    std::lock_guard<std::mutex> sessionLock(sessionMutex);
+    return currentSession_.generation;
+}
+
+void NoiseShaperLearner::beginSessionRun() noexcept
+{
+    // ★ C09S-7 段階10 r4: 1 回の CAS で「世代 +1」と「停止境界の解除」を同時に行う。
+    //   token = (token & ~kRunStopBoundaryBit) + 2 を CAS で確定する。途中状態を
+    //   観測させないため、2 回の RMW に分けない（設計 §7.4.4.2）。
+    std::uint64_t observed = convo::consumeAtomic(sessionRunToken_,
+                                                 std::memory_order_acquire);
+    for (;;)
+    {
+        const std::uint64_t desired =
+            (observed & ~kRunStopBoundaryBit) + std::uint64_t { 2 };
+        if (convo::compareExchangeAtomic(sessionRunToken_, observed, desired,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire))
+            return;
+        // 失敗時は observed が最新値に更新されている。再試行する。
+    }
+}
+
+std::uint64_t NoiseShaperLearner::sessionRunToken() const noexcept
+{
+    // ★ C09S-7 段階10 r4: 停止境界ビットと世代を 1 語で読む。公開側
+    //   （AudioEngine::publishHealthySnapshot）が learnerSnapshotMutex_ の
+    //   内側から呼ぶ。sessionMutex を取らない。
+    return convo::consumeAtomic(sessionRunToken_, std::memory_order_acquire);
+}
+
+std::uint64_t NoiseShaperLearner::sessionRunGeneration() const noexcept
+{
+    // ★ C09S-7 段階10 r3: 公開側が learnerSnapshotMutex_ の内側から呼ぶ。
+    //   sessionMutex を取らない。
+    //   ★ r4: token から世代番号だけを取り出す（互換 accessor）。
+    return runGenerationOf (convo::consumeAtomic(sessionRunToken_,
+                                                 std::memory_order_acquire));
+}
+
+std::uint64_t NoiseShaperLearner::linearizeSnapshotPublish() noexcept
+{
+    // ★ C09S-7 段階10 r4 (Owner 是正): 公開の線形化点。**atomic RMW** である。
+    //   `fetch_or(0)` は値を変えないが、Modification Order に 1 エントリを追加する。
+    //   したがって stopLearning() の fetchOrAtomic(kRunStopBoundaryBit) と
+    //   この RMW は同じ atomic 上で全順序になり、返る「変更前の値」で
+    //   どちらが先かを判定できる（acquire load ではこの保証が無い）。
+    //   acq_rel は「変更前の値を acquire で観測し、以降の release と同期する」
+    //   既存の fetchOrAtomic と同じ指定である。
+    //   mutex は取らない。sessionMutex も learnerSnapshotMutex_ も追加取得しない。
+    return convo::fetchOrAtomic(sessionRunToken_, std::uint64_t { 0 },
+                                std::memory_order_acq_rel);
+}
+
+convo::RollbackSessionKey NoiseShaperLearner::toKey(
+    const SessionSignature& signature) noexcept
+{
+    convo::RollbackSessionKey key;
+    key.sessionId = signature.sessionId;
+    key.sampleRateHz = signature.sampleRateHz;
+    key.bitDepth = signature.bitDepth;
+    key.adaptiveCoeffBankIndex = signature.adaptiveCoeffBankIndex;
+    return key;
+}
+
+bool NoiseShaperLearner::initializeSession(const SignatureCaptureResult& captured,
+                                           bool resume) noexcept
+{
+    // resetLearningSession() の戻り値は void のまま（呼び出し元 2 箇所を変えない）。
+    // 成功判定は直後の lifecycle で行い、sampleRateHz != 0 では判定しない（問題 A-8）。
+    resetLearningSession(captured, resume);
+    return isCurrentSessionActive();
+}
+
+bool NoiseShaperLearner::waitForRetryOrStop(std::uint64_t deadlineMs,
+                                            const std::stop_token& stopToken) const noexcept
+{
+    // 25 ms 以下のスライスで停止要求だけを確認する。セッション条件
+    // （取得の安定性・署名・engine rate）は監視しない（設計 §4.7.4）。
+    // 25 ms は実装値であり、実時間の上限を保証しない（RB-35 は 200 ms で判定）。
+    constexpr auto slice = std::chrono::milliseconds(
+        static_cast<long long>(convo::kSessionInitRetryPollIntervalMs));
+
+    for (;;)
+    {
+        if (convo::consumeAtomic(stopRequested, std::memory_order_acquire)
+            || stopToken.stop_requested())
+            return false;
+
+        const std::uint64_t nowMs = steadyClockMs();
+        if (nowMs >= deadlineMs)
+            return true;
+
+        const std::uint64_t remainingMs = deadlineMs - nowMs;
+        const auto sleepMs = remainingMs < convo::kSessionInitRetryPollIntervalMs
+            ? std::chrono::milliseconds(static_cast<long long>(remainingMs))
+            : slice;
+        std::this_thread::sleep_for(sleepMs);
+    }
+}
+
+convo::SessionInitRetryState NoiseShaperLearner::advanceRetryAfterFailure(
+    convo::SessionInitRetryState state,
+    const convo::SessionInitRetryInput& input,
+    const convo::RollbackSessionKey& normalizedCandidate,
+    convo::SessionInitFailureReason reason) noexcept
+{
+    // ★ C09S-7 (2026-12-06) 修正2: recordSessionInitFailure() は
+    //   「呼び出し前の state」だけで条件 2〜4 の回復を判定する。
+    //   したがって新しい reason と resume は、記録処理の後で設定する。
+    //   先に上書きすると NoValidSampleRate からの回復（条件 4）や
+    //   UnstableCapture からの回復（条件 2）の判定が失われる。
+    convo::recordSessionInitFailure(state, input, normalizedCandidate);
+    state.resume = input.resume;
+    state.reason = reason;
+    return state;
+}
+
+convo::SessionInitRetryState NoiseShaperLearner::makeInitialRetryState(
+    const convo::SessionInitRetryInput& input,
+    const SignatureCaptureResult& captured,
+    convo::SessionInitFailureReason reason) noexcept
+{
+    convo::SessionInitRetryState state;
+    state.armed = true;
+    state.resume = input.resume;
+    state.reason = reason;
+    state.failedEngineRateHz = input.engineRateHz;
+    state.backoffMs = convo::kSessionInitRetryInitialDelayMs;
+    state.nextAttemptMs = input.nowMs + convo::kSessionInitRetryInitialDelayMs;
+
+    // ★ C09S-7 (2026-12-06) 修正1: failedKey は「比較に使える実測キー」だけを
+    //   記録する。Unstable の取得結果には有効な candidate が無いため、
+    //   正規化してはならない（全 0 の署名を bank 代表値で補うと、実在しない
+    //   セッションを failedKey として捏造し、条件 3 の比較を狂わせる）。
+    //   Unstable では failedKey を全 0（無効値）のまま残す。条件 2 は
+    //   failedKey ではなく reason と取得の安定性で判定するため、この値で
+    //   回復判定は失われない。
+    if (captured.status == SignatureCaptureStatus::Captured)
+        state.failedKey = convo::normalizeForComparison(input.candidate, input.engineRateHz);
+    else
+        state.failedKey = {};
+
+    return state;
+}
+
+void NoiseShaperLearner::resetLearningSession(const SignatureCaptureResult& captured,
+                                              bool resume) noexcept
 {
     if (segmentBuffer) segmentBuffer->clear();
 
@@ -1220,53 +2287,123 @@ void NoiseShaperLearner::resetLearningSession(const SessionSignature& session, b
 
     convo::publishAtomic(progress.status, Status::WaitingForAudio, std::memory_order_release);
 
-    const double sessionSampleRateVal = session.sampleRateHz > 0
-        ? static_cast<double>(session.sampleRateHz)
-        : AudioEngine::getAdaptiveSampleRateBankHz(session.adaptiveCoeffBankIndex);
-    const int sessionBitDepthVal = session.bitDepth > 0
-        ? session.bitDepth
-        : kAdaptiveBitDepthValues[0]; // Fallback to 16-bit if not set
-
-    this->sessionSampleRate = sessionSampleRateVal;
-    this->sessionBitDepth = sessionBitDepthVal;
-    this->currentSessionId = session.sessionId;
-
-    configureEvaluationContexts(sessionSampleRateVal);
-
-    // Try to load persistent state first
-    // ★ Phase 4E: ルート解決は convo::appDataRoot() に一元化（CONVOPEQ_APPDATA_DIR 対応）。
-    const auto appDataDir = convo::appDataRoot();
-    const auto stateFile = appDataDir.getChildFile("learned_state.xml");
-    bool loaded = loadLearnedState(stateFile);
-
-    if (loaded)
+    // ★ C-09 / C09S-3 (2026-12-04): session 情報の確定から State の確定までを
+    //   sessionMutex で囲む。ロック順序は sessionMutex → optimizerMutex
+    //   （getState / setState / loadLearnedStateUnlocked の内側）。
+    // ★ C09S-7: 遷移（begin / commit / abort）はこの 1 つの臨界区間で行い、
+    //   途中で mutex を解放しない（設計 §4.6.1）。
     {
-        // State loaded, but we might still want to resume from engine state if it's more recent
-        State engineState;
-        if (resume && engine.getAdaptiveNoiseShaperState(session.adaptiveCoeffBankIndex, engineState) && engineState.iteration > 0)
+        std::lock_guard<std::mutex> sessionLock(sessionMutex);
+
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+        // ★ C09S-7: テスト専用の順序固定 seam（設計 §5.4.1）。
+        //   sessionMutex 取得直後・照合の前に呼ぶ。フックが返るまでこのスレッドは
+        //   sessionMutex を保持している。製品ビルドでは宣言も呼び出しも存在しない。
+        convo::c09s7test::onSessionCriticalSectionEntered(*this);
+#endif
+
+        // 1. 前セッションの署名を先に消す（取得結果の検査より前）。
+        beginSessionSwitch();
+
+        // 2. 取得結果の検査。Unstable は署名として扱わない（問題 A）。
+        if (captured.status != SignatureCaptureStatus::Captured)
         {
-            setState(engineState);
+            abortSessionInitialization(convo::SessionInitFailureReason::UnstableCapture);
+            convo::publishAtomic(progress.status, Status::Error, std::memory_order_release);
+            setErrorMessage("Learning session rejected: unstable session signature");
+            return;
         }
-    }
-    else
-    {
-        State savedState;
-        if (resume && engine.getAdaptiveNoiseShaperState(session.adaptiveCoeffBankIndex, savedState) && savedState.iteration > 0)
+
+        // 3. 正規化とレート確定（段 1〜3）。0 Hz を後続へ渡さない。
+        const SessionSignature normalized = normalizeSessionSignature(captured.signature);
+        if (! (normalized.sampleRateHz > 0)
+            || normalized.sampleRateHz == convo::kRateCaptureFailed)
         {
-            setState(savedState);
+            abortSessionInitialization(convo::SessionInitFailureReason::NoValidSampleRate);
+            convo::publishAtomic(progress.status, Status::Error, std::memory_order_release);
+            setErrorMessage("Learning session rejected: no valid sample rate");
+            return;
+        }
+
+        // 4. 正規化後の署名が内部整合か（範囲外 bank / rate⇔srBank / bitDepth⇔bdIdx）。
+        if (! convo::isConsistentSessionKey(toKey(normalized)))
+        {
+            abortSessionInitialization(convo::SessionInitFailureReason::InconsistentSignature);
+            convo::publishAtomic(progress.status, Status::Error, std::memory_order_release);
+            setErrorMessage("Learning session rejected: inconsistent session signature");
+            return;
+        }
+
+        const double sessionSampleRateVal = static_cast<double>(normalized.sampleRateHz);
+        const int sessionBitDepthVal = normalized.bitDepth;
+
+        // ここまで到達したときだけ評価コンテキストを設定する（I-6 / I-7）。
+        configureEvaluationContexts(sessionSampleRateVal);
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+        ++g_configureCallCount;
+#endif
+
+        // Try to load persistent state first
+        // ★ Phase 4E: ルート解決は convo::appDataRoot() に一元化（CONVOPEQ_APPDATA_DIR 対応）。
+        const auto appDataDir = convo::appDataRoot();
+        const auto stateFile = appDataDir.getChildFile("learned_state.xml");
+        const bool loaded = loadLearnedStateUnlocked(stateFile, normalized);
+
+        // ★ C09S-7 (2026-12-06): 保存済み State を適用できなかった初期化は、
+        //   sessionId だけが変わっても学習の母集団が旧セッションのままである。
+        //   この事実を currentSession_ ではなく呼び出し元へ返せないため、
+        //   resume が要求されたのに復元できなかったことをログに残す。
+        //   挙動は変えない（従来どおり蓄積を維持する）。
+        if (resume && ! loaded)
+            juce::Logger::writeToLog("[NoiseShaperLearner] resume requested but no learned state was restored");
+
+        // bank が有効な範囲のときだけ Engine 側 State の復元を試みる
+        // （getAdaptiveCoeffBankForIndex の clamp に頼らない。設計 §6.5）。
+        const bool bankUsable = normalized.adaptiveCoeffBankIndex >= 0
+            && normalized.adaptiveCoeffBankIndex < kNumAdaptiveCoeffBanks;
+
+        if (loaded)
+        {
+            // State loaded, but we might still want to resume from engine state if it's more recent
+            State engineState;
+            if (bankUsable
+                && resume
+                && engine.getAdaptiveNoiseShaperState(normalized.adaptiveCoeffBankIndex, engineState)
+                && engineState.iteration > 0)
+            {
+                setState(engineState);
+            }
         }
         else
         {
-            double initialCoefficients[kOrder] = {};
-            engine.getAdaptiveCoefficientsForSampleRateAndBitDepth(this->sessionSampleRate, this->sessionBitDepth, initialCoefficients, kOrder);
+            State savedState;
+            if (bankUsable
+                && resume
+                && engine.getAdaptiveNoiseShaperState(normalized.adaptiveCoeffBankIndex, savedState)
+                && savedState.iteration > 0)
             {
-                std::lock_guard<std::mutex> optimizerLock(optimizerMutex);
-                optimizer.initFromParcor(initialCoefficients);
+                setState(savedState);
             }
+            else
+            {
+                double initialCoefficients[kOrder] = {};
+                engine.getAdaptiveCoefficientsForSampleRateAndBitDepth(sessionSampleRateVal, sessionBitDepthVal,
+                                                                      initialCoefficients, kOrder);
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+                ++g_initialCoeffCallCount;
+#endif
+                {
+                    std::lock_guard<std::mutex> optimizerLock(optimizerMutex);
+                    optimizer.initFromParcor(initialCoefficients);
+                }
 
-            for (int i = 0; i < kOrder; ++i)
-                convo::publishAtomic(bestCoefficients[static_cast<size_t>(i)], initialCoefficients[i], std::memory_order_release);
+                for (int i = 0; i < kOrder; ++i)
+                    convo::publishAtomic(bestCoefficients[static_cast<size_t>(i)], initialCoefficients[i], std::memory_order_release);
+            }
         }
+
+        // 6. すべて成功したら Active と署名を同時に公開する。
+        commitSessionInitialized(normalized);
     }
 }
 
@@ -1402,7 +2539,7 @@ int NoiseShaperLearner::buildTrainingSegments() noexcept
                 }
 
                 // Precompute masking thresholds for this segment
-                precomputeMaskingThresholds(leveled, this->sessionSampleRate);
+                precomputeMaskingThresholds(leveled, currentSessionSampleRate());
 
                 levelBucketCounts[i]++;
                 totalSegments++;
@@ -1542,39 +2679,139 @@ void NoiseShaperLearner::precomputeMaskingThresholds(LeveledSegment& leveled, do
     }
 }
 
-bool NoiseShaperLearner::saveLearnedState(const juce::File& file) const
+//==============================================================================
+// ★ C-09 / C09S-1 (2026-12-04): 保存 I/O を owner 非依存の自由関数へ移した。
+//   以前は保存ジョブが owner lease の withOwner() の中で XML 構築とファイル
+//   書き込みを行っていたため、detach() が I/O 全体の完了を待っていた。
+//   現在は値スナップショットだけを受け取り、learner のメンバーへ触らない。
+//==============================================================================
+namespace convo
 {
-    // ★ B-07(b): the whole file must come from one generation. Reading the published
-    //   atomics one by one can interleave with setState() and write the CMA mean of one
-    //   generation together with the coefficients / score of another. getState() takes
-    //   optimizerMutex and setState() publishes under the same mutex, so a single snapshot
-    //   is a single generation.
-    State state;
-    getState(state);
-
+bool writeLearnedStateFile(const NoiseShaperLearner::LearnedStateSnapshot& snapshot,
+                          const juce::File& file)
+{
     juce::XmlElement xml("ConvoPeqLearnedState");
     // ★ B-15: 形式の世代を明示する。version 無しは legacyUnknown として扱われる。
     xml.setAttribute(convo::learnedstate::kVersionAttribute, convo::learnedstate::kCurrentVersion);
     xml.setAttribute(convo::learnedstate::kConversionAttribute, convo::learnedstate::kConversionParcor);
-    xml.setAttribute("bestScore", state.bestScore);
-    xml.setAttribute("sampleRate", this->sessionSampleRate);
-    xml.setAttribute("bitDepth", this->sessionBitDepth);
-    xml.setAttribute("phase", state.currentPhase);
-    xml.setAttribute("elapsedPlaybackSeconds", state.elapsedPlaybackSeconds);
+    xml.setAttribute("bestScore", snapshot.state.bestScore);
+    xml.setAttribute("sampleRate", snapshot.sampleRate);
+    xml.setAttribute("bitDepth", snapshot.bitDepth);
+    xml.setAttribute("phase", snapshot.state.currentPhase);
+    xml.setAttribute("elapsedPlaybackSeconds", snapshot.state.elapsedPlaybackSeconds);
 
     auto* coeffsXml = xml.createNewChildElement("BestCoefficients");
-    for (int i = 0; i < kOrder; ++i)
-        coeffsXml->setAttribute("c" + juce::String(i), state.bestCoefficients[i]);
+    for (int i = 0; i < NoiseShaperLearner::kOrder; ++i)
+        coeffsXml->setAttribute("c" + juce::String(i), snapshot.state.bestCoefficients[i]);
 
     auto* cmaXml = xml.createNewChildElement("CmaMean");
-    for (int i = 0; i < kOrder; ++i)
-        cmaXml->setAttribute("m" + juce::String(i), state.mean[i]);
+    for (int i = 0; i < NoiseShaperLearner::kOrder; ++i)
+        cmaXml->setAttribute("m" + juce::String(i), snapshot.state.mean[i]);
 
     return xml.writeTo(file);
+}
+} // namespace convo
+
+// ★ C09S-7 (2026-12-06): rollback snapshot の適用（設計 §5.2）。
+//   照合と適用を 1 つの sessionMutex 臨界区間で行う。二段階方式は禁止
+//   （照合後・適用前に resetLearningSession() が走る TOCTOU を残すため）。
+//   ロック順序は sessionMutex → optimizerMutex（setState が後者を取る）。
+NoiseShaperLearner::RollbackApplyOutcome
+NoiseShaperLearner::tryApplyRollbackSnapshot (const State& state,
+                                              const convo::RollbackSessionKey& snapshotSession) noexcept
+{
+    std::lock_guard<std::mutex> sessionLock(sessionMutex);
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    convo::c09s7test::onSessionCriticalSectionEntered(*this);
+#endif
+
+    // 1. 現在のセッション生存状態を正本から取得する。
+    //    Active でなければ署名は存在しないものとして拒否する（設計 §4.6.2）。
+    const SessionState current = currentSession_;
+    if (current.lifecycle != SessionLifecycle::Active)
+        return { false, convo::RollbackMatchResult::InvalidCurrentSession };
+
+    // 2. snapshot 側と現在側の 4 要素を照合する（純粋関数）。
+    const auto result = convo::evaluateRollbackSessionMatch (
+        snapshotSession, toKey (current.signature));
+    if (result != convo::RollbackMatchResult::Match)
+        return { false, result };   // State を部分適用しない
+
+    // 3. 一致したときだけ適用する。setState() は optimizerMutex だけを取る。
+    setState (state);
+
+    // 4. 現在のセッション識別情報は書き換えない（設計 §8）。
+    return { true, convo::RollbackMatchResult::Match };
+}
+
+// ★ C09S-7: 拒否ログ用の現在側 4 要素（診断専用）。Active でなければ全 0。
+convo::RollbackSessionKey NoiseShaperLearner::currentRollbackSessionKey() const noexcept
+{
+    std::lock_guard<std::mutex> sessionLock(sessionMutex);
+    if (currentSession_.lifecycle != SessionLifecycle::Active)
+        return convo::RollbackSessionKey {};
+    return toKey (currentSession_.signature);
+}
+
+NoiseShaperLearner::LearnedStateSnapshot
+NoiseShaperLearner::captureLearnedStateSnapshot() const noexcept
+{
+    // ★ C-09 / C09S-3: session 情報と State を 1 つの世代として切り出す。
+    //   ロック順序は sessionMutex → optimizerMutex。resetLearningSession() も
+    //   同じ順序で session 情報を書き、getState() を呼ぶ。
+    std::lock_guard<std::mutex> sessionLock(sessionMutex);
+    LearnedStateSnapshot snapshot;
+    // ★ r3/r4: token は状態より先に読む（設計 §7.4.4.2）。停止境界込みで
+    //   記録し、公開側は完全一致を要求する。読むのは sessionMutex の内側。
+    snapshot.sessionRunToken =
+        convo::consumeAtomic(sessionRunToken_, std::memory_order_acquire);
+    snapshot.sessionGeneration = runGenerationOf (snapshot.sessionRunToken);
+    getState(snapshot.state);   // optimizerMutex を内側で取得
+    // ★ C09S-7: 署名は Active のときだけ有効。非 Active では全 0 を返す
+    //   （保存形式は変えない。sessionId は XML に書かない）。
+    if (currentSession_.lifecycle == SessionLifecycle::Active)
+    {
+        snapshot.sampleRate = static_cast<double>(currentSession_.signature.sampleRateHz);
+        snapshot.bitDepth = currentSession_.signature.bitDepth;
+        snapshot.sessionId = currentSession_.signature.sessionId;
+        // ★ C09S-7 段階6: rollback の 4 要素目。同じ臨界区間でそろえる
+        //   （2 回の取得で世代がずれる余地を残さない。設計 §7.4）。
+        snapshot.adaptiveCoeffBankIndex =
+            currentSession_.signature.adaptiveCoeffBankIndex;
+    }
+    return snapshot;
+}
+
+bool NoiseShaperLearner::saveLearnedState(const juce::File& file) const
+{
+    // ★ C-09: 後方互換の薄いラッパー。XML 構築と I/O は owner 非依存の自由関数。
+    return convo::writeLearnedStateFile(captureLearnedStateSnapshot(), file);
 }
 
 bool NoiseShaperLearner::loadLearnedState(const juce::File& file)
 {
+    // ★ C-09 (2026-12-04): session 情報の照合を sessionMutex 下で行う。
+    //   非再帰 mutex なので、resetLearningSession() からは Unlocked 版を呼ぶ。
+    std::lock_guard<std::mutex> sessionLock(sessionMutex);
+    return loadLearnedStateUnlocked(file);
+}
+
+bool NoiseShaperLearner::loadLearnedStateUnlocked(const juce::File& file)
+{
+    // 呼び出し側が sessionMutex を保持していること（公開 wrapper）。
+    // Active のときだけ「現在のセッション」と比較する。Initializing 中の
+    // 暗黙読み込みは行わない（設計 §6.3）。
+    if (currentSession_.lifecycle != SessionLifecycle::Active)
+        return false;
+    return loadLearnedStateUnlocked(file, currentSession_.signature);
+}
+
+bool NoiseShaperLearner::loadLearnedStateUnlocked(const juce::File& file,
+                                                  const SessionSignature& target) noexcept
+{
+    // 呼び出し側が sessionMutex を保持していること（resetLearningSession の
+    // Initializing 区間）。比較対象は currentSession_ ではなく target
+    // （Initializing 中は全 0 のため）。
     auto xml = convo::safeinput::parseXmlFile(file);
     if (xml == nullptr || !xml->hasTagName("ConvoPeqLearnedState"))
         return false;
@@ -1605,7 +2842,8 @@ bool NoiseShaperLearner::loadLearnedState(const juce::File& file)
     const int savedBitDepth = xml->getIntAttribute("bitDepth");
 
     // Only load if sample rate and bit depth match
-    if (std::abs(savedSampleRate - sessionSampleRate) > 0.1 || savedBitDepth != sessionBitDepth)
+    if (std::abs(savedSampleRate - static_cast<double>(target.sampleRateHz)) > 0.1
+        || savedBitDepth != target.bitDepth)
         return false;
 
     // ★ C-08: the XML is external input. Every attribute is range-checked before it is
@@ -1696,16 +2934,22 @@ bool NoiseShaperLearner::publishGenerationResult(const double* parcor, double sc
         const auto stateFile = appDataDir.getChildFile("learned_state.xml");
         const auto filePath = stateFile.getFullPathName();
 
-        // スナップショットを取得
-        State snapshot;
-        getState(snapshot);
-
-        juce::WeakReference<NoiseShaperLearner> weakSelf(this);
-        g_saveThreadPool.addJob([weakSelf, filePath]()
+        // ★ C-09 / C09S-1 (2026-12-04): 保存に必要な値を値スナップショットとして
+        //   切り出し、I/O は owner lease の外で行う。detach() が待つのは失敗通知の
+        //   短い callback だけになり、XML 構築とファイル書き込みは待たない。
+        const auto snapshot = captureLearnedStateSnapshot();
+        const auto saveFile = juce::File(filePath);
+        auto lease = ownerLease_;
+        g_saveThreadPool.addJob([snapshot, saveFile, lease]()
         {
-            if (auto* self = weakSelf.get())
-                if (!self->saveLearnedState(juce::File(filePath)))
-                    convo::publishAtomic(self->errorMessage, "Failed to save learned state", std::memory_order_release);
+            if (convo::writeLearnedStateFile(snapshot, saveFile))
+                return;
+
+            // 失敗通知だけ owner lease を使う（I/O は owner の外）。
+            lease->withOwner([](NoiseShaperLearner& self)
+            {
+                convo::publishAtomic(self.errorMessage, "Failed to save learned state", std::memory_order_release);
+            });
         });
     }
 
@@ -1720,18 +2964,19 @@ bool NoiseShaperLearner::publishGenerationResult(const double* parcor, double sc
     const auto currentMode = static_cast<LearningMode>(convo::consumeAtomic(progress.learningMode, std::memory_order_acquire));
     const int bankIndex = AudioEngine::getAdaptiveCoeffBankIndex(sr, bd, currentMode);
 
-    juce::WeakReference<NoiseShaperLearner> weakSelf(this);
-    juce::MessageManager::callAsync([weakSelf, mappedCoeffs, currentState, bankIndex, expectedEpoch]()
+    // ★ C-09 (2026-12-04): WeakReference ではなく owner lease。
+    auto lease = ownerLease_;
+    juce::MessageManager::callAsync([lease, mappedCoeffs, currentState, bankIndex, expectedEpoch]()
     {
-        if (auto* self = weakSelf.get())
+        lease->withOwner([&](NoiseShaperLearner& self)
         {
             // ★ review: the bank write is the last step of the result's lifetime. The epoch
             //   check and both engine writes share the optimizer mutex with setState, so a
             //   restore cannot slip between them. requestAdaptiveAutosave() runs afterwards
             //   because its callback may call back into this learner.
             {
-                std::lock_guard<std::mutex> optimizerLock(self->optimizerMutex);
-                if (convo::consumeAtomic(self->optimizerStateEpoch, std::memory_order_relaxed) != expectedEpoch)
+                std::lock_guard<std::mutex> optimizerLock(self.optimizerMutex);
+                if (convo::consumeAtomic(self.optimizerStateEpoch, std::memory_order_relaxed) != expectedEpoch)
                     return;
 
                 // ★ 2026-06-24 [Phase C'] submitRebuildIntent 無効化（実験ブランチ用）。
@@ -1744,11 +2989,11 @@ bool NoiseShaperLearner::publishGenerationResult(const double* parcor, double sc
                 //                                  AudioEngine::RebuildTelemetryReason::EnqueueSnapshotCommand,
                 //                                  AudioEngine::RebuildTelemetryClass::Snapshot,
                 //                                  AudioEngine::RebuildTelemetryPolicy::Replaceable);
-                self->engine.storeLearnedCoeffs(mappedCoeffs.data());
-                self->engine.setAdaptiveNoiseShaperState(bankIndex, currentState);
+                self.engine.storeLearnedCoeffs(mappedCoeffs.data());
+                self.engine.setAdaptiveNoiseShaperState(bankIndex, currentState);
             }
-            self->engine.requestAdaptiveAutosave();
-        }
+            self.engine.requestAdaptiveAutosave();
+        });
     });
 
     return true;

@@ -23,6 +23,7 @@
 // deleter invocation itself — the reclaim event.
 
 #include "AudioEngineHarness.h"
+#include "MKLRealTimeSetup.h"
 #include "DeferredPublicationTestAccess.h"
 #include "audioengine/ISRRetireRouter.h"
 #include "core/DrainTestObservation.h"   // ★ WORK113 DQ-V2 v2: テスト専用の破棄観測
@@ -1793,103 +1794,150 @@ static bool checkF1bProductionRetireUnderPin()
 //   while a pin was alive, the old pin's release would decrement the pin counter of the NEXT
 //   generation in that slot, silently removing that DSP's protection -> freed while pinned.
 //
-//   Contract under test:
-//     (1) pin held   -> destroy returns false, state stays Quarantined, instance retained,
-//                       slot NOT returned to the free list, engine counter > 0
-//     (2) pin held   -> a generation mismatch must also change nothing
-//     (3) pin gone   -> retry destroys exactly once, slot becomes reusable with gen+1
-//     (4) second call after success -> false (no double destroy / no double free-list push)
+//   ★ F2 決定論化 (2026-12-07): 旧版は「回収した slot を 64 回以内の登録で取り直せること」で
+//   Free List への返却を推定していた。Free List は LIFO で、稼働中のエンジン自身も同じ
+//   リストから pop するため、「まだ返っていない」と「他者が先に取り出した」を区別できず、
+//   回収が正しく完了していても探索窓を超えると FAIL した。
+//
+//   さらに AudioEngine を使う限り、harness.stop() の後でも登録を行う主体が残る
+//   （実測: multiplicity==1 と件数は通るのに、直後の登録が別 slot を取った）。
+//   そのため本検査は **DSPHandleRuntime を直接生成** して行う。
+//   - DSPHandleRuntime は AudioEngine に依存しない（create/pin/quarantine/destroy が閉じる）。
+//   - 検査中に Free List を触るのはこのテストだけであり、並行 pop が存在しない。
+//   - 製品側の quarantine / reclaim / Free List の動作は一切変更しない。
+//
+//   Contract under test (Owner 指示 3.2-A の 8 条件に対応):
+//     (1) pin が保持されていること                       -> pinnedCount == 1
+//     (2) pin 保持中の destroy が拒否されること           -> return false
+//     (3) Deferred 状態が記録されること                   -> isQuarantineDeferred(slot)
+//     (4) pin 解放後に destroy が完了すること             -> state == Reclaimed
+//     (5) 対象 slot が Free List へ登録されること         -> multiplicity == 1
+//     (6) 対象 slot が再利用されること                    -> 次の create が同一 slot
+//     (7) generation が正確に +1 されること               -> gen == old + 1
+//     (8) 二重 Destroy / 二重 Free List 登録が無いこと    -> multiplicity が 1 のまま
 //==============================================================================
 static bool checkF2QuarantineDestroyHonoursPins()
 {
-    AudioEngineHarness harness;
-    if (!harness.start(48000.0, 512))
-    {
-        std::fprintf(stderr, "[F2] harness start failed\n");
-        return false;
-    }
+    using convo::isr::DSPHandleRuntime;
+    using convo::isr::DSPHandle;
+    using convo::isr::DSPHandlePin;
+    using convo::isr::DSPState;
 
-    AudioEngine& e = harness.engine();
+    // ★ エンジンを起動しない。producer が存在しないため、Free List を触るのはこの検査だけ。
+    // ★ 検査用の独立インスタンス。AudioEngine は起動しない。
+    //   create / tryPin / quarantineSlot / destroyQuarantineSlot はこのオブジェクト内で閉じる。
+    auto runtimeHolder = std::make_unique<DSPHandleRuntime>();
+    DSPHandleRuntime* const runtime = runtimeHolder.get();
+
     bool ok = true;
 
-    auto core = convo::aligned_make_unique<AudioEngine::DSPCore>();
-    auto* raw = core.release();
-    const auto handle = e.registerDSPHandleForRuntime(raw);
+    // create() は外部ポインタを識別子として保持するだけ。実体はスタックで足りる。
+    int targetInstance = 0;
+    int otherInstance = 0;
+
+    // ---- (0) 前提: 候補 slot を 2 つ確保する ----
+    const auto handle = runtime->create(&targetInstance);
     if (handle.isNull())
     {
-        DeferredPublicationTestAccess::destroyCoreNodeWithoutRetire(raw);
-        harness.stop();
+        std::fprintf(stderr, "[F2] FAIL: could not create a handle\n");
+        return false;
+    }
+    const auto otherHandle = runtime->create(&otherInstance);
+    if (otherHandle.isNull())
+    {
+        std::fprintf(stderr, "[F2] FAIL: could not create the second handle\n");
+        return false;
+    }
+    if (otherHandle.slot == handle.slot)
+    {
+        std::fprintf(stderr, "[F2] FAIL: two creates returned slot %u\n", (unsigned)handle.slot);
         return false;
     }
 
     // Move the slot to Quarantined (the lifecycle state the cleanup targets).
-    DeferredPublicationTestAccess::quarantineSlotForTest(e, handle.slot);
+    runtime->quarantineSlot(handle.slot);
 
-    // A slot occupied by another live DSP, allocated BEFORE the destroy attempt. NOTE: the
-    // free list is LIFO for a single push, but retryDeferredQuarantineDestroy() reclaims in
-    // ascending slot order, so the test below must not assume that handle.slot is the next
-    // slot popped (F2 hardening, 2026-10-31).
-    auto other = convo::aligned_make_unique<AudioEngine::DSPCore>();
-    auto* otherRaw = other.release();
-    auto otherHandle = e.registerDSPHandleForRuntime(otherRaw);
-    if (otherHandle.isNull())
+    // ★ 基準値: この時点の Free List 長。以降の増減はこの検査が起こしたものだけ。
+    const auto freeCountBefore = runtime->freeSlotCountForTest();
+
+    // (5) 前提: まだ Free List には入っていない。
+    if (runtime->hasFreeSlotForTest(handle.slot))
     {
-        std::fprintf(stderr, "[F2] FAIL: second registration failed\n");
-        DeferredPublicationTestAccess::destroyCoreNodeWithoutRetire(otherRaw);
-        harness.stop();
-        return false;
+        std::fprintf(stderr, "[F2] FAIL: slot %u was already on the free list before reclaim\n",
+                     (unsigned)handle.slot);
+        ok = false;
     }
 
-    // ★ F2 hardening (2026-10-31): the probe registered below is quarantined/destroyed only
-    //   AFTER the reusability assertion. Previously it was quarantined and destroyed inside
-    //   the pinned scope with the return value discarded; when that destroy was refused
-    //   (still active/fading), retryDeferredQuarantineDestroy() reclaimed BOTH slots in
-    //   ascending slot order, so the probe's (higher) slot index was pushed onto the free
-    //   list last and the next registration no longer popped handle.slot -> false FAIL.
-    convo::isr::DSPHandle probeHandle{};
-    AudioEngine::DSPCore* probeRawPtr = nullptr;
-
     {
-        auto pin = e.tryPinDSPHandle(handle);
+        auto pin = runtime->tryPin(handle);
+
+        // (1) pin が保持されていること。
         if (!static_cast<bool>(pin))
         {
             std::fprintf(stderr, "[F2] FAIL: could not pin a quarantined slot\n");
-            harness.stop();
             return false;
         }
+        if (runtime->pinnedCount(handle.slot) != 1)
+        {
+            std::fprintf(stderr, "[F2] FAIL: pinnedCount is %u, expected 1\n",
+                         (unsigned)runtime->pinnedCount(handle.slot));
+            ok = false;
+        }
 
-        const auto beforeCount = DeferredPublicationTestAccess::deferredQuarantineCountForTest(e);
+        const auto beforeDeferred = runtime->deferredQuarantineDestroyCount();
 
-        if (DeferredPublicationTestAccess::destroyQuarantineSlotForTest(e, handle.slot, 0))
+        // (2) pin 保持中の destroy は拒否されること。
+        if (runtime->destroyQuarantineSlot(handle.slot, 0))
         {
             std::fprintf(stderr, "[F2] FAIL: destroy succeeded while pinned\n");
             ok = false;
         }
-        const auto afterCount = DeferredPublicationTestAccess::deferredQuarantineCountForTest(e);
-        if (afterCount <= beforeCount)
+
+        // (3) Deferred 状態が記録されること（カウンタだけでなく slot 単位で確認する）。
+        if (!runtime->isQuarantineDeferred(handle.slot))
         {
-            std::fprintf(stderr, "[F2] FAIL: deferral was not recorded\n");
+            std::fprintf(stderr, "[F2] FAIL: slot %u was not marked deferred\n",
+                         (unsigned)handle.slot);
+            ok = false;
+        }
+        const auto afterDeferred = runtime->deferredQuarantineDestroyCount();
+        if (afterDeferred <= beforeDeferred)
+        {
+            std::fprintf(stderr, "[F2] FAIL: deferral was not recorded (count %u -> %u)\n",
+                         (unsigned)beforeDeferred, (unsigned)afterDeferred);
+            ok = false;
+        }
+
+        // (5) pin 保持中は Free List に入らないこと（拒否が「何も変えない」ことの直接確認）。
+        if (runtime->hasFreeSlotForTest(handle.slot))
+        {
+            std::fprintf(stderr, "[F2] FAIL: pinned slot %u was returned to the free list\n",
+                         (unsigned)handle.slot);
             ok = false;
         }
 
         // A stale generation must be rejected with no side effect on the deferral state.
-        if (DeferredPublicationTestAccess::destroyQuarantineSlotForTest(
-                e, handle.slot, handle.generation + 999))
+        if (runtime->destroyQuarantineSlot(handle.slot, handle.generation + 999))
         {
             std::fprintf(stderr, "[F2] FAIL: stale generation was accepted\n");
             ok = false;
         }
-        if (DeferredPublicationTestAccess::deferredQuarantineCountForTest(e) != afterCount)
+        if (runtime->deferredQuarantineDestroyCount() != afterDeferred)
         {
             std::fprintf(stderr, "[F2] FAIL: stale-generation call changed the deferral state\n");
             ok = false;
         }
-
-        // While pinned the slot must NOT be recycled: another registration must not take it.
+        if (runtime->hasFreeSlotForTest(handle.slot))
         {
-            auto probe = convo::aligned_make_unique<AudioEngine::DSPCore>();
-            probeRawPtr = probe.release();
-            probeHandle = e.registerDSPHandleForRuntime(probeRawPtr);
+            std::fprintf(stderr, "[F2] FAIL: stale-generation call returned slot %u to the list\n",
+                         (unsigned)handle.slot);
+            ok = false;
+        }
+
+        // While pinned the slot must NOT be recycled: another create must not take it.
+        {
+            int probeInstance = 0;
+            const auto probeHandle = runtime->create(&probeInstance);
             if (!probeHandle.isNull() && probeHandle.slot == handle.slot)
             {
                 std::fprintf(stderr,
@@ -1898,144 +1946,440 @@ static bool checkF2QuarantineDestroyHonoursPins()
                              (unsigned long long)probeHandle.generation);
                 ok = false;
             }
-            // Quarantine/destroy of the probe is deferred to after the reusability assertion
-            // (see the F2 hardening note above). The core node is released there as well.
+            // 追加で取った slot はここで返す（Free List の件数計算を乱さない）。
+            if (!probeHandle.isNull())
+                runtime->rollbackRegistration(probeHandle);
         }
     }
 
-    // Pin released -> the destruction must complete exactly once.
-    // ★ F2 hardening 2 (2026-11-01): the reclaim may be driven by THIS test's retry call **or**
-    //   by the engine's own reclaim tick, which runs concurrently (observed under
-    //   ASan/RelWithDebInfo: `retryDeferredQuarantineDestroy()` returned 0 because the engine had
-    //   already reclaimed the slot). Requiring our own call to be the one that destroyed it was
-    //   therefore a false failure. The contract is the END STATE, which is verified below by
-    //   reusability (slot reappears with generation + 1) and idempotency (second destroy = false).
-    for (int i = 0; i < 100; ++i)
+    // (1) pin が解放されたこと。
+    if (runtime->pinnedCount(handle.slot) != 0)
     {
-        (void)DeferredPublicationTestAccess::retryDeferredQuarantineForTest(e);
-        if (DeferredPublicationTestAccess::destroyQuarantineSlotForTest(e, handle.slot, 0))
-            break;   // this call performed the destruction
-        // Nothing left to do when no pin remains and no deferral is pending (the slot was
-        // reclaimed by the engine in between) -- the checks below still verify the end state.
-        if (DeferredPublicationTestAccess::pinnedCount(e, handle.slot) == 0
-            && DeferredPublicationTestAccess::deferredQuarantineCountForTest(e) == 0)
-            break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    if (DeferredPublicationTestAccess::deferredQuarantineCountForTest(e) != 0)
-    {
-        std::fprintf(stderr, "[F2] FAIL: deferral counter not cleared (%u)\n",
-                     (unsigned)DeferredPublicationTestAccess::deferredQuarantineCountForTest(e));
+        std::fprintf(stderr, "[F2] FAIL: pin was not released (count=%u)\n",
+                     (unsigned)runtime->pinnedCount(handle.slot));
         ok = false;
     }
 
-    // Second call after success must be a no-op (no double free-list push).
-    if (DeferredPublicationTestAccess::destroyQuarantineSlotForTest(e, handle.slot, 0))
+    // (4) pin 解放後は destroy が完了すること。
+    //   決定論化により producer は存在しないため、この呼び出しが唯一の回収主体である。
+    std::size_t destroyedByRetry = 0;
+    for (int attempt = 0; attempt < 8; ++attempt)
+    {
+        destroyedByRetry += runtime->retryDeferredQuarantineDestroy();
+        if (runtime->hasFreeSlotForTest(handle.slot))
+            break;
+    }
+    if (!runtime->destroyQuarantineSlot(handle.slot, 0)
+        && !runtime->hasFreeSlotForTest(handle.slot))
+    {
+        std::fprintf(stderr, "[F2] FAIL: destroy did not complete after the pins drained\n");
+        ok = false;
+    }
+
+    // (3) 回収できたので Deferred マークが外れていること。
+    if (runtime->deferredQuarantineDestroyCount() != 0)
+    {
+        std::fprintf(stderr, "[F2] FAIL: deferral counter not cleared (%u)\n",
+                     (unsigned)runtime->deferredQuarantineDestroyCount());
+        ok = false;
+    }
+
+    // (5) 対象 slot が Free List へ「ちょうど 1 回」登録されたこと。
+    //   ここが旧版に無かった検査であり、回収完了の直接証拠になる。
+    const auto multiplicity = runtime->freeSlotMultiplicityForTest(handle.slot);
+    if (multiplicity != 1)
+    {
+        std::fprintf(stderr, "[F2] FAIL: slot %u free-list multiplicity is %u, expected 1\n",
+                     (unsigned)handle.slot, (unsigned)multiplicity);
+        ok = false;
+    }
+    if (runtime->freeSlotCountForTest() != freeCountBefore + 1)
+    {
+        std::fprintf(stderr, "[F2] FAIL: free-list size %u != %u (expected +1)\n",
+                     (unsigned)runtime->freeSlotCountForTest(),
+                     (unsigned)(freeCountBefore + 1));
+        ok = false;
+    }
+
+    // (8) 二重 Destroy が拒否され、Free List 登録が増えないこと。
+    if (runtime->destroyQuarantineSlot(handle.slot, 0))
     {
         std::fprintf(stderr, "[F2] FAIL: second destroy succeeded (double destroy)\n");
         ok = false;
     }
-
-    // The slot must now be reusable with the generation advanced by exactly one.
-    // ★ F2 hardening (2026-10-31): search a bounded number of registrations instead of
-    //   assuming that the next one pops handle.slot. retryDeferredQuarantineDestroy()
-    //   reclaims Quarantined slots in ASCENDING slot order, so an additional quarantined slot
-    //   (e.g. the probe above) can be popped first. The property under test is unchanged:
-    //   the slot is reusable and its generation advanced by exactly one.
+    if (runtime->freeSlotMultiplicityForTest(handle.slot) != 1)
     {
-        // ★ F2 hardening 2 (2026-11-01): the bound must cover a free list that can hold many
-        //   entries (the engine may have reclaimed other quarantined slots concurrently, which
-        //   pushes them on top of the LIFO list). 64 registrations is enough for the observed
-        //   population while keeping the test cheap; if the slot is still not found the
-        //   observed sequence is printed for diagnosis.
+        std::fprintf(stderr, "[F2] FAIL: double destroy pushed slot %u twice (multiplicity=%u)\n",
+                     (unsigned)handle.slot,
+                     (unsigned)runtime->freeSlotMultiplicityForTest(handle.slot));
+        ok = false;
+    }
+
+    // (6)(7) 再利用されること、および generation が正確に +1 であること。
+    //   ★ 決定論化の要: 回収した slot は直前に push された Free List の「先頭」にある。
+    //     LIFO なので、次の 1 回の create が必ずこの slot を pop する。
+    //     並行して pop する主体は存在しない。
+    {
+        int reusedInstance = 0;
+        const auto reusedHandle = runtime->create(&reusedInstance);
+
+        if (reusedHandle.isNull())
+        {
+            std::fprintf(stderr, "[F2] FAIL: create after reclaim returned a null handle\n");
+            ok = false;
+        }
+        else
+        {
+            // (6) 対象 slot が再利用されること。
+            if (reusedHandle.slot != handle.slot)
+            {
+                std::fprintf(stderr,
+                             "[F2] FAIL: slot %u was not reused; the next create took %u"
+                             " (free list is LIFO and no other producer exists)\n",
+                             (unsigned)handle.slot, (unsigned)reusedHandle.slot);
+                ok = false;
+            }
+            // (7) generation がちょうど +1。
+            if (reusedHandle.generation != handle.generation + 1)
+            {
+                std::fprintf(stderr,
+                             "[F2] FAIL: slot %u reusable but generation %llu != %llu\n",
+                             (unsigned)reusedHandle.slot,
+                             (unsigned long long)reusedHandle.generation,
+                             (unsigned long long)(handle.generation + 1));
+                ok = false;
+            }
+        }
+    }
+
+    std::printf("[F2] quarantine destroy honours pins: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+//==============================================================================
+// ★ C-C (2026-12-04): rollback の deferred 終端が shutdown drain から到達すること。
+//
+//   rollback の deferred 終端は production では 2 経路で行う:
+//     (a) 通常 tick : tryReclaimResources -> retryDeferredRollbackDestroy
+//     (b) shutdown  : $drainDeferredRetireQueues(true) と releaseResources の最終 retry
+//   (a) は NormalRetireDSPHandleCompareTests の単体テストが固定する。ここでは
+//   engine 実体で (b) の前提条件が成立することを確認する。
+//
+//   決定論性のため、harness.stop()（engine の producer は全て join 済み）の後に
+//     - rollback の deferred を作る
+//     - tryReclaimResources（通常 tick）と drainDeferredRetireQueues(true) を駆動する
+//   という順で、retry が worker thread と競合しない状態で観測する。
+//
+//   Contract:
+//     C1 pin 保持中: retry は何もせず、marker は残る（C-C-5）
+//     C2 pin 解放後: retry が 1 回だけ終端し、marker が消える（二重 push なし）
+//     C3 shutdown 監査: deferredRollbackResident が 0 になり、残存扱いされない
+//==============================================================================
+namespace
+{
+struct RollbackRetryObservation
+{
+    std::atomic<int> calls { 0 };
+    std::atomic<std::uint64_t> lastGeneration { 0 };
+};
+
+void rollbackRetryObserver (std::uint32_t, std::uint64_t generation, void* context)
+{
+    auto* obs = static_cast<RollbackRetryObservation*> (context);
+    if (obs == nullptr)
+        return;
+    obs->lastGeneration.store (generation, std::memory_order_release);
+    obs->calls.fetch_add (1, std::memory_order_acq_rel);
+}
+} // namespace
+
+static bool checkCCDeferredRollbackShutdownRetry()
+{
+    AudioEngineHarness harness;
+    if (!harness.start (48000.0, 512))
+    {
+        std::fprintf (stderr, "[C-C] harness start failed\n");
+        return false;
+    }
+
+    AudioEngine& e = harness.engine();
+
+    // producer（audio thread / Coordinator / rebuild）を止める。以降は単一スレッド。
+    harness.stop();
+
+    bool ok = true;
+
+    auto core = convo::aligned_make_unique<AudioEngine::DSPCore>();
+    auto* raw = core.release();
+    const auto handle = e.registerDSPHandleForRuntime (raw);
+    if (handle.isNull())
+    {
+        std::fprintf (stderr, "[C-C] FAIL: registration failed\n");
+        DeferredPublicationTestAccess::destroyCoreNodeWithoutRetire (raw);
+        return false;
+    }
+
+    // 1) pin を保持したまま rollback する。rollback は pin 残留を見て deferred にする。
+    convo::isr::DSPHandlePin pin = e.tryPinDSPHandle (handle);
+    if (!static_cast<bool> (pin))
+    {
+        std::fprintf (stderr, "[C-C] FAIL: could not pin the registered handle\n");
+        DeferredPublicationTestAccess::eraseHandleMapForTest (e, handle);
+        DeferredPublicationTestAccess::destroyCoreNodeWithoutRetire (raw);
+        return false;
+    }
+
+    if (DeferredPublicationTestAccess::rollbackRegistrationForTest (e, handle))
+    {
+        std::fprintf (stderr, "[C-C] FAIL: rollback succeeded while pinned\n");
+        ok = false;
+    }
+    if (DeferredPublicationTestAccess::deferredRollbackCountForTest (e) != 1)
+    {
+        std::fprintf (stderr, "[C-C] FAIL: rollback was not deferred (count=%u)\n",
+                      (unsigned) DeferredPublicationTestAccess::deferredRollbackCountForTest (e));
+        ok = false;
+    }
+    if (DeferredPublicationTestAccess::deferredRollbackGenerationForTest (e, handle.slot)
+        != handle.generation)
+    {
+        std::fprintf (stderr, "[C-C] FAIL: deferred marker does not carry the generation\n");
+        ok = false;
+    }
+
+    // 2) pin 保持中の shutdown drain。retry は触らない（C-C-5）。
+    RollbackRetryObservation obs;
+    DeferredPublicationTestAccess::setRollbackRetryObserverForTest (e, &rollbackRetryObserver, &obs);
+    DeferredPublicationTestAccess::drainDeferredRetireQueuesForTest (e);
+
+    if (DeferredPublicationTestAccess::deferredRollbackCountForTest (e) != 1)
+    {
+        std::fprintf (stderr, "[C-C] FAIL: shutdown drain cleared a pinned deferred slot\n");
+        ok = false;
+    }
+    if (DeferredPublicationTestAccess::deferredRollbackGenerationForTest (e, handle.slot)
+        != handle.generation)
+    {
+        std::fprintf (stderr, "[C-C] FAIL: pinned slot lost its deferred marker\n");
+        ok = false;
+    }
+    // 監査には残存として現れる（リークとして観測され、UAF にはしない）。
+    if (DeferredPublicationTestAccess::deferredRollbackResidentForTest (e) != 1)
+    {
+        std::fprintf (stderr, "[C-C] FAIL: drain audit does not report the resident rollback\n");
+        ok = false;
+    }
+    if (obs.calls.load (std::memory_order_acquire) == 0)
+    {
+        std::fprintf (stderr, "[C-C] FAIL: shutdown drain did not reach the rollback retry\n");
+        ok = false;
+    }
+    if (obs.lastGeneration.load (std::memory_order_acquire) != handle.generation)
+    {
+        std::fprintf (stderr, "[C-C] FAIL: retry observed generation %llu, expected %llu\n",
+                      (unsigned long long) obs.lastGeneration.load (std::memory_order_acquire),
+                      (unsigned long long) handle.generation);
+        ok = false;
+    }
+
+    // 3) pin を解放して再試行。1 回だけ終端する。
+    pin = convo::isr::DSPHandlePin {};
+
+    // 終端はこの呼出しでも、別の retry（engine 自身の tick）でもよい。
+    //   契約は「1 回だけ終端され、marker が消える」という終端状態である。
+    //   sleep は使わない（タイミング調整ではなく、冪等な再試行の有界反復で収束させる）。
+    std::size_t destroyed = 0;
+    for (int attempt = 0; attempt < 64; ++attempt)
+    {
+        const auto now = DeferredPublicationTestAccess::retryDeferredRollbackForTest (e);
+        destroyed += now;
+        if (now > 1)
+        {
+            std::fprintf (stderr, "[C-C] FAIL: retry destroyed %llu slot(s) in one pass\n",
+                          (unsigned long long) now);
+            ok = false;
+        }
+        if (DeferredPublicationTestAccess::deferredRollbackCountForTest (e) == 0)
+            break;
+    }
+    if (destroyed > 1)
+    {
+        std::fprintf (stderr, "[C-C] FAIL: retry destroyed %llu slot(s) in total (double destroy)\n",
+                      (unsigned long long) destroyed);
+        ok = false;
+    }
+    if (DeferredPublicationTestAccess::deferredRollbackCountForTest (e) != 0)
+    {
+        std::fprintf (stderr, "[C-C] FAIL: deferred marker survived the successful retry\n");
+        ok = false;
+    }
+    if (DeferredPublicationTestAccess::deferredRollbackResidentForTest (e) != 0)
+    {
+        std::fprintf (stderr, "[C-C] FAIL: drain audit still reports a resident rollback\n");
+        ok = false;
+    }
+
+    // 二重 push が無いこと: 返却された slot が generation+1 で 1 回だけ再確保できる。
+    //   （free list は LIFO なので通常は次の 1 回で返るが、engine 側の返却と
+    //     順序が前後し得るため、F2 と同じく有界探索で確認する。）
+    {
         constexpr int kReuseProbeLimit = 64;
         bool found = false;
-        unsigned observed[kReuseProbeLimit] = {};
-        int observedCount = 0;
-        // Extras are retired AFTER the search: retiring inside the loop would push the just
-        // popped slot back on top of the LIFO free list and the search would never advance.
         AudioEngine::DSPCore* extras[kReuseProbeLimit] = {};
         int extraCount = 0;
+        convo::isr::DSPHandle observedHandles[kReuseProbeLimit] {};
 
         for (int i = 0; i < kReuseProbeLimit && !found; ++i)
         {
-            auto reused = convo::aligned_make_unique<AudioEngine::DSPCore>();
-            auto* reusedRaw = reused.release();
-            const auto reusedHandle = e.registerDSPHandleForRuntime(reusedRaw);
-            if (reusedHandle.isNull())
+            auto again = convo::aligned_make_unique<AudioEngine::DSPCore>();
+            auto* againRaw = again.release();
+            const auto againHandle = e.registerDSPHandleForRuntime (againRaw);
+            if (againHandle.isNull())
             {
-                DeferredPublicationTestAccess::destroyCoreNodeWithoutRetire(reusedRaw);
+                DeferredPublicationTestAccess::destroyCoreNodeWithoutRetire (againRaw);
                 break;
             }
-
-            observed[observedCount++] = (unsigned)reusedHandle.slot;
-            extras[extraCount++] = reusedRaw;
-
-            if (reusedHandle.slot == handle.slot)
+            observedHandles[extraCount] = againHandle;
+            extras[extraCount++] = againRaw;
+            if (againHandle.slot == handle.slot)
             {
-                if (reusedHandle.generation != handle.generation + 1)
+                if (againHandle.generation != handle.generation + 1)
                 {
-                    std::fprintf(stderr,
-                                 "[F2] FAIL: slot %u reusable but generation %llu != %llu\n",
-                                 (unsigned)handle.slot,
-                                 (unsigned long long)reusedHandle.generation,
-                                 (unsigned long long)(handle.generation + 1));
+                    std::fprintf (stderr,
+                                  "[C-C] FAIL: slot %u reused with gen %llu (expected %llu)\n",
+                                  (unsigned) againHandle.slot,
+                                  (unsigned long long) againHandle.generation,
+                                  (unsigned long long) (handle.generation + 1));
                     ok = false;
                 }
                 found = true;
             }
         }
 
+        // 後始末: 探索で確保した分は rollback して返し、実体も解放する。
         for (int i = 0; i < extraCount; ++i)
         {
-            DSPLifetimeManager mgr(e);
-            mgr.retire(extras[i]);
+            DeferredPublicationTestAccess::eraseHandleMapForTest (e, observedHandles[i]);
+            (void) DeferredPublicationTestAccess::rollbackRegistrationForTest (e, observedHandles[i]);
+            DeferredPublicationTestAccess::destroyCoreNodeWithoutRetire (extras[i]);
+            extras[i] = nullptr;
         }
-        e.tryReclaimResources();
+        (void) DeferredPublicationTestAccess::retryDeferredRollbackForTest (e);
 
         if (!found)
         {
-            std::fprintf(stderr,
-                         "[F2] FAIL: slot %u was not reusable within %d registrations (observed:",
-                         (unsigned)handle.slot, kReuseProbeLimit);
-            for (int i = 0; i < observedCount; ++i)
-                std::fprintf(stderr, " %u", observed[i]);
-            std::fprintf(stderr, ")\n");
+            std::fprintf (stderr, "[C-C] FAIL: slot %u was not reusable within %d registrations\n",
+                          (unsigned) handle.slot, kReuseProbeLimit);
             ok = false;
         }
     }
 
-    // ★ F2 hardening: release the probe registered inside the pinned scope. The result is
-    //   asserted (previously discarded), which is what masked the ordering assumption.
-    if (probeRawPtr != nullptr)
+    // 4) 元の core は rollback 済み（instance は既に null）。
+    //    rollbackDSPHandleRegistration は成功時に台帳を消すが、retryDeferredRollbackForTest は
+    //    runtime を直接叩くため台帳が残る。テストの後始末として明示的に外す
+    //    （最初の rollback が deferred だった間は、消してはいけないので残っていた）。
+    DeferredPublicationTestAccess::eraseHandleMapForTest (e, handle);
+    DeferredPublicationTestAccess::destroyCoreNodeWithoutRetire (raw);
+    DeferredPublicationTestAccess::setRollbackRetryObserverForTest (e, nullptr, nullptr);
+
+    std::printf ("[C-C] deferred rollback shutdown retry: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+//==============================================================================
+// ★ C-C (2026-12-04) 追加: releaseResources の最終 retry を直接通す。
+//
+//   `checkCCDeferredRollbackShutdownRetry` は production の関数
+//   （drainDeferredRetireQueues / retryDeferredRollbackDestroy）を個別に駆動する。
+//   本テストは **terminal shutdown（releaseResources）そのもの** を通し、
+//   releaseResources 内の最終 retry ブロック（[C_C_ROLLBACK_SHUTDOWN]）が
+//   実際に rollback deferred を回収することを確認する。
+//
+//   構成:
+//     1. harness を起動し、DSPCore を登録して pin を保持したまま rollback する
+//        （marker = G が残る）。
+//     2. harness.stop() を呼ぶ（requestTerminalRelease → releaseResources）。
+//        releaseResources の最終 retry が marker を見て G を終端する。
+//     3. 終了後、marker が 0 であること・resolved instance が消えていることを確認。
+//   これは「shutdown retry の engine-level テスト」と
+//   「releaseResources 内の最終 retry 呼び出しを直接通すテスト」を区別して記録するため。
+//==============================================================================
+static bool checkCCReleaseResourcesFinalRetry()
+{
+    AudioEngineHarness harness;
+    if (!harness.start (48000.0, 512))
     {
-        if (!probeHandle.isNull())
+        std::fprintf (stderr, "[C-C-R] harness start failed\n");
+        return false;
+    }
+
+    AudioEngine& e = harness.engine();
+    bool ok = true;
+
+    auto core = convo::aligned_make_unique<AudioEngine::DSPCore>();
+    auto* raw = core.release();
+    const auto handle = e.registerDSPHandleForRuntime (raw);
+    if (handle.isNull())
+    {
+        std::fprintf (stderr, "[C-C-R] registration failed\n");
+        DeferredPublicationTestAccess::destroyCoreNodeWithoutRetire (raw);
+        harness.stop();
+        return false;
+    }
+
+    // pin 保持のまま rollback し、deferred marker(G) を作る。
+    {
+        convo::isr::DSPHandlePin pin = e.tryPinDSPHandle (handle);
+        if (!static_cast<bool> (pin))
         {
-            DeferredPublicationTestAccess::quarantineSlotForTest(e, probeHandle.slot);
-            const bool destroyedNow = DeferredPublicationTestAccess::destroyQuarantineSlotForTest(
-                e, probeHandle.slot, 0);
-            if (!destroyedNow)
-            {
-                // Not pinned here: only reachable while the slot is still the active/fading
-                // handle. The engine retry reclaims it; record the fact instead of ignoring it.
-                std::fprintf(stderr,
-                             "[F2] NOTE: probe slot %u not reclaimable yet (active/fading);"
-                             " left to the engine retry\n",
-                             (unsigned)probeHandle.slot);
-            }
+            std::fprintf (stderr, "[C-C-R] could not pin\n");
+            DeferredPublicationTestAccess::eraseHandleMapForTest (e, handle);
+            DeferredPublicationTestAccess::destroyCoreNodeWithoutRetire (raw);
+            harness.stop();
+            return false;
         }
-        DeferredPublicationTestAccess::destroyCoreNodeWithoutRetire(probeRawPtr);
-        probeRawPtr = nullptr;
+        if (DeferredPublicationTestAccess::rollbackRegistrationForTest (e, handle))
+        {
+            std::fprintf (stderr, "[C-C-R] rollback succeeded while pinned\n");
+            ok = false;
+        }
+        // pin はここで解放する（releaseResources の時点で pin 残存を作らない）。
     }
 
+    if (DeferredPublicationTestAccess::deferredRollbackGenerationForTest (e, handle.slot)
+        != handle.generation)
     {
-        DSPLifetimeManager mgr(e);
-        mgr.retire(otherRaw);
-        e.tryReclaimResources();
+        std::fprintf (stderr, "[C-C-R] FAIL: deferred marker missing before shutdown\n");
+        ok = false;
     }
 
+    // terminal shutdown。releaseResources の最終 retry がここで走る。
     harness.stop();
-    std::printf("[F2] quarantine destroy honours pins: %s\n", ok ? "PASS" : "FAIL");
+
+    // 最終 retry が回収していれば marker は 0、instance も解決不能。
+    if (DeferredPublicationTestAccess::deferredRollbackCountForTest (e) != 0)
+    {
+        std::fprintf (stderr,
+                      "[C-C-R] FAIL: releaseResources left %u deferred rollback(s)\n",
+                      (unsigned) DeferredPublicationTestAccess::deferredRollbackCountForTest (e));
+        ok = false;
+    }
+    if (DeferredPublicationTestAccess::deferredRollbackGenerationForTest (e, handle.slot) != 0)
+    {
+        std::fprintf (stderr, "[C-C-R] FAIL: stale deferred marker survived shutdown\n");
+        ok = false;
+    }
+    const auto resolved = e.dspHandleRuntime().resolve (handle);
+    if (resolved.valid && resolved.instance != nullptr)
+    {
+        std::fprintf (stderr, "[C-C-R] FAIL: instance still resolvable after shutdown\n");
+        ok = false;
+    }
+
+    DeferredPublicationTestAccess::eraseHandleMapForTest (e, handle);
+    DeferredPublicationTestAccess::destroyCoreNodeWithoutRetire (raw);
+
+    std::printf ("[C-C-R] releaseResources final rollback retry: %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -2243,6 +2587,33 @@ static bool checkGReclaimNormalUsesRetireEpoch()
     return ok;
 }
 } // namespace
+
+//==============================================================================
+// ★ F2 変異試験用の限定入口 (2026-12-07)。F2 だけを実行して終了コードで結果を返す。
+//
+//   ★ ここは無名名前空間の **外** に置く。checkF2QuarantineDestroyHonoursPins() は
+//     無名名前空間の内側（内部リンケージ）にあるため、main から呼べる外部リンケージの
+//     入口が別に必要になる。製品バイナリには存在しない（テスト用 TU の定義）。
+//   宣言は PublishPipelineIntegrationTests.cpp にある。
+int runF2QuarantineDestroyOnlyForTest()
+{
+    // ★ プロセス終了時の CRT 後始末で落ちる問題への対処（実測: 20 回中 4〜5 回、
+    //   ucrtbase!common_exit → ntdll!RtlpWakeByAddress で 0xC0000005）。
+    //   原因はこの限定入口が「エンジンを一度も起動しないプロセス」として終了することにあり、
+    //   既定スイート（必ず AudioEngineHarness::start() を通る）とは静的破棄の順序が変わる。
+    //   通常経路と同じ初期化・終了順を踏むため、MKLRealTime::setup() を呼び、
+    //   空の harness を 1 回 start/stop する。
+    //   検査対象（F2）は engine を使わないため、結果には影響しない。
+    MKLRealTime::setup();
+    {
+        AudioEngineHarness lifecycleAlign;
+        if (lifecycleAlign.start(48000.0, 512))
+            lifecycleAlign.stop();
+    }
+    const bool ok = checkF2QuarantineDestroyHonoursPins();
+    return ok ? 0 : 1;
+}
+
 
 
 // ============================================================================
@@ -5320,6 +5691,16 @@ int runV11EngineRetireProtectionTests()
     if (!checkF2QuarantineDestroyHonoursPins())
     {
         std::fprintf(stderr, "FAIL: checkF2QuarantineDestroyHonoursPins (F2)\n");
+        hdOk = false;
+    }
+    if (!checkCCDeferredRollbackShutdownRetry())
+    {
+        std::fprintf(stderr, "FAIL: checkCCDeferredRollbackShutdownRetry (C-C)\n");
+        hdOk = false;
+    }
+    if (!checkCCReleaseResourcesFinalRetry())
+    {
+        std::fprintf(stderr, "FAIL: checkCCReleaseResourcesFinalRetry (C-C-R)\n");
         hdOk = false;
     }
     if (!checkGReclaimNormalUsesRetireEpoch())

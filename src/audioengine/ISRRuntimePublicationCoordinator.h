@@ -443,12 +443,33 @@ public:
     };
 #pragma warning(pop)
     static constexpr std::size_t kMaxLogicalRecoveryObligations = 32;  // INV-CAP-7
-    // ★ D105-R18: obligation-level retry exhaustion bound. Inherited from the existing
-    //   AudioEngine.RebuildDispatch.cpp:1015 kMaxRecoveryConsecutiveFailures (Builder-local
-    //   spin-prevention). Same value (4) but at the obligation lifetime, surviving
-    //   durable↔transport transitions. Exhaustion routes the obligation to ResolvedFailed
-    //   (the only sanctioned Failed terminal per R17-4).
-    static constexpr std::uint8_t kMaxObligationConsecutiveFailures = 4;
+    // ★ D105-R18 / C09S-7 段階10 J1=A: obligation-level retry exhaustion bound.
+    //   OWNER CONTRACT (段階10, J1=A): 初回 attempt 1 回 + retry 最大 4 回 = 合計 最大 5 attempt。
+    //   5 回目の連続 Failure Signal を裁定した時点で ResolvedFailed。
+    //   K は 2 つの役割を同時に持つ（両方が同じ K でなければ契約が成立しない）:
+    //     (1) postRecoveryFailureSignal の pending saturation 上限
+    //     (2) adjudicateRecoveryFailureSignals の adjudicated + pending 終端判定
+    //   前者が 4 のままだと 5 件目の Signal が受理されず 5 attempt に到達できない
+    //   （これが B 案（裁定条件のみ > K）を採らない理由）。
+    //
+    //   ★ 別ドメインとの分離（混同禁止）:
+    //   AudioEngine.RebuildDispatch.cpp の kMaxRecoveryConsecutiveFailures = 4 は
+    //   Builder-local の retry/spin guard であり、この定数とは別の責務・別のカウンタである。
+    //   Obligation-level K=5 と Builder-local K=4 は独立に維持する（片方を他方に合わせない）。
+    //   Exhaustion は obligation を ResolvedFailed へ送る（R17-4 で唯一認められた Failed 終端）。
+    static constexpr std::uint8_t kMaxObligationConsecutiveFailures = 5;
+
+    // ★ C09S-7 段階10 (設計 §2.8.3 項目 4・§2.8.5 (7)): Failure Signal の CAS 再試行上限。
+    //   数え方は「compare_exchange_strong の総試行回数」（成功 1 回 + 失敗 n 回）である。
+    //   ★ 失敗回数だけを数えると上限が 1 回緩む（成功を含めないため）。
+    //   上限に達したら signal を捨て、recoveryFailureSignalCasExhaustedCount_ を 1 増やす。
+    //   捨てても安全である理由: signal は「失われても次の失敗で再発行される観測値」であり、
+    //   obligation の終端判定は adjudicate の累積（adjudicated + pending）で決まる。
+    //   signal を 1 つ失うと budget の進行が 1 遅れる方向（retry が 1 回増える）であり、
+    //   早期終端（危険側）には働かない。
+    //   ★ kMaxObligationConsecutiveFailures とは別の定数である（K は予算、これは CAS の
+    //     有界性）。2 つを混同しない。
+    static constexpr std::uint32_t kMaxRecoverySignalCasRetries = 8;
 
     // ── ★ D105-R5-8: Coordinator-owned Recovery Admission Table (logical obligation accounting) ──
     //   Enforces liveLogicalRecoveryObligationCount ≤ 32 (INV-X1-7 / INV-CAP-7). Distinct from the
@@ -713,6 +734,18 @@ public:
         }
         [[nodiscard]] std::uint64_t recoveryFailureSignalDroppedInvalidCount() const noexcept {
             return convo::consumeAtomic(recoveryFailureSignalDroppedInvalidCount_, std::memory_order_acquire);
+        }
+        // ★ 段階10 (設計 §2.8.3 項目 4): CAS 上限に達して捨てた signal の数。
+        [[nodiscard]] std::uint64_t recoveryFailureSignalCasExhaustedCount() const noexcept {
+            return convo::consumeAtomic(recoveryFailureSignalCasExhaustedCount_, std::memory_order_acquire);
+        }
+        // ★ 段階10 の C7 用 seam（テスト専用）: CAS 上限を実行時に下げる。
+        //   製品経路では既定値（kMaxRecoverySignalCasRetries）のまま使う。
+        //   0 を渡すと既定値へ戻す。
+        void setRecoverySignalCasBudgetForTest(std::uint32_t budget) noexcept {
+            convo::publishAtomic(recoverySignalCasBudgetForTest_,
+                                 budget == 0 ? kMaxRecoverySignalCasRetries : budget,
+                                 std::memory_order_release);
         }
 
 
@@ -1221,6 +1254,8 @@ private:
                                                                                //   (only sanctioned path to ResolvedFailed)
     // ★ D152 §9: T3c signal-transport telemetry (reason-classified drops; observability only —
     //   never an ownership decision input; coordinator-owned, NOT slot state — G-4.3-R 区別維持).
+    std::atomic<std::uint64_t> recoveryFailureSignalCasExhaustedCount_{0};    // CAS budget reached (段階10)
+    std::atomic<std::uint32_t> recoverySignalCasBudgetForTest_{kMaxRecoverySignalCasRetries};
     std::atomic<std::uint64_t> recoveryFailureSignalSaturatedCount_{0};       // pending >= K no-op (T1)
     std::atomic<std::uint64_t> recoveryFailureSignalDroppedStaleCount_{0};    // id mismatch: unknown / post-reuse (T1)
     std::atomic<std::uint64_t> recoveryFailureSignalDroppedTerminalCount_{0}; // state != Live (T1) + pending zeroed by terminalization (T3)

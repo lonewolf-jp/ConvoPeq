@@ -17,6 +17,8 @@
 
 #include "core/EpochDomain.h"
 #include "core/DrainCapability.h"
+#include "core/RetainedRetireLane.h"
+#include "core/LatencyDisplayNotifier.h"
 
 #include <atomic>
 #include <chrono>
@@ -653,6 +655,419 @@ void testExitCounterRestoredOnEarlyReturns()
     check (domain->activeReaderCount() == 0u, "early: activity stays 0 after underflow");
 }
 
+//==============================================================================
+// ★ P0-7 残存課題 (C-09 A): enqueue 失敗時の所有権保持（RetainedRetireLane）
+//==============================================================================
+struct LaneNode
+{
+    LaneNode* laneNext = nullptr;
+};
+
+void testRetainedRetireLaneOwnership()
+{
+    convo::RetainedRetireLane<LaneNode> lane;
+
+    LaneNode first;
+    LaneNode second;
+    int transferred = 0;
+    bool reject = true;
+
+    auto enqueue = [&] (LaneNode*) noexcept -> bool
+    {
+        if (reject)
+            return false;
+        ++transferred;
+        return true;
+    };
+
+    // QueueFull: false の後も所有権はレーンに残る。
+    check (! lane.offer (&first, enqueue), "lane: failed enqueue must be reported");
+    check (lane.size() == 1, "lane: failed enqueue keeps ownership");
+    check (transferred == 0, "lane: failed enqueue must not transfer");
+
+    // 再試行で成功: 転送は 1 回だけ、レーンは空になる（二重登録なし）。
+    reject = false;
+    lane.flush (enqueue);
+    check (lane.size() == 0, "lane: successful retry empties the lane");
+    check (transferred == 1, "lane: successful retry transfers exactly once");
+
+    // Shutdown: 再試行が成功しない場合は releaseAll で 1 回だけ解放する。
+    reject = true;
+    check (! lane.offer (&second, enqueue), "lane: shutdown path keeps ownership");
+    check (lane.size() == 1, "lane: shutdown path retains the node");
+
+    int deleted = 0;
+    lane.releaseAll ([&] (LaneNode*) noexcept { ++deleted; });
+    check (deleted == 1, "lane: releaseAll frees exactly once");
+    check (lane.size() == 0, "lane: releaseAll empties the lane");
+}
+
+//==============================================================================
+// ★ P0-7 残存課題 (C-09 A): Reader が存在する間は解放しない。
+//   fake enqueue が失敗 → lane 保持 → retry で EpochDomain へ移送 →
+//   Reader 退出まで tryReclaim が解放しないことを実測する。
+//==============================================================================
+void testRetainedLaneRespectsReaderGrace()
+{
+    auto domain = std::make_unique<convo::EpochDomain> (convo::RetireDomainId::Unknown);
+    const int idx = domain->registerReaderThread ("lane-grace");
+    check (idx >= 0, "lane-grace: registration");
+    if (idx < 0)
+        return;
+
+    static std::atomic<int> deletes { 0 };
+    static LaneNode sentinel;
+    deletes.store (0, std::memory_order_relaxed);
+    auto deleter = [] (void*) noexcept { deletes.fetch_add (1, std::memory_order_relaxed); };
+
+    convo::RetainedRetireLane<LaneNode> lane;
+    bool rejectOnce = true;
+    bool enqueued = false;
+
+    auto enqueue = [&] (LaneNode* node) noexcept -> bool
+    {
+        if (rejectOnce)
+        {
+            rejectOnce = false;
+            return false;   // QueueFull
+        }
+        enqueued = domain->enqueueRetire (node, deleter, domain->currentEpoch());
+        return enqueued;
+    };
+
+    check (! lane.offer (&sentinel, enqueue), "lane-grace: first enqueue is rejected");
+    check (lane.size() == 1, "lane-grace: rejected node retained");
+
+    domain->enterReader (idx);
+    lane.flush (enqueue);
+    check (enqueued, "lane-grace: retry transfers to the epoch domain");
+    check (lane.size() == 0, "lane-grace: retry empties the lane");
+
+    (void) domain->publishEpoch();
+    domain->tryReclaim();
+    check (deletes.load (std::memory_order_relaxed) == 0,
+           "lane-grace: active reader blocks reclaim of the retried snapshot");
+
+    domain->exitReader (idx);
+    domain->tryReclaim();
+    check (deletes.load (std::memory_order_relaxed) == 1,
+           "lane-grace: reclaim happens after the reader exits");
+}
+
+//==============================================================================
+// ★ P0-7 残存課題 (C-09 B/C): UI 通知 lost update の決定的 interleaving。
+//==============================================================================
+struct RequestHookContext
+{
+    convo::LatencyDisplayNotifier* notifier;
+    int value;
+    int* scheduled;
+};
+
+void requestFromHook (void* raw)
+{
+    auto* ctx = static_cast<RequestHookContext*> (raw);
+    if (ctx->notifier->request (ctx->value) != convo::LatencyDisplayNotifier::kNoTicket)
+        ++(*ctx->scheduled);
+}
+
+struct MultiRequestHookContext
+{
+    convo::LatencyDisplayNotifier* notifier;
+    const int* values;
+    int count;
+    int scheduled;
+};
+
+void multiRequestFromHook (void* raw)
+{
+    auto* ctx = static_cast<MultiRequestHookContext*> (raw);
+    for (int i = 0; i < ctx->count; ++i)
+    {
+        if (ctx->notifier->request (ctx->values[i]) != convo::LatencyDisplayNotifier::kNoTicket)
+            ++ctx->scheduled;
+    }
+}
+
+void testLatencyDisplayNotifier()
+{
+    using Notifier = convo::LatencyDisplayNotifier;
+    Notifier notifier;
+
+    // 1) 通知予約中の更新（従来の lost update そのもの）。
+    auto t1 = notifier.request (100);
+    check (t1 != Notifier::kNoTicket, "notify: first request schedules");
+    check (notifier.request (200) == Notifier::kNoTicket,
+           "notify: second request coalesces into the pending callback");
+    check (notifier.complete(), "notify: callback reports a change");
+    check (notifier.lastNotified() == 200, "notify: callback notifies the latest value (200, not 100)");
+    check (! notifier.pending(), "notify: callback releases pending");
+    check (! notifier.complete(), "notify: a second callback is a no-op");
+
+    // 2) 通知実行中の更新（pending 解除の直前）。hook は pending を観測する。
+    int scheduled = 0;
+    auto t2 = notifier.request (300);
+    check (t2 != Notifier::kNoTicket, "notify: request 300 schedules");
+    RequestHookContext during { &notifier, 350, &scheduled };
+    check (notifier.complete (requestFromHook, nullptr, &during), "notify: update during completion is notified");
+    check (notifier.lastNotified() == 350, "notify: update during completion wins");
+    check (scheduled == 0, "notify: update during completion does not schedule a second callback");
+    check (! notifier.pending(), "notify: completion clears pending after the interleaving");
+
+    // 3) pending 解除直後の更新。hook は予約に成功する。
+    scheduled = 0;
+    auto t3 = notifier.request (400);
+    check (t3 != Notifier::kNoTicket, "notify: request 400 schedules");
+    RequestHookContext afterRelease { &notifier, 450, &scheduled };
+    check (notifier.complete (nullptr, requestFromHook, &afterRelease), "notify: post-release update is notified");
+    check (notifier.lastNotified() == 450, "notify: post-release update wins");
+    check (scheduled == 1, "notify: post-release update schedules the next callback");
+    check (notifier.pending(), "notify: next callback is pending");
+    check (! notifier.complete(), "notify: next callback sees no further change");
+    check (! notifier.pending(), "notify: next callback clears pending");
+
+    // 4) 連続する複数回の更新。最終値だけが通知される。
+    const int values[] = { 500, 600, 700 };
+    MultiRequestHookContext multi { &notifier, values, 3, 0 };
+    check (notifier.request (460) != Notifier::kNoTicket, "notify: request before consecutive updates");
+    check (notifier.complete (multiRequestFromHook, nullptr, &multi),
+           "notify: consecutive updates are notified");
+    check (notifier.lastNotified() == 700, "notify: final value of the burst is notified");
+    check (multi.scheduled == 0, "notify: burst stays inside the pending callback");
+    check (! notifier.pending(), "notify: burst leaves pending clear");
+
+    // 5) ★ lost update の筋書き: A 予約成功 → callAsync 失敗 → B が total2 を書いて
+    //    予約失敗 → A が cancel。cancel が total2 の予約責任を引き受ける。
+    auto t5 = notifier.request (800);
+    check (t5 != Notifier::kNoTicket, "notify: request before cancel");
+    check (notifier.request (850) == Notifier::kNoTicket, "notify: B coalesces while A's reservation is pending");
+    auto reacquired = notifier.cancelPending (t5);
+    check (reacquired != Notifier::kNoTicket, "notify: cancel re-acquires the reservation for the lost update (total2)");
+    check (notifier.pending(), "notify: cancel leaves exactly one reservation pending");
+    check (notifier.complete(), "notify: re-acquired reservation notifies total2");
+    check (notifier.lastNotified() == 850, "notify: total2 is not lost");
+    check (! notifier.pending(), "notify: pending is clear after the re-acquired notification");
+
+    // 6) 自分の予約ではない ticket の cancel は無効（他者の予約を解放しない）。
+    auto t6a = notifier.request (900);
+    check (t6a != Notifier::kNoTicket, "notify: request 900 schedules");
+    auto t6b = notifier.request (950);
+    check (t6b == Notifier::kNoTicket, "notify: second request coalesces");
+    check (notifier.cancelPending (t6a + 100) == Notifier::kNoTicket,
+           "notify: cancel with a foreign ticket is a no-op");
+    check (notifier.pending(), "notify: foreign cancel keeps the reservation");
+    check (notifier.complete(), "notify: original reservation still notifies");
+    check (notifier.lastNotified() == 950, "notify: latest value is notified");
+
+    // 7) abandon は未通知を畳み、pending を残さない。
+    check (notifier.request (1000) != Notifier::kNoTicket, "notify: request before abandon");
+    notifier.abandonNotifications();
+    check (! notifier.pending(), "notify: abandon clears pending");
+    check (notifier.lastNotified() == 1000, "notify: abandon folds the latest into last notified");
+    check (notifier.request (1000) == Notifier::kNoTicket, "notify: nothing to notify after abandon");
+    check (notifier.request (1100) != Notifier::kNoTicket, "notify: request after abandon schedules again");
+    check (notifier.complete(), "notify: request after abandon notifies");
+    check (notifier.lastNotified() == 1100, "notify: post-abandon value is notified");
+
+    // 8) callAsync が連続失敗した相当: cancel → 再取得 → さらに cancel → 再取得…
+    //    最後は abandon で終端する（pending も未通知も残さない）。
+    auto t8 = notifier.request (1200);
+    check (t8 != Notifier::kNoTicket, "notify: request for retry loop");
+    auto r1 = notifier.cancelPending (t8);
+    check (r1 != Notifier::kNoTicket, "notify: first cancel re-acquires");
+    auto r2 = notifier.cancelPending (r1);
+    check (r2 != Notifier::kNoTicket, "notify: second cancel re-acquires again");
+    notifier.abandonNotifications();
+    check (! notifier.pending(), "notify: abandon terminates the retry loop");
+    check (notifier.lastNotified() == 1200,
+           "notify: abandon folds the retry-loop value into last notified");
+    check (notifier.request (1300) != Notifier::kNoTicket,
+           "notify: the state machine accepts a new request after the terminal state");
+    check (notifier.complete(), "notify: post-terminal request notifies");
+    check (notifier.lastNotified() == 1300, "notify: post-terminal value is notified");
+}
+
+// ★ C-09 追加調査: lastNotified_ の memory order — A → B → A の値遷移。
+//   「通知済みの値に戻る」場合に通知を省いてよいかを状態機械レベルで固定する。
+//   ここでは単一スレッドで契約を検査する（relaxed の stale 読みは
+//   プラットフォーム非依存に決定的再現できないため、§5 の分析で別途扱う）。
+void testLastNotifiedValueTransitions()
+{
+    using Notifier = convo::LatencyDisplayNotifier;
+    Notifier n;
+
+    // A → B → A: 通知済みの A に戻ったら、その時点で「A を表示している」ので通知不要。
+    check (n.request (100) != Notifier::kNoTicket, "A-B-A: schedule A");
+    check (n.complete(), "A-B-A: A is notified");
+    check (n.lastNotified() == 100, "A-B-A: lastNotified=A");
+    check (n.request (200) != Notifier::kNoTicket, "A-B-A: schedule B");
+    check (n.request (100) == Notifier::kNoTicket,
+           "A-B-A: returning to the already-notified value coalesces");
+    check (! n.complete(), "A-B-A: the pending callback sees no change (latest==lastNotified)");
+    check (n.lastNotified() == 100, "A-B-A: lastNotified stays A");
+    check (! n.pending(), "A-B-A: no reservation is left orphaned");
+
+    // A → B → A → C: 最後に C が来たら通知される（抑制が続かない）。
+    check (n.request (200) != Notifier::kNoTicket, "A-B-A-C: schedule B");
+    check (n.request (100) == Notifier::kNoTicket, "A-B-A-C: A coalesces");
+    check (! n.complete(), "A-B-A-C: nothing changed");
+    check (n.request (300) != Notifier::kNoTicket, "A-B-A-C: C schedules a new callback");
+    check (n.complete(), "A-B-A-C: C is notified");
+    check (n.lastNotified() == 300, "A-B-A-C: lastNotified=C");
+
+    // 0 と負値の境界（未通知の初期値 -1 と衝突しない）。
+    Notifier n2;
+    check (n2.request (0) != Notifier::kNoTicket, "value-0: initial request schedules");
+    check (n2.complete(), "value-0: 0 is notified");
+    check (n2.lastNotified() == 0, "value-0: lastNotified=0");
+    check (n2.request (0) == Notifier::kNoTicket, "value-0: repeat 0 coalesces");
+    check (n2.request (-1) != Notifier::kNoTicket, "value-0: -1 differs from 0");
+    check (n2.complete(), "value-0: -1 is notified");
+    check (n2.lastNotified() == -1, "value-0: lastNotified=-1");
+}
+
+// ★ C-09 追加残存課題: owner lease。callback と destructor の競合を決定的に作る。
+struct OwnerProbe
+{
+    int touched = 0;
+};
+
+void testOwnerLeaseQuiescesCallbacks()
+{
+    convo::LatencyUiState<OwnerProbe> state;
+    OwnerProbe owner;
+
+    // 1) attach 前は callback が owner に触れない。
+    bool ran = state.consumeIfAttached ([](OwnerProbe*, convo::LatencyDisplayNotifier&) noexcept {});
+    check (! ran, "lease: callback before attach is a no-op");
+
+    state.attachOwner (&owner);
+    check (state.attached(), "lease: attached after attachOwner");
+
+    // 2) attach 中の callback は owner を触れる。
+    ran = state.consumeIfAttached ([](OwnerProbe* o, convo::LatencyDisplayNotifier&) noexcept { ++o->touched; });
+    check (ran, "lease: callback runs while attached");
+    check (owner.touched == 1, "lease: callback touched the owner exactly once");
+
+    // 3) detach 後は callback が owner に触れない（destructor 後の実行を模擬）。
+    state.detachOwner();
+    check (! state.attached(), "lease: detached after detachOwner");
+    ran = state.consumeIfAttached ([](OwnerProbe* o, convo::LatencyDisplayNotifier&) noexcept { ++o->touched; });
+    check (! ran, "lease: callback after detach is a no-op");
+    check (owner.touched == 1, "lease: callback after detach does not touch the owner");
+
+    // 4) 登録済み callback が detach と競合する: 別スレッドで callback を走らせ、
+    //    detach がその完了を待つ（owner の破棄と競合しない）ことを確認する。
+    state.attachOwner (&owner);
+    std::atomic<bool> entered { false };
+    std::atomic<bool> finished { false };
+
+    std::thread worker ([&]
+    {
+        (void) state.consumeIfAttached ([&](OwnerProbe* o, convo::LatencyDisplayNotifier&) noexcept
+        {
+            entered.store (true, std::memory_order_release);
+            // detach が待つことを観測するための短い保持。
+            while (! finished.load (std::memory_order_acquire))
+                std::this_thread::yield();
+            ++o->touched;
+        });
+    });
+
+    while (! entered.load (std::memory_order_acquire))
+        std::this_thread::yield();
+
+    // detach は worker の critical section が終わるまで戻らないはず。
+    std::atomic<bool> detached { false };
+    std::thread detacher ([&]
+    {
+        state.detachOwner();
+        detached.store (true, std::memory_order_release);
+    });
+
+    // detach がまだ戻っていないことを確認（owner が生存している間は戻らない）。
+    std::this_thread::yield();
+    check (! detached.load (std::memory_order_acquire),
+           "lease: detach waits for the running callback");
+
+    finished.store (true, std::memory_order_release);
+    worker.join();
+    detacher.join();
+
+    check (detached.load (std::memory_order_acquire), "lease: detach completes after the callback");
+    check (owner.touched == 2, "lease: the racing callback completed exactly once before detach returned");
+    check (! state.consumeIfAttached ([](OwnerProbe*, convo::LatencyDisplayNotifier&) noexcept {}),
+           "lease: no callback runs after the destructor-side detach");
+}
+
+// ★ C-09 追加残存課題: cancel/request の同時実行パターン。
+//   「未通知の latest が存在する限り、通知予約または明示的な終端が存在する」を
+//   複数順序で検査する。
+void testCancelRequestInterleavings()
+{
+    using Notifier = convo::LatencyDisplayNotifier;
+
+    for (int pattern = 0; pattern < 4; ++pattern)
+    {
+        Notifier notifier;
+
+        if (pattern == 0)
+        {
+            // A 予約 → B 更新（予約失敗）→ A cancel（責任引受）→ consumer。
+            const auto t1 = notifier.request (10);
+            check (t1 != Notifier::kNoTicket, "interleave 0: A schedules");
+            check (notifier.request (20) == Notifier::kNoTicket, "interleave 0: B coalesces");
+            const auto t2 = notifier.cancelPending (t1);
+            check (t2 != Notifier::kNoTicket, "interleave 0: cancel re-acquires for B");
+            check (notifier.complete(), "interleave 0: consumer notifies");
+            check (notifier.lastNotified() == 20, "interleave 0: B's value survives");
+        }
+        else if (pattern == 1)
+        {
+            // A 予約 → A cancel（未通知 10 の責任を引き受ける）→ consumer。
+            // 2 回目の cancel は完了済み ticket なので無効。
+            const auto t1 = notifier.request (10);
+            check (t1 != Notifier::kNoTicket, "interleave 1: A schedules");
+            const auto t2 = notifier.cancelPending (t1);
+            check (t2 != Notifier::kNoTicket, "interleave 1: cancel re-acquires the un-notified value");
+            check (notifier.cancelPending (t2) != Notifier::kNoTicket,
+                   "interleave 1: cancelling the re-acquired reservation re-acquires again");
+            const auto t3 = notifier.pendingTicket();
+            check (notifier.complete(), "interleave 1: consumer notifies the pending value");
+            check (notifier.lastNotified() == 10, "interleave 1: A's value survives");
+            check (notifier.cancelPending (t3) == Notifier::kNoTicket,
+                   "interleave 1: a ticket from a finished callback is stale");
+        }
+        else if (pattern == 2)
+        {
+            // 予約なしの cancel（他人の ticket / 完了済み ticket）→ B 更新（成功）。
+            check (notifier.cancelPending (999) == Notifier::kNoTicket,
+                   "interleave 2: a stray ticket is a no-op");
+            check (! notifier.pending(), "interleave 2: stray cancel creates no reservation");
+            const auto t = notifier.request (40);
+            check (t != Notifier::kNoTicket, "interleave 2: B schedules");
+            check (notifier.complete(), "interleave 2: consumer notifies");
+            check (notifier.lastNotified() == 40, "interleave 2: B's value survives");
+        }
+        else
+        {
+            // A 予約 → A cancel（責任引受）→ B 更新（予約失敗）→ consumer。
+            const auto t1 = notifier.request (10);
+            check (t1 != Notifier::kNoTicket, "interleave 3: A schedules");
+            check (notifier.request (50) == Notifier::kNoTicket, "interleave 3: B coalesces");
+            const auto t2 = notifier.cancelPending (t1);
+            check (t2 != Notifier::kNoTicket, "interleave 3: cancel re-acquires");
+            check (notifier.request (60) == Notifier::kNoTicket,
+                   "interleave 3: C coalesces into the re-acquired reservation");
+            // 再取得した予約は cancel した側のものなので、consumer 登録は呼出し側の責任。
+            check (notifier.complete(), "interleave 3: consumer notifies");
+            check (notifier.lastNotified() == 60, "interleave 3: the last value survives");
+        }
+
+        check (! notifier.pending(), "interleave leaves no orphan pending");
+    }
+}
+
 int main()
 {
     testPublishGate();
@@ -669,6 +1084,12 @@ int main()
     testRetireDrainExclusion();
     testDrainContract();
     testQuarantine();
+    testRetainedRetireLaneOwnership();
+    testRetainedLaneRespectsReaderGrace();
+    testLatencyDisplayNotifier();
+    testCancelRequestInterleavings();
+    testLastNotifiedValueTransitions();
+    testOwnerLeaseQuiescesCallbacks();
 
     if (g_failures != 0)
     {
@@ -676,6 +1097,8 @@ int main()
         return 1;
     }
 
-    std::printf ("[drain-test] ALL PASS (gate / fence / admission / drain / capability / quarantine)\n");
+    std::printf ("[drain-test] ALL PASS (gate / fence / admission / drain / capability / quarantine"
+                 " / P0-7 lane-ownership / P0-7 reader-grace / P0-7 notifier-lost-update"
+                 " / P0-7 cancel-interleavings / P0-7 owner-lease)\n");
     return 0;
 }

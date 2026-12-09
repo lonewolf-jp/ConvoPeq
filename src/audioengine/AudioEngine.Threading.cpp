@@ -260,7 +260,9 @@ convo::isr::RuntimeDrainAudit AudioEngine::collectDrainAudit() noexcept
             ? m_retireRouter->overflowCount() : 0,
         // ★ Phase2: OverflowRing 滞留数
         .overflowRingResident = worldAuthority_.lifetime().getOverflowRing()
-            ? worldAuthority_.lifetime().getOverflowRing()->residentCount() : 0
+            ? worldAuthority_.lifetime().getOverflowRing()->residentCount() : 0,
+        // ★ C-C: rollback deferred 残存（pin 残留で終端できなかった slot）。監査のみ。
+        .deferredRollbackResident = static_cast<uint64_t>(dspHandleRuntime_.deferredRollbackCount())
     };
 }
 
@@ -548,6 +550,30 @@ void AudioEngine::driveRetireReclaimFromCoordinator() noexcept
 
 void AudioEngine::runCoordinatorPhase() noexcept
 {
+    // ★ C09S-7 段階10 RB-52（設計 §2.10）: フェーズ 1 回の実行時間を測る。
+    //   診断ガードの内側だけに置く。計測は入口と出口の 2 点だけであり、
+    //   early return でもスコープガードで記録する。
+#if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS || defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    struct CoordinatorPhaseTimer {
+        std::chrono::steady_clock::time_point start;
+        std::atomic<std::uint64_t>& maxUs;
+        ~CoordinatorPhaseTimer() {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            std::uint64_t us = elapsed < 1 ? 1u : static_cast<std::uint64_t>(elapsed);
+            std::uint64_t prev = convo::consumeAtomic(maxUs, std::memory_order_acquire);
+            // ★ compareExchangeAtomic は expected を参照で受け取り、失敗時に更新する。
+            //   ループのたびに prev が最新値へ更新される（insert 不要な max の CAS）。
+            std::uint64_t desired = us;
+            while (desired > prev
+                   && !convo::compareExchangeAtomic(maxUs, prev, desired,
+                                                    std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+            }
+        }
+    } phaseTimer { std::chrono::steady_clock::now(), coordinatorPhaseMaxUs_ };
+#endif
+
     // ★ Phase 4B (v3.2.2 §6.3): フェーズ全体の走査主体を記録する。
     //   early return（shutdown / diag budget）でも dtor が呼出し前の値へ戻す。
     const convo::isr::RetireScanThreadScope scanThreadScope { convo::isr::PerEntryScanThread::CoordinatorLoop };

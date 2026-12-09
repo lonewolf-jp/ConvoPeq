@@ -64,6 +64,7 @@ struct CoeffSet {
 #include "EQProcessor.h"
 #include "core/RCUReader.h"
 #include "core/RuntimeReaderContext.h"
+#include "core/OwnerLease.h"
 #include "EQEditProcessor.h"
 #include "PsychoacousticDither.h"
 #include "FixedNoiseShaper.h"
@@ -79,6 +80,12 @@ struct CoeffSet {
 #include "RuntimeBuildTypes.h"
 #include "RuntimeTransition.h"
 #include "AtomicAccess.h"
+#include "RollbackSessionMatch.h"   // ★ C09S-7: rollback の照合型（軽量。AudioEngine.h を増やさない）
+// ★ C09S-7 段階10: Healthy Snapshot の Producer 接続。
+//   pipeline は AudioEngine を前方宣言でしか知らない（循環 include を作らない）。
+//   WorkerId は juce::Thread を引き込まない軽量ヘッダ。
+#include "HealthySnapshotPipeline.h"
+#include "HealthySnapshotWorkerId.h"
 #include "DiagObjectRegistry.h"   // ★ WORK113 変更1: DIAG 専用オブジェクト識別レジストリ
 #include "CrossfadeRuntime.h"
 #include "core/Types.h"
@@ -135,6 +142,8 @@ class RetryScheduler; // ★ D101-24 Step 1: forward-declared (unique_ptr owners
 
 class NoiseShaperLearner;
 class AudioEngine;
+// ★ C09S-7 (2026-12-06): rollback 検証用のテストアクセス（定義はテスト TU のみ）。
+struct C09S7EngineTestAccess;
 namespace convo { class RuntimeBuilder; }
 
 // デバッグビルド時のみログを出力するマクロ
@@ -632,6 +641,14 @@ public:
     using ProcessingOrder = convo::ProcessingOrder;
     using OversamplingType = convo::OversamplingType;   // ここに追加
     using NoiseShaperType = convo::NoiseShaperType;     // ここに追加
+
+    // ★ C-09 (2026-12-04): callback が owner の寿命をまたいで安全にアクセスするための lease。
+    //   callback はこの shared state を値で保持し、withOwner() の中だけで owner を触る。
+    //   破棄側はデストラクタ先頭の detach() で「以後の callback を no-op」にし、
+    //   「実行中の callback の完了」を待つ。JUCE WeakReference は使わない。
+    using OwnerLeasePtr = std::shared_ptr<convo::OwnerLease<AudioEngine>>;
+
+    [[nodiscard]] OwnerLeasePtr ownerLease() const noexcept { return ownerLease_; }
 
     enum class AnalyzerSource
     {
@@ -1768,7 +1785,77 @@ public:
 
     // [work37 Phase 9.16] 正常 publish 完了時に呼び出し — RollbackToLastHealthyWorld 用
     //   実装は .cpp に移動（NoiseShaperLearner 完全型が必要）
-    void notifyHealthyPublication(uint64_t worldId) noexcept;
+    // ★ C09S-7 段階10 (設計 §3.5): 引数を worldId から publicationSequence に変えた。
+    //   commit が成立した publish の sequence を 1 個だけ slot へ渡す。
+    //   入口では isRunning() も sessionId も見ない（判定は worker の責務）。
+    //   停止判定と slot 更新の線形化点は slot().request() の内側 1 か所である（§4.3）。
+    //   ★ 呼び出し元は RuntimePublicationOrchestrator::onPublishCommitted の 1 か所だけ。
+    [[nodiscard]] bool notifyHealthyPublication(convo::isr::PublicationSequenceId publishedSequence) noexcept;
+
+    // ★ C09S-7 段階10: commit が成立した事実を記録する（onPublishCommitted だけが呼ぶ）。
+    void noteCommitObserved(convo::isr::PublicationSequenceId publishedSequence) noexcept
+    {
+        convo::publishAtomic(lastCommitObservedSequence_, publishedSequence,
+                             std::memory_order_release);
+    }
+
+    // ★ C09S-7 段階10 (設計 §2.5.6): shutdown の状態機械。
+    //   NotStarted      : worker が一度も起動していない（起動失敗も含む）
+    //   Running         : worker が動いている
+    //   Stopping        : 停止処理を実行中（1 スレッドだけが入る）
+    //   Stopped         : 停止完了・detach 済み。以後 request は false
+    //   DetachedRunning : timeout で終了しなかった。detach 済み。worker は supervisor が保持
+    enum class SnapshotPipelineState : std::uint8_t
+    {
+        NotStarted = 0,
+        Running,
+        Stopping,
+        Stopped,
+        DetachedRunning
+    };
+
+    // ★ C09S-7 段階10 (設計 §3.7): worker と pipeline の起動・停止。
+    //   initialize() の末尾（startCoordinatorLoop の後）で起動する。
+    //   releaseResources の stopLearning() より前と、~AudioEngine の
+    //   requestShutdown() 直後で停止する（2 回目以降は冪等）。
+    void startHealthySnapshotPipeline() noexcept;
+    [[nodiscard]] SnapshotPipelineState shutdownHealthySnapshotPipeline() noexcept;
+
+    // ★ C09S-7 段階10 (設計 §3.9.3 契約 1): 停止の世代。
+    [[nodiscard]] std::uint64_t healthySnapshotEpoch() const noexcept
+    {
+        return convo::consumeAtomic(healthySnapshotEpoch_, std::memory_order_acquire);
+    }
+
+    // ★ 段階10 r2（是正 #1）: 現在の worker ID（0 は無効）。
+    //   atomic の読みは convo::consumeAtomic に一本化する（audioengine-lint）。
+    [[nodiscard]] std::uint64_t healthySnapshotWorkerIdValue() const noexcept
+    {
+        return convo::consumeAtomic(healthySnapshotWorkerId_, std::memory_order_acquire);
+    }
+
+    // ★ C09S-7 段階10 (設計 §3.9.3 契約 2): worker から呼ばれる。
+    //   ★ 段階10 r2（是正 #2）: learnerSnapshotMutex_ を保持する区間を
+    //     「公開条件の再確認とメモリコピー」だけに縮めた。Snapshot の取得
+    //     （sessionMutex / optimizerMutex / XML I/O を含み得る）は mutex の外で行う。
+    //     詳細は実装（AudioEngine.CtorDtor.cpp）のコメントを参照。
+    [[nodiscard]] bool publishHealthySnapshot(convo::isr::WorkerId writerId,
+                                              std::uint64_t epochAtTake,
+                                              convo::isr::PublicationSequenceId publishedSequence) noexcept;
+
+    // ★ C09S-7 段階10 (設計 §3.9.3 契約 3): shutdown が 1 回だけ書く invalid。
+    //   writer の照合は通さない（shutdown 自身が書く）。epoch は既に進んでいる。
+    void publishInvalidSnapshotOnShutdown() noexcept;
+
+    // ★ 設計 §2.5.6 T2: worker 1 本の終了待ちの上限。全体の上限ではない
+    //   （T3 の detach に上限を置かないため、shutdown 全体にも上限を置かない）。
+    static constexpr int kSnapshotStopWaitMs = 2000;
+
+    // ★ C09S-7 (2026-12-06): snapshot を Learner へ適用する（設計 §7.3）。
+    //   Timer の Restore から呼ぶ。learnerSnapshotMutex_ を解放してから
+    //   tryApplyRollbackSnapshot() を呼ぶ（双方向の入れ子を作らない）。
+    void applyLearnerRollbackFromSnapshot() noexcept;
+
     [[nodiscard]] uint64_t getLastHealthyWorldId() const noexcept {
         return convo::consumeAtomic(lastHealthyWorldId_, std::memory_order_acquire);
     }
@@ -2089,6 +2176,9 @@ public:
         std::atomic<uint64_t> lastEnqueuedSnapshotDebounceKey { 0 };
         std::atomic<bool> hasLastEnqueuedSnapshotDebounceKey { false };
         std::atomic<bool> cliProcessingTelemetryEnabled { false };
+        // ★ C09S-7 段階5: 観測ログの有効・無効（既定 OFF）。
+        //   ワーカーローカルの logEnabled へコピーしてから使う（RT からは読まない）。
+        std::atomic<bool> c09s7DiagnosticLogEnabled { false };
         std::atomic<std::uint64_t> cliTelemetryCallbackCount { 0 };
         std::atomic<double> cliTelemetryAccumulatedUs { 0.0 };
         std::atomic<double> cliTelemetryMaxUs { 0.0 };
@@ -2155,6 +2245,19 @@ public:
     [[nodiscard]] bool isCliProcessingTelemetryEnabled() const noexcept
     {
         return consumeAtomic(rtAuxMutable_.cliProcessingTelemetryEnabled, std::memory_order_acquire);
+    }
+
+    // ★ C09S-7 段階5 (2026-12-06): 観測ログの有効・無効。
+    //   `--cli-log-file` が指定されたときだけ true になる（MainWindow が設定）。
+    //   通常 GUI は false のまま。学習ワーカーだけが読む（RT スレッドは読まない）。
+    void setC09S7DiagnosticLogEnabled(bool enabled) noexcept
+    {
+        publishAtomic(rtAuxMutable_.c09s7DiagnosticLogEnabled, enabled, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool isC09S7DiagnosticLogEnabled() const noexcept
+    {
+        return consumeAtomic(rtAuxMutable_.c09s7DiagnosticLogEnabled, std::memory_order_acquire);
     }
 
     [[nodiscard]] CliProcessingTelemetrySnapshot consumeCliProcessingTelemetrySnapshot() noexcept
@@ -3114,6 +3217,22 @@ public:
     // ★ WORK113 変更2 (DIAG): 診断 rebuild の同期と状態（Message Thread / CoordinatorLoop 専用）。
     std::timed_mutex diagPhaseMutex_;
     std::atomic<std::uint64_t> coordinatorPhaseTick_ { 0 };
+#if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS || defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    // ★ C09S-7 段階10 RB-52（設計 §2.10）: runCoordinatorPhase 1 回の最大実行時間。
+    //   診断ガードの内側だけに置く（製品 Release では宣言ごと存在しない）。
+    //   測定点は関数の入口と出口であり、worker の取得（T_fetch）は含まない。
+    //   ★ CONVOPEQ_C09S7_ROLLBACK_TEST は AudioEngineHarness にだけ定義される。
+    //     製品ターゲットでは両方とも未定義であり、この atomic は存在しない（RB-31）。
+    std::atomic<std::uint64_t> coordinatorPhaseMaxUs_ { 0 };
+    [[nodiscard]] std::uint64_t coordinatorPhaseMaxUs() const noexcept
+    {
+        return convo::consumeAtomic(coordinatorPhaseMaxUs_, std::memory_order_acquire);
+    }
+    void resetCoordinatorPhaseMaxUs() noexcept
+    {
+        convo::publishAtomic(coordinatorPhaseMaxUs_, std::uint64_t{0}, std::memory_order_release);
+    }
+#endif
     std::atomic<std::uint64_t> rebuildWorkerActivitySeq_ { 0 };
     std::atomic<bool> rebuildWorkerBusy_ { false };
     std::atomic<std::uint64_t> pendingStructuralAdmission_ { 0 };
@@ -3228,11 +3347,63 @@ public:
     // [work37 Phase 9.44] LearnerRollback — 最終安定 Learner 状態のスナップショット
     struct LearnerStateSnapshot {
         convo::NoiseShaperLearnerState state;
+        // ★ C09S-7 (2026-12-06): rollback の 4 要素（設計 §7.1）。
+        //   素の整数で持ち、照合時に RollbackSessionKey へ詰め替える
+        //   （AudioEngine.h の include を増やさない）。
+        std::uint64_t sessionId{0};
+        int sampleRateHz{0};
+        int bitDepth{0};
+        int adaptiveCoeffBankIndex{0};
         uint64_t timestampUs{0};
         uint64_t publicationSequence{0};
         bool isValid{false};
     };
     LearnerStateSnapshot lastKnownGoodNoiseShaper_;
+    // ★ C09S-7: lastKnownGoodNoiseShaper_ だけを保護する。
+    //   他のメンバーをこの mutex の内側で触らない（設計 §7.1）。
+    //   ★ 段階10: publishHealthySnapshot は本 mutex を線形化点として使い、
+    //     その内側で epoch の読み直し・worker ID の照合・isValid の決定・書き込みを
+    //     すべて行う（設計 §3.9.3 の契約 2）。
+    mutable std::mutex learnerSnapshotMutex_;
+    // ★ C09S-7: 不一致ログの頻度制限（設計 §8）。learnerSnapshotMutex_ の下で読み書き。
+    std::uint64_t learnerRollbackLoggedGeneration_{0};
+    convo::RollbackMatchResult learnerRollbackLoggedReason_{convo::RollbackMatchResult::Match};
+
+    // ★ 段階10 (設計 §3.9.3 契約 1): 停止の世代。shutdown ごとに +1 する。
+    //   0 は「shutdown が一度も起きていない」。巻き戻さない。
+    std::atomic<std::uint64_t> healthySnapshotEpoch_{0};
+
+    // ★ 段階10 r2（是正 #1）: worker の ID は atomic で持つ。
+    //   ★ r1 は非 atomic の WorkerId を learnerSnapshotMutex_ の下で読み書きし、
+    //     shutdown 側は snapshotShutdownMutex_ の下で触っていた。**異なる mutex は
+    //     相互排他にならない**ため Data Race だった（独立検証の指摘 1）。
+    //   0 は無効（未起動・起動失敗・停止済み）。値は supervisor が単調増加で払い出し、
+    //   再利用しない。したがって shutdown・再起動・worker 交換の後も、古い ID が
+    //   新しい worker の要求を許可することはない。
+    //   ★ 読み書きは convo::consumeAtomic / publishAtomic だけを使う
+    //     （直接の .load() / .store() は audioengine-lint の検査対象）。
+    std::atomic<std::uint64_t> healthySnapshotWorkerId_{0};
+
+    // ★ 段階10 (設計 §2.5.5): pipeline は atomic shared_ptr。
+    //   Healthy 通知の入口（CoordinatorLoop）の load と shutdown の exchange が
+    //   同じ shared_ptr オブジェクトへ並行アクセスしないようにする。
+    std::atomic<std::shared_ptr<convo::isr::HealthySnapshotPipeline>> healthySnapshotPipeline_{nullptr};
+
+    // ★ 段階10 (設計 §2.5.6): shutdown の状態機械と直列化。
+    std::atomic<SnapshotPipelineState> snapshotPipelineState_{SnapshotPipelineState::NotStarted};
+    mutable std::mutex snapshotShutdownMutex_;
+
+    // ★ C09S-7 段階10 (設計 §3.4.2 (a)): onPublishCommitted が観測した commit の
+    //   最後の sequence。enqueue の成功では動かない（commit の事実だけを記録する）。
+    //   commitRuntimePublication は receipt 待ちの後にこの値で commitConfirmed を決める。
+    //   ★ orchestrator のアクセサを inline 関数から呼ばない理由: AudioEngine.h は
+    //     RuntimePublicationOrchestrator を前方宣言でしか持たないため。
+    std::atomic<convo::isr::PublicationSequenceId> lastCommitObservedSequence_{0};
+
+
+    // ★ C09S-7: LearnerStateSnapshot の 4 要素を照合型へ詰め替える（設計 §5.3.1）。
+    [[nodiscard]] static convo::RollbackSessionKey toRollbackSessionKey(
+        const LearnerStateSnapshot& snapshot) noexcept;
     ThreadAffinityManager affinityManager;
     bool hasHeterogeneousCores_ = false; // ★ [work64] P/E混在フラグ（initialize時に設定）
     std::array<AdaptiveCoeffBankSlot, kAdaptiveNoiseShaperSampleRateBankCount * kAdaptiveBitDepthCount * kLearningModeCount> adaptiveCoeffBanks {};
@@ -4545,8 +4716,13 @@ public:
         CallerDestroy
     };
     struct PublishCommitResult {
-        convo::PublishStageResult stage;
+        convo::PublishStageResult stage;        // enqueue の結果（既存の意味を変えない）
         OwnershipDisposition ownership = OwnershipDisposition::None;
+        // ★ C09S-7 段階10 (設計 §3.4.2 (a)): commit が成立したことを確認したか。
+        //   stage == Success は「enqueue に成功した」であり、commit の成立ではない。
+        //   receipt の到着で埋めない（receipt は「intent を処理し終えた」である）。
+        //   orchestrator が観測した commit の事実だけを入れる。
+        bool commitConfirmed = false;
     };
 
     // ★ work70: commit point 判定 — Coordinator 実装から分離
@@ -4595,6 +4771,10 @@ private:
     //   本体は src/tests/AudioEngineHarness/ConvolverStateRoundTripTests.cpp に定義。
     //   Production ビルドでは宣言ごと非存在・バイナリ無変更。
     friend class LatencyDelayWiringTestAccess;
+    // ★ C09S-7 (2026-12-06): rollback の producer/consumer 検証用テストシーム。
+    //   本体は src/tests/AudioEngineHarness/C09S7RollbackTests.cpp に定義。
+    //   friend 宣言は型検査にのみ影響し、sizeof もレイアウトも変えない。
+    friend struct C09S7EngineTestAccess;
     // テストビルドでのみ evaluate()（PublicationAdmission）が
     // testFadingRuntimePresent() に到達できるようにする（Production ビルドでは
     // この friend 宣言・メンバ・評価分岐がすべて存在せず、バイナリ無変更）。
@@ -6574,6 +6754,18 @@ inline bool rollbackDSPHandleRegistration(convo::isr::DSPHandle handle) noexcept
             juce::Logger::writeToLog("[DIAG] commitRuntimePublication: receipt timeout seq="
                 + juce::String(static_cast<juce::int64>(seqId)));
         }
+
+        // ★ C09S-7 段階10 (設計 §3.4.2 (a)): commit の成否は receipt ではなく、
+        //   onPublishCommitted が記録した commit の事実から読む。
+        //   receipt が来ても commit が成立したとは限らない（K2・K3）。
+        //   ★ 比較は等値である。watermark 比較（>= seqId）にすると、
+        //     「より新しい publish が commit 済み」のときに、後退した seqId の
+        //     publish まで commit 済みと誤判定する（RB-57 A が検出した）。
+        //   ★ timeout でも「commit していない」と断定しない。timeout は
+        //     「receipt が来なかった」であり、commit の成否とは別である（設計 §3.4.3）。
+        //   ★ この値を別スレッドが上書きすると false（未確認）に倒れる。安全側である。
+        result.commitConfirmed =
+            convo::consumeAtomic(lastCommitObservedSequence_, std::memory_order_acquire) == seqId;
     }
 
     return result;
@@ -7164,14 +7356,14 @@ public:
     // ★ テスト専用: publisher idle の待ちだけを差し替える（0 = shutdownWaitTimeoutMs_ と同じ）。
     //   admission の待ち（意図的に短くする対象）と一緒に延ばさないために分ける。
     std::atomic<int> shutdownPublisherWaitTimeoutMs_ { 0 };
+    // ★ C-09 (2026-12-04): callback と破棄の排他を担う owner lease。
+    //   dtor 先頭で detach() し、実行中の callback の完了を待つ。
+    OwnerLeasePtr ownerLease_ { std::make_shared<convo::OwnerLease<AudioEngine>>() };
     uint64_t engineInstanceId_{0};
 
     // ==================================================================
-
-    JUCE_DECLARE_WEAK_REFERENCEABLE(AudioEngine)
-        // ==================================================================
-        // ISR Phase 1: RT Execution Frame Separation（P0-A1）
-        // ==================================================================
+    // ISR Phase 1: RT Execution Frame Separation（P0-A1）
+    // ==================================================================
         convo::isr::RTCapabilityFirewall rtCapabilityFirewall_;
         convo::isr::RTAllocatorFirewall rtAllocatorFirewall_;
         convo::isr::RTTraceRelay rtTraceRelay_;

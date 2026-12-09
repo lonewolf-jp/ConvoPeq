@@ -1,0 +1,388 @@
+#pragma once
+
+//==============================================================================
+// SessionInitRetryPolicy.h
+//
+// C09S-7 (P0-C): 学習セッション初期化の失敗を記録し、再試行の可否を判定する
+// 純粋な型と関数。スレッドも Learner も AudioEngine も参照しない。
+//
+//   設計: doc/work113/20261204-0008-P0_C-C世代競合是正/C09S7-rollback-generation.md
+//         §4.6（SessionInitFailureReason）/ §4.7.3.1（正規化と resume）/
+//         §4.7.3.2（DrainSessionState）/ §4.7.4（再試行制御）
+//   仕様: doc/work113/20261204-0008-P0_C-C世代競合是正/C09S7-test-spec.md
+//         §1.6（型）/ §11（RB-33）/ §12（RB-34）/ §17（RB-39）/ §18（RB-40）/
+//         §20（RB-42）/ §21（RB-43）
+//
+//   方針:
+//     - ヘッダオンリー。新しい .cpp を作らない（ビルド構成を変えない）。
+//     - 依存は <cstdint> と <limits>、および RollbackSessionMatch.h だけ。
+//     - 判定は値で固定できる形にし、Worker 側は結果を受け取るだけにする。
+//==============================================================================
+
+#include <cstdint>
+#include <limits>
+
+#include "RollbackSessionMatch.h"
+
+namespace convo
+{
+
+// バックオフの初期間隔・上限・停止確認のスライス幅（設計 §4.7.4）。
+// PollInterval は待機を刻む実装値であり、実時間の上限を意味しない（RB-35 は
+// 200 ms で判定する。25 ms を待機許容やバックオフ最大時間の根拠にしない）。
+inline constexpr std::uint64_t kSessionInitRetryInitialDelayMs = 250;
+inline constexpr std::uint64_t kSessionInitRetryMaxDelayMs = 5000;
+inline constexpr std::uint64_t kSessionInitRetryPollIntervalMs = 25;
+
+// レート変換不能を表す番兵。0 を「有効なレート」と誤解させない（設計 §6.2.4）。
+inline constexpr int kRateCaptureFailed = std::numeric_limits<int>::min();
+
+// bitDepth 未確定時の補完値。kAdaptiveBitDepthValues[0] と同じ 16。
+inline constexpr int kSessionInitFallbackBitDepth = 16;
+
+enum class SessionInitFailureReason : std::uint8_t
+{
+    None = 0,
+    UnstableCapture,        // 取得が Unstable
+    NoValidSampleRate,      // レートを確定できない
+    InconsistentSignature   // 値域または内部整合性の違反
+};
+
+struct SessionInitRetryState
+{
+    bool armed = false;
+    bool resume = false;                  // 直前に失敗した試行で使った resume
+    RollbackSessionKey failedKey {};      // 比較用に正規化済み
+    SessionInitFailureReason reason = SessionInitFailureReason::None;
+    int failedEngineRateHz = 0;           // 外部 fallback 入力
+    std::uint64_t backoffMs = 0;
+    std::uint64_t nextAttemptMs = 0;      // steady_clock の ms
+};
+
+struct SessionInitRetryInput
+{
+    RollbackSessionKey candidate {};      // 実測のまま（正規化は評価側が行う）
+    int engineRateHz = 0;                 // kRateCaptureFailed は「外部レート不明」
+    bool captureIsStable = false;         // Captured のとき true
+    bool resume = false;                  // この試行で実際に使った resume
+    std::uint64_t nowMs = 0;
+};
+
+enum class SessionInitRetryDecision : std::uint8_t { Attempt = 0, Wait };
+
+// 判定の根拠になった条件（設計 §4.7.4）。段階5 の E5 / E6 の出し分けに使う。
+//   観測ログ専用の情報であり、判定そのものには影響しない。
+enum class SessionInitRetryCondition : std::uint8_t
+{
+    None = 0,               // 条件が成立していない（Wait）
+    NotArmed,               // 条件 1: 未武装。再試行判定ではない（E2 を出さない）
+    UnstableRecovered,      // 条件 2: 取得の安定性が回復した
+    CandidateChanged,       // 条件 3: 3 要素が失敗時と異なる
+    EngineRateRecovered,    // 条件 4: 外部レートが回復した
+    BackoffElapsed          // 条件 5: バックオフ満了
+};
+
+// 1 回の評価結果。判定と、その判定で使った正規化済み candidate を 1 つの値で返す。
+// ワーカーは normalizedCandidate を sameAsActive の比較・HardReset 判定・
+// 失敗記録で共有する（再正規化しない）。
+// matchedCondition は末尾に置き、既定値を持つ（既存の `SessionInitRetryEvaluation
+// retryEval {};` と `SessionInitRetryEvaluation result;` の両方を壊さない）。
+struct SessionInitRetryEvaluation
+{
+    SessionInitRetryDecision decision = SessionInitRetryDecision::Wait;
+    RollbackSessionKey normalizedCandidate {};
+    SessionInitRetryCondition matchedCondition = SessionInitRetryCondition::None;
+};
+
+// 比較用の正規化（設計 §6.2）。規則は Learner 側の normalizeSessionSignature() と
+// 同一で、レートの確定と bitDepth の補完だけを行う。bank は変更しない。
+//   段 1: raw.sampleRateHz > 0 ならその値
+//   段 2: bank が [0, 180) ならその srBank の代表値
+//   段 3: engineRateHz が有効（> 0 かつ != kRateCaptureFailed）ならその値
+//   段 4: 決まらない -> sampleRateHz = 0（呼び出し側が初期化を拒否する）
+// 冪等: 正規化済みのキーへ再適用しても値は変わらない（RB-33 #19）。
+[[nodiscard]] constexpr RollbackSessionKey normalizeForComparison(
+    const RollbackSessionKey& raw, int engineRateHz) noexcept
+{
+    RollbackSessionKey normalized = raw;
+
+    if (normalized.bitDepth <= 0)
+        normalized.bitDepth = kSessionInitFallbackBitDepth;
+
+    if (raw.sampleRateHz > 0)
+    {
+        // 段 1: 署名が既に持つ値。最も優先する。
+        normalized.sampleRateHz = raw.sampleRateHz;
+        return normalized;
+    }
+
+    if (raw.adaptiveCoeffBankIndex >= 0
+        && raw.adaptiveCoeffBankIndex < kRollbackCoeffBankCount)
+    {
+        // 段 2: 範囲内 bank の代表値（整数 Hz で有限・正数が保証される）。
+        const int srBank = raw.adaptiveCoeffBankIndex / kRollbackBanksPerSampleRate;
+        normalized.sampleRateHz = kRollbackSampleRatesHz[srBank];
+        return normalized;
+    }
+
+    if (engineRateHz > 0 && engineRateHz != kRateCaptureFailed)
+    {
+        // 段 3: 実デバイスレート。
+        normalized.sampleRateHz = engineRateHz;
+        return normalized;
+    }
+
+    // 段 4: 確定できない。0 は「レート不明」を表す。
+    normalized.sampleRateHz = 0;
+    return normalized;
+}
+
+// 正規化済みキー同士の比較。正規化は再適用しない（設計 §4.7.3.1）。
+// sessionId は見ない（DSP 差し替えで 0 になり得るため）。
+[[nodiscard]] constexpr bool isSameRetryCandidate(
+    const RollbackSessionKey& failedKey, const RollbackSessionKey& candidate) noexcept
+{
+    return failedKey.sampleRateHz == candidate.sampleRateHz
+        && failedKey.bitDepth == candidate.bitDepth
+        && failedKey.adaptiveCoeffBankIndex == candidate.adaptiveCoeffBankIndex;
+}
+
+// activeSession との同一性比較に使う 3 要素比較。sessionId は見ない。
+[[nodiscard]] constexpr bool sameSessionForCompare(
+    const RollbackSessionKey& a, const RollbackSessionKey& b) noexcept
+{
+    return a.sampleRateHz == b.sampleRateHz
+        && a.bitDepth == b.bitDepth
+        && a.adaptiveCoeffBankIndex == b.adaptiveCoeffBankIndex;
+}
+
+// 再試行で使う resume を決める（設計 §4.7.3.1）。状態を変更しない。
+//   セッション変更（Active あり）      : true（復元を試みる）
+//   失敗系列の再試行（armed）          : 直前に失敗した試行と同じ値
+//   初回試行                           : initialResume
+[[nodiscard]] constexpr bool nextAttemptResume(
+    bool hasActiveSession, const SessionInitRetryState& state,
+    bool initialResume) noexcept
+{
+    if (hasActiveSession)
+        return true;
+    if (state.armed)
+        return state.resume;
+    return initialResume;
+}
+
+// 再試行ゲートの判定（設計 §4.7.4）。正規化は入口で 1 回だけ行い、
+// 全経路で normalizedCandidate を返す。
+//   条件 1: 未武装 -> Attempt
+//   条件 2: UnstableCapture から取得が安定し、正規化後レートも有効 -> Attempt
+//   条件 3: 3 要素（rate / bitDepth / bank）が失敗時と異なる -> Attempt
+//   条件 4: NoValidSampleRate から外部レートが回復 -> Attempt
+//   条件 5: バックオフ満了 -> Attempt / それ以外 -> Wait
+[[nodiscard]] constexpr SessionInitRetryEvaluation evaluateSessionInitRetry(
+    const SessionInitRetryState& state, const SessionInitRetryInput& input) noexcept
+{
+    SessionInitRetryEvaluation result;
+    result.normalizedCandidate =
+        normalizeForComparison(input.candidate, input.engineRateHz);
+
+    if (!state.armed)
+    {
+        result.decision = SessionInitRetryDecision::Attempt;   // 条件 1
+        result.matchedCondition = SessionInitRetryCondition::NotArmed;
+        return result;
+    }
+
+    const RollbackSessionKey& candidate = result.normalizedCandidate;
+
+    if (state.reason == SessionInitFailureReason::UnstableCapture
+        && input.captureIsStable
+        && candidate.sampleRateHz > 0
+        && candidate.sampleRateHz != kRateCaptureFailed)
+    {
+        result.decision = SessionInitRetryDecision::Attempt;   // 条件 2
+        result.matchedCondition = SessionInitRetryCondition::UnstableRecovered;
+        return result;
+    }
+
+    if (!isSameRetryCandidate(state.failedKey, candidate))
+    {
+        result.decision = SessionInitRetryDecision::Attempt;   // 条件 3
+        result.matchedCondition = SessionInitRetryCondition::CandidateChanged;
+        return result;
+    }
+
+    if (state.reason == SessionInitFailureReason::NoValidSampleRate
+        && input.engineRateHz != kRateCaptureFailed
+        && input.engineRateHz > 0
+        && input.engineRateHz != state.failedEngineRateHz)
+    {
+        result.decision = SessionInitRetryDecision::Attempt;   // 条件 4
+        result.matchedCondition = SessionInitRetryCondition::EngineRateRecovered;
+        return result;
+    }
+
+    // 条件 5
+    if (input.nowMs >= state.nextAttemptMs)
+    {
+        result.decision = SessionInitRetryDecision::Attempt;
+        result.matchedCondition = SessionInitRetryCondition::BackoffElapsed;
+    }
+    else
+    {
+        result.decision = SessionInitRetryDecision::Wait;
+        result.matchedCondition = SessionInitRetryCondition::None;
+    }
+    return result;
+}
+
+// 失敗を記録してバックオフを進める（設計 §4.7.4 の責務表）。
+//   armed / failedKey / failedEngineRateHz / backoffMs / nextAttemptMs を更新する。
+//   reason と resume は変更しない（Learner 側が設定する）。
+//   failedKey には評価済みの normalizedCandidate をそのまま記録する（再正規化しない）。
+//   バックオフは、条件 2〜4 で許可された試行（取得の安定性の回復・署名の変化・
+//   外部レートの回復）では 250 に戻し、同一条件の連続失敗（条件 5 のみ）では
+//   倍にして 5,000 で頭打ちにする（RB-34 #1〜#8）。
+constexpr void recordSessionInitFailure(
+    SessionInitRetryState& state, const SessionInitRetryInput& input,
+    const RollbackSessionKey& normalizedCandidate) noexcept
+{
+    // ★ C09S-7 (2026-12-06) 修正2: バックオフのリセット判定は、呼び出し前の
+    //   state（旧 reason / 旧 failedKey / 旧 failedEngineRateHz）だけで決まる。
+    //   条件 2〜4 のどれかで試行が許可されていたなら初期値へ戻し、
+    //   同一条件の連続失敗（条件 5 のみ）なら倍にする。
+    //   ここで条件 2 も扱うことで、Learner 側の呼び出し順序に依存しない。
+    const bool permittedByUnstableRecovery =
+        state.reason == SessionInitFailureReason::UnstableCapture
+        && input.captureIsStable
+        && normalizedCandidate.sampleRateHz > 0
+        && normalizedCandidate.sampleRateHz != kRateCaptureFailed;
+
+    const bool keyChanged =
+        !state.armed || !isSameRetryCandidate(state.failedKey, normalizedCandidate);
+
+    const bool recoveredEngineRate =
+        state.reason == SessionInitFailureReason::NoValidSampleRate
+        && input.engineRateHz != kRateCaptureFailed
+        && input.engineRateHz > 0
+        && input.engineRateHz != state.failedEngineRateHz;
+
+    if (permittedByUnstableRecovery || keyChanged || recoveredEngineRate)
+        state.backoffMs = kSessionInitRetryInitialDelayMs;
+    else
+        state.backoffMs = state.backoffMs * 2;
+
+    if (state.backoffMs > kSessionInitRetryMaxDelayMs)
+        state.backoffMs = kSessionInitRetryMaxDelayMs;
+
+    state.armed = true;
+    state.failedKey = normalizedCandidate;
+    state.failedEngineRateHz = input.engineRateHz;
+    state.nextAttemptMs = input.nowMs + state.backoffMs;
+}
+
+// 成功時にゲートをクリアする。resume は保持する（RB-34 #12）。
+// 値の誤用は nextAttemptResume() が防ぐ（armed == false かつ Active ありなら true）。
+constexpr void clearSessionInitRetry(SessionInitRetryState& state) noexcept
+{
+    state.armed = false;
+    state.backoffMs = 0;
+    state.nextAttemptMs = 0;
+}
+
+// HardReset 後の drain wildcard（設計 §4.7.3.2）。
+struct DrainSessionState
+{
+    bool wildcard = false;                    // false のとき active の ID を使う
+    std::uint64_t lastObservedSessionId = 0;  // wildcard 中に観測した新 DSP の ID
+    std::uint32_t hardResetGeneration = 0;    // 同一 activeSession 中の HardReset 回数
+};
+
+struct DrainSessionDecision
+{
+    std::uint64_t drainSessionId = 0;         // drainCaptureQueue に渡す sessionId
+    DrainSessionState nextState {};
+};
+
+// 1 回分の drain 用キーを決める（RB-40）。正規化はしない。
+//   Captured・3 要素同一・候補 ID が非 0・active と異なる -> sessionId = 0
+//   それ以外 -> activeKey をそのまま返す（sessionId を 0 にしない）
+[[nodiscard]] constexpr RollbackSessionKey makeDrainSession(
+    const RollbackSessionKey& activeKey,
+    bool capturedIsStable,
+    const RollbackSessionKey& normalizedCandidate) noexcept
+{
+    RollbackSessionKey drain = activeKey;
+
+    if (! capturedIsStable)
+        return drain;
+
+    if (normalizedCandidate.sessionId != 0
+        && normalizedCandidate.sessionId != activeKey.sessionId
+        && sameSessionForCompare(activeKey, normalizedCandidate))
+    {
+        drain.sessionId = 0;   // 任意の sessionId を受け入れるワイルドカード
+    }
+
+    return drain;
+}
+
+// drain 用の sessionId と状態を 1 周分進める（RB-42）。正規化はしない。
+// Unstable（capturedIsStable == false）では候補を参照せず、状態を失わない。
+[[nodiscard]] constexpr DrainSessionDecision advanceDrainSession(
+    const DrainSessionState& state,
+    const RollbackSessionKey& activeKey,
+    bool capturedIsStable,
+    const RollbackSessionKey& normalizedCandidate) noexcept
+{
+    DrainSessionDecision decision;
+    decision.nextState = state;
+    decision.drainSessionId = state.wildcard ? 0 : activeKey.sessionId;
+
+    if (! capturedIsStable)
+        return decision;   // Unstable: 状態も ID も変えない
+
+    if (activeKey.sessionId == 0)
+    {
+        // 既に任意受理。検出する意味がない。
+        decision.nextState = {};
+        decision.drainSessionId = 0;
+        return decision;
+    }
+
+    if (! sameSessionForCompare(activeKey, normalizedCandidate))
+    {
+        // 論理セッションが変わった。旧ブロックを受け入れない。
+        decision.nextState = {};
+        decision.drainSessionId = activeKey.sessionId;
+        return decision;
+    }
+
+    if (normalizedCandidate.sessionId == 0)
+    {
+        // 新しい ID を観測していない。ワイルドカードを開始しない。
+        return decision;
+    }
+
+    // 開始判定は makeDrainSession() と同じ条件を 1 か所で使う。
+    if (makeDrainSession(activeKey, true, normalizedCandidate).sessionId == 0)
+    {
+        decision.nextState.wildcard = true;
+        if (state.wildcard && state.lastObservedSessionId == normalizedCandidate.sessionId)
+        {
+            // 同じ新 DSP。維持（世代は進めない）。
+            decision.nextState.lastObservedSessionId = state.lastObservedSessionId;
+            decision.nextState.hardResetGeneration = state.hardResetGeneration;
+        }
+        else
+        {
+            // 最初の HardReset、または wildcard 中に別の ID を観測した次の HardReset。
+            decision.nextState.lastObservedSessionId = normalizedCandidate.sessionId;
+            decision.nextState.hardResetGeneration = state.hardResetGeneration + 1;
+        }
+        decision.drainSessionId = 0;
+    }
+
+    return decision;
+}
+
+} // namespace convo

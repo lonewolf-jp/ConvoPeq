@@ -428,12 +428,176 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         "$ENV{IPPROOT}/include"
         ${CMAKE_CURRENT_SOURCE_DIR}/r8brain-free-src
     )
+    # この build tree は MKLROOT/IPPROOT 未設定で構成済みのため、$ENV{} の
+    # include が空になる。実ターゲットから include を伝播させる（環境修復のみ）。
+    if(TARGET MKL::MKL)
+        target_link_libraries(RuntimeHealthMonitorTierTests PRIVATE MKL::MKL)
+    endif()
+    if(TARGET IPP::ippcore)
+        target_link_libraries(RuntimeHealthMonitorTierTests PRIVATE IPP::ippcore IPP::ipps)
+    endif()
     target_compile_features(RuntimeHealthMonitorTierTests PRIVATE cxx_std_20)
     target_compile_options(RuntimeHealthMonitorTierTests PRIVATE /EHsc /utf-8)
     # ★ min/max macro collision guard: ISRRetireRouter.cpp pulls EpochDomain.h etc. whose
     #   numeric_limits<T>::max() calls break if windows.h leaks min/max without NOMINMAX.
     target_compile_definitions(RuntimeHealthMonitorTierTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     add_test(NAME RuntimeHealthMonitorTierTests COMMAND RuntimeHealthMonitorTierTests)
+
+    # ★ BUG-12 (2026-12-04): CPU 機能検出の条件分離テスト（T12-1..T12-13）。
+    #   純粋関数と取得経路を同じヘッダから使い、判定の二重実装を避ける。
+    add_executable(CpuFeatureCheckTests
+        src/tests/CpuFeatureCheckTests.cpp
+        src/CpuFeatureCheck.cpp
+    )
+    target_include_directories(CpuFeatureCheckTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_features(CpuFeatureCheckTests PRIVATE cxx_std_20)
+    target_compile_options(CpuFeatureCheckTests PRIVATE /EHsc /utf-8)
+    target_compile_definitions(CpuFeatureCheckTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    add_test(NAME CpuFeatureCheck COMMAND CpuFeatureCheckTests)
+
+    add_executable(CpuFeatureCheckStructuralTests
+        src/tests/CpuFeatureCheckStructuralTests.cpp
+    )
+    target_compile_features(CpuFeatureCheckStructuralTests PRIVATE cxx_std_20)
+    target_compile_options(CpuFeatureCheckStructuralTests PRIVATE /EHsc /utf-8)
+    target_compile_definitions(CpuFeatureCheckStructuralTests PRIVATE
+        NOMINMAX WIN32_LEAN_AND_MEAN
+        CONVOPEQ_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    add_test(NAME CpuFeatureCheckStructural COMMAND CpuFeatureCheckStructuralTests)
+
+    # ★ BUG-3 (2026-12-04): Overflow Rate 状態機械。
+    #   OverflowRateStateTests は純粋関数だけを通す（product TU をリンクしない）。
+    add_executable(OverflowRateStateTests
+        src/tests/OverflowRateStateTests.cpp
+    )
+    target_include_directories(OverflowRateStateTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_features(OverflowRateStateTests PRIVATE cxx_std_20)
+    target_compile_options(OverflowRateStateTests PRIVATE /EHsc /utf-8)
+    add_test(NAME OverflowRateState COMMAND OverflowRateStateTests)
+
+    #   OverflowRateIntegrationTests は実製品の checkOverflowRate() を通す。
+    add_executable(OverflowRateIntegrationTests
+        src/tests/OverflowRateIntegrationTests.cpp
+        src/audioengine/RuntimeHealthMonitor.cpp
+        src/audioengine/ISRRetireRouter.cpp
+    )
+    target_link_libraries(OverflowRateIntegrationTests PRIVATE
+        juce::juce_core juce::juce_gui_extra juce::juce_gui_basics r8brain)
+    target_include_directories(OverflowRateIntegrationTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/audioengine
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/eqprocessor
+        ${CMAKE_BINARY_DIR}/ConvoPeq_artefacts/JuceLibraryCode
+        ${CMAKE_CURRENT_SOURCE_DIR}/JUCE/modules
+    )
+    target_include_directories(OverflowRateIntegrationTests SYSTEM PRIVATE
+        "$ENV{MKLROOT}/include"
+        "$ENV{IPPROOT}/include"
+        ${CMAKE_CURRENT_SOURCE_DIR}/r8brain-free-src
+    )
+    target_compile_features(OverflowRateIntegrationTests PRIVATE cxx_std_20)
+    target_compile_options(OverflowRateIntegrationTests PRIVATE /EHsc /utf-8)
+    target_compile_definitions(OverflowRateIntegrationTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    # MKL include は環境変数ではなく実ターゲットから取る（この build tree は
+    # MKLROOT 未設定で構成済みのため $ENV{MKLROOT} は空になる）。
+    if(TARGET MKL::MKL)
+        target_link_libraries(OverflowRateIntegrationTests PRIVATE MKL::MKL)
+    endif()
+    if(TARGET IPP::ippcore)
+        target_link_libraries(OverflowRateIntegrationTests PRIVATE IPP::ippcore IPP::ipps)
+    endif()
+    add_test(NAME OverflowRateIntegration COMMAND OverflowRateIntegrationTests)
+
+    # ★ C-09 (2026-12-04): 保存処理改善の構造テスト（N-1 / N-10 / N-12 / N-13）。
+    add_executable(C09SaveStructuralTests
+        src/tests/C09SaveStructuralTests.cpp
+    )
+    target_compile_features(C09SaveStructuralTests PRIVATE cxx_std_20)
+    target_compile_options(C09SaveStructuralTests PRIVATE /EHsc /utf-8)
+    target_compile_definitions(C09SaveStructuralTests PRIVATE
+        CONVOPEQ_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    add_test(NAME C09SaveStructural COMMAND C09SaveStructuralTests)
+
+    # ★ C09S-7 (2026-12-06): 追加レビューで指摘された 2 件の不具合の回帰テスト。
+    #   不具合1: 初回 Unstable 時の retryInput 欠落（resume / nowMs / engineRateHz、
+    #            未取得 candidate の failedKey 化）。
+    #   不具合2: advanceRetryAfterFailure() の reason 上書き順序により、
+    #            条件2 / 条件4 で許可された試行の失敗時にバックオフが戻らない。
+    #   純粋ヘッダだけで完結する（JUCE 非依存）。RB-24〜RB-43 全体の登録ではない。
+    add_executable(C09S7RetryPathRegressionTests
+        src/tests/C09S7RetryPathRegressionTests.cpp
+    )
+    target_include_directories(C09S7RetryPathRegressionTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_features(C09S7RetryPathRegressionTests PRIVATE cxx_std_20)
+    target_compile_options(C09S7RetryPathRegressionTests PRIVATE /EHsc /utf-8)
+    add_test(NAME C09S7RetryPathRegression COMMAND C09S7RetryPathRegressionTests)
+
+    # ★ C09S-7 段階5 (2026-12-06): 観測ログの整形・系列管理・Unstable 集約の検証。
+    #   製品の学習ワーカーが実際に呼ぶ純粋ヘッダ（SessionInitDiagnosticLog.h）を
+    #   直接呼ぶため、段階0〜4 の回帰テストのように呼び出し関係を写さない。
+    #   JUCE 非依存。E0〜E9 のログ出力そのものではなく、その入力を作る関数を見る。
+    add_executable(C09S7DiagnosticLogTests
+        src/tests/C09S7DiagnosticLogTests.cpp
+    )
+    target_include_directories(C09S7DiagnosticLogTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_features(C09S7DiagnosticLogTests PRIVATE cxx_std_20)
+    target_compile_options(C09S7DiagnosticLogTests PRIVATE /EHsc /utf-8)
+    add_test(NAME C09S7DiagnosticLog COMMAND C09S7DiagnosticLogTests)
+
+    # ★ C09S-7 段階6 (2026-12-06): RB-10〜RB-12 / RB-15〜RB-21 / RB-33 / RB-34 /
+    #   RB-36〜RB-40 / RB-42 / RB-43 の pure テスト。Learner もエンジンも
+    #   スレッドも起動せず、製品と同じ純粋ヘッダだけを直接呼ぶ。
+    add_executable(C09S7PurePolicyTests
+        src/tests/C09S7PurePolicyTests.cpp
+    )
+    target_include_directories(C09S7PurePolicyTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_features(C09S7PurePolicyTests PRIVATE cxx_std_20)
+    target_compile_options(C09S7PurePolicyTests PRIVATE /EHsc /utf-8)
+    add_test(NAME C09S7PurePolicy COMMAND C09S7PurePolicyTests)
+
+    # ★ C09S-7 段階6 (2026-12-06): RB-9 / RB-13 / RB-23 / RB-31 / RB-32 と
+    #   RB-38 / RB-40 / RB-42 の構造部。ソース走査のみで軽いので既定スイートに含める。
+    add_executable(C09S7StructuralTests
+        src/tests/C09S7StructuralTests.cpp
+    )
+    target_compile_features(C09S7StructuralTests PRIVATE cxx_std_20)
+    target_compile_options(C09S7StructuralTests PRIVATE /EHsc /utf-8)
+    target_compile_definitions(C09S7StructuralTests PRIVATE
+        CONVOPEQ_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    add_test(NAME C09S7Structural COMMAND C09S7StructuralTests)
+
+    # ★ C09S-7 段階10 (2026-12-08): Healthy Snapshot Producer 接続の契約テスト。
+    #   RB-44 / RB-45 / RB-46 / RB-49 / RB-53 / RB-54 / RB-55 / RB-58 のうち
+    #   エンジンを起動しない範囲（pure スロット + ソース構造）を担当する。
+    #   エンジンを起動する RB-47 / RB-48 / RB-50 / RB-51 / RB-52 / RB-56 / RB-57 は
+    #   AudioEngineHarness 側が担当する。
+    add_executable(C09S7ProducerContractTests
+        src/tests/C09S7ProducerContractTests.cpp
+    )
+    target_include_directories(C09S7ProducerContractTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_features(C09S7ProducerContractTests PRIVATE cxx_std_20)
+    target_compile_options(C09S7ProducerContractTests PRIVATE /EHsc /utf-8)
+    target_compile_definitions(C09S7ProducerContractTests PRIVATE
+        CONVOPEQ_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    add_test(NAME C09S7ProducerContract COMMAND C09S7ProducerContractTests)
 
     # ★ 15-P-4-5-FIX: Tests for drainPendingRetireIntentsForShutdown()
     add_executable(ShutdownRetireIntentDrainTests
@@ -510,6 +674,38 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     )
     target_compile_features(ScopedEpochReaderStructuralTests PRIVATE cxx_std_17)
     target_compile_options(ScopedEpochReaderStructuralTests PRIVATE /EHsc /utf-8)
+
+    # ★ C-09 (2026-12-04): owner lease の排他契約テスト（JUCE 非依存）。
+    add_executable(OwnerLeaseTests
+        src/tests/OwnerLeaseTests.cpp
+    )
+    target_include_directories(OwnerLeaseTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    )
+    target_compile_features(OwnerLeaseTests PRIVATE cxx_std_17)
+    target_compile_options(OwnerLeaseTests PRIVATE /EHsc /utf-8)
+    add_test(NAME OwnerLease COMMAND OwnerLeaseTests)
+
+    # ★ P0 残課題 (SafeStateSwapper): Epoch-based RCU コアの公開 API 単体テスト。
+    #   S-1〜S-11（初期状態 / swap / reader 保護 / 回収 / fallback / 並行 reader）。
+    #   SafeStateSwapper と ConvolverState は header + 単一 TU で完結する。
+    add_executable(SafeStateSwapperTests
+        src/tests/SafeStateSwapperTests.cpp
+        src/ConvolverState.cpp
+    )
+    target_include_directories(SafeStateSwapperTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+        ${CMAKE_BINARY_DIR}/ConvoPeq_artefacts/JuceLibraryCode
+        ${CMAKE_CURRENT_SOURCE_DIR}/JUCE/modules
+    )
+    target_link_libraries(SafeStateSwapperTests PRIVATE juce::juce_core juce::juce_graphics)
+    target_compile_features(SafeStateSwapperTests PRIVATE cxx_std_20)
+    target_compile_options(SafeStateSwapperTests PRIVATE /EHsc /utf-8)
+    add_test(NAME SafeStateSwapper COMMAND SafeStateSwapperTests)
 
     # ★ WORK113: Queue/Gate/Drain の契約テスト（テスト専用 factory を有効化した単一 TU）。
     add_executable(DrainContractTests
@@ -2111,6 +2307,10 @@ set(CONVOPEQ_ALL_SOURCES
     src/audioengine/AudioEngine.Publication.cpp
     src/audioengine/AudioEngine.Reader.cpp
     src/audioengine/AudioEngine.Retire.cpp
+    # ★ C09S-7 段階10: Healthy Snapshot Producer 接続（専用 worker と supervisor）。
+    #   slot / pipeline はヘッダのみ（AudioEngine 非依存で単体テスト可能）。
+    src/audioengine/HealthySnapshotWorker.cpp
+    src/audioengine/HealthySnapshotWorkerSupervisor.cpp
     src/audioengine/ISRLifecycle.cpp
         src/audioengine/ISRRTExecution.cpp
             src/audioengine/ISRDSPHandle.cpp
@@ -2242,6 +2442,7 @@ set(CONVOPEQ_ALL_SOURCES
     src/core/WorkerThread.cpp
     # ★ [P0-1] AVX2 ランタイムチェック
     src/CpuFeatureCheck.cpp
+    src/CpuFeatureCheckDetail.h
 )
 
 target_sources(ConvoPeq PRIVATE ${CONVOPEQ_ALL_SOURCES})
@@ -2912,6 +3113,8 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         src/tests/AudioEngineHarness/DeferredFlowIntegrationTests.cpp
         src/tests/AudioEngineHarness/DeferredPublishViewStateMachineTests.cpp
         src/tests/AudioEngineHarness/ConvolverStateRoundTripTests.cpp
+        # ★ C-08 (2026-12-04): StereoConvolver の部分構築破棄の所有権テスト
+        src/tests/AudioEngineHarness/AudioEngineConvolverOwnershipTests.cpp
         # N1 (PR #168) 受け入れ検証: Bypass 切替のオフライン音声分析（CLI 専用）
         src/tests/AudioEngineHarness/N1BypassAudioAnalysis.cpp
         src/tests/AudioEngineHarness/STG8RecoveryObligationTests.cpp
@@ -2948,6 +3151,9 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         src/tests/AudioEngineHarness/NoiseShaperStateRaceTests.cpp
         # B-07: 復元要求と公開値・保存スナップショットの同期（専用テスト・opt-in）
         src/tests/AudioEngineHarness/NoiseShaperRestoreSyncTests.cpp
+        # ★ C09S-7 (2026-12-06): rollback 経路の RB テスト。
+        #   この TU が convo::c09s7test::* フックの定義を持つ唯一の TU である。
+        src/tests/AudioEngineHarness/C09S7RollbackTests.cpp
         src/tests/AudioEngineHarness/RuntimeParameterGuardTests.cpp
         src/tests/AudioEngineHarness/WorldRetirementMeasurementTests.cpp
         src/tests/AudioEngineHarness/T1Measurement.cpp
@@ -2976,6 +3182,10 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         # ★ WORK113 (2026-11-19): exitReader の interleaving 検証 seam（DQ-W1）を使う。
         #   このマクロは本ターゲット（テスト）だけに定義する。製品ビルドには入らない。
         CONVOPEQ_ENABLE_DRAIN_TEST_FACTORY=1
+        # ★ C09S-7 (2026-12-06): rollback の決定論的フックを有効にする。
+        #   **このターゲットにだけ**定義する。製品ターゲットは未定義であり、
+        #   フックの宣言・呼び出し・定義がすべて消える（RB-31 が検査する）。
+        CONVOPEQ_C09S7_ROLLBACK_TEST=1
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
         # ★ 2026-11-08: 本ターゲットは ConvoPeq と同じエンジン TU をビルドする。
@@ -3055,6 +3265,21 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     #   ConvoPeq 依存を外すことで、 icx リンカー問題の影響を回避し独立ビルドできる。
     # add_dependencies(AudioEngineHarness ConvoPeq)
     add_test(NAME AudioEngineHarness COMMAND AudioEngineHarness)
+    # ★ C09S-7 (2026-12-06): rollback の RB テスト（opt-in。専用プロセスで実行する）。
+    #   こちらは必須テストである（RB-22 を含まない）。
+    add_test(NAME C09S7Rollback
+             COMMAND AudioEngineHarness)
+    set_tests_properties(C09S7Rollback PROPERTIES
+        ENVIRONMENT "CONVOPEQ_C09S7_ROLLBACK_TEST=1;CONVOPEQ_APPDATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/c09s7-rollback-appdata;CONVOPEQ_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}")
+    # ★ C09S-7 段階7 (2026-12-07): RB-22 は補助テストとして独立させる。
+    #   必須テスト（C09S7Rollback）とは別プロセス・別終了コードで実行し、
+    #   失敗しても必須側の合否に影響しない（Owner 判断 §1.4）。
+    #   LABELS で必須と補助を区別する（`ctest -L auxiliary` で補助だけを実行できる）。
+    add_test(NAME C09S7RollbackAux
+             COMMAND AudioEngineHarness)
+    set_tests_properties(C09S7RollbackAux PROPERTIES
+        ENVIRONMENT "CONVOPEQ_C09S7_ROLLBACK_AUX_TEST=1;CONVOPEQ_APPDATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/c09s7-rollback-aux-appdata;CONVOPEQ_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+        LABELS "auxiliary;c09s7")
     # Issue #236: bulk parameter restore が rebuild を 1 回に畳み、bulk 外の
     #   setter は従来どおり rebuild することを固定する（既定スイートとは別実行）。
     add_test(NAME BulkParameterRestoreContract COMMAND AudioEngineHarness --bulk-restore-contract)

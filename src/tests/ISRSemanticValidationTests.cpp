@@ -10,6 +10,7 @@
 #include <condition_variable>  // ★ G-4.4-P2
 #include <chrono>              // ★ D152-R1 NT-5: bounded 2-thread race window
 #include <atomic>              // ★ D152-R1 NT-5: stop flag
+#include <algorithm>           // ★ 段階10 計1: 標本の最大値・中央値・95 パーセンタイル
 
 #include "audioengine/ISRClosure.h"
 #include "audioengine/ISRPayloadTier.h"
@@ -1473,7 +1474,7 @@ namespace {
     //     (mutex + plain-bool recoveryPending predicate + notify_all) used by
     //     submitRecoveryIntent and the new runCoordinatorPhase wiring — all three
     //     signal/wait orderings deliver (state-based predicate, never event-only).
-    //   T-P2-5: repeated transient failure terminates at K=4; a terminal obligation is
+    //   T-P2-5: repeated transient failure terminates at K=5; a terminal obligation is
     //     not a redrive candidate → no wake source remains (no wake storm).
     // ────────────────────────────────────────────────────────────────────────────
 
@@ -1495,8 +1496,8 @@ namespace {
         return !c->consumeRedriveWake();                                    // no duplicate wake
     }
 
-    // T-P2-5: K=4 exhaustion terminates; terminal obligation yields no further wake source.
-    [[nodiscard]] bool testP2_T5_terminatesAtK4NoWakeSource()
+    // T-P2-5: K=5 exhaustion terminates; terminal obligation yields no further wake source.
+    [[nodiscard]] bool testP2_T5_terminatesAtK5NoWakeSource()
     {
         auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
         const convo::isr::DSPHandle h{25, 1};
@@ -1505,13 +1506,13 @@ namespace {
         if (!id.has_value() || id->obligationId == 0) return false;
         const auto obl = id->obligationId;
         const auto exhaustedBefore = c->recoveryRetryExhaustedCount();
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < 4; ++k) {
             c->markTransientFailure(obl);                                   // None + counter++
             if (c->liveLogicalRecoveryObligationCount() != 1) return false; // stays Live (ΔL=0)
             c->redriveDeferredRecoveryObligations();                        // re-attach (durable/transport)
             if (!c->consumeRedriveWake()) return false;                     // one wake per attach
         }
-        c->markTransientFailure(obl);                                       // 4th → exhaustion
+        c->markTransientFailure(obl);                                       // 5th → exhaustion
         if (c->liveLogicalRecoveryObligationCount() != 0) return false;     // ResolvedFailed terminal
         if (c->recoveryRetryExhaustedCount() != exhaustedBefore + 1) return false;
         c->redriveDeferredRecoveryObligations();                            // terminal: not a candidate
@@ -1696,21 +1697,21 @@ namespace {
         return d.has_value() && d->obligationId == obl;
     }
 
-    // T-P3-5: failure→redrive cycles — XOR (durable-only) every cycle; K=4 exhaustion ends it.
+    // T-P3-5: failure→redrive cycles — XOR (durable-only) every cycle; K=5 exhaustion ends it.
     [[nodiscard]] bool testP3_T5_failureRedriveCycleXor()
     {
         auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
         std::uint64_t obl = 0;
         if (!openDurableWindow(*c, convo::isr::DSPHandle{35, 1}, 3501, obl)) return false; // count=2
         const auto exhaustedBefore = c->recoveryRetryExhaustedCount();
-        for (int cycle = 0; cycle < 2; ++cycle) {
+        for (int cycle = 0; cycle < 3; ++cycle) {
             c->redriveDeferredRecoveryObligations();                  // repair → Durable
             if (!c->consumeRedriveWake()) return false;
             auto taken = c->takePendingRecoveryAdmission();
             if (!taken.has_value() || taken->obligationId != obl) return false;
             if (c->popRecoveryRequest().has_value()) return false;    // XOR: no transport ever
             c->settlePendingRecoveryAdmission(true);                  // fail → DurablePending
-            c->markTransientFailure(obl);                             // count 3, then 4 → terminal
+            c->markTransientFailure(obl);                             // count 3,4,5 → terminal
         }
         if (c->liveLogicalRecoveryObligationCount() != 0) return false;
         if (c->recoveryRetryExhaustedCount() != exhaustedBefore + 1) return false;
@@ -1938,8 +1939,9 @@ namespace {
     // D105-R18: Retry-preserving obligation semantics (production-layer tests)
     //   These tests exercise markTransientFailure directly (the new adjudication
     //   authority). C8 (table-level Failed arm) is preserved unchanged.
-    //   The K value is kMaxObligationConsecutiveFailures=4 (matches the
-    //   Builder-local kMaxRecoveryConsecutiveFailures=4, separate counter).
+    //   The K value is kMaxObligationConsecutiveFailures=5 (段階10 J1=A: 初回 1 + retry 最大 4
+    //   = 最大 5 attempt). The Builder-local kMaxRecoveryConsecutiveFailures=4 in
+    //   AudioEngine.RebuildDispatch.cpp is a SEPARATE counter (spin guard) and stays 4.
     // =========================================================================
 
     // T-R18-1: transient build failure → obligation stays Live (ΔL=0), counter=1.
@@ -2046,13 +2048,13 @@ namespace {
         auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
         auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 5);
         if (!id) return false;
-        // K-1 = 3 transient failures: obligation stays Live.
-        for (int i = 0; i < 3; ++i) {
+        // K-1 = 4 transient failures: obligation stays Live.
+        for (int i = 0; i < 4; ++i) {
             c->markTransientFailure(*id);
             if (c->liveLogicalRecoveryObligationCount() != 1) return false;
             if (c->recoveryRetryExhaustedCount() != 0) return false;
         }
-        // 4th failure (K-th) triggers exhaustion.
+        // 5th failure (K-th) triggers exhaustion.
         c->markTransientFailure(*id);
         if (c->liveLogicalRecoveryObligationCount() != 0) return false;
         if (c->recoveryRetryExhaustedCount() != 1) return false;
@@ -2185,8 +2187,8 @@ namespace {
         auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
         auto id1 = submitAndGetId(*c, convo::isr::DSPHandle::null(), 12);
         if (!id1) return false;
-        // Exhaust the obligation (4 calls).
-        for (int i = 0; i < 4; ++i) c->markTransientFailure(*id1);
+        // Exhaust the obligation (5 calls = K).
+        for (int i = 0; i < 5; ++i) c->markTransientFailure(*id1);
         if (c->liveLogicalRecoveryObligationCount() != 0) return false;
         if (c->recoveryRetryExhaustedCount() != 1) return false;
         // Fresh obligation for a *different* identity reuses the freed slot.
@@ -2196,7 +2198,7 @@ namespace {
         // The new obligation is Live with counter=0 (tryInsert reset).
         c->markTransientFailure(*id2);
         if (c->liveLogicalRecoveryObligationCount() != 1) return false;
-        // No exhaustion (counter=1, not yet 4).
+        // No exhaustion (counter=1, not yet 5).
         if (c->recoveryRetryExhaustedCount() != 1) return false;  // unchanged
         return true;
     }
@@ -2257,7 +2259,7 @@ namespace {
     // T-R20-3: exactly-once failure counting.
     //   After R20, each call to markTransientFailure increments the counter by
     //   exactly 1. Calling markTransientFailure once produces counter=1 (not 0→2).
-    //   Three calls produce counter=3; the 4th produces exhaustion.
+    //   Four calls produce counter=4 (still Live); the 5th produces exhaustion.
     [[nodiscard]] bool testR20_T3_exactlyOnceFailureCounting()
     {
         auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
@@ -2267,12 +2269,16 @@ namespace {
         c->markTransientFailure(*id);
         if (c->liveLogicalRecoveryObligationCount() != 1) return false;
         if (c->recoveryRetryExhaustedCount() != 0) return false;
-        // 3 calls total → still Live (counter would be 3 < 4).
+        // 3 calls total → still Live (counter 3 < 5).
         c->markTransientFailure(*id);
         c->markTransientFailure(*id);
         if (c->liveLogicalRecoveryObligationCount() != 1) return false;
         if (c->recoveryRetryExhaustedCount() != 0) return false;
-        // 4th call → exhaustion → ResolvedFailed.
+        // 4th call → still Live (boundary: K-1 does NOT terminate).
+        c->markTransientFailure(*id);
+        if (c->liveLogicalRecoveryObligationCount() != 1) return false;
+        if (c->recoveryRetryExhaustedCount() != 0) return false;
+        // 5th call → exhaustion → ResolvedFailed.
         c->markTransientFailure(*id);
         if (c->liveLogicalRecoveryObligationCount() != 0) return false;
         if (c->recoveryRetryExhaustedCount() != 1) return false;
@@ -2298,8 +2304,8 @@ namespace {
         // If it is 0, no ResolvedFailed was emitted.
         if (c->recoveryRetryExhaustedCount() != 0) return false;
         // To reach ResolvedFailed in production, the obligation must exhaust:
-        for (int i = 0; i < 3; ++i) c->markTransientFailure(*id);
-        // Now counter=4 → ResolvedFailed; recoveryRetryExhaustedCount==1.
+        for (int i = 0; i < 4; ++i) c->markTransientFailure(*id);
+        // Now counter=5 (K) → ResolvedFailed; recoveryRetryExhaustedCount==1.
         if (c->liveLogicalRecoveryObligationCount() != 0) return false;
         if (c->recoveryRetryExhaustedCount() != 1) return false;
         return true;
@@ -2313,7 +2319,7 @@ namespace {
     //              + shutdownDiscardCount + retryExhaustedCount
     //              == admittedLogicalObligationCount
     //   - T-R21-2: 3 transient failures → Live (ΔL=0, counter=3, no exhaustion)
-    //   - T-R21-3: 4th failure → ResolvedFailed; recoveryRetryExhaustedCount==1
+    //   - T-R21-3: 5th failure → ResolvedFailed; recoveryRetryExhaustedCount==1
     //   (T-R21-3 is a fresh assert that the conservation increment of
     //    retryExhaustedCount matches the equation. It exercises one of the
     //    4 disjoint terminal paths.)
@@ -2324,7 +2330,7 @@ namespace {
     //     - 1 Published terminal (resolves to ResolvedSuccess)
     //     - 1 StaleSuperseded terminal
     //     - 1 ShutdownDiscarded terminal (via shutdown path)
-    //     - 1 RetryExhausted terminal (via markTransientFailure K=4)
+    //     - 1 RetryExhausted terminal (via markTransientFailure K=5)
     //   The equation live + 4 terminals = admitted (=4) must hold.
     [[nodiscard]] bool testR21_T1_conservationEquation()
     {
@@ -2332,7 +2338,7 @@ namespace {
         // Terminal 1: RetryExhaustion (counter==K).
         auto id1 = submitAndGetId(*c, convo::isr::DSPHandle::null(), 11);
         if (!id1) return false;
-        for (int i = 0; i < 4; ++i) c->markTransientFailure(*id1);
+        for (int i = 0; i < 5; ++i) c->markTransientFailure(*id1);
         if (c->liveLogicalRecoveryObligationCount() != 0) return false;
         if (c->recoveryRetryExhaustedCount() != 1) return false;
         // Terminal 2: Published.
@@ -2372,21 +2378,21 @@ namespace {
             c->markTransientFailure(*id);
             if (c->liveLogicalRecoveryObligationCount() != 1) return false;  // ΔL = 0
         }
-        // 3 failures but no exhaustion (counter < K=4).
+        // 3 failures but no exhaustion (counter < K=5).
         if (c->recoveryRetryExhaustedCount() != 0) return false;
         return true;
     }
 
     // T-R21-3: exhaustion only via K.
-    //   4th call → ResolvedFailed; recoveryRetryExhaustedCount==1.
+    //   5th call → ResolvedFailed; recoveryRetryExhaustedCount==1.
     [[nodiscard]] bool testR21_T3_exhaustionOnlyViaK()
     {
         auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
         auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 1);
         if (!id) return false;
-        for (int i = 0; i < 3; ++i) c->markTransientFailure(*id);
+        for (int i = 0; i < 4; ++i) c->markTransientFailure(*id);
         if (c->recoveryRetryExhaustedCount() != 0) return false;
-        // 4th call: counter == K == 4 → exhaustion.
+        // 5th call: counter == K == 5 → exhaustion.
         c->markTransientFailure(*id);
         if (c->liveLogicalRecoveryObligationCount() != 0) return false;
         if (c->recoveryRetryExhaustedCount() != 1) return false;
@@ -2438,16 +2444,16 @@ namespace {
         return true;
     }
 
-    // NT-3: pending saturates at K (5th observation inert); adjudication then terminals at K.
+    // NT-3: pending saturates at K (6th observation inert); adjudication then terminals at K.
     [[nodiscard]] bool testT3c_NT3_saturationInert()
     {
         auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
         auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 3);
         if (!id) return false;
         const auto satBefore = c->recoveryFailureSignalSaturatedCount();
-        for (int i = 0; i < 5; ++i) c->postRecoveryFailureSignal(*id);   // K=4 → 5th saturated
+        for (int i = 0; i < 6; ++i) c->postRecoveryFailureSignal(*id);   // K=5 → 6th saturated
         auto w = c->peekLifecycleForTest(*id);
-        if (!w || w->pending != 4) return false;
+        if (!w || w->pending != 5) return false;
         if (c->recoveryFailureSignalSaturatedCount() != satBefore + 1) return false;
         c->adjudicateRecoveryFailureSignals();
         w = c->peekLifecycleForTest(*id);
@@ -2456,6 +2462,490 @@ namespace {
         if (w->pending != 0 || w->adjudicated != 0) return false;
         if (c->liveLogicalRecoveryObligationCount() != 0) return false;
         if (c->recoveryRetryExhaustedCount() != 1) return false;
+        return true;
+    }
+
+    // =========================================================================
+    // 段階10 計1 (§2.8.5): postRecoveryFailureSignal の実行時間。
+    //
+    //   測定条件は設計 §2.8.5 (5)(7) で測定前に固定した:
+    //     - obligation を最終 slot（kCapacity - 1）に置く（最悪ケース）
+    //     - 100 標本。最初の 10 標本はウォームアップとして捨てる
+    //     - CAS は総試行回数で数える（成功を含む）
+    //     - 1 マイクロ秒未満は 1 マイクロ秒へ切り上げる
+    //     - 上限は 20 マイクロ秒。測定後に動かさない
+    //   2 スレッド同時発行（C1 と同じ形）を 100 周期行い、各回の呼び出し時間を測る。
+    // =========================================================================
+    [[nodiscard]] bool testM1_signalPostLatency()
+    {
+        using Table = convo::isr::RuntimeIntentCoordinator::RecoveryAdmissionTable<32>;
+        constexpr std::size_t kCap = Table::kCapacity;
+
+        auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+
+        // ★ 最悪ケース: 31 個のダミー obligation を先に埋める。tryInsert は先頭の
+        //   非 Live slot から順に使うため、次に作る obligation は必ず最終 slot
+        //   （kCapacity - 1）に載る。対象が終端すると最終 slot だけが空くので、
+        //   次の obligation も同じ最終 slot に載る（走査は 32 回目で見つかる）。
+        std::vector<std::uint64_t> dummies;
+        dummies.reserve(kCap - 1);
+        for (std::uint64_t i = 1; i < kCap; ++i)
+        {
+            auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), i);
+            if (!id)
+                return false;
+            dummies.push_back(*id);
+        }
+        if (dummies.size() != kCap - 1)
+            return false;
+        if (c->liveLogicalRecoveryObligationCount() != kCap - 1)
+            return false;
+
+        std::vector<long long> samplesUs;
+        samplesUs.reserve(100);
+
+        for (int iter = 0; iter < 100; ++iter)
+        {
+            // ★ 各周期で新しい obligation を 1 個だけ作る。前の周期の obligation は
+            //   終端済みなので、唯一の空き slot（= 最終 slot）を再利用する。
+            auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(),
+                                     1000 + static_cast<std::uint64_t>(iter));
+            if (!id)
+                return false;
+            const std::uint64_t target = *id;
+
+            if (c->liveLogicalRecoveryObligationCount() != kCap)
+                return false;
+
+            // 2 スレッドで同時に 1 回ずつ発行する（C1 と同じ競合）。
+            // ★ 計測は「呼び出しの直前」から「戻った直後」までを各スレッドで挟む。
+            //   thread の join や、競合用の待機は計測に含めない（設計 §2.8.5 (2)）。
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            std::atomic<long long> usA{0};
+            std::atomic<long long> usB{0};
+            auto postOnce = [&] (std::atomic<long long>& out) {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {}
+                const auto t0 = std::chrono::steady_clock::now();
+                c->postRecoveryFailureSignal(target);
+                const auto t1 = std::chrono::steady_clock::now();
+                auto us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+                if (us < 1) us = 1;   // ★ 1 マイクロ秒未満は切り上げる（過小評価を防ぐ）
+                out.store(us, std::memory_order_release);
+            };
+            std::thread a([&] { postOnce(usA); });
+            std::thread b([&] { postOnce(usB); });
+            while (ready.load(std::memory_order_acquire) < 2) {}
+            go.store(true, std::memory_order_release);
+            a.join();
+            b.join();
+
+            // 1 周期 1 標本 = その周期の 2 呼び出しの最大値（設計 §2.8.5 (6)）。
+            const long long us = std::max(usA.load(), usB.load());
+            samplesUs.push_back(us);
+
+            {
+                const auto w = c->peekLifecycleForTest(target);
+                if (!w)
+                    return false;
+                // 2 回とも数えられている（signal が消えていない）。
+                if (w->pending != 2)
+                    return false;
+            }
+
+            // 裁定して終端させる（2 < K なので終端しない）。ここでは K に達しないため、
+            //   周期ごとの obligation を ResolvedSuccess で終端して slot を空ける。
+            c->resolveRecoveryObligation(target,
+                convo::isr::RuntimeIntentCoordinator::RecoveryOutcome::Published);
+            if (c->liveLogicalRecoveryObligationCount() != kCap - 1)
+                return false;
+            if (c->recoveryRetryExhaustedCount() != 0)
+                return false;
+        }
+
+        // ★ 100 標本のうち最初の 10 を捨てる（ウォームアップ。設計 §2.8.5 (7)）。
+        if (samplesUs.size() != 100)
+            return false;
+        std::vector<long long> measured(samplesUs.begin() + 10, samplesUs.end());
+        std::sort(measured.begin(), measured.end());
+        const long long median = measured[measured.size() / 2];
+        const long long p95 = measured[(measured.size() * 95) / 100];
+        const long long maxUs = measured.back();
+        const long long warmupMax =
+            *std::max_element(samplesUs.begin(), samplesUs.begin() + 10);
+
+        std::printf("  [M1] postRecoveryFailureSignal latency: n=%zu max=%lld us median=%lld us p95=%lld us (warmup max=%lld us)\n",
+                    measured.size(), maxUs, median, p95, warmupMax);
+
+        // ★ 上限 20 マイクロ秒（測定前に固定）。超えたら設計を見直す。上限は動かさない。
+        return maxUs <= 20;
+    }
+
+    // =========================================================================
+    // 段階10 RB-55 C1/C4/C2/C7: 複数 Producer 競合（観測できる振る舞いだけを見る）
+    // =========================================================================
+
+    // C1: 2 スレッドから同時に 1 回ずつ発行し、裁定を回さない。
+    //   → pending == 2（片方の signal が消えていない）。
+    [[nodiscard]] bool testRB55_C1_concurrentPostBothCounted()
+    {
+        for (int iter = 0; iter < 50; ++iter)
+        {
+            auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+            auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(),
+                                     70 + static_cast<std::uint64_t>(iter));
+            if (!id) return false;
+            const std::uint64_t obl = *id;
+
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            auto postOnce = [&] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {}
+                c->postRecoveryFailureSignal(obl);
+            };
+            std::thread a(postOnce);
+            std::thread b(postOnce);
+            while (ready.load(std::memory_order_acquire) < 2) {}
+            go.store(true, std::memory_order_release);
+            a.join();
+            b.join();
+
+            const auto w = c->peekLifecycleForTest(obl);
+            if (!w) return false;
+            if (w->pending != 2) return false;                       // ★ 1 は FAIL
+            if (w->adjudicated != 0) return false;
+            if (w->state != static_cast<std::uint8_t>(convo::isr::RuntimeIntentCoordinator::ObligationState::Live))
+                return false;
+            if (c->recoveryFailureSignalSaturatedCount() != 0) return false;
+            if (c->recoveryFailureSignalDroppedTerminalCount() != 0) return false;
+            if (c->recoveryFailureSignalDroppedStaleCount() != 0) return false;
+        }
+        return true;
+    }
+
+    // C4: 2 つの失敗経路（onPublishCommitFailed 相当 / trySubmitImpl 失敗相当）から
+    //   順に 1 回ずつ発行する。裁定は回さない。→ pending == 2。
+    [[nodiscard]] bool testRB55_C4_duplicatePathsBothCounted()
+    {
+        auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+        auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 80);
+        if (!id) return false;
+        const std::uint64_t obl = *id;
+
+        c->postRecoveryFailureSignal(obl);   // 経路 A
+        c->postRecoveryFailureSignal(obl);   // 経路 B
+
+        const auto w = c->peekLifecycleForTest(obl);
+        if (!w) return false;
+        return w->pending == 2
+            && w->adjudicated == 0
+            && w->state == static_cast<std::uint8_t>(convo::isr::RuntimeIntentCoordinator::ObligationState::Live);
+    }
+
+    // C2: 発行と裁定の順序を固定して 2 結果を区別する。
+    //   (a) 発行が先: pending=4 を観測してから裁定 → 終端（pending/adjudicated は 0）
+    //   (b) 裁定が先: pending=3 を drain してから発行 → Live のまま（pending=1, adjudicated=3）
+    //   ★ 期待値は K=5 のときの値である（adjudicated + pending == 4 で終端しない）。
+    [[nodiscard]] bool testRB55_C2_postVsAdjudicateOrdering()
+    {
+        // (a) 発行が先: K-1 = 4 を作ってから裁定する。
+        {
+            auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+            auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 81);
+            if (!id) return false;
+            const std::uint64_t obl = *id;
+            for (int i = 0; i < 4; ++i) c->postRecoveryFailureSignal(obl);
+
+            const auto before = c->peekLifecycleForTest(obl);
+            if (!before) return false;
+            if (static_cast<int>(before->adjudicated) + static_cast<int>(before->pending) != 4) return false;
+
+            c->adjudicateRecoveryFailureSignals();
+            const auto after = c->peekLifecycleForTest(obl);
+            if (!after) return false;
+            // ★ 4 では終端しない（K=5）。adjudicated が 4 になり Live のまま。
+            if (after->state != static_cast<std::uint8_t>(convo::isr::RuntimeIntentCoordinator::ObligationState::Live))
+                return false;
+            if (after->adjudicated != 4 || after->pending != 0) return false;
+        }
+
+        // (a') 発行が先で K に到達: 5 個目を発行してから裁定 → 終端。
+        {
+            auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+            auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 82);
+            if (!id) return false;
+            const std::uint64_t obl = *id;
+            for (int i = 0; i < 4; ++i)
+            {
+                c->postRecoveryFailureSignal(obl);
+                c->adjudicateRecoveryFailureSignals();
+            }
+            c->postRecoveryFailureSignal(obl);      // 5 個目
+            {
+                const auto before = c->peekLifecycleForTest(obl);
+                if (!before) return false;
+                if (static_cast<int>(before->adjudicated) + static_cast<int>(before->pending) != 5) return false;
+            }
+            c->adjudicateRecoveryFailureSignals();
+            const auto after = c->peekLifecycleForTest(obl);
+            if (!after) return false;
+            if (after->state != static_cast<std::uint8_t>(convo::isr::RuntimeIntentCoordinator::ObligationState::ResolvedFailed))
+                return false;
+            // ★ resolve() が両カウンタを 0 に戻す（既存契約）。
+            if (after->pending != 0 || after->adjudicated != 0) return false;
+            if (c->liveLogicalRecoveryObligationCount() != 0) return false;
+            if (c->recoveryRetryExhaustedCount() != 1) return false;
+        }
+
+        // (b) 裁定が先: pending=3 を drain してから 1 個発行する。
+        {
+            auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+            auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 83);
+            if (!id) return false;
+            const std::uint64_t obl = *id;
+            for (int i = 0; i < 3; ++i) c->postRecoveryFailureSignal(obl);
+            c->adjudicateRecoveryFailureSignals();      // 3 を drain
+            c->postRecoveryFailureSignal(obl);          // その後で 1 個
+
+            const auto w = c->peekLifecycleForTest(obl);
+            if (!w) return false;
+            if (w->adjudicated != 3 || w->pending != 1) return false;
+            if (w->state != static_cast<std::uint8_t>(convo::isr::RuntimeIntentCoordinator::ObligationState::Live))
+                return false;
+            if (c->liveLogicalRecoveryObligationCount() != 1) return false;
+            if (c->recoveryRetryExhaustedCount() != 0) return false;
+        }
+
+        return true;
+    }
+
+    // C7: CAS 上限。予算を 1 に落とすと、競合した側の signal が捨てられる。
+    //   捨てられた側の pending は増えず、obligation は Live のままである。
+    [[nodiscard]] bool testRB55_C7_casBudgetIsBounded()
+    {
+        // (1) 予算 1 では、競合した側が casExhausted で捨てられる。
+        //   ★ 決定性は保証しない（1 回で成功する場合もある）。観測できた範囲だけを見る。
+        int exhaustedTotal = 0;
+        int pendingTotal = 0;
+        for (int iter = 0; iter < 200; ++iter)
+        {
+            auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+            c->setRecoverySignalCasBudgetForTest(1);
+            auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(),
+                                     90 + static_cast<std::uint64_t>(iter));
+            if (!id) return false;
+            const std::uint64_t obl = *id;
+
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            auto postOnce = [&] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {}
+                c->postRecoveryFailureSignal(obl);
+            };
+            std::thread a(postOnce);
+            std::thread b(postOnce);
+            while (ready.load(std::memory_order_acquire) < 2) {}
+            go.store(true, std::memory_order_release);
+            a.join();
+            b.join();
+
+            const auto w = c->peekLifecycleForTest(obl);
+            if (!w) return false;
+            if (w->state != static_cast<std::uint8_t>(convo::isr::RuntimeIntentCoordinator::ObligationState::Live))
+                return false;
+
+            const auto exhausted = c->recoveryFailureSignalCasExhaustedCount();
+            exhaustedTotal += static_cast<int>(exhausted);
+            pendingTotal += static_cast<int>(w->pending);
+
+            // ★ 不変条件: 捨てられた signal の分だけ pending が少ない。
+            //   発行は 2 回、捨てたのが n 回なら pending == 2 - n。
+            if (static_cast<int>(w->pending) + static_cast<int>(exhausted) != 2)
+                return false;
+        }
+        // ★ 200 回試行して 1 度も競合しなければ、この検査は何も観測できていない。
+        //   その場合は「観測できた範囲では破れない」と記録し、合格とする（設計 §2.8.4 の
+        //   「CAS があるから安全を根拠にしない」に従い、観測できた事実だけを残す）。
+        std::printf("  [RB-55 C7] cas budget=1: rounds=200 pendingTotal=%d exhaustedTotal=%d\n",
+                    pendingTotal, exhaustedTotal);
+
+        // (2) 既定の予算（8）では、2 回の発行がどちらも数えられる。
+        {
+            auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+            c->setRecoverySignalCasBudgetForTest(0);   // 既定へ戻す
+            auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 99);
+            if (!id) return false;
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            auto postOnce = [&] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {}
+                c->postRecoveryFailureSignal(*id);
+            };
+            std::thread a(postOnce);
+            std::thread b(postOnce);
+            while (ready.load(std::memory_order_acquire) < 2) {}
+            go.store(true, std::memory_order_release);
+            a.join();
+            b.join();
+            const auto w = c->peekLifecycleForTest(*id);
+            if (!w) return false;
+            if (w->pending != 2) return false;
+            if (c->recoveryFailureSignalCasExhaustedCount() != 0) return false;
+        }
+        return true;
+    }
+
+    // =========================================================================
+    // 段階10 J1=A: Obligation-level retry budget boundary (K=5).
+    //   OWNER CONTRACT: 初回 1 + retry 最大 4 = 最大 5 attempt。5 回目の failure
+    //   裁定で ResolvedFailed。4 回目では終端しない。
+    //   These tests use the production primitives (post / adjudicate) so the
+    //   saturation bound and the terminal bound are exercised as one K.
+    // =========================================================================
+
+    // KB-1: the 4th failure must NOT terminate (K-1 boundary is Live).
+    [[nodiscard]] bool testKB1_fourthFailureDoesNotTerminate()
+    {
+        auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+        auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 51);
+        if (!id) return false;
+        for (int i = 0; i < 4; ++i) {
+            c->postRecoveryFailureSignal(*id);
+            c->adjudicateRecoveryFailureSignals();
+        }
+        const auto w = c->peekLifecycleForTest(*id);
+        if (!w) return false;
+        if (w->state != static_cast<std::uint8_t>(convo::isr::RuntimeIntentCoordinator::ObligationState::Live)) return false;
+        if (w->adjudicated != 4) return false;
+        if (w->pending != 0) return false;
+        if (c->liveLogicalRecoveryObligationCount() != 1) return false;
+        if (c->recoveryRetryExhaustedCount() != 0) return false;
+        return true;
+    }
+
+    // KB-2: the 5th failure terminates (K boundary).
+    [[nodiscard]] bool testKB2_fifthFailureTerminates()
+    {
+        auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+        auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 52);
+        if (!id) return false;
+        for (int i = 0; i < 4; ++i) {
+            c->postRecoveryFailureSignal(*id);
+            c->adjudicateRecoveryFailureSignals();
+        }
+        if (c->recoveryRetryExhaustedCount() != 0) return false;
+        c->postRecoveryFailureSignal(*id);          // 5th failure
+        c->adjudicateRecoveryFailureSignals();
+        const auto w = c->peekLifecycleForTest(*id);
+        if (!w) return false;
+        if (w->state != static_cast<std::uint8_t>(convo::isr::RuntimeIntentCoordinator::ObligationState::ResolvedFailed)) return false;
+        if (c->liveLogicalRecoveryObligationCount() != 0) return false;
+        if (c->recoveryRetryExhaustedCount() != 1) return false;
+        return true;
+    }
+
+    // KB-3: signal acceptance is not blocked at 4; pending grows to 5 then saturates.
+    [[nodiscard]] bool testKB3_signalAcceptanceUpToFive()
+    {
+        auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+        auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 53);
+        if (!id) return false;
+        const auto satBefore = c->recoveryFailureSignalSaturatedCount();
+        // 4 signals accepted while pending accumulates (no adjudication yet).
+        for (int i = 0; i < 4; ++i) c->postRecoveryFailureSignal(*id);
+        auto w = c->peekLifecycleForTest(*id);
+        if (!w || w->pending != 4) return false;
+        if (c->recoveryFailureSignalSaturatedCount() != satBefore) return false;
+        // 5th signal must still be accepted (this is the defect B 案 would have kept).
+        c->postRecoveryFailureSignal(*id);
+        w = c->peekLifecycleForTest(*id);
+        if (!w || w->pending != 5) return false;
+        if (c->recoveryFailureSignalSaturatedCount() != satBefore) return false;
+        // 6th signal is saturated: pending must NOT exceed K.
+        c->postRecoveryFailureSignal(*id);
+        w = c->peekLifecycleForTest(*id);
+        if (!w || w->pending != 5) return false;
+        if (c->recoveryFailureSignalSaturatedCount() != satBefore + 1) return false;
+        return true;
+    }
+
+    // KB-4: adjudicated + pending is conserved across the K-1 boundary.
+    [[nodiscard]] bool testKB4_cumulativeConservedAcrossBoundary()
+    {
+        auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+        auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 54);
+        if (!id) return false;
+        // Interleave post/adjudicate so each step moves exactly one failure into adjudicated.
+        for (int i = 1; i <= 4; ++i) {
+            c->postRecoveryFailureSignal(*id);
+            c->adjudicateRecoveryFailureSignals();
+            const auto w = c->peekLifecycleForTest(*id);
+            if (!w) return false;
+            if (w->state != static_cast<std::uint8_t>(convo::isr::RuntimeIntentCoordinator::ObligationState::Live)) return false;
+            if (w->adjudicated != static_cast<std::uint8_t>(i)) return false;
+            if (w->pending != 0) return false;
+            if (static_cast<int>(w->adjudicated) + static_cast<int>(w->pending) != i) return false;
+        }
+        // The 5th moves 4 -> 5 in one transition and terminalizes.
+        c->postRecoveryFailureSignal(*id);
+        {
+            const auto before = c->peekLifecycleForTest(*id);
+            if (!before) return false;
+            if (static_cast<int>(before->adjudicated) + static_cast<int>(before->pending) != 5) return false;
+        }
+        c->adjudicateRecoveryFailureSignals();
+        const auto w = c->peekLifecycleForTest(*id);
+        if (!w) return false;
+        if (w->state != static_cast<std::uint8_t>(convo::isr::RuntimeIntentCoordinator::ObligationState::ResolvedFailed)) return false;
+        // resolve() terminal CAS zeroes both counters (existing contract, unchanged by J1).
+        if (w->pending != 0 || w->adjudicated != 0) return false;
+        if (c->liveLogicalRecoveryObligationCount() != 0) return false;
+        if (c->recoveryRetryExhaustedCount() != 1) return false;
+        return true;
+    }
+
+    // =========================================================================
+    // 段階10 J1=A: 受付(1〜4: saturation値 t1)の range check (S1..S3) — 2 スレッド競合で
+    //   (postRecoveryFailureSignal) ∥ (adjudicateRecoveryFailureSignals) を回し、
+    //   termination が最大 1 回・liveCount が二重に減らないことを観測する。
+    //   このテストは K の値に依存しない不変条件のみを検査する。
+    // =========================================================================
+    [[nodiscard]] bool testKB5_postAdjudicateRaceNoDoubleCount()
+    {
+        for (int iter = 0; iter < 50; ++iter) {
+            auto c = std::make_unique<convo::isr::RuntimeIntentCoordinator>();
+            auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 60 + static_cast<std::uint64_t>(iter));
+            if (!id) return false;
+            const std::uint64_t obl = *id;
+            std::atomic<bool> stop{false};
+            std::thread producer([&] {
+                while (!stop.load(std::memory_order_relaxed))
+                    c->postRecoveryFailureSignal(obl);
+            });
+            std::thread consumer([&] {
+                while (!stop.load(std::memory_order_relaxed))
+                    c->adjudicateRecoveryFailureSignals();
+            });
+            // Let both run long enough to cross K, then stop and settle.
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            stop.store(true, std::memory_order_relaxed);
+            producer.join();
+            consumer.join();
+            // Drain the remaining pending into the terminal decision.
+            c->adjudicateRecoveryFailureSignals();
+            const auto w = c->peekLifecycleForTest(obl);
+            if (!w) return false;
+            if (w->state != static_cast<std::uint8_t>(convo::isr::RuntimeIntentCoordinator::ObligationState::ResolvedFailed)) return false;
+            // Exactly one terminal (winner-only telemetry): liveCount 0, exhausted exactly 1.
+            if (c->liveLogicalRecoveryObligationCount() != 0) return false;
+            if (c->recoveryRetryExhaustedCount() != 1) return false;
+            // pending can never exceed K and is zeroed by the terminal CAS.
+            if (w->pending != 0) return false;
+        }
         return true;
     }
 
@@ -2936,8 +3426,8 @@ int main()
         throw std::runtime_error("G-4.4-P2 T3: signal-after-wait must wake the consumer");
     if (!testP2_T4_noLostWakeMixedOrderings())
         throw std::runtime_error("G-4.4-P2 T4: mixed signal/wait orderings must deliver all 64 signals");
-    if (!testP2_T5_terminatesAtK4NoWakeSource())
-        throw std::runtime_error("G-4.4-P2 T5: K=4 exhaustion must terminate and leave no wake source");
+    if (!testP2_T5_terminatesAtK5NoWakeSource())
+        throw std::runtime_error("G-4.4-P2 T5: K=5 exhaustion must terminate and leave no wake source");
 
     // --- G-4.4-P3 (D139): delivery uniqueness / same-holder repair ---
     if (!testP3_T1_sameHolderRepairsNoTransport())
@@ -2949,7 +3439,7 @@ int main()
     if (!testP3_T4_repeatedRedriveNoGrowth())
         throw std::runtime_error("G-4.4-P3 T4: repeated redrive must not grow representations");
     if (!testP3_T5_failureRedriveCycleXor())
-        throw std::runtime_error("G-4.4-P3 T5: failure→redrive cycles must stay durable-XOR and end at K=4");
+        throw std::runtime_error("G-4.4-P3 T5: failure→redrive cycles must stay durable-XOR and end at K=5");
     if (!testP3_T6_freeSlotAttachAndP2Regression())
         throw std::runtime_error("G-4.4-P3 T6: free-slot durable attach + P2 wake contract must be unchanged");
 
@@ -3011,7 +3501,7 @@ int main()
     if (!testR20_T2_admissionRejectionRedriveSameId())
         throw std::runtime_error("D105-R20 T-R20-2: admission rejection + markTransientFailure must redrive to same obligationId");
     if (!testR20_T3_exactlyOnceFailureCounting())
-        throw std::runtime_error("D105-R20 T-R20-3: 1 call → counter+1 (NOT +2); 4th call → ResolvedFailed");
+        throw std::runtime_error("D105-R20 T-R20-3: 1 call → counter+1 (NOT +2); 4th call stays Live, 5th call → ResolvedFailed");
     if (!testR20_T4_resolvedFailedOnlyViaExhaustion())
         throw std::runtime_error("D105-R20 T-R20-4: ResolvedFailed reached only via exhaustion (counter == K)");
 
@@ -3021,7 +3511,7 @@ int main()
     if (!testR21_T2_transientFailureIsNonTerminal())
         throw std::runtime_error("D105-R21 T-R21-2: 3 transient failures must keep obligation Live (ΔL=0, no exhaustion)");
     if (!testR21_T3_exhaustionOnlyViaK())
-        throw std::runtime_error("D105-R21 T-R21-3: 4th markTransientFailure must produce ResolvedFailed + retryExhaustedCount==1");
+        throw std::runtime_error("D105-R21 T-R21-3: 5th markTransientFailure must produce ResolvedFailed + retryExhaustedCount==1");
 
     // --- D152-R1 (T3c): lifecycle-word regression NT-1..NT-5 ---
     if (!testT3c_NT1_postSignalOnlyTouchesPending())
@@ -3029,11 +3519,37 @@ int main()
     if (!testT3c_NT2_batchDrainSingleTransition())
         throw std::runtime_error("T3c NT-2: adjudicate must drain+apply+None in one full-word CAS transition");
     if (!testT3c_NT3_saturationInert())
-        throw std::runtime_error("T3c NT-3: pending must saturate at K (5th inert) and adjudication must terminalize at K");
+        throw std::runtime_error("T3c NT-3: pending must saturate at K=5 (6th inert) and adjudication must terminalize at K");
     if (!testT3c_NT4_resolveBeforeAdjudicateDrops())
         throw std::runtime_error("T3c NT-4: adjudication after terminal resolve must be a no-op (single -1, no exhaustion, drop counted)");
     if (!testT3c_NT5_twoThreadIdentitySafety())
         throw std::runtime_error("T3c NT-5: postSignal/adjudicate/resolve races must preserve identity and liveCount invariants");
+
+    // --- 段階10 J1=A: obligation-level retry budget boundary (K=5) ---
+    if (!testKB1_fourthFailureDoesNotTerminate())
+        throw std::runtime_error("KB-1: the 4th failure must NOT terminate (K-1 boundary stays Live, adjudicated==4)");
+    if (!testKB2_fifthFailureTerminates())
+        throw std::runtime_error("KB-2: the 5th failure must terminate (ResolvedFailed, exhausted==1)");
+    if (!testKB3_signalAcceptanceUpToFive())
+        throw std::runtime_error("KB-3: signals must be accepted through the 5th (pending==5) and saturate at 6th");
+    if (!testKB4_cumulativeConservedAcrossBoundary())
+        throw std::runtime_error("KB-4: adjudicated+pending must be conserved 1..5 and zeroed at the terminal");
+    if (!testKB5_postAdjudicateRaceNoDoubleCount())
+        throw std::runtime_error("KB-5: post/adjudicate race must not double-count (single terminal, liveCount 0, exhausted==1)");
+
+    // --- 段階10 計1 (§2.8.5): postRecoveryFailureSignal の実行時間（100 標本） ---
+    if (!testM1_signalPostLatency())
+        throw std::runtime_error("M1: postRecoveryFailureSignal max latency must be <= 20 us");
+
+    // --- 段階10 RB-55 C1/C4/C2/C7: 複数 Producer 競合の観測可能な振る舞い ---
+    if (!testRB55_C1_concurrentPostBothCounted())
+        throw std::runtime_error("RB-55 C1: two concurrent posts must both be counted (pending==2)");
+    if (!testRB55_C4_duplicatePathsBothCounted())
+        throw std::runtime_error("RB-55 C4: two failure paths must both be counted (pending==2)");
+    if (!testRB55_C2_postVsAdjudicateOrdering())
+        throw std::runtime_error("RB-55 C2: post/adjudicate ordering must yield the documented states");
+    if (!testRB55_C7_casBudgetIsBounded())
+        throw std::runtime_error("RB-55 C7: the CAS retry budget must be bounded and counted");
 
     // --- AC_DIAG (2026-11-13, Owner 承認 A2): 診断側 14 条件と isFullyDrained() の対応 ---
     if (!testAC1_drainBreakdownMatchesPredicate())

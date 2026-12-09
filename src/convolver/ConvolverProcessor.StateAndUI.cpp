@@ -444,10 +444,23 @@ void ConvolverProcessor::shareConvolutionEngineFrom(const ConvolverProcessor& ot
     if (oldConv)
         retireStereoConvolver(oldConv, retireEpoch);
 
-    auto* otherSnap = convo::consumeAtomic(other.cachedLatency, std::memory_order_acquire); // acquire: other.updateLatencyCache の exchangeAtomic acq_rel と HB
-    auto* newSnap = otherSnap ? new LatencySnapshot(*otherSnap) : new LatencySnapshot();
-    auto* oldSnap = convo::exchangeAtomic(cachedLatency, newSnap, std::memory_order_acq_rel); // acq_rel: acquire で旧 snapshot 取得; release で新 snapshot 公開
-    std::unique_ptr<LatencySnapshot> owned{oldSnap}; // RAII delete
+    // ★ P0-7 (C-09): 読み出しは関数先頭の GlobalGuard(other)（index 2）が保護している。
+    //   ここで読んだスナップショットは guard の外で使わない（コピーを作るだけ）。
+    // ★ P0-7 残存課題: 自インスタンスの Writer を直列化してから exchange する。
+    {
+        const LatencyCacheWriterGuard writerGuard(latencyCacheWriterBusy_);
+        auto* otherSnap = convo::consumeAtomic(other.cachedLatency, std::memory_order_acquire); // acquire: other.updateLatencyCache の exchangeAtomic acq_rel と HB
+        auto* newSnap = otherSnap ? new LatencySnapshot(*otherSnap) : new LatencySnapshot();
+        // ★ P0-7 残存課題: 公開中の snapshot は laneNext==nullptr が不変条件。
+        //   コピーで持ち込まないよう明示的に切る（防御）。
+        if (newSnap != nullptr)
+            newSnap->laneNext = nullptr;
+        auto* oldSnap = convo::exchangeAtomic(cachedLatency, newSnap, std::memory_order_acq_rel); // acq_rel: acquire で旧 snapshot 取得; release で新 snapshot 公開
+        // ★ P0-7 (C-09): 旧スナップショットは即時 delete しない（Reader が load 済みの
+        //   ポインタを逆参照する窓がある）。deferred delete で epoch 保護の下に置く。
+        if (oldSnap != nullptr)
+            this->retireLatencySnapshot(oldSnap);
+    }
 
     convo::publishAtomic(irLength, convo::consumeAtomic(other.irLength, std::memory_order_acquire), std::memory_order_release); // acquire: other.applyBuildSnapshot の publishAtomic release と HB; release: captureBuildSnapshot の acquire と HB
     convo::publishAtomic(uiAlgorithmLatencySamples, convo::consumeAtomic(other.uiAlgorithmLatencySamples, std::memory_order_acquire), std::memory_order_release); // acquire: other.refreshLatency の publishAtomic release と HB; release: UI の acquire と HB
@@ -779,18 +792,27 @@ void ConvolverProcessor::createFrequencyResponseSnapshot(const juce::AudioBuffer
 
 [[nodiscard]] int ConvolverProcessor::getLatencySamples() const
 {
+    // ★ P0-7 (C-09): 旧スナップショットの解放は deferred。Reader は guard で参加し、
+    //   自分の epoch が reclaimer の minReaderEpoch に反映される間だけポインタを使う。
+    LatencyReaderGuard guard(*this);
     auto snap = convo::consumeAtomic(cachedLatency, std::memory_order_acquire); // acquire: updateLatencyCache の exchangeAtomic acq_rel と HB
     return snap ? snap->totalLatencySamples : 0;
 }
 
 [[nodiscard]] int ConvolverProcessor::getTotalLatencySamples() const
 {
+    // ★ P0-7 (C-09): getLatencySamples と同じ契約（deferred delete + reader guard）。
+    LatencyReaderGuard guard(*this);
     auto snap = convo::consumeAtomic(cachedLatency, std::memory_order_acquire); // acquire: updateLatencyCache の exchangeAtomic acq_rel と HB
     return snap ? snap->totalLatencySamples : 0;
 }
 
 void ConvolverProcessor::updateLatencyCache() noexcept
 {
+    // ★ P0-7 残存課題: まず直列化する。coalescing の読出しが Writer の
+    //   exchange と並行すると、読んだ直後に'ref'が退役・解放され得る。
+    const LatencyCacheWriterGuard writerGuard(latencyCacheWriterBusy_);
+
     LatencySnapshot snap;
     const auto breakdown = getLatencyBreakdown();
     snap.algorithmLatencySamples = breakdown.algorithmLatencySamples;
@@ -798,38 +820,141 @@ void ConvolverProcessor::updateLatencyCache() noexcept
     snap.totalLatencySamples = breakdown.totalLatencySamples;
     snap.hasParallelDryPath = breakdown.directHeadActive;
 
-    auto* newSnap = new LatencySnapshot(snap);
+    // ★ P0-7 (C-09): 内容が変わらないときは交換しない。
+    //   refreshLatency は IR ロードや rebuild のたびに呼ばれるため、毎回新しい
+    //   snapshot を作ると retire キューに不要な entry が積まれ、retire 圧力を
+    //   押し上げる（テスト用 throttle と干渉する）。同一内容なら交換を省く。
+    // ★ P0-7 残存課題: 読出しは Reader guard でも保護する。Writer 直列化に
+    //   依存せず、retire 済みポインタの逆参照を排除する（防御の二重化）。
+    bool unchanged = false;
+    {
+        LatencyReaderGuard guard(*this);
+        auto* current = convo::consumeAtomic(cachedLatency, std::memory_order_acquire);
+        unchanged = current != nullptr
+                    && current->algorithmLatencySamples == snap.algorithmLatencySamples
+                    && current->irPeakLatencySamples == snap.irPeakLatencySamples
+                    && current->totalLatencySamples == snap.totalLatencySamples
+                    && current->hasParallelDryPath == snap.hasParallelDryPath;
+    }
+    if (unchanged)
+        return;
+
+    // ★ P0-7 残存課題: noexcept 内の new で std::bad_alloc が外へ出ると terminate
+    //   する。確保失敗時は今回の更新を諦め、旧 snapshot を維持する（次の
+    //   refreshLatency で再試行される）。
+    auto* newSnap = new (std::nothrow) LatencySnapshot(snap);
+    if (newSnap == nullptr)
+        return;
+
     auto* oldSnap = convo::exchangeAtomic(cachedLatency, newSnap, std::memory_order_acq_rel); // acq_rel: acquire で旧 snapshot 取得; release で新 snapshot 公開
-    std::unique_ptr<LatencySnapshot> ownedOld{oldSnap}; // RAII delete
+    // ★ P0-7 (C-09): 旧スナップショットは即時 delete しない。
+    //   getLatencySamples / getTotalLatencySamples / requestHostDisplayUpdate の
+    //   callAsync が load 済みのポインタを逆参照する間に解放すると UAF になる。
+    if (oldSnap != nullptr)
+        retireLatencySnapshot(oldSnap);
+}
+
+void ConvolverProcessor::flushRetainedLatencySnapshots() const noexcept
+{
+    if (auto* provider = getRcuProvider(); provider != nullptr)
+    {
+        (void) latencyRetireLane_.flush([provider](LatencySnapshot* p) noexcept
+        {
+            const auto result = provider->enqueueDeferredDeleteNonRtWithResult(
+                p, [](void* q) { delete static_cast<LatencySnapshot*>(q); });
+            return result != convo::isr::RetireEnqueueResult::Shutdown
+                && result != convo::isr::RetireEnqueueResult::QueueFull;
+        });
+    }
+}
+
+void ConvolverProcessor::retireLatencySnapshot(LatencySnapshot* snap) const noexcept
+{
+    if (snap == nullptr)
+        return;
+
+    // ★ P0-7 残存課題: provider がある場合だけ epoch 保護下の deferred delete に載せる。
+    //   Reader は LatencyReaderGuard（enterGlobalReader）で参加しているため、
+    //   enqueueDeferredDeleteNonRt が minReaderEpoch を見て安全になってから解放する。
+    //   provider 不在（単一スレッド構成）では並行 Reader が存在しないため即時破棄する。
+    if (auto* provider = getRcuProvider(); provider != nullptr)
+    {
+        // ★ P0-7 残存課題: 戻り値を必ず判定する。false（QueueFull / Shutdown）は
+        //   「所有権は呼出し側に残る」の契約なので、即時 delete せずレーンに保持し、
+        //   次の retire で再試行する。レーンは無制限（侵入型）なので容量超過で
+        //   所有権を失わない。二重登録は exchange の一意性と offer の直列化で防ぐ。
+        (void) latencyRetireLane_.offer(snap, [provider](LatencySnapshot* p) noexcept
+        {
+            const auto result = provider->enqueueDeferredDeleteNonRtWithResult(
+                p, [](void* q) { delete static_cast<LatencySnapshot*>(q); });
+            return result != convo::isr::RetireEnqueueResult::Shutdown
+                && result != convo::isr::RetireEnqueueResult::QueueFull;
+        });
+        return;
+    }
+
+    delete snap;
 }
 
 void ConvolverProcessor::requestHostDisplayUpdate()
 {
-    auto snap = convo::consumeAtomic(cachedLatency, std::memory_order_acquire); // acquire: updateLatencyCache の exchangeAtomic acq_rel と HB
-    const int total = snap ? snap->totalLatencySamples : 0;
-    if (total == lastReportedLatency)
-        return;
-
-    if (convo::exchangeAtomic(latencyChangePending, true, std::memory_order_acq_rel)) // acq_rel: acquire で先決値監測; release で pending=true 公開
-        return;
-
-    const bool queued = juce::MessageManager::callAsync([weakThis = juce::WeakReference<ConvolverProcessor>(this)]
+    // ★ P0-7 (C-09): Reader guard は load とスカラー取り出しの間だけ保持する
+    //   （callAsync の登録中に reader を滞留させない）。
+    int total = 0;
     {
-        if (auto* self = weakThis.get())
-        {
-            auto snap2 = convo::consumeAtomic(self->cachedLatency, std::memory_order_acquire); // acquire: updateLatencyCache の exchangeAtomic acq_rel と HB
-            const int latest = snap2 ? snap2->totalLatencySamples : 0;
-            if (latest != self->lastReportedLatency)
-            {
-                self->lastReportedLatency = latest;
-                self->postCoalescedChangeNotification();
-            }
-            convo::publishAtomic(self->latencyChangePending, false, std::memory_order_release); // release: pending=false 公開（callAsync 成功時）
-        }
-    });
+        LatencyReaderGuard guard(*this);
+        auto snap = convo::consumeAtomic(cachedLatency, std::memory_order_acquire); // acquire: updateLatencyCache の exchangeAtomic acq_rel と HB
+        total = snap ? snap->totalLatencySamples : 0;
+    }
 
-    if (!queued)
-        convo::publishAtomic(latencyChangePending, false, std::memory_order_release); // release: pending=false 公開（callAsync 失敗時）
+    auto state = latencyUiState_;   // shared_ptr のコピー（owner は保持しない）
+
+    if (state == nullptr)
+        return;
+
+    // ★ P0-7 残存課題: pending 中の更新を捨てない。request() は「最新値の記録」と
+    //   「通知予約の獲得」を分離し、既に予約済みなら 0 を返す。予約済みの
+    //   consumer が complete() で最新値（total2）を読み直すため、total1 の
+    //   lambda が後から走っても最新値が通知される。
+    auto ticket = state->notifier().request(total);
+    if (ticket == convo::LatencyDisplayNotifier::kNoTicket)
+        return;
+
+    // ★ 予約獲得ごとに 1 回だけ consumer を登録する。callAsync が失敗した場合は
+    //   cancelPending(ticket) が「自分が獲得した予約」だけを解放し、
+    //   未通知が残っていれば新しい ticket を返す（lost update を残さない）。
+    //   連続失敗はシャットダウン中にしか起きないため、有限回で打ち切って
+    //   abandonNotifications() により「通知しない」を明示的な終端にする
+    //   （未通知のまま放置しない）。
+    constexpr int kMaxQueueAttempts = 4;
+    for (int attempt = 0; attempt < kMaxQueueAttempts; ++attempt)
+    {
+        // ★ C-09 追加残存課題: lambda は owner の弱参照を使わない。
+        //   JUCE の弱参照はスレッドセーフではなく、owner 読み出しと破棄側の
+        //   クリアが別スレッドで並行すると同期保証が無い。
+        //   lambda が保持するのは shared state だけで、owner へは state の
+        //   mutex 越しにだけ触る（detachOwner が実行中 callback の完了を待つ）。
+        //   値は登録前に guard 内で取得済みで、lambda は Engine へ再入場しない。
+        const bool queued = juce::MessageManager::callAsync([state]
+        {
+            (void) state->consumeIfAttached(
+                [](ConvolverProcessor* self, convo::LatencyDisplayNotifier& notifier) noexcept
+                {
+                    if (notifier.complete())
+                        self->postCoalescedChangeNotification();
+                });
+        });
+
+        if (queued)
+            return;
+
+        ticket = state->notifier().cancelPending(ticket);
+        if (ticket == convo::LatencyDisplayNotifier::kNoTicket)
+            return;   // 未通知は無い、他者の予約が責任を持つ、または自分の予約ではない
+    }
+
+    // 再試行を使い切った（MessageManager が終了中）。この値は通知しない。
+    state->notifier().abandonNotifications();
 }
 
 void ConvolverProcessor::setPhaseMode(PhaseMode mode)

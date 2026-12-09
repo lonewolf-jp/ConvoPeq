@@ -145,6 +145,13 @@ void AudioEngine::releaseResources()
     convo::publishAtomic(inputLevelLinear, 0.0f, std::memory_order_release);
     convo::publishAtomic(outputLevelLinear, 0.0f, std::memory_order_release);
 
+    // ★ C09S-7 段階10 (設計 §2.5.3 項目 4 / §3.7): Learner を止める前に Snapshot worker を止める。
+    //   順序は shutdown → waitForThreadToExit → detach → stopLearning である（項目 9）。
+    //   detach が in-flight を待つため、stopLearning の workerThread.join() と交差しない。
+    //   ★ ここで learnerSnapshotMutex_ も sessionMutex も保持していない
+    //     （保持したまま呼ぶと相互待ちになる。設計 §2.5.6）。
+    (void)shutdownHealthySnapshotPipeline();
+
     if (noiseShaperLearner)
     {
         juce::Logger::writeToLog("[AudioEngine] releaseResources: stopping learner");
@@ -493,6 +500,30 @@ void AudioEngine::releaseResources()
                 diagLog("[F1_C_QUARANTINE_SHUTDOWN] retried="
                         + juce::String(static_cast<int>(retried))
                         + " slot(s) destroyed after pin drain");
+        }
+
+        // ★ C-C: rollback deferred の同期的な最終回収。
+        //   ここに到達する前提（releaseResources の実行順）:
+        //     1. closeAdmission()（:109）で新規登録の発生源を閉鎖済み。
+        //     2. shutdownCoordinatorLoop() + stopRebuildThread()（:240-241）で
+        //        Coordinator / Rebuild の producer を join 済み。
+        //     3. joinProducers()（:256）で publication transaction の reservation が 0。
+        //     4. この時点は DrainRetire フェーズで、音声スレッドは停止済み。
+        //   したがって「rollback deferred を新たに作る producer」は存在しない。
+        //   pin が残っている slot は retry が触らない（C-C-5）。所有権は slot に残り、
+        //   無理な解放はしない（UAF を選ばず、リークを選ぶ）。
+        {
+            const auto before = dspHandleRuntime_.deferredRollbackCount();
+            const auto retried = dspHandleRuntime_.retryDeferredRollbackDestroy();
+            const auto after = dspHandleRuntime_.deferredRollbackCount();
+            if (before != 0 || retried != 0)
+                diagLog("[C_C_ROLLBACK_SHUTDOWN] deferredBefore="
+                        + juce::String(static_cast<int>(before))
+                        + " destroyed=" + juce::String(static_cast<int>(retried))
+                        + " remaining=" + juce::String(static_cast<int>(after))
+                        + (after != 0
+                               ? " (pins still held: slots retained, not freed)"
+                               : ""));
         }
 
         const auto residentBefore = dspQuarantineManager_.residentCount();
@@ -1063,6 +1094,13 @@ void AudioEngine::releaseResources()
     if (audit.quarantineResident > 0) {
         diagLog("[ISR][Shutdown] Drain complete but quarantine residents remain: "
                 + juce::String(static_cast<int64>(audit.quarantineResident)));
+    }
+    // ★ C-C: rollback deferred の最終残存。pin を保持したまま shutdown した場合に
+    //   ここへ来る。所有権は slot に残っており、UAF ではなくリークとして観測する。
+    if (audit.deferredRollbackResident > 0) {
+        diagLog("[C_C_ROLLBACK_SHUTDOWN] deferred rollback remains="
+                + juce::String(static_cast<int64>(audit.deferredRollbackResident))
+                + " (slots retained with pins; not freed — leak, not UAF)");
     }
 
     runtimePublicationBridge_.markShutdownComplete();

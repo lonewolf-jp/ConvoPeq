@@ -151,6 +151,48 @@ void testHeadIdentityStableUntilReclaim()
     check (! after.valid, "5: head disappears after reclaim");
 }
 
+// 6) ★ P0-5 (C-01): ネスト入場は外側の epoch を上書きしない。
+//    外側 reader が epoch E を記録したまま旧オブジェクトを保持しているとき、
+//    内側の入場が epoch を E+1 に進めると、entry(E) の回収条件
+//    isOlder(E, minReader) が真になり、まだ使用中の旧オブジェクトが解放される。
+void testNestedEnterKeepsOuterEpoch()
+{
+    auto domain = std::make_unique<convo::EpochDomain> (convo::RetireDomainId::Unknown);
+    const int idx = domain->registerReaderThread ("c01-nested");
+    check (idx >= 0, "6: reader registration");
+
+    static std::atomic<int> deletes { 0 };
+    static int sentinel = 0;
+    deletes.store (0, std::memory_order_relaxed);
+    auto deleter = [] (void*) noexcept { deletes.fetch_add (1, std::memory_order_relaxed); };
+
+    const auto outerEpoch = domain->currentEpoch();
+    check (domain->enqueueRetire (&sentinel, deleter, outerEpoch), "6: enqueue at the outer epoch");
+
+    domain->enterReader (idx);                  // 外側: epoch = outerEpoch
+    (void) domain->publishEpoch();              // outerEpoch -> outerEpoch + 1
+    domain->tryReclaim();
+    check (deletes.load (std::memory_order_relaxed) == 0,
+           "6: outer reader protects the entry across an epoch advance");
+
+    // ここが本題: epoch 前進後に内側の入場が起きる。旧実装は epoch を
+    // outerEpoch+1 で上書きし、外側が保持する entry(outerEpoch) の保護を失わせた。
+    domain->enterReader (idx);                  // 内側: epoch を書いてはいけない
+    domain->tryReclaim();
+    check (deletes.load (std::memory_order_relaxed) == 0,
+           "6: nested enter must not raise minReaderEpoch above the outer entry epoch");
+
+    domain->exitReader (idx);                   // 内側の退出（外側はまだ保護中）
+    domain->tryReclaim();
+    check (deletes.load (std::memory_order_relaxed) == 0,
+           "6: nested exit must keep the outer protection");
+
+    domain->exitReader (idx);                   // 外側の退出
+    domain->tryReclaim();
+    check (deletes.load (std::memory_order_relaxed) == 1,
+           "6: reclaim only after the outermost exit");
+}
+
 } // namespace
 
 int main()
@@ -163,6 +205,7 @@ int main()
     testOwnerReacquiresAfterClose();
     testNewThreadRejectedAfterClose();
     testHeadIdentityStableUntilReclaim();
+    testNestedEnterKeepsOuterEpoch();
 
     if (g_failures != 0)
     {
@@ -170,6 +213,6 @@ int main()
         return 1;
     }
 
-    std::printf ("CoordinatorReaderContractTests: PASS (5 groups)\n");
+    std::printf ("CoordinatorReaderContractTests: PASS (6 groups)\n");
     return 0;
 }

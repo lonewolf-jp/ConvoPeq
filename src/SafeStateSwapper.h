@@ -102,12 +102,25 @@ public:
     // -----------------------------------------------------------------------
     void swap(ConvolverState* newState) noexcept
     {
-        // 2-step bump（単調性確保 + 観測ズレの吸収）
-        const uint64_t epoch1   = convo::fetchAddAtomic(globalEpoch, static_cast<uint64_t>(1), std::memory_order_acq_rel); // acq_rel: acquire で直前の swap の acq_rel と HB; release で getSafeEpoch/enterReader の acquire と HB
-        const uint64_t epoch2 = convo::fetchAddAtomic(globalEpoch, static_cast<uint64_t>(1), std::memory_order_acq_rel); // acq_rel: 2-step bump 後半。単調性確保 + getSafeEpoch 観測側の acquire と HB
-        (void)epoch1; // epoch1 is kept for documentation/symmetry; epoch2 is used for retire boundary
-
+        // ★ P0-3 (C-03): exchange を epoch bump より先に行う。
+        //   旧順序（bump×2 → exchange）では、bump 後・exchange 前に参加した Reader が
+        //   epoch N+1 を記録したうえで旧 state を load できた。retire entry に N+1 を
+        //   記録すると「旧 state を見た Reader の epoch == entry epoch」となり、
+        //   isOlder(N+1, N+1) は偽で保護されるが、別の Reader が N+2 以降で参加していると
+        //   minReaderEpoch が上がり、まだ旧 state を読んでいる Reader の存在を無視して
+        //   解放し得る（Reader の参加 epoch が保護対象と対応しない）。
+        //   exchange を先にすると、その後に epoch を観測した Reader は必ず新 state を見る
+        //   （exchange の release → getState の acquire）。旧 state を見た Reader は
+        //   exchange より前に入場しており、epoch ≤ exchange 前値 なので保護される。
+        //   retire entry の epoch には exchange 前の値（= 1 回目の bump の加算前値）を使う。
         ConvolverState* oldState = convo::exchangeAtomic(activeState, newState, std::memory_order_acq_rel); // acq_rel: acquire で直前の swap の activeState release と HB; release で getState の acquire と HB
+
+        // 2-step bump は「swap ごとに +2」という既存の単調性・観測契約を保つために残す。
+        // retire に使うのは 1 回目の戻り値（加算前の値 = exchange 前の epoch）。
+        const uint64_t epochRetire = convo::fetchAddAtomic(globalEpoch, static_cast<uint64_t>(1), std::memory_order_acq_rel); // acq_rel: acquire で直前の swap の acq_rel と HB; release で getSafeEpoch/enterReader の acquire と HB
+        const uint64_t epochSecond = convo::fetchAddAtomic(globalEpoch, static_cast<uint64_t>(1), std::memory_order_acq_rel); // acq_rel: 2-step bump 後半。単調性確保 + 観測ズレの吸収
+        (void)epochSecond; // retire には使わない（bump#2 の加算前値）
+
         if (oldState == nullptr) return;
 
         // リングバッファに積む
@@ -126,7 +139,7 @@ public:
             }
             else
             {
-                fallbackQueue.push({oldState, epoch2});
+                fallbackQueue.push({oldState, epochRetire});
             }
             // Coordinator fallback backlog notification is handled externally
             // via SafeStateSwapper::getPendingRetiredCount() polling
@@ -134,9 +147,9 @@ public:
         }
 
         convo::publishAtomic(retiredBuffer[t].state, oldState, std::memory_order_release);  // release: tryReclaim の state acquire と HB し旧状態ポインタを公知
-        // retired エントリには swap 後の保護境界を記録する。
-        // bump ウィンドウ中に oldState を観測した reader を保護するため epoch2 を使う。
-        convo::publishAtomic(retiredBuffer[t].epoch, epoch2, std::memory_order_release);    // release: tryReclaim の epoch acquire と HB
+        // retire entry の epoch は exchange 前の globalEpoch。この値以前に参加した Reader は
+        // 旧 state を観測し得るため、minReaderEpoch がこの値を超えるまで解放しない。
+        convo::publishAtomic(retiredBuffer[t].epoch, epochRetire, std::memory_order_release); // release: tryReclaim の epoch acquire と HB
         convo::publishAtomic(tail, next, std::memory_order_release);                        // release: tryReclaim の tail acquire と HB しエントリ追加完了を公知
     }
 
@@ -152,9 +165,13 @@ public:
     {
         if (readerIndex >= 0 && readerIndex < kMaxReaders)
         {
-            // relaxed load of global epoch is sufficient; release store publishes participation.
             const uint64_t currentEpoch = convo::consumeAtomic(globalEpoch, std::memory_order_acquire); // acquire: swap の fetchAdd acq_rel と HB し最新グローバルエポックを観測
             convo::publishAtomic(readerEpochs[readerIndex], currentEpoch, std::memory_order_release);  // release: getMinReaderEpoch の acquire と HB し参加表明を公知
+            // ★ P0-4 (H-03): 参加表明 store と getState() の load の間に full fence を置く。
+            //   store buffer に参加表明が残ったまま旧 state を load すると、reclaimer が
+            //   kIdleEpoch を観測して解放できる（Dekker）。Writer 側 fence は不要
+            //   （retire entry の release 公開は exchange の後）。
+            std::atomic_thread_fence(std::memory_order_seq_cst);
         }
     }
 
@@ -373,23 +390,28 @@ public:
 
     uint64_t getMinReaderEpoch() const noexcept
     {
-        uint64_t minEpoch = std::numeric_limits<uint64_t>::max();
-        bool hasActiveReader = false;
+        // ★ P0-4 (H-03) 再設計: Reclaimer 側の seq_cst フェンス。
+        //   reclaim が成立するのは entryEpoch < minEpoch かつ minEpoch <= この
+        //   observedGlobalEpoch のときだけ。ゆえに空読みのときは observedGlobalEpoch が
+        //   swap() の bump（release RMW）以降の値であり、exchange の release が
+        //   observedGlobalEpoch の acquire load へ HB する。その load とスロット走査の
+        //   間に seq_cst フェンスを置くと、[atomics.order]/4.4 の single total order S に
+        //   より enterReader() のフェンスと対になって SB（store buffering）を禁止する。
+        const uint64_t observedGlobalEpoch = convo::consumeAtomic(globalEpoch, std::memory_order_acquire); // acquire: swap の fetchAdd acq_rel と HB
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+
+        // ★ H-03: minEpoch は必ず observedGlobalEpoch 以下に保つ。
+        //   reclaim が成立する（entryEpoch < minEpoch）なら観測値は entryEpoch より
+        //   新しい modification を読んでおり、それは exchange 後の bump の release
+        //   sequence に属するため exchange がフェンスへ HB する。この不変条件が
+        //   上記フェンス対の証明の前提になる。
+        uint64_t minEpoch = observedGlobalEpoch;
 
         for (size_t i = 0; i < kMaxReaders; ++i) {
             const uint64_t e = convo::consumeAtomic(readerEpochs[i], std::memory_order_acquire); // acquire: enterReader/exitReader の publishAtomic release と HB しエポックを観測
-            if (e != kIdleEpoch) {
-                if (!hasActiveReader) {
-                    minEpoch = e;
-                    hasActiveReader = true;
-                } else if (isOlder(e, minEpoch)) {
-                    minEpoch = e;
-                }
-            }
+            if (e != kIdleEpoch && isOlder(e, minEpoch))
+                minEpoch = e;
         }
-
-        if (!hasActiveReader)
-            return convo::consumeAtomic(globalEpoch, std::memory_order_acquire); // acquire: swap の fetchAdd acq_rel と HB — 読者なし時は最新グローバルエポックを返す
 
         return minEpoch;
     }

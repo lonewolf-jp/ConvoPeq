@@ -777,16 +777,52 @@ public:
             return;
 
         auto& slot = readers[static_cast<size_t>(readerIndex)];
-        // ★ BUG-050: epoch を depth++ より前に store して HB ギャップを除去する。
-        //   getMinReaderEpoch が depth>0 を観測した時点（depth acquire）で、
-        //   [B'] epoch store（depth++ より前）が release→acquire チェーンで必ず可視化される。
-        const uint64_t epoch = currentEpoch();
-        convo::publishAtomic(slot.epoch, epoch, std::memory_order_release);
+        // ★ P0-5 (C-01): epoch を書くのは depth が 0→1 になる最外殻の入場だけ。
+        //   ネストした内側の入場で epoch を上書きすると、外側 Reader が保持している
+        //   旧ポインタの保護 epoch が新しくなり、reclaimer が旧オブジェクトを解放できる。
+        //   判定は depth の事前 load で行う（slot は 1 スレッド専有が前提。
+        //   複数スレッドが同じ index を使う既存の生 index 経路でも、
+        //   両者が同じ epoch を書くため安全側に倒れる）。
+        const uint32_t previousDepth = convo::consumeAtomic(slot.depth,
+                                                            std::memory_order_acquire);
+        if (previousDepth == 0)
+        {
+            // ★ BUG-050: epoch を depth++ より前に store して HB ギャップを除去する。
+            //   getMinReaderEpoch が depth>0 を観測した時点（depth acquire）で、
+            //   epoch store（depth++ より前）が release→acquire チェーンで可視化される。
+            const uint64_t epoch = currentEpoch();
+            convo::publishAtomic(slot.epoch, epoch, std::memory_order_release);
+        }
 
-        // release: 後続の epoch load が depth > 0 可視後に行われることを保証。
-        const uint32_t previousDepth = convo::fetchAddAtomic(slot.depth,
-                                                              static_cast<uint32_t>(1),
-                                                              std::memory_order_acq_rel);
+        // depth の飽和加算（fail-closed）。uint32 の wrap で depth が 0 に戻ると、
+        // exit 時に epoch を inactive にして保護を失うため、上限で止めて記録する。
+        uint32_t depthExpected = previousDepth;
+        for (;;)
+        {
+            if (depthExpected == std::numeric_limits<uint32_t>::max())
+            {
+                (void) convo::fetchAddAtomic(readerDepthOverflowCount_,
+                                             std::uint32_t{1},
+                                             std::memory_order_relaxed);
+                break;
+            }
+            if (convo::compareExchangeWeakAtomic(slot.depth, depthExpected,
+                                                 depthExpected + 1u,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_acquire))
+                break;
+        }
+
+        // ★ P0-4 (H-03) 再設計: 参加表明の公開は「depth の CAS」であり、
+        //   getMinReaderEpoch() は depth>0 を観測したスロットだけを参加者として扱う。
+        //   したがって StoreLoad フェンスは epoch store の直後ではなく、CAS 成功の
+        //   直後（この位置）に置かなければならない。ここでフェンスを張ることで
+        //   「depth>0 の公開 → 保護対象 load」の順序が保証され、Reclaimer が
+        //   参加を観測しないまま旧ポインタを読む実行（SB/Dekker）を排除できる。
+        //   ネスト時は外側の enter が同じフェンスを実行済みなので不要。
+        //   対になる Reclaimer 側フェンスは getMinReaderEpoch() にある。
+        if (previousDepth == 0)
+            std::atomic_thread_fence(std::memory_order_seq_cst);
 
         // ★ WORK113: 予約〜enter の admission を epoch / depth の公開後に終了する。
         //   これにより shutdown の waitForReaderAdmissions が戻った時点で、
@@ -870,6 +906,12 @@ public:
         }
         if (previousDepth == 0)
         {
+            // ★ P0-5 (C-01): 二重 exit（depth==0 からの減算）は underflow であり、
+            //   fetchSub の wrap で UINT32_MAX になる。0 に戻して fail-closed にし、
+            //   観測値として記録する（silent に握り潰さない）。
+            (void) convo::fetchAddAtomic(readerDepthUnderflowCount_,
+                                         std::uint32_t{1},
+                                         std::memory_order_relaxed);
             convo::publishAtomic(slot.depth, static_cast<uint32_t>(0), std::memory_order_release);
             return;
         }
@@ -985,7 +1027,19 @@ public:
 
     uint64_t getMinReaderEpoch() const noexcept override
     {
-        uint64_t minEpoch = currentEpoch();
+        // ★ P0-4 (H-03) 再設計: Reclaimer 側の seq_cst フェンス。
+        //   reclaim が成立するのは entryEpoch < minEpoch かつ minEpoch <= currentEpoch()
+        //   のときだけなので、この currentEpoch() の acquire load は「entry を退役させた
+        //   exchange より後の epoch 前進」を必ず観測している（exchange → publishEpoch の
+        //   release/acquire 連鎖）。その load と下のスロット走査の間に seq_cst フェンスを
+        //   置くことで、[atomics.order]/4.4 の single total order S を介して
+        //   enterReader() の CAS 後フェンスと対になり、
+        //   「Reader が旧ポインタを読む」と「Reclaimer が参加を観測しない」の同時成立を
+        //   禁止する。証明は H03-memory-model-analysis.md。
+        const uint64_t observedEpoch = currentEpoch();
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+
+        uint64_t minEpoch = observedEpoch;
 
         for (const auto& slot : readers)
         {
@@ -1599,6 +1653,11 @@ private:
     std::atomic<std::uint32_t> reacquireDuringDrainExclusion_ { 0 };
     std::atomic<std::uint32_t> enterAfterFence_ { 0 };
     std::atomic<std::uint32_t> tagUpdateRejects_ { 0 };   // ★ Phase 4A: setReaderSlotOwnerTag の拒否回数
+    // ★ P0-5 (C-01): Reader depth の飽和試行回数（fail-closed の観測値）。
+    //   wrap させないことで、exit 時の epoch inactive 化と保護の対応を保つ。
+    std::atomic<std::uint32_t> readerDepthOverflowCount_ { 0 };
+    // ★ P0-5 (C-01): depth==0 からの exit（二重 exit）回数。
+    std::atomic<std::uint32_t> readerDepthUnderflowCount_ { 0 };
     std::atomic<std::uint32_t> epochIdleTimeouts_ { 0 };
     std::atomic<std::uint32_t> latePublisherAttempts_ { 0 };
     std::atomic<std::uint64_t> epochAtFence_ { 0 };

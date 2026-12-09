@@ -132,11 +132,16 @@ void AudioEngineProcessor::setStateInformation(const void* data, int sizeInBytes
     auto* messageManager = juce::MessageManager::getInstanceWithoutCreating();
     if (messageManager != nullptr && !messageManager->isThisTheMessageThread())
     {
-        const juce::WeakReference<AudioEngine> weakEngine(&audioEngine);
-        juce::MessageManager::callAsync([weakEngine, state]()
+        // ★ C-09 (2026-12-04): WeakReference ではなく owner lease。
+        //   callback は AudioEngine の shared state を値で保持し、withOwner() の中でだけ
+        //   owner を触る。~AudioEngine の detach() が実行中 callback を待つ。
+        auto lease = audioEngine.ownerLease();
+        juce::MessageManager::callAsync([lease, state]()
         {
-            if (auto* engine = weakEngine.get())
-                engine->requestLoadState(state);
+            lease->withOwner([&state](AudioEngine& engine)
+            {
+                engine.requestLoadState(state);
+            });
         });
         return;
     }

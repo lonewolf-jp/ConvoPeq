@@ -27,11 +27,23 @@ enum class LifecyclePhase
 
 /**
  * callback 入口での epoch トークン
+ *
+ * ★ C-13: prepare transaction の整合性検査に使う。
+ *   token は「どの prepare transaction か」を epochId で示し、
+ *   expectedPhase は「enterPrepare 後の phase（Preparing / collapse 時は Prepared）」、
+ *   previousPhase は「prepare 開始前の phase」を保持する。
  */
 struct LifecycleToken
 {
-    uint64_t epochId;
+    uint64_t epochId;        // ★ C-13: この prepare transaction の識別子（enter で採番）
     LifecyclePhase expectedPhase;
+    LifecyclePhase previousPhase;
+    bool collapsed;          // duplicate-prepare collapse（prepare body を実行しない）
+    // ★ C-13: prepare が成功したときだけ commit する SR/BS。
+    //   enterPrepare では公開せず、leavePrepare で公開する。
+    //   abort した transaction の値が「最後に成功した prepare」を上書きしない。
+    int sampleRate;
+    int blockSize;
 };
 
 /**
@@ -62,8 +74,28 @@ public:
     ~LifecycleIsolationRuntime();
 
     // NonRT: prepareToPlay 入口
+    //
+    // ★ C-13: 引数は (sampleRate, blockSize) の順。呼出し側は
+    //   enterPrepare(static_cast<int>(sampleRate), samplesPerBlockExpected) で渡す。
+    //   旧コードは逆順で渡しており、duplicate-prepare collapse の判定
+    //   （SR/BS 一致）が常に不一致になっていた。
     LifecycleToken enterPrepare(int sampleRate, int blockSize);
     void leavePrepare(LifecycleToken token);
+
+    // ★ C-13: prepare 失敗時の明示的な巻き戻し。
+    //   prepare body がリソースを変更した後に失敗した場合、EngineLifecycleState は
+    //   Unprepared になる。LifecyclePhase も資源状態に整合させる必要がある。
+    //
+    //   token が現在の prepare transaction に対応していることを epochId で確認し、
+    //   古い token による abort が新しい prepare を取り消さないようにする。
+    //   Shutdown / Releasing を abort で上書きしない。
+    //
+    //   restorePrevious: true  = リソース変更前の早期 return。previousPhase へ戻す。
+    //                    false = rollbackPrepareFailure() で buffer を解放した後。
+    //                            Prepared へは戻さず、資源状態に合う phase にする。
+    //
+    //   戻り値: true = abort を適用した / false = stale token または対象外 phase。
+    [[nodiscard]] bool abortPrepare(LifecycleToken token, bool restorePrevious);
 
     // RT: audioCallback 入口
     LifecycleToken enterAudioCallback();
@@ -96,6 +128,18 @@ private:
 
     void validateTransition(LifecyclePhase from, LifecyclePhase to);
     LifecyclePhase transitionTo(LifecyclePhase next);
+    // ★ C-13: abort の巻き戻し遷移も trace に残す（transitionTo は遷移表を検査するが、
+    //   abort は例外的な巻き戻しであり遷移表の forward 遷移ではない）。
+    void recordTransition(LifecyclePhase from, LifecyclePhase to) noexcept;
+
+    // ★ C-13 (テスト用): 現在の prepare transaction の epoch。
+    //   テストが stale token を作るために使う（製品コードは token をそのまま渡す）。
+public:
+    [[nodiscard]] uint64_t currentLifecycleEpoch() const noexcept
+    {
+        return epochCounter_.load(std::memory_order_acquire);
+    }
+private:
 
     std::atomic<LifecyclePhase> phase_{ LifecyclePhase::Uninitialized };
     std::atomic<uint64_t> epochCounter_{ 0 };

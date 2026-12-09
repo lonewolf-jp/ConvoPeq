@@ -122,25 +122,28 @@ public:
             SnapshotFactory::destroy(static_cast<GlobalSnapshot*>(ptr));
         };
 
-        // ★ C-2: switchImmediate は Non-RT → enqueueWithRetry でリトライ対応
-        GlobalSnapshot* oldTarget = m_slots.exchangeTarget(nullptr, std::memory_order_acq_rel);
-        if (oldTarget) {
-            const uint64_t retireEpoch = m_epochProvider->currentEpoch();
-            const auto result = enqueueWithRetry(*m_epochProvider, oldTarget, snapshotDeleter, retireEpoch);
-            if (!result) {
-                // ★ BUG-015/027 (work88): 退避ストアへ移送（directDelete しない — RT 参照中の UAF 排除）
-                quarantineRetireSink(oldTarget, snapshotDeleter, retireEpoch, "switchImmediate:queueFull");
-            }
-        }
+        // ★ P0-2 (C-02): ポインタを exchange でアンリンクしてから epoch を進める。
+        //   epoch を先に進めると、bump 後・exchange 前に参加した Reader が
+        //   旧ポインタを load したまま、retire entry の epoch が Reader の epoch と
+        //   同じになって保護されない（詳細は completeFade）。
+        //   switchImmediate は Non-RT 専用（1 呼出し元 = publishNew）。
         m_fade.resetToIdle();
-        // release: 新スナップを公開し、observeCurrentRuntime/updateFade の acquire と HB 。
-        //          旧ポインタ回収は release で十分（publishNew と同一 NonRT スレッドから呼ぶ前提）。
+        // release: 新スナップを公開し、observeCurrentRuntime/updateFade の acquire と HB。
         GlobalSnapshot* oldSnap = m_slots.exchangeCurrent(newSnap, std::memory_order_release);
+        GlobalSnapshot* oldTarget = m_slots.exchangeTarget(nullptr, std::memory_order_acq_rel);
+        if (!oldSnap && !oldTarget)
+            return;
+
+        const uint64_t retireEpoch = m_epochProvider->publishEpoch();
         if (oldSnap) {
-            uint64_t newEpoch = m_epochProvider->publishEpoch();
             // [work37 Phase 1.2] enqueueWithRetry を使用（switchImmediate は NonRT）
-            if (!enqueueWithRetry(*m_epochProvider, oldSnap, snapshotDeleter, newEpoch))
-                quarantineRetireSink(oldSnap, snapshotDeleter, newEpoch, "switchImmediate:queueFull");
+            if (!enqueueWithRetry(*m_epochProvider, oldSnap, snapshotDeleter, retireEpoch))
+                quarantineRetireSink(oldSnap, snapshotDeleter, retireEpoch, "switchImmediate:queueFull");
+        }
+        if (oldTarget) {
+            // ★ BUG-015/027 (work88): 退避ストアへ移送（directDelete しない — RT 参照中の UAF 排除）
+            if (!enqueueWithRetry(*m_epochProvider, oldTarget, snapshotDeleter, retireEpoch))
+                quarantineRetireSink(oldTarget, snapshotDeleter, retireEpoch, "switchImmediate:queueFull");
         }
     }
 
@@ -218,8 +221,16 @@ private:
             SnapshotFactory::destroy(static_cast<GlobalSnapshot*>(ptr));
         };
 
-        const uint64_t retireEpoch = m_epochProvider->publishEpoch();
+        // ★ P0-2 (C-02): current と target を先にアンリンクし、その後に epoch を進める。
+        //   旧実装は publishEpoch → exchangeCurrent → retire → exchangeTarget の順で、
+        //   bump 後・exchange 前に参加した Reader が旧 current を観測できた。
+        //   両方を同じ retire epoch で登録し、片方だけ先に退役する中途半端な状態を残さない。
         GlobalSnapshot* snap = m_slots.exchangeCurrent(nullptr, std::memory_order_acq_rel);
+        GlobalSnapshot* currentTarget = m_slots.exchangeTarget(nullptr, std::memory_order_acq_rel);
+        if (!snap && !currentTarget)
+            return counts;
+
+        const uint64_t retireEpoch = m_epochProvider->publishEpoch();
         if (snap) {
             // ★ C5 (2026-11-10): 退役の直前に要求を記録する（完了フックと同じ object で対応）。
             //   格納失敗時は quarantineRetireSink が Q→E→T で必ず受領するため取り消さない。
@@ -234,7 +245,7 @@ private:
                 ++counts.fallbackTransfers;
             }
         }
-        snap = m_slots.exchangeTarget(nullptr, std::memory_order_acq_rel);
+        snap = currentTarget;
         if (snap) {
             // ★ C5 (2026-11-10): target も同じ規則で記録する。
             convo::isr::RetireLatencyRecorder::instance().recordRequest (
