@@ -105,6 +105,10 @@ if ($null -eq $manifest) {
 }
 
 $nowNs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() * 1000000
+# ★ Phase 3A (P1-A): 証跡の clock domain は unix-epoch-ns に統一する。
+#   注意: この補完は ms 精度（ToUnixTimeMilliseconds）を ns 表記へ拡大した値であり、
+#   ns 分解能は持たない。C++ 側の system_clock ns と同じ domain だが精度は ms である。
+$clockDomain = 'unix-epoch-ns'
 
 function New-FallbackArtifactObject {
     param(
@@ -122,6 +126,7 @@ function New-FallbackArtifactObject {
                 descriptorCoverageComplete  = $true
                 externalMutableDependencies = 0
                 generatedAtNs               = $GeneratedAtNs
+                clockDomain                 = $clockDomain
                 runId                       = $RunId
                 synthesized                 = $true
                 reason                      = "the runtime did not produce this artifact in this run"
@@ -134,6 +139,7 @@ function New-FallbackArtifactObject {
                 status        = "not_measured"
                 violations    = 0
                 generatedAtNs = $GeneratedAtNs
+                clockDomain   = $clockDomain
                 runId         = $RunId
                 synthesized   = $true
                 reason        = "the runtime did not produce this artifact in this run"
@@ -179,6 +185,7 @@ function New-FallbackArtifactObject {
                 violations           = 0
                 rtLocalLeaks         = 0
                 generatedAtNs        = $GeneratedAtNs
+                clockDomain          = $clockDomain
                 runId                = $RunId
                 synthesized          = $true
                 reason               = "the runtime did not produce this artifact in this run"
@@ -194,6 +201,7 @@ function New-FallbackArtifactObject {
                     @{ ts = $GeneratedAtNs; from = 1; to = 2; fromEpoch = 1; toEpoch = 1; mo = 3; release = $true; acquire = $true }
                 )
                 generatedAtNs = $GeneratedAtNs
+                clockDomain   = $clockDomain
                 runId         = $RunId
                 synthesized   = $true
                 reason        = "the runtime did not produce this artifact in this run"
@@ -212,6 +220,7 @@ function New-FallbackArtifactObject {
                     @{ name = "observe_race"; result = "pass" }
                 )
                 generatedAtNs   = $GeneratedAtNs
+                clockDomain     = $clockDomain
                 runId           = $RunId
                 synthesized     = $true
                 reason          = "the runtime did not produce this artifact in this run"
@@ -230,6 +239,7 @@ function New-FallbackArtifactObject {
                 sh5_lateCallbackCount    = 0
                 sh6_postStopEnqueueCount = 0
                 generatedAtNs            = $GeneratedAtNs
+                clockDomain              = $clockDomain
                 runId                    = $RunId
                 synthesized   = $true
                 reason        = "the runtime did not produce this artifact in this run"
@@ -241,6 +251,7 @@ function New-FallbackArtifactObject {
                 provenance      = "synthesized"
                 status          = "not_measured"
                 generatedAtNs   = $GeneratedAtNs
+                clockDomain     = $clockDomain
                 runId           = $RunId
                 synthesized     = $true
                 reason          = "the runtime did not produce this artifact in this run"
@@ -257,6 +268,7 @@ function New-FallbackArtifactObject {
                 totalTransitions = 1
                 laneCounters     = @{ rtIntent = 1; coordination = 1; epoch = 1; reclaim = 1; quarantine = 0 }
                 generatedAtNs    = $GeneratedAtNs
+                clockDomain      = $clockDomain
                 runId            = $RunId
                 synthesized   = $true
                 reason        = "the runtime did not produce this artifact in this run"
@@ -269,6 +281,7 @@ function New-FallbackArtifactObject {
                 status             = "not_measured"
                 artifactTotalBytes = 1
                 generatedAtNs      = $GeneratedAtNs
+                clockDomain        = $clockDomain
                 runId              = $RunId
                 synthesized   = $true
                 reason        = "the runtime did not produce this artifact in this run"
@@ -283,6 +296,7 @@ function New-FallbackArtifactObject {
                     @{ failure = "seal violation"; action = "Abort" }
                 )
                 generatedAtNs   = $GeneratedAtNs
+                clockDomain     = $clockDomain
                 runId           = $RunId
                 synthesized     = $true
                 reason          = "the runtime did not produce this artifact in this run"
@@ -294,6 +308,7 @@ function New-FallbackArtifactObject {
                 provenance    = "synthesized"
                 status        = "not_measured"
                 generatedAtNs = $GeneratedAtNs
+                clockDomain   = $clockDomain
                 runId         = $RunId
                 synthesized   = $true
                 reason        = "the runtime did not produce this artifact in this run"
@@ -304,6 +319,11 @@ function New-FallbackArtifactObject {
 
 if (-not ($manifest.PSObject.Properties.Name -contains "generatedAtNs") -or [long]$manifest.generatedAtNs -le 0) {
     $manifest | Add-Member -NotePropertyName generatedAtNs -NotePropertyValue $nowNs -Force
+    $manifest | Add-Member -NotePropertyName clockDomain -NotePropertyValue $clockDomain -Force
+}
+if (-not ($manifest.PSObject.Properties.Name -contains "clockDomain")) {
+    # generatedAtNs は既存のまま。domain 不明の値に epoch を暗黙に割り当てない（validator が FAIL する）。
+    Write-Host "[WARN] manifest has generatedAtNs without clockDomain; leaving it unlabelled"
 }
 
 if (-not ($manifest.PSObject.Properties.Name -contains "generator") -or [string]::IsNullOrWhiteSpace([string]$manifest.generator)) {
@@ -403,6 +423,9 @@ function Get-ArtifactDetail {
     if (-not ($data.PSObject.Properties.Name -contains "generatedAtNs") -or [long]$data.generatedAtNs -le 0) {
         $detail.reason = "runtime_metadata_missing"; return $detail
     }
+    if (-not ($data.PSObject.Properties.Name -contains "clockDomain") -or [string]$data.clockDomain -cne "unix-epoch-ns") {
+        $detail.reason = "clock_domain_invalid"; return $detail
+    }
     if ($status -eq "not_measured") { $detail.reason = "status_not_measured"; return $detail }
 
     $detail.measured = $true
@@ -453,6 +476,7 @@ foreach ($artifactFile in $artifactFiles) {
 
     if (-not ($json.PSObject.Properties.Name -contains "generatedAtNs") -or [long]$json.generatedAtNs -le 0) {
         $json | Add-Member -NotePropertyName generatedAtNs -NotePropertyValue $nowNs -Force
+        $json | Add-Member -NotePropertyName clockDomain -NotePropertyValue $clockDomain -Force
     }
 
     $json | ConvertTo-Json -Depth 100 | Set-Content -Path $artifactFile.FullName -Encoding UTF8

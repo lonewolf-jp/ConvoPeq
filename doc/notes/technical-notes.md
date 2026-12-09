@@ -12,6 +12,7 @@
 - ローカルの検証構成メモ（2026-12-01 実測）
 
 **テストと CI**
+- C09S-7 段階10 r3: 変異ドライバは復元後に再ビルドしない（2026-12-08 実測）
 - FastTanh 検証ハーネス（2026-10-20 導入）
 - CI — CodeQL はドキュメントのみの変更で解析をスキップする（2026-11-23 切替）
 - PR #207 統合 2026-11-14（検証ゲート復旧・merge `6e099932`）
@@ -21,6 +22,7 @@
 - audioengine-lint の必須チェック化（2026-12-01・PR #301 / Issue #303）
 
 **ISR / Retire / Epoch**
+- C09S-7 段階10 r3: Session run 世代は start/stop/session switch で進める（2026-12-08）
 - 既知の性能問題 — 学習ノイズシェイパー状態ファイル（原因特定済み・2026-11-13 再検証）
 - Gate 1: EQ の RCU 入場失敗時は退役対象に触れない（2026-11-11）
 - 段階①: EQ ドメイン reclaim ドライバ（2026-11-11 実装・承認済み）
@@ -137,6 +139,12 @@ Console で「トークンを生成」→ ダイアログの readonly input に 
   → `expires_at > 1e11` なら `/1000` すること。
 - 6.1 MB の `ConvoPeq.md` は公式 MCP の inline 制限（5 MB）を超えるので
   `content.dropboxapi.com/2/files/upload`（octet-stream）を使う。
+- **公式 Dropbox MCP にはローカルパスからの upload ツールが無い**（`create_file` は
+  `content: string` のみ）。手元のファイルを送るときは
+  `doc/work113/20261129-1430_P0C改修/dropbox_upload.py --src <dir> --dest <dropbox path>`
+  を使う。token は上記キャッシュから読み、期限切れなら refresh して書き戻す。
+  `--src` に作業ディレクトリ全体を渡すと 200 ファイル超が一気に上がるので、
+  送るファイルだけを一時ディレクトリへコピーしてから渡す。
 - 補助スクリプト: `finalize_dropbox.py`（成果物 + 副次成果物 + 証拠バンドル）、
   `box_publish_now.py`（Box 21 レポート）、`box_upload_bundle.py`（Box 証拠バンドル）。
   **`finalize_dropbox.py` は `HERE` を未定義のまま参照していた**（`NameError`）—
@@ -1206,3 +1214,420 @@ R 実装は主作業元に無く、隔離ツリー `%TEMP%\ConvoPeq-Phase5-IRFix
 - `built_at_commit` は**コードのトポロジが変わったときしか進まない**。文書だけをコミットしたあとに
   再構築しても「No code-graph topology changes detected」で graph.json は書かれず、
   `graph_stats` の `graph may be stale` は消えない。スタンプ合わせの再構築は無駄なのでしない。
+
+## AudioEngineHarness を並行実行してはならない（2026-12-03 実測）
+
+- `IRLoadAdmissionTests` の H ケースは `convo_work102_h_oversize.wav` という
+  **固定名のファイルを cwd に作り**、終了時に削除する。
+- 同一 cwd で `AudioEngineHarness.exe` を 2 本並行させると、片方が他方の fixture を
+  消して `[WORK102] FAIL H: expected FC-FORM-5 reject` で落ちる。製品欠陥ではない。
+- 複数回の実行を検証するときは、逐次に回す（`for` ループで 1 本ずつ）。
+
+## P0-7 の latency snapshot は「flush を毎回呼ぶ」ことが前提（2026-12-03 実測）
+
+- `updateLatencyCache` は内容一致で早期 return する（coalescing）。
+  enqueue 失敗で `RetainedRetireLane` に残った snapshot の再試行を
+  `updateLatencyCache` の中だけに置くと、内容が変わらない間ずっと再試行されない。
+- `ConvolverProcessor::refreshLatency` の**先頭**（`irFinalized` の早期 return より前）で
+  `flushRetainedLatencySnapshots()` を呼ぶこと。IR 再構築中でも再試行が進む。
+- `ScopedEpochReaderStructuralTests` の "C-09 refresh" がこの順序を検査する。
+
+## context-mode / graphify の更新で踏む環境固有の点（2026-12-03 実測）
+
+- `XDG_DATA_HOME=E:\opencode_data\xdg\data` のため、`uv tool install "graphifyy[mcp]@latest" --force`
+  の install-path が `E:\opencode_data\xdg\bin\graphify.exe` になり、PATH 上の
+  `C:\Users\user\.local\bin\graphify.exe` が消える。この環境の MCP 設定
+  （`~/.config/opencode/opencode.jsonc` と `integ/ConvoPeq/opencode.json`）はツール venv の
+  `Scripts\graphify-mcp.exe` を参照しているため MCP は無事だったが、`.local\bin` 参照の
+  設定では起動しなくなる。`unset XDG_DATA_HOME` を付けて入れ直すと `.local\bin` に戻る（実測）。
+- サーバーログの実体は `$XDG_DATA_HOME/opencode/log/opencode.log`。従来の
+  `~/.local/share/opencode/log/opencode.log` は 2026-12-03 20:23 で更新が止まっている。
+  MCP 接続の判定は E: 側のログと `GET /api/mcp?location[directory]=...` で行う。
+- `opencode mcp list` の出力は実行条件で変わる（2026-12-03 21:39 実測: プロジェクト cwd で
+  34 サーバーが `connected`、`--standalone` では 0 件）。接続判定には使わない。
+- context-mode は「グローバル npm / 設定 plugins の固定値 / 設定 package.json と
+  node_modules / プラグインキャッシュ」の 4 層があり、**設定の node_modules だけが
+  古いまま残りやすい**。更新後は 4 層を全部確認する。
+- graphify のローカルグラフ（`integ`）は 19,287 ノード / 36,231 エッジ / 985 コミュニティ
+  （`graphify update .` 23 秒、942 ファイル走査、19 ファイル増分）。`built_at_commit` は
+  HEAD `c4a3397a` と一致する。`r8brain-free-src` と `manual` も索引対象に含まれる
+  （`.graphifyignore` は `JUCE/` を除外するが r8brain は除外していない）。
+- graphify Cloud（Free）の索引は `gh/main` の `6feb87ef`（2026-12-01）で、
+  このブランチの HEAD とは別系統。Free は README.md しか文書索引しない。
+
+## C-13: prepare の SR/BS は leavePrepare で commit する（2026-12-03 実測）
+
+- `enterPrepare` で `lastPreparedSampleRate/BlockSize` を公開すると、abort した
+  prepare の SR/BS が「最後に成功した prepare」を上書きする。次の同一 SR/BS の
+  prepare が duplicate collapse と誤判定され、**prepare body がスキップされて
+  engine が未初期化のまま**になる。
+- `LifecycleToken` に `sampleRate/blockSize` を持たせ、`leavePrepare` で commit する。
+  `abortPrepare` は commit しない（前回成功値が残る）。
+- `epochCounter_` は `enterPrepare` で +1 して transaction を採番し、`abortPrepare` も
+  成功時に +1 する。`abortPrepare` は `token.epochId != currentEpoch` を stale として
+  拒否する（同じ token の二重 abort も弾かれる）。
+- `testC13LifecyclePrepareFailure` のケース 5 がこの退行を検出する。
+
+## AudioEngineHarness は CONVOPEQ_SOURCE_ROOT が必須（2026-12-03 実測）
+
+- D18-D / STG11D3/4/5 / Phase5Gate3 / D8_1 は `getenv("CONVOPEQ_SOURCE_ROOT")` で
+  検査対象のソースツリーを読む。未設定だと D18-D が「source root = (unset)」で FAIL する。
+- ASan full suite は `%TEMP%\opencode\p0-asan`（前段の P0 作業で構成した
+  RelWithDebInfo + `/fsanitize=address`）を増分ビルドして実行する。
+  `ASAN_OPTIONS=detect_leaks=0`（Windows は LeakSanitizer 非対応）、
+  `CONVOPEQ_APPDATA_DIR` で実 `%APPDATA%` を隔離する。
+
+## C-C: rollback の deferred marker は世代を持つ（2026-12-04 実測）
+
+- `DSPHandleRuntime` の rollback 延期は、旧実装では slot 単位の bit mask だけで
+  「どの世代の rollback か」を持っていなかった。retry が bit を見た後に
+  `registry_[slot].generation` を読み直すため、その間に slot が再利用されると
+  新世代を rollback し得る（C-C-2 違反）。
+- 修正: `std::array<std::atomic<uint64_t>, MAX_DSP_SLOTS> deferredRollbackGeneration_`
+  （0 = deferred なし）。mark は 0 からの CAS のみ、clear は世代一致の CAS のみ。
+  retry は marker の世代を 1 回だけ取得し、registry を読み直さない。
+- 解除点は全終端経路に入れる。**`destroyQuarantineSlot` の解除漏れはテストで検出された**
+  （`DestroyPending → Reclaimed` の臨界区間で解除する）。
+- `create()` の slot 再利用時は旧 marker を無条件クリアする（freeListMutex 保持中、
+  新 handle 未発行なので競合しない）。
+- テスト seam: `setDeferredRollbackRetryObserverForTest`。marker 取得直後・registry
+  読み取り前に 1 回通知する。sleep ではなく atomic フラグで interleaving を固定する。
+
+## AudioEngineHarness と重いビルドの並走は避ける（2026-12-04 実測）
+
+- full suite の実行中に 125 ジョブのビルドを並走させると、時間待ちの上限を持つ
+  STG-8-D3 が FAIL した（`[STG-8-D3] FAIL: sequence not advanced`）。負荷の無い
+  単独実行では PASS する。固定名 fixture の並列実行禁止に加え、同一マシンでの
+  重い並列ビルドも避ける。
+
+## C09S-7: noise-shaping の bank index は複合番号（2026-12-04 実測）
+
+- `AudioEngine::getAdaptiveCoeffBankIndex(sr, bd, mode)` の戻り値は
+  **複合バンク番号** `(srBank * 3 + bdIdx) * 6 + modeIdx` で、有効範囲は
+  `[0, 180)`（`kNumAdaptiveCoeffBanks`）。`0..9` はサンプルレートバンク番号で
+  あって、複合番号の上限ではない。
+- サンプルレート成分の境界は **17 → 18**。`9` と `10` はどちらも srBank 0
+  （44100 Hz）。`adaptiveCoeffBankIndex` の範囲判定に
+  `kAdaptiveNoiseShaperSampleRateBankCount`（10）を使ってはいけない。
+- `getAdaptiveSampleRateBankHz()` / `getAdaptiveCoeffBankForIndex()` は
+  **内部で clamp する**。複合番号や範囲外値を渡すと、エラーにならず
+  別のバンク（768000 Hz / bank 179 など）へ静かに化ける。成分分解は
+  `srBank = bank / (kAdaptiveBitDepthCount * kLearningModeCount)`。
+- `resetLearningSession()` は `getAdaptiveNoiseShaperState(session.adaptiveCoeffBankIndex)`
+  を呼ぶため、範囲外 bank では bank 179 の State を読む。resume 読み込みは
+  bank の有効性を条件にすること。
+- `NoiseShaperLearner::sessionMutex` は非再帰。`resetLearningSession()` は
+  保持中に `setState()`（optimizerMutex）を呼ぶため、ロック付き accessor
+  `currentSessionSampleRate()` を保持中に呼ぶと自己デッドロックする。
+
+上記は C09S-7 設計 第 4 版（`doc/work113/20261204-0008-P0_C-C世代競合是正/`）の
+再レビューで判明した。実装時は同設計書 §2.6 / §4.3 / §6.2 / §6.2.2 / §6.3 を参照。
+
+## C09S-7 段階6: rollback 適用は「1 臨界区間」で照合と適用を行う（2026-12-07 実測）
+
+- `tryApplyRollbackSnapshot()` は `sessionMutex` を 1 回だけ取り、その中で
+  4 要素照合と `setState()` を完結させる。照合 → mutex 解放 → `setState()` の
+  二段階にすると、その間に `resetLearningSession()` が走って古い State を
+  新しいセッションへ書き込む（RB-8 がパターン B で検出する）。
+- `AudioEngine::applyLearnerRollbackFromSnapshot()` は `learnerSnapshotMutex_` の
+  下で snapshot をコピーし、**mutex を解放してから** Learner API を呼ぶ。
+  Learner 側は `sessionMutex` → `optimizerMutex` の順に取るため、
+  snapshot mutex を保持したまま呼ぶと双方向の入れ子になる。
+- `regular reset` との競合を実測で固定するには、`sessionMutex` 取得直後の
+  コンパイル時シーム（`CONVOPEQ_C09S7_ROLLBACK_TEST` の
+  `onSessionCriticalSectionEntered`）で待つ。`sleep` では順序を固定できない。
+- `AudioEngineHarness` を `CONVOPEQ_C09S7_ROLLBACK_TEST=1` で起動すると、
+  RB テスト（`C09S7Rollback`）だけが走る。`ctest` では 92 件中の 1 件として
+  24〜25 秒かかる。既定の `AudioEngineHarness` は 130 秒なので、opt-in の
+  実行を通常のハーネスと混同しない。
+- 学習ワーカーのログ（E0〜E9 / U_*）は実機 CLI では初回 Captured で成功して
+  E1 経路に入らない。E1〜E8 を実出力で確認するには、取得フックで
+  Unstable を固定する（`C09S7RollbackTests.cpp` の `runStage5HandoverA`）。
+- ログの値は snake_case（`reason=unstable_capture`、`matched=unstable_recovered`）。
+  表示名（`UnstableCapture` / `UnstableRecovered`）で照合するとテストが落ちる。
+- 1 周あたりのゲート評価回数は、学習経路（`SameAsActive`）の周でも 1 になる。
+  ワーカーは `Captured` の周に必ずゲートを評価するためで、0 にはならない。
+  「周回単位」の意味は「前の周の値を累積しないこと」。
+
+上記は段階5 r3 報告書 `doc/work113/20261206-0036_C09S7是正2点/stage5-implementation-report-r3.md`
+§13.2 の申し送りを、段階6 の実装と実測で確定したもの。詳細は
+`doc/work113/20261207-0211_C09S7段階6/stage6-implementation-report.md`。
+
+## C09S-7 段階8: F2 の決定論化と Free List の観測（2026-12-07）
+
+- 旧 F2 の不安定さは「回収完了を Free List からの再取得で推定していた」ことが原因。
+  Free List は LIFO で、稼働中のエンジン自身も同じリストから pop するため、
+  「まだ返っていない」と「他者が先に取った」を区別できない。
+- `harness.start()` 直後の登録 slot が `activeRuntimeDSPHandle_` / `fadingRuntimeDSPHandle_`
+  と一致すると、`destroyQuarantineSlot()` は **pin ゲートより前** の Phase 1 判定で false を返す。
+  これは正当な動作であり、テスト側がその slot を避ける必要がある。
+- `harness.stop()` の後でも、エンジン内部の別主体が Free List を pop することがある
+  （実測: `slot 252 was not reused; the next registration took 246`）。
+  エンジンを使う限り「次の 1 回で必ず返る」ことは保証できない。
+- F2 は `DSPHandleRuntime` を直接生成する単体検査にした。エンジンを起動しないため
+  Free List を触るのはテストだけで、LIFO の次回 pop が構造的に確定する。1 回 0.5 秒。
+- Free List の観測は `CONVOPEQ_UNIT_TESTS` ガードの内側に置く。
+  `hasFreeSlotForTest` / `freeSlotCountForTest` / `freeSlotMultiplicityForTest` の 3 つ。
+  `freeListMutex_` の保護下で読むだけで、push/pop には触れない。
+  製品 Release バイナリには 3 シンボルとも 0 件。
+- `DSPHandleRuntime` は `AudioEngine` に依存しない。`create` / `tryPin` /
+  `quarantineSlot` / `destroyQuarantineSlot` / `retryDeferredQuarantineDestroy` が
+  自己完結するため、単体で生成して検査できる。
+- エンジンを一度も起動しないテスト入口を追加すると、プロセス終了時に
+  `ucrtbase!common_exit` → `ntdll!RtlpWakeByAddress` で 0xC0000005 が起きることがある
+  （実測: 20 回中 4〜5 回）。通常経路と同じ初期化・終了順（`MKLRealTime::setup()` と
+  空の harness の start/stop）を踏むと安定する。
+- `notifyHealthyPublication(worldId)` の `worldId` は、現行実装では
+  `lastHealthyWorldId_` に保存されるだけで読み取り側が 0 件。Learner snapshot には寄与しない。
+- `worldId` / `generation` / `publicationSequence` / `RuntimeIntent::sequenceId` は
+  別々の生成器。`worldId` は `RuntimeWorldIdGenerator` が発行し、
+  「Authority 判断・順序・ハッシュキーに使うな」と明記されている（DIAGNOSTIC ONLY）。
+- 正常 publish の完了通知は `RuntimePublishExecutor.h:114` の 1 か所だけ。
+  Bootstrap は `worldAuthority_.publish()` を同期で呼び、`onPublishCommitted` を通らない。
+- `onPublishCommitted` は CoordinatorLoop の単一スレッドで走る。ここで Learner の
+  `sessionMutex` を待つと CoordinatorLoop 全体が止まり、publish の完了通知が遅延する。
+- C09S-7 段階10 の obligation-level K は 5（初回 attempt 1 + retry 最大 4）。Builder-local の
+  `kMaxRecoveryConsecutiveFailures = 4`（`AudioEngine.RebuildDispatch.cpp`）と Site 3 の
+  `kMaxWarmupConsecutiveRetries = 3` は別ドメイン。K を揃える変更は RB-45 L1 が FAIL させる。
+- 段階10 で追加した Producer は `notifyHealthyPublication(PublicationSequenceId)` に変わった。
+  旧 `notifyHealthyPublication(worldId)` は世界 ID を受けて保存するだけで読み取り側が 0 件だった。
+- `healthyPublicationSlot` の受付と停止は `std::mutex` 1 個で線形化する。slot 待ちは実測 0〜17 マイクロ秒。
+- RB-52 の `runCoordinatorPhase` 実行時間は publish の累積（retire backlog）で伸びる。
+  同一 engine で何バーストも流すと backlog 成長と worker の有無が交絡する。各バーストは新品 engine で測る。
+  独立 2 プロセスの最大値比較は片側ノイズに弱いので、各構成 2 回の最小値を採る（上限 5 ms は不変）。
+- `commitConfirmed` は等値（`lastCommitObservedSequence_ == seqId`）で判定する。watermark の
+  `>= seqId` は後退 seqId を commit 済みと誤判定する。
+- `TailLayerPerfTests` は作業前から間欠 FAIL する（RES-F の wall/cpu 比 1.25 判定）。
+  全テスト実行が 300 秒を超えたときに落ちやすい。単独再実行で PASS することが多い。
+
+## C09S-7 段階10 r3: 変異ドライバは復元後に再ビルドしない（2026-12-08 実測）
+
+`c09s7_mutation_r2.py` / `c09s7_mutation_r3.py` は「変異注入 → ビルド → テスト →
+ソース復元 → SHA-256 一致確認」の順で動き、**復元後の再ビルドを行わない**。
+そのため最後の変異のバイナリが `build/Release` に残る。
+
+実測: M42（capture の世代記録削除）の直後に `ctest -C Release -j 1` を実行したところ、
+`C09S7Rollback` が 17 件 FAIL した。FAIL の並びは M42 の検出結果と完全一致した。
+ソースは SHA-256 一致で復元済みであり、再ビルド後の再実行で 94/94 PASS した。
+
+**以後の手順**: 変異試験の後、ctest や報告用の測定の前に必ず
+`build_c09s7.bat` で再ビルドする。ログの最終行は `ninja` が完了メッセージを出さない
+ため欠けることがある（r2 の 96/96 も同じ）。完了は rc と実行ファイルの
+タイムスタンプで確認する。
+
+## C09S-7 段階10 r3: Session run 世代は start/stop/session switch で進める（2026-12-08）
+
+Snapshot の公開条件（epoch・WorkerId・`isSnapshotSourceLive()`）は「その時点で
+学習が走っているか」しか見ない。停止を挟まずに Session だけ差し替わる経路では
+3 条件がすべて成立し、旧 Session の capture が公開され得る。
+
+- `NoiseShaperLearner::sessionRunGeneration_`（atomic）を新設し、
+  `startLearning()` / `stopLearning()` / `beginSessionSwitch()` の 3 か所だけで加算する。
+- capture は `sessionMutex` の内側・**状態を読む前**に世代を記録する
+  （後から読むと停止後の世代を拾い、停止前の状態を「現在」と誤認する）。
+- 公開は `learnerSnapshotMutex_` の内側で照合し、不一致なら空へ落とす。
+  `sessionMutex` を取らないのでロック順序は変わらない。
+- `currentSession_.generation`（E8 用）は `begin/commit/abort` でしか進まないため、
+  run の同一性判定には使えない。**別物として扱う。**
+
+テストの決定論化には `convo::c09s7test::onWorkerInitialSessionInitialized(bool)`
+（初回 `initializeSession()` 直後）を使う。`isRunning()` は `WaitingForAudio` の
+publish で即 true になるため、worker が Session を確定した証明にならない。
+
+## C09S-7 段階10 r4: 停止開始は 1 語の run token の RMW 1 回で表す（2026-12-09 実測）
+
+`std::atomic<std::uint64_t> sessionRunToken_` の bit0 が停止境界、bit1 以上が run 世代である。
+
+| 操作 | RMW |
+|---|---|
+| `startLearning()` | CAS 1 回（`(t & ~1) + 2`。世代 +1 と停止境界の解除を同時） |
+| `stopLearning()` | OR 1 回（`t | 1`。唯一の線形化点） |
+| `beginSessionSwitch()` | ADD 1 回（`t + 2`） |
+
+- 世代加算と `workerState = Stopping` を別 atomic に分けると、その間に始まった capture が
+  「新世代 + 旧 Session」を組み合わせて live 判定を通過する。実測 R2-8e がこの窓を突く
+  （停止境界だけを立て、`isRunning()` も `isSnapshotSourceLive()` も true の状態で publish）。
+- 公開側は token の**完全一致**と「capture 時の bit0 == 0」を 1 回の読みで検査する。
+  照合の直後に停止開始が入るタイミング #3 は token だけでは閉じないため、
+  公開直前の `isSnapshotSourceLive()` 再確認と組み合わせた 2 段防御にする。
+
+## C09S-7 段階10 r4: `normalizeSessionSignature()` は bank が範囲内ならレートへフォールバックする（2026-12-09 実測）
+
+初期化を失敗させたいテストで `sampleRate = 0` だけを与えると、bank が範囲内なら
+代表レート（48000 Hz）へフォールバックして**初期化が成功する**。R2-9 V2 の初版がこれで
+誤って PASS した（`active == false` を期待したのに true になった）。
+
+失敗（`NoValidSampleRate`・正規化の段 4）にするには **bank も範囲外**にする。
+`setSampleRate(0.0)` と `setAdaptiveBankIndex(-1)` の組合せを使う。
+
+## C09S-7 段階10 r4: 変異ドライバがタイムアウトで死んだらソースをバックアップと照合する（2026-12-09 実測）
+
+`c09s7_mutation_r2.py`（14 件）を 600 秒のシェル上限で実行したところ、M37 の変異を
+注入したまま（ビルド中に）プロセスが SIGTERM で終了した。ソースに `M37: r1 の形` が
+残ったまま、という危険な状態になった。
+
+- 検出は「変異マーカー文字列がソースに残っていないか」の全走査で行う。
+- 復元は `c09s7_mutation_backup_r2/Mnn_<file>` から行い、SHA-256 で一致を確認する
+  （未コミット変更を多数含むツリーなので `git checkout` では戻せない）。
+- ドライバは**1 件ごとに復元する**が、殺されると復元コードに到達しない。
+  長時間の変異実行は 1 回のタイムアウトに収まる件数へ分割するか、
+  1 件 1 プロセスで起動する。
+
+## C09S-7 段階10 r4: ctest の反復は他のテスト・ビルドと並走させない（2026-12-09 実測）
+
+`ctest -C Release -j 1` の反復中に `C09S7RollbackTests`（約 31 秒・CPU 高負荷）を
+並走させたところ、2 種類の FAIL が出た。
+
+| FAIL | 単独実行 | 原因 |
+|---|---|---|
+| `ISRSemanticValidationRejects`（M1・20 µs 上限） | PASS | 並走負荷で測定が上限を超えた |
+| `TailLayerPerfTests`（RES-F の wall/cpu 比 1.25） | 作業前から間欠 FAIL | 性能比の検査。負荷に弱い |
+
+- **M1 の 20 µs は絶対時間の上限**なので、負荷で落ちる。契約は動かさず、
+  測定条件（並走させない）を守る。
+- `TailLayerPerfTests` は r3 の報告にも「作業前から間欠 FAIL」と記録がある。
+  r4 の変更とは無関係。
+- ctest の反復は**専用の時間帯**に回し、ビルド・harness・変異試験を同時に走らせない。
+
+実測ログ: 1 回目の反復（並走あり）で 2 件 FAIL、harness 完了後の単独実行で
+`ISRSemanticValidationRejects` は PASS。
+
+## C09S-7 RB-46-8 は負荷依存で間欠 FAIL する（テスト側の競合・2026-12-09 実測）
+
+`C09S7ProducerContractTests.cpp` の RB-46-8（`HealthyPublicationSlot` の 2 スレッド
+1,000 回）は、負荷をかけると 30 回中 3 回 FAIL する（16 スレッドで CPU を埋めた実測）。
+FAIL は `the final value reaches N` の 1 検査だけ。
+
+原因は consumer の終了条件である。
+
+```
+1. slot.tryTake() == false
+2. producerDone を読む        ← ここで producer が最後の request を実行し得る
+3. loop を抜ける              ← last が kN に達していない
+```
+
+1 と 2 の間は不可分ではない。**製品コード（`HealthyPublicationSlot`）の欠陥ではない。**
+負荷なしの 40 回連続実行では 0 件。ctest の 8 回目にだけ出た。
+
+- 再現: 16 スレッドで CPU を埋めながら `C09S7ProducerContractTests.exe` を 30 回。
+- 修正するなら「producer の完了を待ってから最後の take を行う」形にする。
+- これは r4（停止開始の線形化点）の範囲外であり、r4 では修正していない。
+
+## C09S-7 段階10 r4: 公開の線形化点は「write 直前の最終 token 照合」(2026-12-09 実測)
+
+`AudioEngine::publishHealthySnapshot()` は、capture 時の token 照合 (b2) と live 再確認 (c)
+だけでは「停止開始 → 旧 Session の valid な公開」を閉じられない。(c) の直後・write の前に
+`stopLearning()`（`releaseResources` からも呼ばれる）が入り得るためである。
+
+- **(b3) を write の直前に置く**: `learnerSnapshotMutex_` の内側で token をもう一度読み、
+  capture 時と完全一致しなければ空へ落とす。停止開始は 1 語の atomic の RMW 1 回なので、
+  (b3) と全順序になる。
+- 増えるのは atomic 1 回の読みだけ。**lock 内に I/O・`sessionMutex`・待機を足さない。**
+- 検証: R2-11 が (b3) の直前で publisher を止め、別スレッドで実 `stopLearning()` を完了させる。
+  変異 M46（(b3) の削除）は KILLED。
+- **(b3) の停止境界判定は (b2) に含意される**（停止 RMW は bit0 だけを立てるため、
+  token 完全一致なら capture は停止前）。よって M47（境界判定の削除）は等価変異で SURVIVED。
+  生存を「テストの穴」と読み替えないこと。
+
+## C09S-7 段階10 r4: lock 内で発火するテスト seam は「待たずに戻る」設計にする（2026-12-09 実測）
+
+`onPublishBeforeFinalTokenCheck()` は `learnerSnapshotMutex_` の内側で呼ばれる。ここで
+condition_variable を待つと publisher が lock を持ったまま止まり、worker の publish が
+同じ lock を待つため、`stopLearning()` の join が永久に進まない（デッドロック）。
+
+- seam は「フラグを立てて即座に戻る」形にし、テスト側はフラグをポーリングして
+  「停止境界が立った」ことを確認してから解放する。
+- `stopLearning()` の join は**解放後**に行う。
+- 固定 sleep は使わず、イベント（atomic フラグ）で順序を作る。
+
+## C09S-7: ctest の反復中に診断の ctest を打つと perf テストを落とす（2026-12-09 実測）
+
+`ctest -C Release -j 1` を 10 回反復している最中に、失敗の原因を調べるため
+`ctest -R TailLayerPerfTests` を別に実行した。この間、反復側の 1 回が
+`TailLayerPerfTests` で FAIL した（557 秒と他より長い）。
+
+- `TailLayerPerfTests`（RES-F）は「壁時計 / プロセス CPU 時間 > 1.25」を外乱として
+  再測定するが、**5 回とも外乱だと FAIL** する。マシン全体が埋まると FAIL し得る。
+- 単独実行では 64 ケースすべて PASS（実測）。r4 の変更は convolver 経路に触れていない。
+- **教訓**: 反復の原因調査も、反復が終わってから行う。診断の ctest も負荷になる。
+
+## C09S-7 計4 の前提は「capture に XML I/O が含まれる」ではなかった（2026-12-09 実測）
+
+計4 は当初「`captureLearnedStateSnapshot()` の `sessionMutex` 保持区間に XML parse I/O が
+占める割合」と定義していたが、**その I/O は存在しない**。
+
+- `captureLearnedStateSnapshot()`: token の atomic 読み + `getState()`
+  （`optimizerMutex` で `serializeTo`）+ `currentSession_` のコピー。ファイル API なし。
+- `loadLearnedStateUnlocked()`: XML を読む。呼ぶのは worker の `initializeSession()` だけ。
+  公開経路からは呼ばれない。
+
+したがって I/O 割合は常に 0 % であり、計4 は「公開経路の `sessionMutex` 保持時間そのもの」
+を測る形に置き換えた（テスト側で関数を包むだけ。製品コード不変）。
+**「I/O 割合を測るために製品コードへ計測点を足す」必要は無かった。**
+
+## C09S-7 段階10 r4: 公開側の最終 token 照合を構造で固定する検査（2026-12-09）
+
+r4 で `publishHealthySnapshot()` の write 直前に最終 token 照合 (b3) を足したとき、
+次の 3 か所へ同時に検査を入れると、位置の退行を 1 つの変更で検出できる。
+
+| 検査 | ファイル | 内容 |
+|---|---|---|
+| RB-31 | `C09S7StructuralTests.cpp` | `lock < finalRunToken < write`、hook が `#if` の内側だけにあること |
+| RB-50 r4 | `C09S7ProducerContractTests.cpp` | 同上＋`captureLearnedStateSnapshot` にファイル API が無いこと |
+| RB-49 r4 | 同上 | 最終照合が write より前にあること |
+
+- **固定長スライス（`sliceFrom(cpp, name, N)`）は使わない。** r4 で日本語コメントを
+  足しただけで 1200 バイトの窓から `getState` が外れ、`C09SaveStructural` が FAIL した。
+  本体全体を取る `bodyOf()` を使う。
+- 変異 M46（(b3) の削除）は RB-31 / RB-50 / R2-11 のどれでも KILLED になる。
+
+## C09S-7 段階10 r4b: atomic load は Modification Order に参加しない（2026-12-09 実測）
+
+公開側の線形化点を「停止開始の RMW と全順序になる」と説明するには、**公開側も RMW で
+なければならない**。`consumeAtomic()` は `std::atomic_load_explicit` であり、load は
+Modification Order に 1 エントリを追加しないため、同時に走る RMW を必ず観測する保証は無い。
+
+```cpp
+// 誤り: load では停止 RMW を観測する保証が無い
+const auto t = learner->sessionRunToken();          // atomic_load_explicit
+
+// 正しい: no-op でも RMW なら Modification Order に並ぶ
+const auto t = learner->linearizeSnapshotPublish(); // fetch_or(0), acq_rel
+```
+
+- `fetch_or(0)` は値を変えないが、返る「変更前の値」で先後が決まる。
+- 同じ atomic への書き込みが**すべて RMW** であることも必要（plain store が 1 つでもあると
+  その store は RMW の列に正しく並ばない）。r4b 時点で `sessionRunToken_` への書き込みは
+  5 か所すべて RMW（fetch_or ×3 / fetch_add / CAS）である。
+- 検証は構造テストで「RMW を呼んでいること」「load を呼んでいないこと」を固定し、
+  変異（RMW→load）が KILLED になることで裏づける。実行テストだけでは、テスト側の
+  同期で load でも通ってしまうため不十分である。
+
+## C09S-7 段階10 r4b: 停止境界は全停止経路で立てる（2026-12-09 実測）
+
+`~NoiseShaperLearner` は `workerState = Stopping` を publish するだけで、token の
+停止境界 bit0 を立てていなかった。ここを落とすと「Stopping だが token は停止前」の窓が
+でき、公開側の RMW が停止前に線形化し得る。デストラクタ経路にも同じ RMW を追加した。
+
+また `releaseResourcesForReconfigure()` は **Snapshot pipeline を停止せずに**
+`stopLearning()` を呼ぶ（publisher が生存し続ける）。「pipeline が先に止まるから安全」
+という前提を置いてはいけない。
+
+## C09S-7 段階10 r4b: b3 追加で b2 の bit0 判定は等価変異になった（2026-12-09 実測）
+
+(b2) と (b3) はどちらも `token 不一致 || isRunStopBoundary(snapshot.sessionRunToken)` の形で
+停止境界を見る。両方ある状態では、片方だけを削除する変異は**意味を変えない**。
+
+| 変異 | 結果 |
+|---|---|
+| b2 の bit0 判定だけ削除（M51） | SURVIVED |
+| b3 の bit0 判定だけ削除（M44 新） | SURVIVED |
+| **b2 と b3 の両方を削除（M52）** | **KILLED**（R2-8e 3 検査） |
+
+単独の SURVIVED を「テストの穴」と誤読しないこと。二重変異が KILLED であることが、
+生存が**重複（多重防御）**によるものだと示す。片方を消した変異だけを見て
+「検査を強化すべき」と判断すると、意味のない検査を足すことになる。
+
+なお b3 追加前の r4 では、b2 の bit0 判定削除（旧 M44）は KILLED だった。
+b3 が同じ条件を独立に判定するようになったため、結果が変わった。
+**変異の判定はツリーに依存する。過去の KILLED を現在の保証として引用しない。**
