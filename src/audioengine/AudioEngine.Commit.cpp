@@ -928,7 +928,7 @@ AudioEngine::makePayloadTierPublishedObservation (const RuntimePublishWorld& wor
     return observation;
 }
 
-bool AudioEngine::lockClosureEvidence() noexcept
+bool AudioEngine::lockClosureEvidence() const noexcept
 {
     try
     {
@@ -1344,11 +1344,13 @@ std::uint64_t AudioEngine::injectPendingForTest (const convo::isr::PayloadClosur
 
 bool AudioEngine::hasPendingForTest() const noexcept
 {
-    if (! const_cast<AudioEngine*> (this)->lockClosureEvidence())
+    // closureEvidenceMutex_ は mutable、lockClosureEvidence() は const なので、
+    // 観測のためのロックに const_cast は要らない。
+    if (! lockClosureEvidence())
         return false;
 
     const bool present = closureEvidencePending_.present || closureEvidenceInFlightActive_;
-    const_cast<AudioEngine*> (this)->closureEvidenceMutex_.unlock();
+    closureEvidenceMutex_.unlock();
     return present;
 }
 

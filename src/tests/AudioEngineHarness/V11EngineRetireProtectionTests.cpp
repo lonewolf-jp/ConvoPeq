@@ -3040,6 +3040,33 @@ bool checkA2ProbeRetirePath()
 {
     // T1 — the T10-c subject, measured with the probe active.
     // The funnel is asserted too, so "0 allocations" cannot mean "never ran".
+    //
+    // ★ Issue #296: the measurement uses a TEST-OWNED EpochDomain, not the engine's.
+    //
+    //   The engine's EpochDomain is shared with the running AudioEngine, whose
+    //   CoordinatorLoop drives retire reclamation every 1 ms
+    //   (runCoordinatorPhase -> driveRetireReclaimFromCoordinator ->
+    //   drainDeferredRetireQueues -> m_retireRouter->tryReclaim() and
+    //   m_coordinator.reclaim()). resetFadeStateAndRetireTarget() publishes an epoch and
+    //   then enqueues, so a concurrent engine reclaim that observes the new epoch can
+    //   dequeue the entry between the "before" and "after" samples. The ring then reads
+    //   0 -> 0 while the epoch still reads N -> N+1 (the publish happened, the entry was
+    //   already reclaimed), and the assertion fails on a scheduling race rather than on
+    //   the behaviour under test.
+    //
+    //   This was observed directly: with the engine running, the ring read 0 -> 1
+    //   immediately after the call and 0 again 300 ms later (epoch 5 -> 8), i.e. the
+    //   engine reclaimed it. It reproduces reliably under the slower ASan build and not
+    //   in a Release run, which is exactly the signature of a timing race.
+    //
+    //   The subject of T1 is the funnel itself (exactly one entry enqueued, exactly one
+    //   epoch advance, no allocation). An isolated domain keeps that subject and removes
+    //   the unrelated concurrent consumer. Nothing is relaxed: the same two deltas are
+    //   still asserted, and the probe still has to be active.
+    //
+    //   The harness is still started, because T1 measures the funnel under the same
+    //   runtime conditions as T10-c (a live audio engine and its threads); only the retire
+    //   domain the assertion samples is owned by the test.
     AudioEngineHarness harness;
     if (!harness.start(48000.0, 512))
     {
@@ -3047,8 +3074,10 @@ bool checkA2ProbeRetirePath()
         return false;
     }
 
-    AudioEngine& e = harness.engine();
-    convo::EpochDomain& domain = DeferredPublicationTestAccess::epochDomain(e);
+    // Heap-allocated: EpochDomain embeds the retire queue (~230 KB), which is too large
+    // for the stack in this test executable.
+    auto domainStorage = std::make_unique<convo::EpochDomain>(convo::RetireDomainId::Unknown);
+    convo::EpochDomain& domain = *domainStorage;
 
     auto* a = convo::SnapshotFactory::create(convo::SnapshotParams{});
     auto* b = convo::SnapshotFactory::create(convo::SnapshotParams{});

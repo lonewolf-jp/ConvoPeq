@@ -173,7 +173,13 @@ public:
     static inline std::atomic<std::uint64_t> witnessPublishSkipped_ { 0 }; // packed CAS 失敗
     static inline std::atomic<std::uint64_t> witnessHoldOverflow_ { 0 };   // 44-bit 超過
     static inline std::atomic<std::uint64_t> witnessAllocatedNotPublished_ { 0 }; // ★ Phase 5 C: 確保したが packed を更新できなかった
-    struct EnterFailureCounter { std::atomic<std::uint64_t> value { 0 }; };       // ★ Phase 5 E-1b: tag 別の入場失敗
+    struct EnterFailureCounter
+    {
+        std::atomic<std::uint64_t> value;
+
+        constexpr EnterFailureCounter() noexcept
+            : value (0) {}
+    };       // ★ Phase 5 E-1b: tag 別の入場失敗
     static inline EnterFailureCounter enterFailuresByTag_[kTags] {};
 
     static std::uint64_t nowUs() noexcept

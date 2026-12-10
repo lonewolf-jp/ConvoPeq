@@ -176,12 +176,17 @@ if ($RequireRuntimeEvidence) {
         $env:CONVO_ISR_RUNTIME_RUN_ID = "local-$([guid]::NewGuid().ToString('N'))"
     }
     Write-Host "[INFO] tier=$Tier strict runtime evidence mode enabled: runId=$($env:CONVO_ISR_RUNTIME_RUN_ID)"
-    # ★ B-11: 実測シナリオ証跡（generate）とアプリ出力（run、run 単位ディレクトリ）を分離する。
-    #   run はアプリが出さなかった artifact を -AllowSynthesis で補うが、
-    #   provenance=synthesized / status=not_measured として識別され、
-    #   実測を要求する検証器（v5/v6/v7）の合格には使われない。
-    & ./.github/scripts/isr-generate-runtime-evidence.ps1
-    & ./.github/scripts/isr-run-runtime-evidence.ps1 -AllowSynthesis
+    # ★ B-11 / stage-1: この経路は実測だけを受け付ける。
+    #   - isr-generate-runtime-evidence.ps1 は「形を揃えた fixture」を作るだけであり、これを
+    #     evidence/ に置くと実測 artifact を上書きし、-AllowSynthesis で補った合成物を実測の
+    #     位置に並べることになる。したがって strict 経路では呼ばない。
+    #   - run は -AllowSynthesis を渡さない。足りない artifact は fail-closed で止まる。
+    #     合成 placeholder が必要なのは「実測が無いことを記録したい」場合であり、それは
+    #     通常の run ではない。
+    # どちらのスクリプトも失敗を throw で返す（$ErrorActionPreference='Stop' の下で
+    # 呼び出し元まで伝播する）。.ps1 呼び出しでは $LASTEXITCODE は更新されないため、
+    # 「exit code が 0 でない」判定は使わない（空の $LASTEXITCODE を失敗と誤判定する）。
+    & ./.github/scripts/isr-run-runtime-evidence.ps1
     $runEvidenceRoot = Join-Path (Join-Path (Join-Path (Join-Path (Get-Location) "evidence") "runs") $env:CONVO_ISR_RUNTIME_RUN_ID) "evidence"
     & ./.github/scripts/isr-verify-evidence-consistency.ps1 -EvidenceRoot $runEvidenceRoot
 }
@@ -210,6 +215,10 @@ $smokeScripts = @(
     '.github/scripts/isr-verify-phase4-generation-drift.ps1',
     '.github/scripts/isr-verify-retire-escalation-safety.ps1',
     '.github/scripts/isr-verify-v6.ps1',
+    '.github/scripts/test-isr-verify-v6.ps1',
+    '.github/scripts/test-isr-finalize-runtime-evidence.ps1',
+    '.github/scripts/test-isr-verify-evidence-consistency.ps1',
+    '.github/scripts/test-isr-verifier-arguments.ps1',
     '.github/scripts/isr-verify-workflow-dispatch-input-policy.ps1',
     '.github/scripts/isr-verify-gate-wiring.ps1'
 )

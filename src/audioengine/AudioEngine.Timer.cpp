@@ -1154,8 +1154,11 @@ void AudioEngine::timerCallback()
 
     if (perEntryTick != nullptr)
     {
-        static thread_local std::uint64_t s_tickIndex = 0;
-        static thread_local std::uint64_t s_prevTickTs = 0;
+        // ★ 2026-12-01 (LINT-AE-011): timerCallback は Message Thread で動く。
+        //   Audio Thread からこの関数は呼ばれない。どちらもスカラ POD・デストラクタ無し・
+        //   定数初期化なので TLS ガードも確保も発生しない。
+        static thread_local std::uint64_t s_tickIndex = 0;    // NOLINT(thread-local) RT-SAFE: Message Thread only (timerCallback), scalar POD, no destructor
+        static thread_local std::uint64_t s_prevTickTs = 0;   // NOLINT(thread-local) RT-SAFE: Message Thread only (timerCallback), scalar POD, no destructor
 
         ++s_tickIndex;
         convo::isr::PerTickRecord tick;

@@ -194,6 +194,76 @@ jobs:
           }
           ninja --version
 
+      # ★ Issue #297: clang-tidy は runner 既定の LLVM に頼らない。
+      #   windows-latest の LLVM は 20.x（Windows2022/2025 とも実測 20.1.8）、
+      #   VS 同梱は 17.x で、いずれも MSVC 14.52 の STL が要求する Clang 22 以上に足りない。
+      #   足りないと yvals_core.h の STL1000 で clang-diagnostic-error になり、
+      #   実際のコード違反が環境エラーに埋もれる。
+      #
+      #   導入方法の比較（採用: PyPI wheel）:
+      #     - LLVM 公式リリース (GitHub): 取得元は最も信頼できるが x86_64-pc-windows-msvc の
+      #       アーカイブが約 900 MB。このジョブは 1 回 10 分未満で終わるため見合わない。
+      #     - choco llvm: 最高版が 23.1.3。版固定できるが、choco は runner への事前導入が必要で
+      #       取得元はコミュニティ製。
+      #     - winget LLVM.LLVM: 23.1.6 を版固定できるが、winget の自動化は runner 状態に依存し
+      #       対話要素が残る。
+      #     - PyPI `clang-tidy` wheel（採用）: 28 MB、版固定、PyPI という既に使っている取得元、
+      #       `pip download` で決定的に取得でき、wheel 内に clang-tidy.exe を含む。
+      #   採用した版は 23.1.6（ローカル検証環境の LLVM 23.1.6 と一致）。
+      - name: Install LLVM clang-tidy (pinned, PyPI wheel)
+        if: ${{ inputs.requireClangTidyAudit || inputs.verificationTier == 'exhaustive' || github.event.schedule == '0 19 * * 0' }}
+        id: clang-tidy-install
+        shell: pwsh
+        env:
+          # ★ 版を 1 か所で固定する。変更するときはこの値だけを直す。
+          CLANG_TIDY_VERSION: "23.1.6"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:CLANG_TIDY_VERSION
+          if ([string]::IsNullOrWhiteSpace($version)) { throw 'CLANG_TIDY_VERSION is not set' }
+
+          $wheelDir = Join-Path $env:RUNNER_TEMP 'clang-tidy-wheel'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'clang-tidy-dist'
+          New-Item -ItemType Directory -Force -Path $wheelDir, $extractDir | Out-Null
+
+          # wheel を固定版で取得する（依存は取らない）。
+          python -m pip download "clang-tidy==$version" --no-deps -d $wheelDir -q
+          if ($LASTEXITCODE -ne 0) { throw "pip download clang-tidy==$version failed (exit=$LASTEXITCODE)" }
+
+          $wheel = Get-ChildItem -Path $wheelDir -Filter 'clang_tidy-*.whl' | Select-Object -First 1
+          if (-not $wheel) { throw "clang-tidy wheel not found in $wheelDir" }
+
+          # wheel から実行ファイルだけを取り出す（インストールしないので環境を汚さない）。
+          Expand-Archive -LiteralPath $wheel.FullName -DestinationPath $extractDir -Force
+          $exe = Join-Path $extractDir 'clang_tidy/data/bin/clang-tidy.exe'
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "clang-tidy.exe not found in wheel: $($wheel.FullName)"
+          }
+
+          # 後続 step が Path で拾えるようにしつつ、パスは出力として後続へ渡す。
+          # GITHUB_PATH は「ディレクトリ」を追加する場所であり、実行ファイルを書いても
+          #   後続 step の PATH には入らない。ここでは exe の親ディレクトリを追加する。
+          #   （監査スクリプトは CONVOPEQ_CLANG_TIDY_PATH を優先するため、この修正は
+          #     フォールバック経路（Get-Command clang-tidy）を正しくするためのもの。）
+          Split-Path -Parent $exe | Out-File -Append -FilePath $env:GITHUB_PATH
+          "CLANG_TIDY_EXE=$exe" | Out-File -Append -FilePath $env:GITHUB_ENV
+          # tier runner は監査スクリプトへ引数を渡さないため、環境変数で明示する。
+          "CONVOPEQ_CLANG_TIDY_PATH=$exe" | Out-File -Append -FilePath $env:GITHUB_ENV
+          "CONVOPEQ_CLANG_TIDY_MIN_MAJOR=22" | Out-File -Append -FilePath $env:GITHUB_ENV
+
+          # ★ 診断要件: 実際に使う実行ファイルのパスと版を CI ログへ記録する。
+          Write-Host "[INFO] clang-tidy executable : $exe"
+          $ver = & $exe --version 2>&1
+          Write-Host "[INFO] clang-tidy version    : $(("$ver" -split "`r?`n" | Where-Object { $_ -match '\S' }) -join ' | ')"
+          if ("$ver" -notmatch 'LLVM version\s+(\d+)\.') {
+            throw "clang-tidy --version did not report an LLVM version"
+          }
+          $major = [int]$Matches[1]
+          if ($major -lt 22) {
+            throw "clang-tidy major version $major is below the required 22 (MSVC STL STL1000)"
+          }
+          Write-Host "[INFO] clang-tidy major      : $major (>= 22 required)"
+
       - name: Restore oneAPI (MKL + IPP) cache
         if: ${{ inputs.requireClangTidyAudit || inputs.verificationTier == 'exhaustive' || github.event.schedule == '0 19 * * 0' }}
         id: oneapi-cache
@@ -327,6 +397,19 @@ jobs:
           $failed = $false
           $env:PYTHONIOENCODING = 'utf-8'
 
+          # ★ 2026-12-01: 引数は「配列」として渡す。以前は
+          #   python $script $argsStr
+          # としており、PowerShell が $argsStr を 1 個の引数として渡していた。
+          # argparse には "--verify --repo-root ." という単一文字列が届き
+          #   error: unrecognized arguments: --verify --repo-root .
+          # で exit 2 になり、検証が一度も走っていなかった。
+          # 分割規則は .github/scripts/isr-verifier-arguments.ps1 に置き、
+          # test-isr-verifier-arguments.ps1 で固定する。
+          # この step は checkout 直下で走る。$PSScriptRoot は -Command 経由だと空に
+          # なるため、workflow が必ず設定する GITHUB_WORKSPACE を使う。
+          $isrRepoRoot = if ([string]::IsNullOrWhiteSpace($env:GITHUB_WORKSPACE)) { (Get-Location).Path } else { $env:GITHUB_WORKSPACE }
+          . (Join-Path $isrRepoRoot '.github/scripts/isr-verifier-arguments.ps1')
+
           # Each entry is a script path; arguments are separated by '|'
           $verifiers = @(
             'tools\coverage_verifier.py'
@@ -349,24 +432,17 @@ jobs:
           )
 
           foreach ($v in $verifiers) {
-            $parts = $v -split '\|', 2
-            $script = $parts[0]
-            $argsStr = if ($parts.Length -gt 1) { $parts[1] } else { '' }
+            $spec = Split-IsrVerifierSpec -Spec $v
+            $script = $spec.Script
             Write-Host "::group::Running $v"
             if (-not (Test-Path $script)) {
               Write-Host "::warning::$script not found — graceful skip (Practical Stable ISR)"
               Write-Host "::endgroup::"
               continue
             }
-            # An empty $argsStr must NOT be passed: PowerShell would forward it as a
-            # single empty argument, argparse then reports
-            # "unrecognized arguments: " and every verifier exits 2 (R-08).
-            if ([string]::IsNullOrWhiteSpace($argsStr)) {
-              python $script
-            }
-            else {
-              python $script $argsStr
-            }
+            # Arguments は配列。splat で 1 個ずつ渡す（空配列なら引数なし）。
+            # 空文字列を渡すと argparse が "unrecognized arguments: " で exit 2 になる（R-08）。
+            python $script @($spec.Arguments)
             if ($LASTEXITCODE -ne 0) {
               $failed = $true
               Write-Host "::warning::$v failed (exit=$LASTEXITCODE) — non-blocking in Practical Stable ISR"
@@ -638,3 +714,8 @@ jobs:
             storage/isr_inventory/current_authority_inventory.json
             storage/isr_inventory/post_authority_inventory.json
             storage/isr_inventory/inventory_diff_report.json
+            # ★ 2026-12-01: clang-tidy 監査の失敗理由は report の outputPreview にしか
+            #   出ない（throw は 1 行の要約だけを出す）。artifact に含めないと
+            #   失敗時に診断できない（exhaustive が main で落ちた際に実際に困った）。
+            evidence/clang_tidy_audit_report.json
+            evidence/clang_tidy_readiness_report.json
