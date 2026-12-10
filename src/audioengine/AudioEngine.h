@@ -2899,7 +2899,13 @@ public:
     LearningCommand learningCommandBuffer[learningCommandBufferSize] {};
     LearnerDispatchAction learnerDispatchBuffer[learnerDispatchBufferSize] {};
     std::atomic<bool> learnerDispatchOverflow { false };
+#if defined(CONVOPEQ_TSAN_PORTABILITY)
+    // Linux TSan test-only: clang/libstdc++ requires an explicitly initialized
+    // atomic for this aggregate; the Windows build keeps the original form.
+    std::atomic<LearnerDispatchAction> lastFailedAction { LearnerDispatchAction{} };
+#else
     std::atomic<LearnerDispatchAction> lastFailedAction {};
+#endif
 
     #pragma warning(push) // C4324 suppression scope begin: Intentional alignas padding for cache-line isolation / alignas による意図的なパディングを許容
     #pragma warning(disable : 4324) // Intentional alignas padding for cache-line isolation / alignas による意図的なパディングを許容

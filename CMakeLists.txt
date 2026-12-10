@@ -228,9 +228,30 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         "$ENV{IPPROOT}/include"
         ${CMAKE_CURRENT_SOURCE_DIR}/r8brain-free-src
     )
-    target_link_libraries(ISRSemanticValidationTests PRIVATE juce::juce_core juce::juce_gui_extra juce::juce_gui_basics r8brain)
-    # JuceHeader.h の生成を ISRSemanticValidationTests より先に行う
-    add_dependencies(ISRSemanticValidationTests ConvoPeq)
+    if(NOT MSVC)
+        # TSan test-only Windows/MKL/IPP compatibility layer.
+        target_include_directories(ISRSemanticValidationTests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/tsan/stubs
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/tsan
+        )
+    endif()
+    if(MSVC)
+        target_link_libraries(ISRSemanticValidationTests PRIVATE juce::juce_core juce::juce_gui_extra juce::juce_gui_basics r8brain)
+    else()
+        # TSan portability: juce_gui_extra pulls gtk/gtk.h on Linux. The test only
+        # needs juce_gui_basics (for juce::Colour) and curl (for juce_core).
+        target_link_libraries(ISRSemanticValidationTests PRIVATE juce::juce_core juce::juce_gui_basics r8brain)
+        if(TARGET CURL::libcurl)
+            target_link_libraries(ISRSemanticValidationTests PRIVATE CURL::libcurl)
+        else()
+            target_link_libraries(ISRSemanticValidationTests PRIVATE curl)
+        endif()
+    endif()
+    # JuceHeader.h の生成を ISRSemanticValidationTests より先に行う。
+    # TSan/Linux ではアプリ本体ではなく ConvoPeqJuceHeader に依存させる（後で定義）。
+    if(MSVC)
+        add_dependencies(ISRSemanticValidationTests ConvoPeq)
+    endif()
 
     # ★ work88 (P2-2): INV-3 / INV-5 不変条件テスト（RuntimePublicationCoordinator 直接使用）
     #   ISRSemanticValidationTests と同一パターンで ISR*.cpp を同一ターゲットに同梱する。
@@ -660,6 +681,14 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/JUCE/modules
     )
     target_link_libraries(ScopedEpochReaderTests PRIVATE juce::juce_core)
+    if(NOT MSVC)
+        # Linux/TSan: juce_core's WebInputStream needs libcurl at link time.
+        if(TARGET CURL::libcurl)
+            target_link_libraries(ScopedEpochReaderTests PRIVATE CURL::libcurl)
+        else()
+            target_link_libraries(ScopedEpochReaderTests PRIVATE curl)
+        endif()
+    endif()
     target_compile_features(ScopedEpochReaderTests PRIVATE cxx_std_20)
     target_compile_options(ScopedEpochReaderTests PRIVATE /EHsc /utf-8)
 
@@ -2600,6 +2629,14 @@ endif()
 #------------------------------------------------------------
 juce_generate_juce_header(ConvoPeq)
 
+# TSan/Linux: generate JuceHeader.h without building the ConvoPeq app body.
+# The Windows build keeps the app dependency above.
+if(NOT MSVC AND TARGET ISRSemanticValidationTests)
+    add_custom_target(ConvoPeqJuceHeader
+        DEPENDS "${CMAKE_BINARY_DIR}/ConvoPeq_artefacts/JuceLibraryCode/JuceHeader.h")
+    add_dependencies(ISRSemanticValidationTests ConvoPeqJuceHeader)
+endif()
+
 #------------------------------------------------------------
 # PGO (Profile-Guided Optimization) Support
 # MSVC専用・Ninja Multi-Config対応・Audio thread制約完全遵守
@@ -2960,6 +2997,20 @@ if(ENABLE_TSAN)
             endif()
             target_compile_options(${_tsan_test} PRIVATE -fsanitize=thread)
             target_link_options(${_tsan_test} PRIVATE -fsanitize=thread)
+            if(NOT MSVC)
+                if(_tsan_test STREQUAL "ISRSemanticValidationTests")
+                    target_compile_definitions(${_tsan_test} PRIVATE CONVOPEQ_TSAN_PORTABILITY=1)
+                    target_compile_options(${_tsan_test} PRIVATE
+                        -include ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/tsan/WindowsCompatShim.h)
+                endif()
+                if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+                    # ★ WORK113 (D167 follow-up): 16B DSPHandle atomic の
+                    #   is_always_lock_free static_assert を clang/x86-64 で満たす。
+                    #   ENABLE_TSAN は直前で COMPILE_OPTIONS を空にするため、ここで付ける。
+                    target_compile_options(${_tsan_test} PRIVATE -mcx16)
+                    target_link_options(${_tsan_test} PRIVATE -mcx16)
+                endif()
+            endif()
         endif()
     endforeach()
     unset(_tsan_test)
