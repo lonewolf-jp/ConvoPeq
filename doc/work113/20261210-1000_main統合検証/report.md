@@ -297,7 +297,7 @@ main 側の `doc/work113/20261130-1904_PR3生成/split/ConvoPeq_part01..05.md` �
 | HEAD（最終） | 本報告・`ConvoPeq.md`・分割・証跡を含むコミット（`a7612052` の子） |
 | ブランチ | `integ/main-20261210` |
 | `git status --porcelain=v1`（最終） | 195 行（` M` 1 / `??` 194） |
-| `-uall`（最終） | 1,466 行（`??` 1,465） |
+| `-uall`（最終） | 1,482 行（`??` 1,481） |
 | 変更ファイル | `opencode.json` のみ（既存のローカル変更。本作業では不変） |
 | `config/publication_manifest.json` | 表示なし（内容不変。stat 不一致が解消） |
 | `git diff --check` | rc 0 |
