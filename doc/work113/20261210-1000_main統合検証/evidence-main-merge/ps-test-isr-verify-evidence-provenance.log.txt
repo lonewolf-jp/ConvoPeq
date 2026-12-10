@@ -1,0 +1,15 @@
+[PASS] pass-full-measured (exit=0)
+[PASS] pass-release-scope (exit=0)
+[PASS] pass-optional-with-reason (exit=0)
+[PASS] pass-live-measured (exit=0)
+[PASS] pass-scenario-measured (exit=0)
+[PASS] fail-seed-provenance (exit=1)
+[PASS] fail-status-not-measured (exit=1)
+[PASS] fail-missing-detail (exit=1)
+[PASS] fail-release-hb-measured (exit=1)
+[PASS] fail-scenario-missing-reports (exit=1)
+[PASS] fail-optional-without-reason (exit=1)
+[PASS] fail-live-placeholder (exit=1)
+ALL CASES PASSED
+
+--- stderr ---

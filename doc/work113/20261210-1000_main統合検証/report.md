@@ -334,9 +334,9 @@ Stage 10 のクローズ記録（`doc/work113/20261208-1300_C09S7段階10/stage1
 `evidence-main-merge/` に次を保存した。
 
 - `build-summary.txt`（ビルド集計）
-- `ctest-release-j1.log`（94/94 の全ログ）
+- `ctest-release-j1.log.txt`（94/94 の全ログ）
 - `c1_c15_minimal_report.json` / `phase4_generation_drift_report.json`
-- `ps-*.log` / `ps-tests-summary.json`（7 本）
+- `ps-*.log.txt` / `ps-tests-summary.json`（7 本）
 - `m1_quiet_20261210.json` / `_b2` / `_b3`（30 回の全記録）
 
 ### 10.2 主要コマンド

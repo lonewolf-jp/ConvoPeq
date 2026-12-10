@@ -1,0 +1,30 @@
+[T1] script �̂݁i�����Ȃ��j
+  [PASS] T1 script name
+  [PASS] T1 zero arguments
+[T2] �����������ʂɕ��������
+  [PASS] T2 script name
+  [PASS] T2 three arguments
+  [PASS] T2 arg[0]
+  [PASS] T2 arg[1]
+  [PASS] T2 arg[2]
+[T3] 1 �̈����Ƃ��ēn�����`���� argparse �Ŏ��s����i���ׂ̌��o�j
+  [PASS] T3 legacy single-string form fails
+  [PASS] T3 split array form succeeds
+[T4] ��̈����w��� 0 ����
+  [PASS] T4 trailing pipe gives zero arguments
+  [PASS] T4 whitespace-only gives zero arguments
+[T5] ���p���̒��̋󔒂ł͕������Ȃ�
+  [PASS] T5 two arguments
+  [PASS] T5 quoted value kept
+[T6] �P����p�������l
+  [PASS] T6 two arguments
+  [PASS] T6 quoted value kept
+[T7] ���Ȃ����p���͗�O
+  [PASS] T7 unterminated quote throws
+[T8] workflow �����ۂɔz��`�����g���Ă���i�ÓI�����j
+  [PASS] T8 workflow uses Split-IsrVerifierSpec
+  [PASS] T8 workflow no longer passes $argsStr
+
+ALL CASES PASSED (18 checks)
+
+--- stderr ---
