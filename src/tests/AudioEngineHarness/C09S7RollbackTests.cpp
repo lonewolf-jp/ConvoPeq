@@ -86,6 +86,25 @@ namespace convo::c09s7test
         g_lifecycleHook.store(hook, std::memory_order_release);
     }
 
+    // ★ C09S-7 段階10 RB-56 J (2026-12-10): プロセス終了時の最終回収を観測する seam。
+    //   true のとき worker は threadShouldExit() を無視する。supervisor の static
+    //   デストラクタは kProcessExitWaitMs 待っても終了を確認できず、entry を
+    //   release して abandonedObjectCount を増やす（製品コードは変更しない）。
+    namespace
+    {
+        std::atomic<bool> g_workerIgnoresThreadExit { false };
+    }
+
+    void setWorkerIgnoresThreadExitForTest(bool ignore) noexcept
+    {
+        g_workerIgnoresThreadExit.store(ignore, std::memory_order_release);
+    }
+
+    bool workerIgnoresThreadExitForTest() noexcept
+    {
+        return g_workerIgnoresThreadExit.load(std::memory_order_acquire);
+    }
+
     // ★ C09S-7 段階10 r3: worker の初回初期化完了 / capture 完了の通知。
     namespace
     {
@@ -5222,6 +5241,59 @@ void runProducerCaptureCriticalSection()
     engine.noiseShaperLearner.release();
     delete learner;
     delete queue;
+}
+
+//══════════════════════════════════════════════════════════════════════════════
+// ★ C09S-7 段階10 RB-56 J (2026-12-10): プロセス終了時の最終回収。
+//
+//   設計（producer-test-plan-r2.3 §3.5 手順 J）の要求:
+//     1. engine を構築し、worker を起動する（threadShouldExit() を見ない seam を有効）。
+//     2. releaseResources も ~AudioEngine も呼ばずに main から戻る
+//        （supervisor の static 破棄を走らせる）。
+//     3. 終了コードと、ログの abandonedObjectCount / reapedObjectCount を読む。
+//
+//   実装上の区別:
+//     - 独立実行ファイルは追加せず、既存の AudioEngineHarness の専用引数
+//       （--c09s7-process-exit <reaped|abandoned>）で独立プロセスとして実行する。
+//       CMakeLists を変更しないため（新しい target を足すと CMake の変更承認が
+//       別途必要になる）。プロセスの独立性・終了コード・ログの観測条件は同じ。
+//     - engine と JUCE 初期化は意図的に leak する。~AudioEngine を呼ばない要求と、
+//       static 破棄の順序で JUCE を先に落とさないための処置である。
+//     - 計数は supervisor の static デストラクタが stderr に 1 行だけ出す
+//       （[C09S7-J] supervisor exit: ...）。この出力は
+//       CONVOPEQ_C09S7_ROLLBACK_TEST 付きビルドにだけ存在する。
+//══════════════════════════════════════════════════════════════════════════════
+int runC09S7ProcessExitTest (const char* mode)
+{
+    const bool abandoned = (mode != nullptr && std::strcmp (mode, "abandoned") == 0);
+
+    std::printf ("[C09S7-J] mode=%s begin\n", abandoned ? "abandoned" : "reaped");
+    std::fflush (stdout);
+
+    // JUCE はプロセス終了まで維持する（supervisor の static 破棄より先に
+    // shutdownJuce_GUI が走らないようにする）。プロセス終了なので leak は許容する。
+    new juce::ScopedJuceInitialiser_GUI();
+
+    convo::c09s7test::setWorkerIgnoresThreadExitForTest (abandoned);
+
+    // ~AudioEngine を呼ばない（main から戻るまで生かす）。
+    auto* engine = new AudioEngine();
+    engine->startHealthySnapshotPipeline();
+
+    const auto id = C09S7EngineTestAccess::workerIdValue (*engine);
+    std::printf ("[C09S7-J] workerId=%llu registered=%d\n",
+                 static_cast<unsigned long long> (id),
+                 C09S7EngineTestAccess::supervisorIsRegistered (id) ? 1 : 0);
+    std::fflush (stdout);
+
+    if (id == 0)
+    {
+        std::fprintf (stderr, "[C09S7-J] FAIL the pipeline did not start a worker\n");
+        return 2;
+    }
+
+    // ここから main へ戻る。supervisor の static デストラクタが最終回収を行う。
+    return 0;
 }
 
 int runC09S7RollbackTests()

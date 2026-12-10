@@ -1,5 +1,7 @@
 #include "HealthySnapshotWorkerSupervisor.h"
 
+#include <cstdio>
+
 namespace convo::isr
 {
 
@@ -21,6 +23,8 @@ HealthySnapshotWorkerSupervisor::~HealthySnapshotWorkerSupervisor()
     //      無期限に待つか強制終了する。プロセス終了時点では OS が回収するため、
     //      意図的に手放す方が安全である（unique_ptr::release を通常の回収手段にはしない）。
     const std::lock_guard<std::mutex> lock (mutex_);
+
+    const std::size_t entryCount = entries_.size();
 
     for (auto& entry : entries_)
     {
@@ -56,6 +60,19 @@ HealthySnapshotWorkerSupervisor::~HealthySnapshotWorkerSupervisor()
     }
 
     entries_.clear();
+
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    // ★ C09S-7 段階10 RB-56 J (2026-12-10): プロセス終了時の最終回収の観測値。
+    //   この TU は AudioEngineHarness（CONVOPEQ_C09S7_ROLLBACK_TEST=1）だけが
+    //   この形でビルドする。製品ビルドには出力文そのものが存在しない。
+    std::fprintf (stderr,
+                  "[C09S7-J] supervisor exit: entries=%llu adopted=%llu reaped=%llu abandoned=%llu\n",
+                  static_cast<unsigned long long> (entryCount),
+                  static_cast<unsigned long long> (adoptedObjectCount_),
+                  static_cast<unsigned long long> (reapedObjectCount_),
+                  static_cast<unsigned long long> (abandonedObjectCount_));
+    std::fflush (stderr);
+#endif
 }
 
 WorkerId HealthySnapshotWorkerSupervisor::start (std::shared_ptr<HealthySnapshotPipeline> pipeline) noexcept

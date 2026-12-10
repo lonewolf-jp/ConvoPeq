@@ -55,3 +55,16 @@ private:
 };
 
 } // namespace convo::isr
+
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+// ★ C09S-7 段階10 RB-56 J (2026-12-10): プロセス終了時の最終回収を観測するための
+//   テスト専用 seam。CONVOPEQ_C09S7_ROLLBACK_TEST は AudioEngineHarness だけが
+//   定義するため、製品ビルドには宣言も判定も存在しない（RB-31 の対象外 TU）。
+//   true のとき worker は threadShouldExit() を無視し、supervisor の終了待ち
+//   （kProcessExitWaitMs）で終了を確認できない entry を作る。
+namespace convo::c09s7test
+{
+    void setWorkerIgnoresThreadExitForTest (bool ignore) noexcept;
+    [[nodiscard]] bool workerIgnoresThreadExitForTest() noexcept;
+}
+#endif

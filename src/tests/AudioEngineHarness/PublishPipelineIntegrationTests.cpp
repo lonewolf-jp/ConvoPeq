@@ -1726,10 +1726,23 @@ static int runUiEqCoordinatorReclaimOnly()
     return ok ? 0 : 1;
 }
 
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+// C09S7RollbackTests.cpp: RB-56 J（プロセス終了時の最終回収）の専用入口。
+int runC09S7ProcessExitTest (const char* mode);
+#endif
+
 int main(int argc, char* argv[])
 {
     // 出力を無バッファにする。Debug で中断したとき、どの検査まで進んだかを失わないため。
     std::setvbuf (stdout, nullptr, _IONBF, 0);
+
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    // ★ C09S-7 段階10 RB-56 J (2026-12-10): 独立プロセスで最終回収を観測する。
+    //   reaped    : 通常 worker。supervisor の static デストラクタが終了を確認して回収する。
+    //   abandoned : threadShouldExit() を無視する seam。終了を確認できず手放す。
+    if (argc >= 3 && std::string(argv[1]) == "--c09s7-process-exit")
+        return runC09S7ProcessExitTest (argv[2]);
+#endif
 
     // N1 (PR #168): オフライン音声分析モード。エンジンやスレッドを起動せず、
     //   AudioEngineHarness --n1-analysis <出力先> <post|pre>

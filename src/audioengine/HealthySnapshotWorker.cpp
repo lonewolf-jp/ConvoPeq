@@ -29,13 +29,21 @@ void HealthySnapshotWorker::run()
 
     PublicationSequenceId lastHandled = 0;
 
-    while (! threadShouldExit())
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    // ★ RB-56 J: プロセス終了時の「終了を確認できない entry」を作る seam。
+    //   製品ビルドではこの判定自体が存在しない。
+    const bool ignoreThreadExit = convo::c09s7test::workerIgnoresThreadExitForTest();
+#else
+    constexpr bool ignoreThreadExit = false;
+#endif
+
+    while (ignoreThreadExit || ! threadShouldExit())
     {
         // 通知は待たない。50 ms のポーリングだけ（設計 §2.4.3 の案A）。
         //   wait() の戻り値は「signal されたか」であり、時間の保証ではない。
         wait (kPollIntervalMs);
 
-        if (threadShouldExit())
+        if (! ignoreThreadExit && threadShouldExit())
             break;
 
         // ★ 段階10 r2（是正 #1）: 停止・交換で writer が変わっていたら降りる。
