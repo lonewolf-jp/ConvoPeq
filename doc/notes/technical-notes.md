@@ -1631,3 +1631,23 @@ const auto t = learner->linearizeSnapshotPublish(); // fetch_or(0), acq_rel
 なお b3 追加前の r4 では、b2 の bit0 判定削除（旧 M44）は KILLED だった。
 b3 が同じ条件を独立に判定するようになったため、結果が変わった。
 **変異の判定はツリーに依存する。過去の KILLED を現在の保証として引用しない。**
+
+## セッションデータの置き場所とマージ運用（2026-11-29 Owner 決定・main の AGENTS.md から移設）
+
+- **`C:\VSC_Project` は C: に置いたままにする（現状維持）。** E: は外付け HDD で
+  小さなファイルの作成が 19 個/秒しか出ず（C: は 3,531 個/秒）、git リポジトリを置くと
+  `git status` に 12〜23 分かかる。D:（587 個/秒）なら現実的だが、現状は C: を維持する。
+- **役割を終えたセッションデータは `E:\opencode_data` へ移して C: の空きを確保する。**
+  - 移し方: 小さなファイルが多いので tar で 1 ファイルにまとめる（実測 70〜139 MB/s。
+    robocopy は 4〜19 MB/s しか出ない）。`E:\opencode_data\archive-cold-data.py` を使う。
+  - 移す前に「エントリ数 = 元のファイル数」と「無作為 3 ファイルの SHA-256 一致」を確認し、
+    一致したときだけ元を削除する。
+  - アーカイブは `E:\opencode_data\archives\`、ログは `E:\opencode_data\logs\`。
+  - 手順と復元方法は `E:\opencode_data\MIGRATION.md`。
+- **OpenCode のセッションデータ（DB・ログ・repos）は E: で使う。**
+  `XDG_DATA_HOME=E:\opencode_data\xdg\data` を設定すると data だけが E: になる
+  （config / cache / state は C: のまま）。起動は `E:\opencode_data\launch-openchamber.cmd`
+  （起動前に C: の DB が新しければ E: へ同期する）。デスクトップとスタートメニューの
+  `OpenChamber.lnk` はこの .cmd を指している。
+- **作業ブランチは main へマージする。** 役割を終えたブランチと作業ツリーは残さず、
+  必要な成果物だけを `doc/` と E: に残す。

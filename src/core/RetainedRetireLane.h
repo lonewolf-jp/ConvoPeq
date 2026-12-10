@@ -98,7 +98,7 @@ public:
         }
     }
 
-    [[nodiscard]] std::size_t size() const noexcept
+    [[nodiscard]] std::size_t size() noexcept
     {
         const std::lock_guard<RetainedRetireLaneLock> guard (lock_);
         return count_;
@@ -127,7 +127,7 @@ private:
         }
     }
 
-    mutable RetainedRetireLaneLock lock_;
+    RetainedRetireLaneLock lock_;
     Node* head_ = nullptr;
     std::size_t count_ = 0;
 };

@@ -44,7 +44,11 @@ namespace convo::c09s7test
 {
     namespace
     {
-        std::atomic<void (*)(const NoiseShaperLearner&)> g_criticalSectionHook { nullptr };
+        // 関数ポインタ型を別名にしてから atomic にする。
+        // 直接 std::atomic<void (*)(...)> と書くと、cast 検出（LINT-AE-014）が
+        // 「(...*)」を C 形式 cast と誤認する。型は同じである。
+        using CriticalSectionHookFn = void (const NoiseShaperLearner&);
+        std::atomic<CriticalSectionHookFn*> g_criticalSectionHook { nullptr };
         std::atomic<void (*)(int)> g_signatureCaptureHook { nullptr };
         std::atomic<void (*)(int, int)> g_lifecycleHook { nullptr };
     }
@@ -140,7 +144,8 @@ namespace convo::c09s7test
     // ★ C09S-7 段階6: 学習ワーカーの 1 周の観測。
     namespace
     {
-        std::atomic<void (*)(const CycleObservation&)> g_cycleHook { nullptr };
+        using CycleHookFn = void (const CycleObservation&);
+        std::atomic<CycleHookFn*> g_cycleHook { nullptr };
         std::atomic<int> g_cycleCount { 0 };
         CycleObservation g_lastCycle {};
         CycleObservation g_firstCycle {};
@@ -3437,7 +3442,10 @@ void runProducerFaultedRecovery()
             // ★ 後退させる: 直前より小さい sequenceId を持たせる。
             // ★ RuntimePublishWorld はグローバル名前空間の ::RuntimeState の別名である
             //   （AudioEngine.h:358）。convo:: を付けない。
-            auto* mutableWorld = const_cast<RuntimePublishWorld*> (world.get());
+            // buildRuntimePublishWorld の 5 引数 overload は非 const の World を返すため、
+            // const_cast は不要である（INV-11 は commit 後の変更を禁じるが、commit 前の
+            // 後退 sequenceId 注入はこのテストの目的そのもの）。
+            auto* mutableWorld = world.get();
             mutableWorld->publication.sequenceId = 1;
 
             const auto result = engine.commitRuntimePublication (

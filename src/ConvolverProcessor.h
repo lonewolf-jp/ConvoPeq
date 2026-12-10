@@ -839,9 +839,9 @@ private:
     //   load 済みのポインタを逆参照する窓が残った（UAF）。
     //   provider がある場合は deferred delete に載せ、Reader の退出（epoch）まで
     //   解放しない。provider 不在（単一スレッド構成）のときだけ即時破棄する。
-    void retireLatencySnapshot(LatencySnapshot* snap) const noexcept;
+    void retireLatencySnapshot(LatencySnapshot* snap) noexcept;
     // ★ P0-7 残存課題: 保持中の snapshot の enqueue を再試行する（Non-RT）。
-    void flushRetainedLatencySnapshots() const noexcept;
+    void flushRetainedLatencySnapshots() noexcept;
 
     // ★ P0-7 (C-09): cachedLatency の Reader 用 guard。
     //   index 2 は getLatencyBreakdown / shareConvolutionEngineFrom と同じ
@@ -1209,7 +1209,7 @@ private:
     //   所有権は呼出し側に残る。旧実装は戻り値を無視してポインタを失った。
     //   失敗したポインタはこのレーンが保持し、次の retire 時に再試行する。
     //   dtor では Reader 停止済みの契約の下で解放する（Engine 寿命に依存しない）。
-    mutable convo::RetainedRetireLane<LatencySnapshot> latencyRetireLane_;
+    convo::RetainedRetireLane<LatencySnapshot> latencyRetireLane_;
     // ★ P0-7 残存課題: coalescing の読出しと exchange を直列化する。
     //   並行し得る Writer（updateLatencyCache / shareConvolutionEngineFrom）が
     //   同じフラグを取る。Non-RT のみ。dtor は全スレッド停止済みの終端契約なので

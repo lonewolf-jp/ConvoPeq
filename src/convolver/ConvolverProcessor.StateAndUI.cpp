@@ -854,7 +854,7 @@ void ConvolverProcessor::updateLatencyCache() noexcept
         retireLatencySnapshot(oldSnap);
 }
 
-void ConvolverProcessor::flushRetainedLatencySnapshots() const noexcept
+void ConvolverProcessor::flushRetainedLatencySnapshots() noexcept
 {
     if (auto* provider = getRcuProvider(); provider != nullptr)
     {
@@ -868,7 +868,7 @@ void ConvolverProcessor::flushRetainedLatencySnapshots() const noexcept
     }
 }
 
-void ConvolverProcessor::retireLatencySnapshot(LatencySnapshot* snap) const noexcept
+void ConvolverProcessor::retireLatencySnapshot(LatencySnapshot* snap) noexcept
 {
     if (snap == nullptr)
         return;

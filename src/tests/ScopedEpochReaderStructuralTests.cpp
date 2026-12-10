@@ -641,7 +641,7 @@ int main()
         }
 
         const bool guardType = header.find ("struct LatencyReaderGuard") != std::string::npos
-                               && header.find ("void retireLatencySnapshot(LatencySnapshot* snap) const noexcept")
+                               && header.find ("void retireLatencySnapshot(LatencySnapshot* snap) noexcept")
                                       != std::string::npos;
         if (! guardType)
         {
@@ -740,7 +740,7 @@ int main()
         const std::string lifecycle = readFile ("src/convolver/ConvolverProcessor.Lifecycle.cpp");
 
         const std::string retireBody =
-            bodyOfMarker (stateUi, "void ConvolverProcessor::retireLatencySnapshot(LatencySnapshot* snap) const noexcept");
+            bodyOfMarker (stateUi, "void ConvolverProcessor::retireLatencySnapshot(LatencySnapshot* snap) noexcept");
         const bool resultChecked = retireBody.find ("enqueueDeferredDeleteNonRtWithResult") != std::string::npos
                                    && retireBody.find ("RetireEnqueueResult::Shutdown") != std::string::npos
                                    && retireBody.find ("RetireEnqueueResult::QueueFull") != std::string::npos
