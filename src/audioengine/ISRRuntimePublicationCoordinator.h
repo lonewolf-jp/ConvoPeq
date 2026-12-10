@@ -795,6 +795,10 @@ public:
         bool needsCrossfade;
         bool oldHasIR;
         bool newHasIR;
+        // ★ WORK113 (D167 freeze): true = current/fading を再掲するだけの idle mirror。
+        //   commit 時点で basis（previousSequenceId）が最新 commit と一致しない場合、
+        //   world を swap せず破棄する（retired DSP を current に再掲する UAF の遮断）。
+        bool idleMirror;
         double fadeTimeSec;
         DSPHandle newHandle;
         DSPHandle oldHandle;

@@ -230,6 +230,7 @@ void AudioEngine::releaseResources()
                                                                      0.0,
                                                                      false);
             // ★ B4: idle publish (#4) — 登録なし・oldHandle は null 固定
+            //   ★ WORK113 (D167 freeze): shutdown clear 経路のため idleMirror ガード対象外。
             const auto pubResult = commitRuntimePublication(std::move(worldOwner),
                                      RegistrationContext::none(),
                                      convo::isr::DSPHandle::null());

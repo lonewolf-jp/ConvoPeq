@@ -57,26 +57,50 @@ struct PublishExecutor {
         //   S1（hasOwner == false）は committed == false であり、Execution tail の
         //   失敗分岐へ入る。Published も Healthy も出ない。
         bool committed = false;
+        // ★ WORK113 (D167 freeze): idle mirror の basis 検証。
+        //   idle mirror は build 時点の published world の current/fading を再掲するだけであり、
+        //   build 後に in-flight structural rebuild 等が commit され得る。その場合、world が指す
+        //   DSP は既に retire/reclaim 済みで、swap すると retired DSP を再び current に据える
+        //   UAF になる（D167: CoordinatorLoop の activeDsp->eqRt()）。次のいずれかなら swap しない:
+        //     (1) basis（build 時の last committed）が現在の last committed と不一致
+        //         = build 後に commit が成立した（retire は commit の tail でのみ起きる）。
+        //     (2) world の current が現在の published world の current と不一致
+        //         = producer が pointer を読んだ後に commit が成立した（basis 取り直しの窓）。
+        //   破棄しても後続の rebuild が正しい world を publish する（idle mirror は liveness のみ）。
+        const RuntimePublishWorld* publishedForIdleGuard =
+            hasOwner ? ctx.engine.observePublishedWorld() : nullptr;
+        const bool idleCurrentMismatch =
+            hasOwner && p.decision.idleMirror && newWorld->engine.current != nullptr
+            && (publishedForIdleGuard == nullptr
+                || publishedForIdleGuard->engine.current != newWorld->engine.current);
+        const bool staleIdleBasis =
+            hasOwner && p.decision.idleMirror
+            && (newWorld->publication.previousSequenceId
+                    != ctx.engine.getLastCommittedPublicationSequence()
+                || idleCurrentMismatch);
         if (hasOwner)
         {
-            const_cast<RuntimeState*>(owner.get())->sealRecursively();   // PR-5: publish 前 immutable 化
-            oldWorld = authority.publish(std::move(owner),
-                                         RuntimeWorldAuthority::PublishMetadata{
-                                             p.boundary, p.version, intent.sequenceId,
-                                             p.epoch, p.mappedGeneration },
-                                         &committed);
-            // ★ work88（監査軽微指摘2）: publish() は seqId==0 / commit Faulted のみ失敗
-            //   （producer 保証 + FIFO で到達不能）。失敗時は world が publish() 内で破棄されるため
-            //   *newWorld を deref しない（dangling deref 防止）。committed==true のみ bridge 実行。
-            AudioEngine::RuntimePublicationBridge bridge{ ctx.engine, ctx.engine.runtimePublicationValidator_ };
-            if (committed)
+            if (!staleIdleBasis)
             {
-                // ★ X4-B: 従来は core publishWorld が内部で実行していた didPublish/willRetire/retire。
-                //   Bridge は残る（十八次別視点8調査）— X4-B 後も didPublish/willRetire/retire を
-                //   PublishExecutor の Execution tail から呼ぶ。
-                bridge.didPublishRuntimeNonRt(*newWorld);
-                bridge.willRetireRuntimeNonRt(oldWorld);
-                bridge.retirePublishedRuntimeWorldNonRt(oldWorld, false);
+                const_cast<RuntimeState*>(owner.get())->sealRecursively();   // PR-5: publish 前 immutable 化
+                oldWorld = authority.publish(std::move(owner),
+                                             RuntimeWorldAuthority::PublishMetadata{
+                                                 p.boundary, p.version, intent.sequenceId,
+                                                 p.epoch, p.mappedGeneration },
+                                             &committed);
+                // ★ work88（監査軽微指摘2）: publish() は seqId==0 / commit Faulted のみ失敗
+                //   （producer 保証 + FIFO で到達不能）。失敗時は world が publish() 内で破棄されるため
+                //   *newWorld を deref しない（dangling deref 防止）。committed==true のみ bridge 実行。
+                AudioEngine::RuntimePublicationBridge bridge{ ctx.engine, ctx.engine.runtimePublicationValidator_ };
+                if (committed)
+                {
+                    // ★ X4-B: 従来は core publishWorld が内部で実行していた didPublish/willRetire/retire。
+                    //   Bridge は残る（十八次別視点8調査）— X4-B 後も didPublish/willRetire/retire を
+                    //   PublishExecutor の Execution tail から呼ぶ。
+                    bridge.didPublishRuntimeNonRt(*newWorld);
+                    bridge.willRetireRuntimeNonRt(oldWorld);
+                    bridge.retirePublishedRuntimeWorldNonRt(oldWorld, false);
+                }
             }
         }
         // ★ D2: commit succeeded ⇒ drop the pending registry entry

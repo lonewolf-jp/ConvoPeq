@@ -24,7 +24,9 @@ bool AudioEngine::publishIdleWorldOnly(
     // ★ B4: idle publish (#6) — oldHandle は null 固定
     const auto pubResult = commitRuntimePublication(std::move(worldOwner),
                              RegistrationContext::needsRegistration(currentAfterFade),
-                             convo::isr::DSPHandle::null());
+                             convo::isr::DSPHandle::null(),
+                             0,
+                             /*idleMirror=*/true);
     juce::ignoreUnused(pubResult);
     return true;
 }

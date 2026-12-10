@@ -1333,7 +1333,8 @@ public:
     [[nodiscard]] convo::isr::RuntimeIntentCoordinator::PublishDecisionSnapshot makePublishDecisionSnapshot(
         const RuntimePublishWorld* newWorld,
         const convo::isr::DSPHandle& newHandle,
-        const convo::isr::DSPHandle& oldHandle) noexcept;
+        const convo::isr::DSPHandle& oldHandle,
+        bool idleMirror = false) noexcept;
 
     // ★ Phase-2.5: DSPTransition 等から HealthEvent を非同期投入
     //   DSPTransition は Non-RT スレッドで動作するため、onHealthEvent を直接呼び出しても安全。
@@ -6576,7 +6577,8 @@ inline bool rollbackDSPHandleRegistration(convo::isr::DSPHandle handle) noexcept
     convo::aligned_unique_ptr<const RuntimePublishWorld> world,
     const RegistrationContext& regCtx,
     const convo::isr::DSPHandle& oldHandle,
-    std::uint64_t recoveryObligationId = 0) noexcept
+    std::uint64_t recoveryObligationId = 0,
+    bool idleMirror = false) noexcept
 {
     // ★ STG-11-D15-1: NonRT-only の明示。Audio / ISR スレッドは本 facade を呼ばない
     //   （audio-thread trySubmit は排除済み。呼び出し元は Message / Rebuild /
@@ -6638,7 +6640,7 @@ inline bool rollbackDSPHandleRegistration(convo::isr::DSPHandle handle) noexcept
     const auto mappedGen = static_cast<std::uint64_t>(newWorld->publication.mappedRuntimeGeneration);
 
     // B4: Decision + Handle を Producer 共通ヘルパーで生成（oldHandle = Producer ごとの retire 意図）
-    const auto decision = makePublishDecisionSnapshot(newWorld, rollbackHandle, oldHandle);
+    const auto decision = makePublishDecisionSnapshot(newWorld, rollbackHandle, oldHandle, idleMirror);
 
     // 1. async enqueue→commit gap を PendingPublishRegistry で埋める（lookup の fallback）
     worldAuthority_.registry().registerPublish(seqId, static_cast<const void*>(newWorld));
@@ -6729,7 +6731,8 @@ inline bool rollbackDSPHandleRegistration(convo::isr::DSPHandle handle) noexcept
     convo::aligned_unique_ptr<const RuntimePublishWorld> world,
     const RegistrationContext& regCtx,
     const convo::isr::DSPHandle& oldHandle,
-    std::uint64_t recoveryObligationId = 0) noexcept
+    std::uint64_t recoveryObligationId = 0,
+    bool idleMirror = false) noexcept
 {
     static constexpr int kPublishReceiptWaitTimeoutMs = 250;  // CoordinatorLoop 1ms 周期 ≫ 十分
 
@@ -6739,7 +6742,7 @@ inline bool rollbackDSPHandleRegistration(convo::isr::DSPHandle handle) noexcept
     const auto seqId = (preWorld != nullptr) ? preWorld->publication.sequenceId : 0;
 
     auto result = enqueueRuntimePublicationFireAndForget(std::move(world), regCtx, oldHandle,
-                                                          recoveryObligationId);
+                                                          recoveryObligationId, idleMirror);
 
     // 4. 完了通知を待つ（executePublish → orchestrator.onPublishCommitted → notifyPublishReceipt）。
     //    タイムアウトしても所有権は移譲済み（executePublish が後続で commit する）ため
