@@ -1,5 +1,7 @@
 #pragma once
 
+#include "AtomicAccess.h"
+
 #include <atomic>
 #include <mutex>
 #include <cstdint>
@@ -137,7 +139,7 @@ private:
 public:
     [[nodiscard]] uint64_t currentLifecycleEpoch() const noexcept
     {
-        return epochCounter_.load(std::memory_order_acquire);
+        return convo::consumeAtomic (epochCounter_, std::memory_order_acquire);
     }
 private:
 

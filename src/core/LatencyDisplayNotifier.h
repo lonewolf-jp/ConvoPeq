@@ -31,6 +31,8 @@
 //   LatencyUiState を shared_ptr で保持し、owner へは state の mutex 越しにだけ触る。
 //   破棄側は detachOwner() で owner を外し、実行中の callback の終了を待つ。
 
+#include "audioengine/AtomicAccess.h"
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -50,16 +52,16 @@ public:
     // 0 = 既に予約済み（その consumer が最新値を拾う）か、通知不要。
     [[nodiscard]] Ticket request (int total) noexcept
     {
-        latest_.store (total, std::memory_order_seq_cst);
+        convo::publishAtomic (latest_, total, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
 
         if (total == lastNotified_.load (std::memory_order_relaxed))
             return kNoTicket;
 
         const Ticket next = nextTicket_.fetch_add (1, std::memory_order_relaxed) + 1;
         Ticket expected = kNoTicket;
-        if (! pending_.compare_exchange_strong (expected, next,
-                                                std::memory_order_seq_cst,
-                                                std::memory_order_seq_cst))
+        if (! convo::compareExchangeAtomic (pending_, expected, next,
+                                            std::memory_order_seq_cst, // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
+                                            std::memory_order_seq_cst)) // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
             return kNoTicket;   // 他者が予約済み
 
         return next;
@@ -82,20 +84,20 @@ public:
             return kNoTicket;
 
         Ticket expected = ticket;
-        if (! pending_.compare_exchange_strong (expected, kNoTicket,
-                                                 std::memory_order_seq_cst,
-                                                 std::memory_order_seq_cst))
+        if (! convo::compareExchangeAtomic (pending_, expected, kNoTicket,
+                                            std::memory_order_seq_cst, // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
+                                            std::memory_order_seq_cst)) // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
             return kNoTicket;   // 自分の予約ではない（complete 済み / 他者が解放済み）
 
-        if (latest_.load (std::memory_order_seq_cst)
+        if (convo::consumeAtomic (latest_, std::memory_order_seq_cst) // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
             == lastNotified_.load (std::memory_order_relaxed))
             return kNoTicket;   // 未通知の更新は無い
 
         const Ticket next = nextTicket_.fetch_add (1, std::memory_order_relaxed) + 1;
         expected = kNoTicket;
-        if (! pending_.compare_exchange_strong (expected, next,
-                                                 std::memory_order_seq_cst,
-                                                 std::memory_order_seq_cst))
+        if (! convo::compareExchangeAtomic (pending_, expected, next,
+                                            std::memory_order_seq_cst, // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
+                                            std::memory_order_seq_cst)) // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
             return kNoTicket;   // 他者が先に予約した
 
         return next;
@@ -106,9 +108,9 @@ public:
     // latest を通知済みとして畳む。以後の request は改めて予約を試みる。
     void abandonNotifications() noexcept
     {
-        const int latest = latest_.load (std::memory_order_seq_cst);
-        lastNotified_.store (latest, std::memory_order_seq_cst);
-        pending_.store (kNoTicket, std::memory_order_seq_cst);
+        const int latest = convo::consumeAtomic (latest_, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
+        convo::publishAtomic (lastNotified_, latest, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
+        convo::publishAtomic (pending_, kNoTicket, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
     }
 
     // consumer 側（Message thread）。true = UI へ変更通知を送るべき。
@@ -124,7 +126,7 @@ public:
                                  Hook afterRelease = nullptr,
                                  void* hookContext = nullptr) noexcept
     {
-        const int latest = latest_.load (std::memory_order_seq_cst);
+        const int latest = convo::consumeAtomic (latest_, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
         bool changed = false;
 
         if (latest != lastNotified_.load (std::memory_order_relaxed))
@@ -136,7 +138,7 @@ public:
         if (beforeRelease != nullptr)
             beforeRelease (hookContext);
 
-        pending_.store (kNoTicket, std::memory_order_seq_cst);
+        convo::publishAtomic (pending_, kNoTicket, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
 
         if (afterRelease != nullptr)
             afterRelease (hookContext);
@@ -144,7 +146,7 @@ public:
         // ★ lost update の窓を閉じる: producer が pending を観測して値を書いた場合、
         //   その書き込みは上の pending 解放より S 順で前なので、この seq_cst load は
         //   必ずその値を観測する。
-        const int after = latest_.load (std::memory_order_seq_cst);
+        const int after = convo::consumeAtomic (latest_, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
         if (after != latest)
         {
             lastNotified_.store (after, std::memory_order_relaxed);

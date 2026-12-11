@@ -23,6 +23,7 @@
 #pragma once
 
 #include "SessionInitRetryPolicy.h"
+#include "AtomicAccess.h"
 
 #include <atomic>
 #include <cstdint>
@@ -529,18 +530,18 @@ public:
     // RB-35 測定の開始時にだけ呼ぶ。戻り値は直前の状態。
     static bool begin() noexcept
     {
-        return enabled_.exchange (true, std::memory_order_acq_rel);
+        return convo::exchangeAtomic (enabled_, true, std::memory_order_acq_rel);
     }
 
     // RB-35 測定の終了時に必ず呼ぶ（残留させない）。
     static void end() noexcept
     {
-        enabled_.store (false, std::memory_order_release);
+        convo::publishAtomic (enabled_, false, std::memory_order_release);
     }
 
     [[nodiscard]] static bool isActive() noexcept
     {
-        return enabled_.load (std::memory_order_acquire);
+        return convo::consumeAtomic (enabled_, std::memory_order_acquire);
     }
 
 private:

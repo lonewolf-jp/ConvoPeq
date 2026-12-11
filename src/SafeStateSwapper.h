@@ -171,7 +171,7 @@ public:
             //   store buffer に参加表明が残ったまま旧 state を load すると、reclaimer が
             //   kIdleEpoch を観測して解放できる（Dekker）。Writer 側 fence は不要
             //   （retire entry の release 公開は exchange の後）。
-            std::atomic_thread_fence(std::memory_order_seq_cst);
+            std::atomic_thread_fence(std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) H-03: paired enterReader fence; SB/Dekker exclusion
         }
     }
 
@@ -398,7 +398,7 @@ public:
         //   間に seq_cst フェンスを置くと、[atomics.order]/4.4 の single total order S に
         //   より enterReader() のフェンスと対になって SB（store buffering）を禁止する。
         const uint64_t observedGlobalEpoch = convo::consumeAtomic(globalEpoch, std::memory_order_acquire); // acquire: swap の fetchAdd acq_rel と HB
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) H-03: paired getMinReaderEpoch fence; SB/Dekker exclusion
 
         // ★ H-03: minEpoch は必ず observedGlobalEpoch 以下に保つ。
         //   reclaim が成立する（entryEpoch < minEpoch）なら観測値は entryEpoch より

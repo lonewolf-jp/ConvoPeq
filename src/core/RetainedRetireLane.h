@@ -32,7 +32,7 @@ class RetainedRetireLaneLock
 public:
     void lock() noexcept
     {
-        while (flag_.test_and_set (std::memory_order_acquire))
+        while (flag_.test_and_set (std::memory_order_acquire)) // NOLINT(atomic-dot-call) atomic_flag: Non-RT deferred-delete lane; keep test_and_set(acquire)
         {
         }
     }
@@ -43,7 +43,7 @@ public:
     }
 
 private:
-    std::atomic_flag flag_ = ATOMIC_FLAG_INIT;
+    std::atomic_flag flag_ = ATOMIC_FLAG_INIT; // NOLINT(forbidden-symbol) atomic_flag: Non-RT spinlock; std guarantees lock-free
 };
 
 // Node は `Node* laneNext` を持つこと。

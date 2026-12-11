@@ -822,7 +822,7 @@ public:
         //   ネスト時は外側の enter が同じフェンスを実行済みなので不要。
         //   対になる Reclaimer 側フェンスは getMinReaderEpoch() にある。
         if (previousDepth == 0)
-            std::atomic_thread_fence(std::memory_order_seq_cst);
+            std::atomic_thread_fence(std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) H-03: paired enterReader CAS fence; SB/Dekker exclusion
 
         // ★ WORK113: 予約〜enter の admission を epoch / depth の公開後に終了する。
         //   これにより shutdown の waitForReaderAdmissions が戻った時点で、
@@ -1037,7 +1037,7 @@ public:
         //   「Reader が旧ポインタを読む」と「Reclaimer が参加を観測しない」の同時成立を
         //   禁止する。証明は H03-memory-model-analysis.md。
         const uint64_t observedEpoch = currentEpoch();
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) H-03: paired enterReader CAS fence; SB/Dekker exclusion
 
         uint64_t minEpoch = observedEpoch;
 

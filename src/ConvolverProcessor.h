@@ -57,6 +57,7 @@ struct DiagSink;
 #include "core/OwnerLease.h"
 #include "DspNumericPolicy.h"
 #include "DftiHandle.h"
+#include "audioengine/AtomicAccess.h"
 
 class AudioEngine;
 namespace convo::isr { class RuntimeIntentCoordinator; }
@@ -790,8 +791,6 @@ private:
     struct StereoConvolver;
 #include "convolver/ConvolverProcessor.LoaderThreadInline.h"
 
-#include "audioengine/AtomicAccess.h"
-
     struct IncrementalRebuildJob
     {
         enum class Stage
@@ -1220,13 +1219,13 @@ private:
         std::atomic<bool>& busy;
         explicit LatencyCacheWriterGuard (std::atomic<bool>& b) noexcept : busy (b)
         {
-            while (busy.exchange (true, std::memory_order_acquire))
+            while (convo::exchangeAtomic (busy, true, std::memory_order_acquire))
             {
             }
         }
         ~LatencyCacheWriterGuard() noexcept
         {
-            busy.store (false, std::memory_order_release);
+            convo::publishAtomic (busy, false, std::memory_order_release);
         }
         LatencyCacheWriterGuard (const LatencyCacheWriterGuard&) = delete;
         LatencyCacheWriterGuard& operator= (const LatencyCacheWriterGuard&) = delete;
