@@ -145,6 +145,22 @@ namespace convo::c09s7test
         g_publishBeforeFinalTokenCheckHook.store(hook, std::memory_order_release);
     }
 
+    // ★ PR #310 P1 (2026-12-11): learner の破棄回数（テスト専用）。
+    namespace
+    {
+        std::atomic<std::uint64_t> g_learnerDestructionCount { 0 };
+    }
+
+    void onLearnerDestructed() noexcept
+    {
+        g_learnerDestructionCount.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    std::uint64_t learnerDestructionCountForTest() noexcept
+    {
+        return g_learnerDestructionCount.load(std::memory_order_acquire);
+    }
+
     void setWorkerInitialSessionInitializedHookForTest(void (*hook)(bool)) noexcept
     {
         g_workerInitialSessionHook.store(hook, std::memory_order_release);
@@ -667,6 +683,29 @@ struct C09S7EngineTestAccess
     static AudioEngine::SnapshotPipelineState pipelineState (AudioEngine& engine) noexcept
     {
         return convo::consumeAtomic (engine.snapshotPipelineState_, std::memory_order_acquire);
+    }
+
+    // ★ PR #310 P1 (2026-12-11): Engine lifecycle をテストから固定する。
+    //   EngineLifecycleState は private のため、friend の中でだけ名前を使い、
+    //   テスト側とは int で受け渡す。
+    static int engineLifecycleValue (AudioEngine& engine) noexcept
+    {
+        return static_cast<int> (convo::consumeAtomic (engine.lifecycleState,
+                                                      std::memory_order_acquire));
+    }
+
+    static void setEngineLifecycleValue (AudioEngine& engine, int value) noexcept
+    {
+        convo::publishAtomic (engine.lifecycleState,
+                              static_cast<AudioEngine::EngineLifecycleState> (value),
+                              std::memory_order_release);
+    }
+
+    static void setEngineLifecycleReleasing (AudioEngine& engine) noexcept
+    {
+        convo::publishAtomic (engine.lifecycleState,
+                              AudioEngine::EngineLifecycleState::Releasing,
+                              std::memory_order_release);
     }
 
     static std::uint64_t pipelineLatest (AudioEngine& engine) noexcept
@@ -5163,6 +5202,388 @@ void runProducerStopBeforePublishWrite()
     delete queue;
 }
 
+
+//══════════════════════════════════════════════════════════════════════════════
+// ★ PR #310 P1 (2026-12-11): setNoiseShaperType の learner 差し替えと
+//   HealthySnapshot worker の in-flight publish の競合（UAF）。
+//
+//   1. pipeline を Running にし、worker 経由の publish を最終照合のフックで止める。
+//   2. 別スレッドで setNoiseShaperType(Adaptive) を実行する。
+//      修正後は shutdownHealthySnapshotPipeline() が detach で in-flight の
+//      完了を待つため、旧 learner は callback の完了まで破棄されない。
+//   3. フックを解放すると publish が完了し、setter が learner を差し替える。
+//   破棄回数（onLearnerDestructed）で「いつ破棄されたか」を検証する。
+//══════════════════════════════════════════════════════════════════════════════
+namespace
+{
+    struct P1LifetimeGate
+    {
+        std::atomic<bool> entered { false };
+        std::atomic<bool> released { false };
+    };
+    P1LifetimeGate* g_p1_lifetime_gate = nullptr;
+
+    // 固定 sleep ではなく、条件が成立するまで 1 ms 刻みで待つ（上限付き）。
+    template <typename Predicate>
+    bool waitUpToMs (Predicate predicate, int timeoutMs)
+    {
+        const auto deadline = std::chrono::steady_clock::now()
+                            + std::chrono::milliseconds (timeoutMs);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (predicate())
+                return true;
+            std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        }
+        return predicate();
+    }
+}
+
+void runP1LearnerReplacementWaitsForInflightPublish()
+{
+    std::printf ("PR310-P1 learner replacement waits for the in-flight publish\n");
+
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    auto engineOwner = std::make_unique<AudioEngine>();
+    AudioEngine& engine = *engineOwner;
+    auto* queue = new LockFreeRingBuffer<AudioBlock, 4096>();
+    auto* learner = new NoiseShaperLearner (engine, *queue);
+    engine.noiseShaperLearner.reset (learner);
+
+    // 既定の型から Adaptive への切替を作る。
+    engine.setNoiseShaperType (AudioEngine::NoiseShaperType::Psychoacoustic);
+
+    C09S7EngineTestAccess::startPipeline (engine);
+    check (C09S7EngineTestAccess::pipelineState (engine)
+               == AudioEngine::SnapshotPipelineState::Running,
+           "P1 preconditions: the pipeline is running");
+    C09S7EngineTestAccess::setSampleRate (engine, 48000.0);
+    C09S7EngineTestAccess::setDitherBitDepth (engine, 24);
+    C09S7EngineTestAccess::setAdaptiveBankIndex (engine, kBank48000_24);
+
+    WorkerInitHookGuard initGate;
+    learner->startLearning (true);
+    check (waitForWorkerInitialSession(), "P1 preconditions: the learner initialized a session");
+    C09S7RollbackTestAccess::resetLearningSession (
+        *learner, C09S7RollbackTestAccess::captured (
+                      C09S7RollbackTestAccess::makeSignature (501, 48000, 24, kBank48000_24)),
+        false);
+    check (learner->isSnapshotSourceLive(), "P1 preconditions: the learner is live");
+
+    const auto oldWorkerId = C09S7EngineTestAccess::workerIdValue (engine);
+    const auto destroyedBefore = convo::c09s7test::learnerDestructionCountForTest();
+
+    P1LifetimeGate gate;
+    g_p1_lifetime_gate = &gate;
+    convo::c09s7test::setPublishBeforeFinalTokenCheckHookForTest ([] () noexcept
+    {
+        g_p1_lifetime_gate->entered.store (true, std::memory_order_release);
+        while (! g_p1_lifetime_gate->released.load (std::memory_order_acquire))
+            std::this_thread::yield();
+    });
+
+    check (C09S7EngineTestAccess::notify (engine, 1),
+           "P1 the publish request is accepted");
+
+    const bool entered = waitUpToMs (
+        [&] { return gate.entered.load (std::memory_order_acquire); }, 3000);
+    check (entered, "P1 the worker reached the publish linearization gate");
+
+    // ★ 製品のライフサイクル前提: setNoiseShaperType() は Message Thread から呼ぶ。
+    //   ここではテスト本体（JUCE 初期化済みの主スレッド = Message Thread）から呼ぶ。
+    //   別スレッドは「callback の停止・解放の制御」だけを行う。
+    std::atomic<bool> stoppingSeen { false };
+    std::atomic<bool> setterStillBlocked { false };
+    std::atomic<std::uint64_t> destructionsWhileBlocked { 0 };
+    std::thread releaser ([&]
+    {
+        stoppingSeen.store (waitUpToMs (
+            [&] { return C09S7EngineTestAccess::pipelineState (engine)
+                           == AudioEngine::SnapshotPipelineState::Stopping; }, 4000),
+            std::memory_order_release);
+
+        // worker 停止待ち（kSnapshotStopWaitMs = 2000 ms）を越えて callback を保持し、
+        // 「timeout しても detach() が排出するまで learner を破棄しない」経路を通す。
+        std::this_thread::sleep_for (std::chrono::milliseconds (2300));
+        setterStillBlocked.store (! gate.released.load (std::memory_order_acquire),
+                                  std::memory_order_release);
+        destructionsWhileBlocked.store (convo::c09s7test::learnerDestructionCountForTest(),
+                                       std::memory_order_release);
+        gate.released.store (true, std::memory_order_release);
+    });
+
+    // Message Thread 上で実行し、callback の完了（detach）まで戻らない。
+    engine.setNoiseShaperType (AudioEngine::NoiseShaperType::Adaptive9thOrder);
+    releaser.join();
+
+    convo::c09s7test::setPublishBeforeFinalTokenCheckHookForTest (nullptr);
+    g_p1_lifetime_gate = nullptr;
+
+    check (stoppingSeen.load (std::memory_order_acquire),
+           "P1 the setter began the pipeline shutdown");
+    check (setterStillBlocked.load (std::memory_order_acquire),
+           "P1 the setter was still blocked in detach when the callback was released");
+    check (destructionsWhileBlocked.load (std::memory_order_acquire) == destroyedBefore,
+           "P1 the old learner is not destroyed while the callback is in flight (past the stop timeout)");
+    check (convo::c09s7test::learnerDestructionCountForTest() == destroyedBefore + 1,
+           "P1 the old learner is destroyed exactly once after the callback");
+    check (C09S7EngineTestAccess::pipelineState (engine)
+               == AudioEngine::SnapshotPipelineState::Running,
+           "P1 the pipeline is restarted because it was running");
+    check (C09S7EngineTestAccess::workerIdValue (engine) != 0,
+           "P1 the restarted pipeline has a worker id");
+    check (C09S7EngineTestAccess::workerIdValue (engine) != oldWorkerId,
+           "P1 the restarted pipeline uses a new worker id");
+    check (engine.noiseShaperLearner != nullptr, "P1 the new learner is installed");
+
+    // 古い worker は callback の完了後に自走終了する（liveness の観測）。
+    const convo::isr::WorkerId oldId { oldWorkerId };
+    const bool oldWorkerExited = waitUpToMs (
+        [&] { return ! convo::isr::HealthySnapshotWorkerSupervisor::instance()
+                           .workerObjectAlive (oldId); }, 4000);
+    check (oldWorkerExited, "P1 the old worker exits after the callback is released");
+
+    // 新しい learner へのアクセスがクラッシュしないこと（UAF なし）。
+    check (C09S7EngineTestAccess::publishDirect (engine, 2),
+           "P1 the new learner accepts a publish without use-after-free");
+
+    // ── timeout で未終了の entry を破棄しないことの検証 ──────────────────
+    //   再起動後の worker を publish フックで止め、timeout 0 の stopAndWait が
+    //   entry を回収しないことを確かめる。フックを解放してから回収する。
+    {
+        auto& supervisor = convo::isr::HealthySnapshotWorkerSupervisor::instance();
+        const auto reapedBefore = supervisor.reapedObjectCount();
+        const auto workerId = C09S7EngineTestAccess::workerIdValue (engine);
+
+        P1LifetimeGate gate2;
+        g_p1_lifetime_gate = &gate2;
+        convo::c09s7test::setPublishBeforeFinalTokenCheckHookForTest ([] () noexcept
+        {
+            g_p1_lifetime_gate->entered.store (true, std::memory_order_release);
+            while (! g_p1_lifetime_gate->released.load (std::memory_order_acquire))
+                std::this_thread::yield();
+        });
+
+        check (C09S7EngineTestAccess::notify (engine, 3), "P1 the second publish is requested");
+        const bool entered2 = waitUpToMs (
+            [&] { return gate2.entered.load (std::memory_order_acquire); }, 3000);
+        check (entered2, "P1 the restarted worker reached the publish gate");
+
+        const convo::isr::WorkerId id { workerId };
+        const auto timedOut = supervisor.stopAndWait (id, 0);
+        check (timedOut.found, "P1 the running worker is found on a 0 ms stop");
+        check (! timedOut.exitConfirmed,
+               "P1 a worker inside publish is not confirmed within a 0 ms timeout");
+        check (supervisor.reapCompleted() == 0,
+               "P1 a timed-out running entry is not reaped");
+        check (supervisor.workerObjectAlive (id),
+               "P1 the running entry is still registered (the worker does not destroy itself)");
+        check (supervisor.reapedObjectCount() == reapedBefore,
+               "P1 the reap counter does not advance for the timed-out entry");
+
+        gate2.released.store (true, std::memory_order_release);
+        const auto stopped = supervisor.stopAndWait (id, 2000);
+        check (stopped.found && stopped.exitConfirmed,
+               "P1 the worker exits after the callback is released");
+        check (supervisor.reapCompleted() == 1,
+               "P1 the exited entry is reaped on the next reap");
+
+        convo::c09s7test::setPublishBeforeFinalTokenCheckHookForTest (nullptr);
+        g_p1_lifetime_gate = nullptr;
+    }
+
+    (void) C09S7EngineTestAccess::shutdownPipeline (engine);
+    delete queue;   // 旧 learner（注入）は差し替え時に破棄済み
+}
+
+void runP1ConcurrentShutdownIsSerialized()
+{
+    std::printf ("PR310-P1 a concurrent pipeline shutdown is serialized with the replacement\n");
+
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    auto engineOwner = std::make_unique<AudioEngine>();
+    AudioEngine& engine = *engineOwner;
+    auto* queue = new LockFreeRingBuffer<AudioBlock, 4096>();
+    auto* learner = new NoiseShaperLearner (engine, *queue);
+    engine.noiseShaperLearner.reset (learner);
+
+    engine.setNoiseShaperType (AudioEngine::NoiseShaperType::Psychoacoustic);
+    C09S7EngineTestAccess::startPipeline (engine);
+    C09S7EngineTestAccess::setSampleRate (engine, 48000.0);
+    C09S7EngineTestAccess::setDitherBitDepth (engine, 24);
+    C09S7EngineTestAccess::setAdaptiveBankIndex (engine, kBank48000_24);
+
+    WorkerInitHookGuard initGate;
+    learner->startLearning (true);
+    check (waitForWorkerInitialSession(), "P1c preconditions: the learner initialized a session");
+    C09S7RollbackTestAccess::resetLearningSession (
+        *learner, C09S7RollbackTestAccess::captured (
+                      C09S7RollbackTestAccess::makeSignature (601, 48000, 24, kBank48000_24)),
+        false);
+
+    const auto destroyedBefore = convo::c09s7test::learnerDestructionCountForTest();
+
+    P1LifetimeGate gate;
+    g_p1_lifetime_gate = &gate;
+    convo::c09s7test::setPublishBeforeFinalTokenCheckHookForTest ([] () noexcept
+    {
+        g_p1_lifetime_gate->entered.store (true, std::memory_order_release);
+        while (! g_p1_lifetime_gate->released.load (std::memory_order_acquire))
+            std::this_thread::yield();
+    });
+    check (C09S7EngineTestAccess::notify (engine, 1), "P1c the publish is requested");
+    const bool entered = waitUpToMs (
+        [&] { return gate.entered.load (std::memory_order_acquire); }, 3000);
+    check (entered, "P1c the worker reached the publish gate");
+
+    // ★ setter は Message Thread（この主スレッド）から呼ぶ。
+    //   2 本目の shutdown は「直列化の防御」を確かめるため、あえて別スレッドから
+    //   呼ぶ（製品の通常経路ではない）。デッドロックしないことが目的である。
+    std::atomic<bool> secondStarted { false };
+    std::atomic<bool> secondCompleted { false };
+    std::atomic<bool> secondWaited { false };
+    std::atomic<int> secondState { -1 };
+    std::thread second ([&]
+    {
+        secondStarted.store (waitUpToMs (
+            [&] { return C09S7EngineTestAccess::pipelineState (engine)
+                           == AudioEngine::SnapshotPipelineState::Stopping; }, 4000),
+            std::memory_order_release);
+
+        secondWaited.store (secondStarted.load (std::memory_order_acquire), std::memory_order_release);
+        const auto s = C09S7EngineTestAccess::shutdownPipeline (engine);
+        secondState.store (static_cast<int> (s), std::memory_order_release);
+        secondCompleted.store (true, std::memory_order_release);
+    });
+
+    std::thread releaser ([&]
+    {
+        (void) waitUpToMs (
+            [&] { return secondStarted.load (std::memory_order_acquire); }, 4000);
+        // 2 本目が shutdown mutex で待っていることを観測してから解放する。
+        std::this_thread::sleep_for (std::chrono::milliseconds (250));
+        gate.released.store (true, std::memory_order_release);
+    });
+
+    engine.setNoiseShaperType (AudioEngine::NoiseShaperType::Adaptive9thOrder);
+    releaser.join();
+    second.join();
+    convo::c09s7test::setPublishBeforeFinalTokenCheckHookForTest (nullptr);
+    g_p1_lifetime_gate = nullptr;
+
+    check (secondStarted.load (std::memory_order_acquire),
+           "P1c the second shutdown reached the serialization point");
+    check (secondCompleted.load (std::memory_order_acquire),
+           "P1c the second shutdown completed (no deadlock)");
+    check (convo::c09s7test::learnerDestructionCountForTest() == destroyedBefore + 1,
+           "P1c the old learner is destroyed exactly once");
+
+    const auto finalState = C09S7EngineTestAccess::pipelineState (engine);
+    const bool coherent = finalState == AudioEngine::SnapshotPipelineState::Running
+                       || finalState == AudioEngine::SnapshotPipelineState::Stopped
+                       || finalState == AudioEngine::SnapshotPipelineState::DetachedRunning;
+    check (coherent, "P1c the final pipeline state is a coherent state");
+    if (finalState == AudioEngine::SnapshotPipelineState::Running)
+        check (C09S7EngineTestAccess::workerIdValue (engine) != 0,
+               "P1c a running pipeline has a worker id");
+    check (engine.noiseShaperLearner != nullptr, "P1c the new learner is installed");
+    check (C09S7EngineTestAccess::engineLifecycleValue (engine) >= 0,
+           "P1c the engine lifecycle is readable");
+
+    (void) C09S7EngineTestAccess::shutdownPipeline (engine);
+    delete queue;
+}
+
+void runP1ReplacementRestartConditions()
+{
+    std::printf ("PR310-P1 the replacement restarts only a running pipeline\n");
+
+    juce::ScopedJuceInitialiser_GUI juceInit;
+
+    // (a) NotStarted: 差し替えても Running にしない。
+    {
+        auto owner = std::make_unique<AudioEngine>();
+        auto* queue = new LockFreeRingBuffer<AudioBlock, 4096>();
+        owner->noiseShaperLearner.reset (new NoiseShaperLearner (*owner, *queue));
+        owner->setNoiseShaperType (AudioEngine::NoiseShaperType::Psychoacoustic);
+        owner->setNoiseShaperType (AudioEngine::NoiseShaperType::Adaptive9thOrder);
+        check (C09S7EngineTestAccess::pipelineState (*owner)
+                   == AudioEngine::SnapshotPipelineState::NotStarted,
+               "P1 NotStarted is not changed to Running by the replacement");
+        delete queue;
+    }
+
+    // (b) Stopped: 差し替えても Running にしない。
+    {
+        auto owner = std::make_unique<AudioEngine>();
+        auto* queue = new LockFreeRingBuffer<AudioBlock, 4096>();
+        owner->noiseShaperLearner.reset (new NoiseShaperLearner (*owner, *queue));
+        owner->setNoiseShaperType (AudioEngine::NoiseShaperType::Psychoacoustic);
+        C09S7EngineTestAccess::startPipeline (*owner);
+        const auto stopped = C09S7EngineTestAccess::shutdownPipeline (*owner);
+        check (stopped == AudioEngine::SnapshotPipelineState::Stopped,
+               "P1 preconditions: the pipeline is stopped");
+        owner->setNoiseShaperType (AudioEngine::NoiseShaperType::Adaptive9thOrder);
+        check (C09S7EngineTestAccess::pipelineState (*owner)
+                   == AudioEngine::SnapshotPipelineState::Stopped,
+               "P1 Stopped is not changed to Running by the replacement");
+        delete queue;
+    }
+
+    // (c) Engine が Releasing: 再起動しない。
+    {
+        auto owner = std::make_unique<AudioEngine>();
+        auto* queue = new LockFreeRingBuffer<AudioBlock, 4096>();
+        owner->noiseShaperLearner.reset (new NoiseShaperLearner (*owner, *queue));
+        owner->setNoiseShaperType (AudioEngine::NoiseShaperType::Psychoacoustic);
+        C09S7EngineTestAccess::startPipeline (*owner);
+        check (C09S7EngineTestAccess::pipelineState (*owner)
+                   == AudioEngine::SnapshotPipelineState::Running,
+               "P1 preconditions: the pipeline is running");
+        const int previous = C09S7EngineTestAccess::engineLifecycleValue (*owner);
+        C09S7EngineTestAccess::setEngineLifecycleReleasing (*owner);
+        owner->setNoiseShaperType (AudioEngine::NoiseShaperType::Adaptive9thOrder);
+        check (C09S7EngineTestAccess::pipelineState (*owner)
+                   == AudioEngine::SnapshotPipelineState::Stopped,
+               "P1 the pipeline is not restarted while the engine is shutting down");
+        C09S7EngineTestAccess::setEngineLifecycleValue (*owner, previous);
+        delete queue;
+    }
+}
+
+void runP2SupervisorReapsSelfExitedWorker()
+{
+    std::printf ("PR310-P2 stopAndWait marks a self-exited worker for reaping\n");
+
+    auto& supervisor = convo::isr::HealthySnapshotWorkerSupervisor::instance();
+    auto pipeline = std::make_shared<convo::isr::HealthySnapshotPipeline>();
+    const auto reapedBefore = supervisor.reapedObjectCount();
+
+    auto reservation = supervisor.reserve (pipeline);
+    check (reservation.id.valid(), "P2 reserve returns a valid id");
+    pipeline->publishWriter (reservation.id);
+    const auto launched = supervisor.launch (std::move (reservation));
+    check (launched.valid(), "P2 launch succeeds after the writer id is published");
+    check (supervisor.isRegistered (launched), "P2 the launched worker is registered");
+
+    // stop request を出さずに起動ゲートを閉じ、worker を自走終了させる。
+    pipeline->publishWriter (convo::isr::WorkerId {});
+    const bool selfExited = waitUpToMs (
+        [&] { return ! supervisor.workerObjectAlive (launched); }, 3000);
+    check (selfExited, "P2 the worker exited on its own before the stop request");
+
+    const auto stop = supervisor.stopAndWait (launched, 2000);
+    check (stop.found, "P2 the self-exited worker is found");
+    check (stop.exitConfirmed, "P2 the self-exited worker is confirmed exited");
+
+    const auto reaped = supervisor.reapCompleted();
+    check (reaped == 1, "P2 the self-exited entry is reaped");
+    check (supervisor.reapedObjectCount() == reapedBefore + 1,
+           "P2 the reap counter advances for the self-exited entry");
+    check (! supervisor.isRegistered (launched), "P2 the reaped entry is removed");
+    check (! supervisor.workerObjectAlive (launched), "P2 the worker object is gone");
+}
+
 //══════════════════════════════════════════════════════════════════════════════
 // ★ C09S-7 段階10 r4 計4: 公開経路が sessionMutex を保持する時間（I/O 割合）
 //
@@ -5350,6 +5771,12 @@ int runC09S7RollbackTests()
     runProducerOldCaptureNeverLeaksIntoNewRun();
     runProducerStopBoundaryAloneRejectsPublish();
     runProducerStopBeforePublishWrite();
+
+    // ★ PR #310 P1/P2 (2026-12-11): learner 差し替えの寿命と supervisor の回収。
+    runP1LearnerReplacementWaitsForInflightPublish();
+    runP1ConcurrentShutdownIsSerialized();
+    runP1ReplacementRestartConditions();
+    runP2SupervisorReapsSelfExitedWorker();
 
     // ★ C09S-7 段階10 r4: 初回初期化フックの active 値（成功・失敗・Retry）。
     runProducerInitHookActiveValue();

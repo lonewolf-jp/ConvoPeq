@@ -280,6 +280,57 @@ constexpr void recordSessionInitFailure(
     state.nextAttemptMs = input.nowMs + state.backoffMs;
 }
 
+// ★ PR #310 P1 (2026-12-11): 製品とテストが同じ実装を通るための純粋関数。
+//   これまで NoiseShaperLearner の private static にあった組み立てをここへ移し、
+//   Learner 側は薄いラッパーにする。テストはこの関数を直接呼ぶため、
+//   製品側の規則が変わればテストも同じ関数の変更として検出できる。
+[[nodiscard]] inline SessionInitRetryInput makeSessionInitRetryInput(
+    const RollbackSessionKey& candidate, int engineRateHz,
+    bool capturedIsStable, std::uint64_t nowMs, bool resume) noexcept
+{
+    SessionInitRetryInput input;
+    input.candidate = candidate;
+    input.engineRateHz = engineRateHz;
+    input.captureIsStable = capturedIsStable;
+    input.resume = resume;
+    input.nowMs = nowMs;
+    return input;
+}
+
+[[nodiscard]] inline SessionInitRetryState makeInitialRetryState(
+    const SessionInitRetryInput& input, bool capturedIsStable,
+    SessionInitFailureReason reason) noexcept
+{
+    SessionInitRetryState state;
+    state.armed = true;
+    state.resume = input.resume;
+    state.reason = reason;
+    state.failedEngineRateHz = input.engineRateHz;
+    state.backoffMs = kSessionInitRetryInitialDelayMs;
+    state.nextAttemptMs = input.nowMs + kSessionInitRetryInitialDelayMs;
+
+    // Unstable では failedKey を全 0（無効値）のまま残す。正規化すると
+    // 実在しないセッションを failedKey として捏造する（修正1）。
+    if (capturedIsStable)
+        state.failedKey = normalizeForComparison(input.candidate, input.engineRateHz);
+    else
+        state.failedKey = {};
+
+    return state;
+}
+
+[[nodiscard]] inline SessionInitRetryState advanceRetryAfterFailure(
+    SessionInitRetryState state, const SessionInitRetryInput& input,
+    const RollbackSessionKey& normalizedCandidate,
+    SessionInitFailureReason reason) noexcept
+{
+    // 記録処理は「呼び出し前の state」だけを見る。reason と resume は後で設定する（修正2）。
+    recordSessionInitFailure(state, input, normalizedCandidate);
+    state.resume = input.resume;
+    state.reason = reason;
+    return state;
+}
+
 // 成功時にゲートをクリアする。resume は保持する（RB-34 #12）。
 // 値の誤用は nextAttemptResume() が防ぐ（armed == false かつ Active ありなら true）。
 constexpr void clearSessionInitRetry(SessionInitRetryState& state) noexcept

@@ -179,6 +179,11 @@ NoiseShaperLearner::NoiseShaperLearner(AudioEngine& engineRef,
 
 NoiseShaperLearner::~NoiseShaperLearner()
 {
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    // ★ PR #310 P1 (2026-12-11): テスト専用。破棄の時点を観測する。
+    convo::c09s7test::onLearnerDestructed();
+#endif
+
     // ★ C-09 (2026-12-04): 保存 thread pool ジョブ / Message Thread 通知が
     //   owner を触り終えるまで待つ。以後の callback は withOwner() が no-op になる。
     if (ownerLease_ != nullptr)
@@ -1835,13 +1840,10 @@ convo::SessionInitRetryInput NoiseShaperLearner::makeSessionInitRetryInput(
     const AudioEngine& engineRef, const SignatureCaptureResult& captured,
     std::uint64_t nowMs, bool resume) const noexcept
 {
-    convo::SessionInitRetryInput input;
-    input.candidate = toKey(captured.signature);   // 実測のまま（正規化しない）
-    input.engineRateHz = engineRateHz(engineRef);
-    input.captureIsStable = captured.status == SignatureCaptureStatus::Captured;
-    input.resume = resume;
-    input.nowMs = nowMs;
-    return input;
+    // ★ PR #310 P1 (2026-12-11): 組み立ては純粋ヘッダの 1 か所だけ。
+    return convo::makeSessionInitRetryInput(
+        toKey(captured.signature), engineRateHz(engineRef),
+        captured.status == SignatureCaptureStatus::Captured, nowMs, resume);
 }
 
 // ★ C09S-7 段階5 (2026-12-06): E9（停止応答）。
@@ -2226,15 +2228,9 @@ convo::SessionInitRetryState NoiseShaperLearner::advanceRetryAfterFailure(
     const convo::RollbackSessionKey& normalizedCandidate,
     convo::SessionInitFailureReason reason) noexcept
 {
-    // ★ C09S-7 (2026-12-06) 修正2: recordSessionInitFailure() は
-    //   「呼び出し前の state」だけで条件 2〜4 の回復を判定する。
-    //   したがって新しい reason と resume は、記録処理の後で設定する。
-    //   先に上書きすると NoValidSampleRate からの回復（条件 4）や
-    //   UnstableCapture からの回復（条件 2）の判定が失われる。
-    convo::recordSessionInitFailure(state, input, normalizedCandidate);
-    state.resume = input.resume;
-    state.reason = reason;
-    return state;
+    // ★ PR #310 P1 (2026-12-11): 実装は純粋ヘッダの 1 か所だけ。
+    //   テストも同じ関数を呼ぶ（製品規則の変更を検出できる）。
+    return convo::advanceRetryAfterFailure(state, input, normalizedCandidate, reason);
 }
 
 convo::SessionInitRetryState NoiseShaperLearner::makeInitialRetryState(
@@ -2242,27 +2238,9 @@ convo::SessionInitRetryState NoiseShaperLearner::makeInitialRetryState(
     const SignatureCaptureResult& captured,
     convo::SessionInitFailureReason reason) noexcept
 {
-    convo::SessionInitRetryState state;
-    state.armed = true;
-    state.resume = input.resume;
-    state.reason = reason;
-    state.failedEngineRateHz = input.engineRateHz;
-    state.backoffMs = convo::kSessionInitRetryInitialDelayMs;
-    state.nextAttemptMs = input.nowMs + convo::kSessionInitRetryInitialDelayMs;
-
-    // ★ C09S-7 (2026-12-06) 修正1: failedKey は「比較に使える実測キー」だけを
-    //   記録する。Unstable の取得結果には有効な candidate が無いため、
-    //   正規化してはならない（全 0 の署名を bank 代表値で補うと、実在しない
-    //   セッションを failedKey として捏造し、条件 3 の比較を狂わせる）。
-    //   Unstable では failedKey を全 0（無効値）のまま残す。条件 2 は
-    //   failedKey ではなく reason と取得の安定性で判定するため、この値で
-    //   回復判定は失われない。
-    if (captured.status == SignatureCaptureStatus::Captured)
-        state.failedKey = convo::normalizeForComparison(input.candidate, input.engineRateHz);
-    else
-        state.failedKey = {};
-
-    return state;
+    // ★ PR #310 P1 (2026-12-11): 実装は純粋ヘッダの 1 か所だけ。
+    return convo::makeInitialRetryState(
+        input, captured.status == SignatureCaptureStatus::Captured, reason);
 }
 
 void NoiseShaperLearner::resetLearningSession(const SignatureCaptureResult& captured,

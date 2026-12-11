@@ -118,6 +118,12 @@ namespace convo::c09s7test
     //   join で固まる）。
     void onPublishBeforeFinalTokenCheck() noexcept;
 
+    // ★ PR #310 P1 (2026-12-11): learner の破棄を観測する seam（テスト専用）。
+    //   setNoiseShaperType の差し替えが in-flight publish の完了を待ってから
+    //   旧 learner を破棄することを、破棄回数で決定論的に検証する。
+    //   製品ビルドでは宣言・呼び出しとも存在しない。
+    void onLearnerDestructed() noexcept;
+
     // ★ C09S-7 段階6: 学習ワーカーの 1 周の観測（設計 §9.10.1 の延長）。
     //   path は C09S7CyclePath の値、evaluations はその周の評価回数、
     //   attemptIndex は E2/E7 が出す値。ログを経由せずに実フローを検証する。

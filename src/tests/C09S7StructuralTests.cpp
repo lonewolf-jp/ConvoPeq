@@ -655,9 +655,13 @@ int main()
                "RB-32 B-10 the raw signature is not compared with the active session");
 
         // B-11 / B-12: 入力の型。
-        check (contains (cpp, "input.candidate = toKey(captured.signature);"),
+        //   ★ PR #310 P1: 入力の組み立ては SessionInitRetryPolicy.h の製品関数へ移した。
+        //   .cpp は toKey() と engineRateHz() を渡し、ヘッダが型を固定する。
+        check (contains (cpp, "convo::makeSessionInitRetryInput(")
+                   && contains (cpp, "toKey(captured.signature)"),
                "RB-32 B-11 the candidate is a RollbackSessionKey");
-        check (contains (cpp, "input.engineRateHz = engineRateHz(engineRef);"),
+        check (contains (readFile (root + "/src/audioengine/SessionInitRetryPolicy.h"),
+                         "input.engineRateHz = engineRateHz;"),
                "RB-32 B-12 the engine rate is an int");
 
         // B-15 / B-17: drain は評価結果を使い、ワーカーは正規化しない。
@@ -710,8 +714,8 @@ int main()
             readFile (root + "/src/audioengine/SessionInitRetryPolicy.h");
         check (contains (policyHeader, "kSessionInitRetryMaxDelayMs"),
                "RB-32 C-2 the max delay constant is applied by the policy header");
-        check (contains (cpp, "convo::kSessionInitRetryInitialDelayMs"),
-               "RB-32 C-2 the learner uses the initial delay constant");
+        check (contains (policyHeader, "state.backoffMs = kSessionInitRetryInitialDelayMs;"),
+               "RB-32 C-2 the initial delay constant is applied by the policy header");
 
         // C-3: 停止要求の 2 経路を見る。
         check (contains (waitBody, "stopRequested"),
@@ -726,10 +730,14 @@ int main()
         // C-4: 規範（段階7 で同期）も実装と同じ順序を要求する。
         //   recordSessionInitFailure() は呼び出し前の state で条件 2〜4 の
         //   回復を判定するため、reason を先に上書きしてはならない。
+        // ★ PR #310 P1: 実装は純粋ヘッダの 1 か所。.cpp は委譲するだけである。
         const auto advanceBody =
-            bodyOf (cpp, "convo::SessionInitRetryState NoiseShaperLearner::advanceRetryAfterFailure");
-        check (! advanceBody.empty(), "RB-32 C-4 the failure helper is found");
-        const auto recordPos = positionOf (advanceBody, "convo::recordSessionInitFailure");
+            bodyOf (policyHeader, "SessionInitRetryState advanceRetryAfterFailure(");
+        check (! advanceBody.empty(), "RB-32 C-4 the failure helper is found in the policy header");
+        check (contains (cpp, "return convo::advanceRetryAfterFailure(state, input, normalizedCandidate, reason);"),
+               "RB-32 C-4 the learner delegates to the policy header");
+        // 純粋ヘッダは namespace convo の内側なので修飾なしで呼ぶ。
+        const auto recordPos = positionOf (advanceBody, "recordSessionInitFailure(");
         const auto reasonPos = positionOf (advanceBody, "state.reason =");
         const auto resumePos = positionOf (advanceBody, "state.resume =");
         check (recordPos != std::string::npos,

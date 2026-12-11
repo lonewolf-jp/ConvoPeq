@@ -169,6 +169,14 @@ HealthyWorkerShutdownResult HealthySnapshotWorkerSupervisor::stopAndWait (Worker
         else
         {
             (void) entry.worker->waitForThreadToExit (0);
+
+            // ★ PR #310 P2 (2026-12-11): stop request より先に自走終了した worker も
+            //   回収対象にする。ここで stopRequested を立てないと
+            //   reapCompletedLocked() の eligible 条件（stopRequested &&
+            //   !isThreadRunning()）を満たさず、entry と pipeline が engine 終了まで
+            //   残る。未終了（timeout）の entry は isThreadRunning() が true のため
+            //   引き続き回収されない（破棄しない）。
+            entry.stopRequested = true;
         }
 
         // timeout は終了確認まで保持する。false でも entry を消さない。

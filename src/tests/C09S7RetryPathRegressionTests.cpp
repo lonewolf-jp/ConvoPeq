@@ -11,9 +11,11 @@
 //            条件2 / 条件4 で許可された試行の失敗時にバックオフが
 //            リセットされなかった。
 //
-//   純粋関数単体ではなく、workerThreadMain() → makeSessionInitRetryInput() →
-//   makeInitialRetryState() / advanceRetryAfterFailure() →
-//   recordSessionInitFailure() の呼び出し関係を写した経路で検証する。
+//   ★ PR #310 P1 (2026-12-11): 再試行入力・初期状態・失敗後遷移は
+//   SessionInitRetryPolicy.h の製品関数（convo::makeSessionInitRetryInput /
+//   makeInitialRetryState / advanceRetryAfterFailure）を直接呼ぶ。
+//   テスト側に製品規則の写しを置かない。workerThreadMain() から同じ関数へ
+//   至る呼び出し関係は製品側で維持される（本ファイルはその規則を検証する）。
 //
 //   実行: CMake ターゲット `C09S7RetryPathRegressionTests`。
 //==============================================================================
@@ -65,55 +67,37 @@ struct Capture
     RollbackSessionKey signature {};
 };
 
-SessionInitRetryInput makeInput (const Capture& capture, int engineRateHz,
+SessionInitRetryInput inputFromCapture (const Capture& capture, int engineRateHz,
                                  std::uint64_t nowMs, bool resume)
 {
-    SessionInitRetryInput input;
-    input.candidate = capture.signature;
-    input.engineRateHz = engineRateHz;
-    input.captureIsStable = capture.captured;
-    input.resume = resume;
-    input.nowMs = nowMs;
-    return input;
+    // 製品関数をそのまま呼ぶ（規則の写しを持たない）。
+    return convo::makeSessionInitRetryInput (capture.signature, engineRateHz,
+                                             capture.captured, nowMs, resume);
 }
 
 //------------------------------------------------------------------------------
-// 製品コードの makeInitialRetryState() と同じ規則（修正1 適用後）。
+// 製品コードの makeInitialRetryState() をそのまま呼ぶ（修正1 適用後）。
 //   Captured のときだけ failedKey を正規化する。
 //------------------------------------------------------------------------------
-SessionInitRetryState makeInitialRetryState (const SessionInitRetryInput& input,
+SessionInitRetryState initialRetryState (const SessionInitRetryInput& input,
                                              const Capture& capture,
                                              SessionInitFailureReason reason)
 {
-    SessionInitRetryState state;
-    state.armed = true;
-    state.resume = input.resume;
-    state.reason = reason;
-    state.failedEngineRateHz = input.engineRateHz;
-    state.backoffMs = convo::kSessionInitRetryInitialDelayMs;
-    state.nextAttemptMs = input.nowMs + convo::kSessionInitRetryInitialDelayMs;
-
-    if (capture.captured)
-        state.failedKey = convo::normalizeForComparison (input.candidate, input.engineRateHz);
-    else
-        state.failedKey = {};
-
-    return state;
+    // 製品関数をそのまま呼ぶ（規則の写しを持たない）。
+    return convo::makeInitialRetryState (input, capture.captured, reason);
 }
 
 //------------------------------------------------------------------------------
-// 製品コードの advanceRetryAfterFailure() と同じ規則（修正2 適用後）。
+// 製品コードの advanceRetryAfterFailure() をそのまま呼ぶ（修正2 適用後）。
 //   記録処理 → resume → reason の順。
 //------------------------------------------------------------------------------
-SessionInitRetryState advanceRetryAfterFailure (SessionInitRetryState state,
+SessionInitRetryState advanceAfterFailure (SessionInitRetryState state,
                                                 const SessionInitRetryInput& input,
                                                 const RollbackSessionKey& normalizedCandidate,
                                                 SessionInitFailureReason reason)
 {
-    convo::recordSessionInitFailure (state, input, normalizedCandidate);
-    state.resume = input.resume;
-    state.reason = reason;
-    return state;
+    // 製品関数をそのまま呼ぶ（規則の写しを持たない）。
+    return convo::advanceRetryAfterFailure (state, input, normalizedCandidate, reason);
 }
 
 //------------------------------------------------------------------------------
@@ -129,7 +113,7 @@ void runInitialUnstable()
     const bool initialResume = true;
 
     const SessionInitRetryInput input =
-        makeInput (unstable, engineRateHz, firstNowMs, initialResume);
+        inputFromCapture (unstable, engineRateHz, firstNowMs, initialResume);
 
     // resume / nowMs / engineRateHz が実入力で埋まること。
     check (input.resume == initialResume, "A-1 resume is carried from the first attempt");
@@ -138,7 +122,7 @@ void runInitialUnstable()
     check (! input.captureIsStable, "A-4 capture is marked unstable");
 
     const SessionInitRetryState state =
-        makeInitialRetryState (input, unstable, SessionInitFailureReason::UnstableCapture);
+        initialRetryState (input, unstable, SessionInitFailureReason::UnstableCapture);
 
     check (state.armed, "A-5 the gate is armed after the initial failure");
     check (state.reason == SessionInitFailureReason::UnstableCapture, "A-6 reason is UnstableCapture");
@@ -160,7 +144,7 @@ void runInitialUnstable()
     // 初回 Unstable の後、条件2（取得回復）で再試行できること。
     const Capture recovered { true, key (2, 48000, 24, kBank48000_24) };
     const SessionInitRetryInput retryInput =
-        makeInput (recovered, engineRateHz, firstNowMs + 10, false);
+        inputFromCapture (recovered, engineRateHz, firstNowMs + 10, false);
     const auto evaluation = convo::evaluateSessionInitRetry (state, retryInput);
     check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
            "A-13 recovery from the initial Unstable is allowed by condition 2");
@@ -184,14 +168,14 @@ void runNoValidRateRecovery()
 
     // 条件4: engine rate が 0 -> 48000 に回復。
     const SessionInitRetryInput retryInput =
-        makeInput (Capture { true, key (0, 0, 24, 180) }, 48000, 5000, false);
+        inputFromCapture (Capture { true, key (0, 0, 24, 180) }, 48000, 5000, false);
     const auto evaluation = convo::evaluateSessionInitRetry (state, retryInput);
     check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
            "B-1 condition 4 allows the retry after engine rate recovery");
 
     // その再試行が失敗した場合、バックオフは初期値へ戻る。
     const SessionInitRetryState next =
-        advanceRetryAfterFailure (state, retryInput, evaluation.normalizedCandidate,
+        advanceAfterFailure (state, retryInput, evaluation.normalizedCandidate,
                                   SessionInitFailureReason::InconsistentSignature);
     check (next.backoffMs == convo::kSessionInitRetryInitialDelayMs,
            "B-2 the backoff resets after a condition-4 permitted retry fails");
@@ -212,10 +196,10 @@ void runNoValidRateRecovery()
     same.failedKey = key (0, 48000, 24, 180);
     same.failedEngineRateHz = 48000;
     const SessionInitRetryInput sameInput =
-        makeInput (Capture { true, key (0, 0, 24, 180) }, 48000, 5000, false);
+        inputFromCapture (Capture { true, key (0, 0, 24, 180) }, 48000, 5000, false);
     const auto sameEvaluation = convo::evaluateSessionInitRetry (same, sameInput);
     const SessionInitRetryState doubled =
-        advanceRetryAfterFailure (same, sameInput, sameEvaluation.normalizedCandidate,
+        advanceAfterFailure (same, sameInput, sameEvaluation.normalizedCandidate,
                                   SessionInitFailureReason::NoValidSampleRate);
     check (doubled.backoffMs == convo::kSessionInitRetryMaxDelayMs,
            "B-7 an unchanged failed condition doubles the backoff up to the cap");
@@ -241,11 +225,11 @@ void runConditionPaths()
         auto state = base;
         state.reason = SessionInitFailureReason::InconsistentSignature;
         const SessionInitRetryInput input =
-            makeInput (Capture { true, key (0, 44100, 24, kBank44100_24 + 1) }, 44100, 3000, false);
+            inputFromCapture (Capture { true, key (0, 44100, 24, kBank44100_24 + 1) }, 44100, 3000, false);
         const auto evaluation = convo::evaluateSessionInitRetry (state, input);
         check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
                "C-1 condition 3 allows the retry after a signature change");
-        const auto next = advanceRetryAfterFailure (state, input, evaluation.normalizedCandidate,
+        const auto next = advanceAfterFailure (state, input, evaluation.normalizedCandidate,
                                                     SessionInitFailureReason::InconsistentSignature);
         check (next.backoffMs == convo::kSessionInitRetryInitialDelayMs,
                "C-2 the backoff resets after a condition-3 permitted retry fails");
@@ -256,11 +240,11 @@ void runConditionPaths()
         auto state = base;
         state.reason = SessionInitFailureReason::UnstableCapture;
         const SessionInitRetryInput input =
-            makeInput (Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100, 3000, false);
+            inputFromCapture (Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100, 3000, false);
         const auto evaluation = convo::evaluateSessionInitRetry (state, input);
         check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
                "C-3 condition 2 allows the retry after a stable capture");
-        const auto next = advanceRetryAfterFailure (state, input, evaluation.normalizedCandidate,
+        const auto next = advanceAfterFailure (state, input, evaluation.normalizedCandidate,
                                                     SessionInitFailureReason::InconsistentSignature);
         check (next.backoffMs == convo::kSessionInitRetryInitialDelayMs,
                "C-4 the backoff resets after a condition-2 permitted retry fails");
@@ -275,11 +259,11 @@ void runConditionPaths()
         state.failedKey = key (0, 0, 24, 180);
         state.failedEngineRateHz = 0;
         const SessionInitRetryInput input =
-            makeInput (Capture { true, key (0, 0, 24, 180) }, 48000, 3000, false);
+            inputFromCapture (Capture { true, key (0, 0, 24, 180) }, 48000, 3000, false);
         const auto evaluation = convo::evaluateSessionInitRetry (state, input);
         check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
                "C-6 condition 4 allows the retry after engine rate recovery");
-        const auto next = advanceRetryAfterFailure (state, input, evaluation.normalizedCandidate,
+        const auto next = advanceAfterFailure (state, input, evaluation.normalizedCandidate,
                                                     SessionInitFailureReason::NoValidSampleRate);
         check (next.backoffMs == convo::kSessionInitRetryInitialDelayMs,
                "C-7 the backoff resets after a condition-4 permitted retry fails");
@@ -290,11 +274,11 @@ void runConditionPaths()
         auto state = base;
         state.reason = SessionInitFailureReason::InconsistentSignature;
         const SessionInitRetryInput input =
-            makeInput (Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100, 3000, false);
+            inputFromCapture (Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100, 3000, false);
         const auto evaluation = convo::evaluateSessionInitRetry (state, input);
         check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
                "C-8 condition 5 allows the retry at the deadline");
-        const auto next = advanceRetryAfterFailure (state, input, evaluation.normalizedCandidate,
+        const auto next = advanceAfterFailure (state, input, evaluation.normalizedCandidate,
                                                     SessionInitFailureReason::InconsistentSignature);
         check (next.backoffMs == 4000,
                "C-9 a condition-5-only retry doubles the backoff");
@@ -309,7 +293,7 @@ void runConditionPaths()
         state.failedKey = key (0, 44100, 24, kBank44100_24);
         state.failedEngineRateHz = 0;
         const SessionInitRetryInput input =
-            makeInput (Capture { true, key (0, 44100, 24, kBank44100_24) }, 48000, 3000, false);
+            inputFromCapture (Capture { true, key (0, 44100, 24, kBank44100_24) }, 48000, 3000, false);
         const auto evaluation = convo::evaluateSessionInitRetry (state, input);
 
         // 旧順序: reason を先に上書きしてから記録する。
@@ -319,7 +303,7 @@ void runConditionPaths()
         convo::recordSessionInitFailure (oldOrder, input, evaluation.normalizedCandidate);
 
         // 新順序: 記録してから reason を上書きする。
-        const auto newOrder = advanceRetryAfterFailure (state, input,
+        const auto newOrder = advanceAfterFailure (state, input,
                                                         evaluation.normalizedCandidate,
                                                         SessionInitFailureReason::InconsistentSignature);
 
@@ -341,8 +325,8 @@ void runFabricatedKeyGuard()
 
     // 初回 Unstable（failedKey は全 0）。
     const Capture unstable { false, {} };
-    const auto state = makeInitialRetryState (
-        makeInput (unstable, 44100, 1000, false), unstable,
+    const auto state = initialRetryState (
+        inputFromCapture (unstable, 44100, 1000, false), unstable,
         SessionInitFailureReason::UnstableCapture);
 
     // その後 Captured で同じ 3 要素が得られた場合、条件3（署名変化）で
@@ -355,7 +339,7 @@ void runFabricatedKeyGuard()
 
     // 同じ state に対して、正規化後 44100/24/bank6 の候補は条件3 で Attempt。
     const SessionInitRetryInput input =
-        makeInput (Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100, 1010, false);
+        inputFromCapture (Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100, 1010, false);
     const auto evaluation = convo::evaluateSessionInitRetry (state, input);
     check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
            "D-2 condition 3 allows the retry for a newly captured candidate");
