@@ -39,7 +39,7 @@
 | P2 | `check-src-atomic-dotcall.ps1` | **修正**（workflow 接続は既存のまま） |
 | 分離 | `phaseb_guard.py` / `formatRetryRate` | **未修正**（独立 Issue §8） |
 
-## 3. 実装差分（改訂後・12 ファイル +1,144 / −217）
+## 3. 実装差分（改訂後・14 ファイル +1,443 / −217、報告書を除く）
 
 | ファイル | 変更理由 | 追加/削除 |
 |---|---|---:|
@@ -52,8 +52,8 @@
 | `src/tests/AudioEngineHarness/C09S7RollbackTests.cpp` | P1/P2: 決定的回帰テスト（Message Thread 前提へ是正） | +427 / −0 |
 | `src/tests/C09S7StructuralTests.cpp` | RB-32 の参照先を純粋ヘッダへ更新（先行修正を含む） | +54 / −7 |
 | `.github/scripts/check-src-atomic-dotcall.ps1` | P2: 相対パス判定・リテラル解析・allowlist 必須化・0 件 fail-closed | +258 / −86 |
-| `.github/scripts/atomic-dotcall-allowlist.json` | P2: 既存 NOLINT の審査済み allowlist | 新規（13 entries） |
-| `.github/scripts/tests/check-src-atomic-dotcall.tests.ps1` | P2: 誤判定の再現 fixture と回帰テスト | 新規（16 checks） |
+| `.github/scripts/atomic-dotcall-allowlist.json` | P2: 既存 NOLINT の審査済み allowlist | +97 / −0（13 entries） |
+| `.github/scripts/tests/check-src-atomic-dotcall.tests.ps1` | P2: 誤判定の再現 fixture と回帰テスト | +202 / −0（16 checks） |
 | （Graphify 6 件の既存 3 ファイル） | 前回修正の保持（`check_additivity.py`、`test_campaign3.py`、`test_job_object.py`） | +244 / −31 |
 
 ## 4. P1 検証
