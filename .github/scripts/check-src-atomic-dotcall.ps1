@@ -9,8 +9,10 @@ $targetDir = Join-Path $repoRoot "src"
 #   MockSink/Provider members) that are intentionally direct std::atomic — they are
 #   test scaffolding, not RT-path production code. Scanning tests would fail this
 #   gate on every run with zero production value. Production files keep the strict
-#   policy (convo::consumeAtomic/publishAtomic/exchangeAtomic helpers).
-#   Forbidden-symbol and seq_cst rules still scan the whole src tree (both scopes).
+#   policy (convo::consumeAtomic/publishAtomic/exchangeAtomic/compareExchangeAtomic helpers).
+#   The current implementation excludes src/tests/** from every rule in this script
+#   (atomic-dot-call, forbidden-symbol, forbidden-seq-cst). Do not widen that scope
+#   without an explicit policy decision and a separate regression run.
 $strictTargets = Get-ChildItem -Path $targetDir -Recurse -File |
     Where-Object { $_.FullName -notmatch '\\tests\\' }
 
@@ -69,9 +71,40 @@ function Remove-CommentsFromLine {
     return $result
 }
 
+function Test-Nolint {
+    param(
+        [AllowEmptyString()][string]$CodeOnly,
+        [AllowEmptyString()][string]$RawLine,
+        [Parameter(Mandatory = $true)][string]$Rule
+    )
+
+    $token = "NOLINT($Rule)"
+    return $CodeOnly.Contains($token) -or $RawLine.Contains($token)
+}
+
+function Add-Violation {
+    param(
+        [Parameter(Mandatory = $true)][string]$File,
+        [Parameter(Mandatory = $true)][int]$Line,
+        [Parameter(Mandatory = $true)][string]$Snippet,
+        [Parameter(Mandatory = $true)][string]$Rule
+    )
+
+    $key = "$File|$Line|$Rule"
+    if ($seenViolations.Add($key)) {
+        $script:violations += [PSCustomObject]@{
+            File    = $File
+            Line    = $Line
+            Snippet = $Snippet
+            Rule    = $Rule
+        }
+    }
+}
+
 $sourceFiles = @($strictTargets | Where-Object { $_.Extension -in @('.h', '.hpp', '.hh', '.cpp', '.cxx', '.cc') })
 
 $violations = @()
+$seenViolations = [System.Collections.Generic.HashSet[string]]::new()
 
 foreach ($file in $sourceFiles) {
     $fullPath = [System.IO.Path]::GetFullPath($file.FullName)
@@ -95,82 +128,61 @@ foreach ($file in $sourceFiles) {
             continue
         }
 
-        if ([System.Text.RegularExpressions.Regex]::IsMatch($codeOnly, $pattern)) {
+        # Rule-specific NOLINT: one rule's exception must not suppress another rule.
+        $dotCallAllowed = -not (Test-Nolint -CodeOnly $codeOnly -RawLine $line -Rule 'atomic-dot-call')
+        if ($dotCallAllowed -and [System.Text.RegularExpressions.Regex]::IsMatch($codeOnly, $pattern)) {
             # ISR design: relaxed memory ordering is intentionally used for
             # counters, timestamps, and diagnostic fields where ordering
             # guarantees are not required. Skip relaxed calls.
+            $skipDotCall = $false
             if ($codeOnly -match "memory_order_relaxed") {
-                continue
+                $skipDotCall = $true
             }
-            # Skip lines with explicit NOLINT annotation (ISR-approved exceptions)
-            if ($codeOnly -match "NOLINT\(atomic-dot-call\)") {
-                continue
+            elseif ($codeOnly -match "\brtLocalState_\.") {
+                $skipDotCall = $true
             }
-
-            # Also check the raw line (before comment stripping) for NOLINT annotations
-            if ($line -match "NOLINT\(atomic-dot-call\)") {
-                continue
+            elseif ($codeOnly -match "\brtAuxMutable_\.") {
+                $skipDotCall = $true
             }
-
-            # ISR local atomic state: rtLocalState_ member accesses (per-callback counters)
-            if ($codeOnly -match "\brtLocalState_\.") {
-                continue
+            elseif ($codeOnly -match "\b(entry|e)\.(sequence|seq)\.") {
+                $skipDotCall = $true
             }
 
-            # ISR diagnostic atomics: rtAuxMutable_ member accesses (diagnostic counters)
-            if ($codeOnly -match "\brtAuxMutable_\.") {
-                continue
-            }
-
-            # ISR ring buffer sequence entries (entry.sequence / e.sequence)
-            if ($codeOnly -match "\b(entry|e)\.(sequence|seq)\.") {
-                continue
-            }
-
-            $violations += [PSCustomObject]@{
-                File    = $relativePath
-                Line    = $lineNumber
-                Snippet = $line.Trim()
-                Rule    = "atomic-dot-call"
+            if (-not $skipDotCall) {
+                Add-Violation -File $relativePath -Line $lineNumber -Snippet $line.Trim() -Rule 'atomic-dot-call'
             }
         }
 
-        foreach ($forbiddenPattern in $forbiddenPatterns) {
-            if ([System.Text.RegularExpressions.Regex]::IsMatch($codeOnly, $forbiddenPattern)) {
-                $violations += [PSCustomObject]@{
-                    File    = $relativePath
-                    Line    = $lineNumber
-                    Snippet = $line.Trim()
-                    Rule    = "forbidden-symbol"
+        $forbiddenAllowed = -not (Test-Nolint -CodeOnly $codeOnly -RawLine $line -Rule 'forbidden-symbol')
+        if ($forbiddenAllowed) {
+            $forbiddenHit = $false
+            foreach ($forbiddenPattern in $forbiddenPatterns) {
+                if ([System.Text.RegularExpressions.Regex]::IsMatch($codeOnly, $forbiddenPattern)) {
+                    $forbiddenHit = $true
+                    break
                 }
             }
+            if ($forbiddenHit) {
+                Add-Violation -File $relativePath -Line $lineNumber -Snippet $line.Trim() -Rule 'forbidden-symbol'
+            }
         }
 
-        if ([System.Text.RegularExpressions.Regex]::IsMatch($codeOnly, "\bmemory_order_seq_cst\b")) {
-            $violations += [PSCustomObject]@{
-                File    = $relativePath
-                Line    = $lineNumber
-                Snippet = $line.Trim()
-                Rule    = "forbidden-seq-cst"
-            }
+        $seqCstAllowed = -not (Test-Nolint -CodeOnly $codeOnly -RawLine $line -Rule 'forbidden-seq-cst')
+        if ($seqCstAllowed -and [System.Text.RegularExpressions.Regex]::IsMatch($codeOnly, "\bmemory_order_seq_cst\b")) {
+            Add-Violation -File $relativePath -Line $lineNumber -Snippet $line.Trim() -Rule 'forbidden-seq-cst'
         }
     }
 }
 
 if ($violations.Count -gt 0) {
     Write-Host "Strict atomic dot-call violations detected: $($violations.Count)"
-    Write-Host ""
+    Write-Host "file|line|rule|snippet"
 
-    $grouped = $violations | Group-Object File
-    foreach ($group in $grouped) {
-        Write-Host $group.Name
-        foreach ($item in $group.Group) {
-            Write-Host "  $($item.Line): $($item.Snippet)"
-        }
-        Write-Host ""
+    foreach ($item in ($violations | Sort-Object File, Line, Rule)) {
+        Write-Host "$($item.File)|$($item.Line)|$($item.Rule)|$($item.Snippet)"
     }
 
-    Write-Host "Policy: use convo::consumeAtomic / publishAtomic / exchangeAtomic helpers instead of direct atomic dot-calls, do not reintroduce globalEpochDomain(), and do not hand off ObservedSnapshot across thread boundaries."
+    Write-Host "Policy: use convo::consumeAtomic / publishAtomic / exchangeAtomic / compareExchangeAtomic helpers instead of direct atomic dot-calls, do not reintroduce globalEpochDomain(), do not use atomic_flag without a documented exception, and do not hand off ObservedSnapshot across thread boundaries."
     exit 1
 }
 
