@@ -3398,13 +3398,6 @@ int main()
         throw std::runtime_error("D105-R5-10 C16: deferred + same-key resubmit must coalesce (no new id, single representation)");
     if (!testRLOE_C17_twoResolverRaceSingleWinner())
         throw std::runtime_error("D105-R5-9 C17: two concurrent resolvers must yield exactly one winner (no double count, winner owns the terminal state)");
-    // Positive runtime evidence that the completion-authority block above actually executed
-    // (this program prints nothing on success, so exit==0 alone is not observable proof).
-    std::printf("ISRSemanticValidationTests: PASS (D105-R5-9 completion authority:"
-                " C7 duplicate resolve, C8 shutdown race, C9 ABA stale resolve,"
-                " C17 two-resolver concurrent CAS)\n");
-    std::fflush(stdout);
-
     // --- G-4.3 Phase-I Coalesce Admission regression (D105-R23 / D27.2) ---
     if (!testG43_T1_sameIdentityCoalesces())
         throw std::runtime_error("G-4.3 T1: same {handle,target} must COALESCE (ΔL=0) and reuse existing id");
@@ -3537,10 +3530,6 @@ int main()
     if (!testKB5_postAdjudicateRaceNoDoubleCount())
         throw std::runtime_error("KB-5: post/adjudicate race must not double-count (single terminal, liveCount 0, exhausted==1)");
 
-    // --- 段階10 計1 (§2.8.5): postRecoveryFailureSignal の実行時間（100 標本） ---
-    if (!testM1_signalPostLatency())
-        throw std::runtime_error("M1: postRecoveryFailureSignal max latency must be <= 20 us");
-
     // --- 段階10 RB-55 C1/C4/C2/C7: 複数 Producer 競合の観測可能な振る舞い ---
     if (!testRB55_C1_concurrentPostBothCounted())
         throw std::runtime_error("RB-55 C1: two concurrent posts must both be counted (pending==2)");
@@ -3564,6 +3553,20 @@ int main()
         throw std::runtime_error("C9-A: retireBacklog must not block drain (Bootstrapping side)");
     if (!testC9A_faultedWhenOtherConditionSet())
         throw std::runtime_error("C9-A: other non-zero condition must still yield Faulted");
+
+    // ★ 2026-12-11 Owner 指示: 意味論テスト群がすべて成功したことを、M1 の結果とは
+    //   独立に記録する。M1 はこの後に測定し、失敗しても意味論 PASS を取り消さない。
+    std::printf("ISRSemanticValidationTests: PASS (all semantic tests completed; M1 measured separately)\n");
+    std::fflush(stdout);
+
+    // --- 段階10 計1 (§2.8.5): postRecoveryFailureSignal の実行時間（100 標本） ---
+    //   M1 は意味論テスト群の最後に測定する。失敗しても throw せず、意味論 PASS の
+    //   後に TEST FAILED を出して終了コード 1 を返す（後続テストを打ち切らない）。
+    if (!testM1_signalPostLatency())
+    {
+        std::fprintf(stderr, "TEST FAILED: M1: postRecoveryFailureSignal max latency must be <= 20 us\n");
+        return 1;
+    }
 
     return 0;
     }
