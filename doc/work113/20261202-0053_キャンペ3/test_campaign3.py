@@ -1244,6 +1244,26 @@ int main(int argc, char** argv) {
                os.path.join(HERE, "record_environment.py"),
                encoding="utf-8").read(), _re.ANCHOR_SOURCE)
 
+    # ---- B-17: alive() is exact when the creation time is known (PID reuse)
+    #   A reused PID must never make a finished child look alive. With a
+    #   creation time the check is exact; without one it falls back to
+    #   Get-Process and cannot detect reuse (reported, not hidden).
+    import test_job_object as _tjo
+    self_pid = os.getpid()
+    self_created = _tjo.win_job.process_creation_time(self_pid)
+    record("B-17 alive() accepts the same running process",
+           _tjo.alive(self_pid, self_created) is True,
+           "pid=%d created=%d" % (self_pid, self_created))
+    record("B-17 alive() rejects a reused pid",
+           _tjo.alive(self_pid, self_created + 1) is False,
+           "created=%d" % (self_created + 1))
+    ended = subprocess.Popen(["cmd.exe", "/c", "exit 0"])
+    ended_created = _tjo.win_job.process_creation_time(ended.pid)
+    ended.wait(timeout=30)
+    record("B-17 alive() sees an exited process as gone",
+           _tjo.alive(ended.pid, ended_created) is False,
+           "pid=%d" % ended.pid)
+
     # ---- report
     failures = [r for r in results if not r[1]]
     print("=" * 78)

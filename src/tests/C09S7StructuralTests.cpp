@@ -911,6 +911,45 @@ int main()
     endCase();
 
     //==========================================================================
+    // C09S-7 段階5 是正: stop_req_ms の初期化所有（起動と停止要求の競合）
+    //==========================================================================
+    beginCase ("stop_req_ms initialization is owned by startLearning");
+
+    // 停止要求時刻の初期化が Worker 起動処理の中にあると、起動直後に届いた停止要求の
+    // 時刻を 0 で上書きしてしまう（E9 stop_req_ms の消失）。初期化は「前回 Worker の
+    // join 完了後・新しい Worker の起動前」＝ startLearning() にだけ置く。
+    // この検査は実行時の競合そのものではなく、競合を排除した順序を固定する。
+    {
+        const auto worker = bodyOf (cpp, "void NoiseShaperLearner::workerThreadMain");
+        check (! worker.empty(), "S-1 the worker body is found");
+        check (! contains (worker, "publishAtomic(stopRequestedAtMs_")
+                   && ! contains (worker, "stopRequestedAtMs_ ="),
+               "S-1 the worker startup never writes stop_req_ms");
+
+        const auto start = bodyOf (cpp, "void NoiseShaperLearner::startLearning");
+        check (! start.empty(), "S-2 the startLearning body is found");
+        check (countOf (start, "convo::publishAtomic(stopRequestedAtMs_") == 1,
+               "S-2 startLearning resets stop_req_ms exactly once");
+
+        const auto resetPos = positionOf (start, "convo::publishAtomic(stopRequestedAtMs_");
+        const auto joinPos = positionOf (start, "stopLearning();");
+        const auto spawnPos = positionOf (start, "workerThread = std::jthread");
+        check (resetPos != std::string::npos && joinPos != std::string::npos
+                   && resetPos > joinPos,
+               "S-2 the reset follows the previous-worker join");
+        check (resetPos != std::string::npos && spawnPos != std::string::npos
+                   && resetPos < spawnPos,
+               "S-2 the reset precedes the new worker spawn");
+
+        const auto shutdown =
+            bodyOf (cpp, "void NoiseShaperLearner::shutdownWorkerThread");
+        check (contains (shutdown, "stopRequestedAtMs_"),
+               "S-3 shutdownWorkerThread still records the stop request time");
+    }
+
+    endCase();
+
+    //==========================================================================
     // 既存構造テストの更新確認
     //==========================================================================
     beginCase ("existing save structural tests follow the session state");

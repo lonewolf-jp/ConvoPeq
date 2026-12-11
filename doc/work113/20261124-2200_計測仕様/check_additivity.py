@@ -17,6 +17,28 @@ def filter_ticks(t0, t1, ticks):
     return [x for x in ticks if t0 <= x <= t1]
 
 
+def filter_samples(t0, t1, ticks, states=None, heads=None):
+    """ticks / states / heads を同じ条件・同じ位置対応で絞る（5.2）。
+
+    states / heads は ticks と同じ長さで、同じ添字が同じティックを指す。
+    片方だけを絞ると、フィルタ後の添字が別のティックの状態を指す。
+    長さが違う入力は、位置対応が壊れているので黙って受け付けない。
+    """
+    if states is not None and len(states) != len(ticks):
+        raise ValueError("states length %d != ticks length %d"
+                         % (len(states), len(ticks)))
+    if heads is not None and len(heads) != len(ticks):
+        raise ValueError("heads length %d != ticks length %d"
+                         % (len(heads), len(ticks)))
+    kept = []
+    for i, x in enumerate(ticks):
+        if t0 <= x <= t1:
+            kept.append((x,
+                         states[i] if states is not None else "ScannedToEnd",
+                         heads[i] if heads is not None else None))
+    return kept
+
+
 def decompose(t0, t1, ticks, period=P, tolerance=T, states=None, heads=None,
               self_id=SELF_ID, scan_thread="EngineTimerCallback"):
     """driverWait を成分に分ける（5.2）。
@@ -25,7 +47,7 @@ def decompose(t0, t1, ticks, period=P, tolerance=T, states=None, heads=None,
     nonTimerWait = driverWait とし、tick 系はすべて 0 にする。
     返す dict には residual（driverWait の残差）を含める。0 を期待する。
     """
-    ticks = filter_ticks(t0, t1, ticks)
+    samples = filter_samples(t0, t1, ticks, states, heads)
     parts = dict(tickWait=0.0, queueWait=0.0, stallWait=0.0,
                  scanDelay=0.0, noTickResidual=0.0, nonTimerWait=0.0,
                  residual=0.0)
@@ -36,12 +58,10 @@ def decompose(t0, t1, ticks, period=P, tolerance=T, states=None, heads=None,
         return parts, counters
 
     prev = t0
-    for i, x in enumerate(ticks):
+    for x, state, head in samples:
         gap = x - prev
         cadence = min(gap, period + tolerance)
         stall = max(0.0, gap - (period + tolerance))
-        state = states[i] if states else "ScannedToEnd"
-        head = heads[i] if heads else None
 
         blocked = state == "HeadBlocked"
         if blocked and head == 0:
@@ -60,8 +80,8 @@ def decompose(t0, t1, ticks, period=P, tolerance=T, states=None, heads=None,
             parts["tickWait"] += cadence
         parts["stallWait"] += stall
         prev = x
-    if ticks:
-        parts["scanDelay"] = t1 - ticks[-1]
+    if samples:
+        parts["scanDelay"] = t1 - samples[-1][0]
     else:
         parts["noTickResidual"] = t1 - t0
 
@@ -127,8 +147,41 @@ def check_attribution():
     assert parts["queueWait"] == 305.0, parts
 
 
-def latency_parts(request_ms, published_ms, first_scan_ms, safe_ms, completion_ms):
-    """5.3 の全体の和。順序不整合は理由を返す（0 埋めしない）。"""
+def check_alignment():
+    # 窓外の tick が先頭にあると、フィルタ前後で添字がずれる。
+    # states / heads を ticks と同じ位置対応で絞らないと、100 の tick に
+    # 先頭（窓外）の Budget が付き、queueWait に誤計上される。
+    parts, c = decompose(0, 150, [-5, 100],
+                         states=["Budget", "ScannedToEnd"],
+                         heads=[None, None])
+    assert parts["tickWait"] == 100.0 and parts["queueWait"] == 0.0, parts
+    assert parts["scanDelay"] == 50.0 and parts["residual"] == 0.0, parts
+    assert c == {"headUnknown": 0, "headInvalid": 0}, c
+    # 同じ位置対応で HeadBlocked の head も追随する
+    parts, _ = decompose(0, 150, [-5, 100],
+                         states=["ScannedToEnd", "HeadBlocked"],
+                         heads=[None, 99])
+    assert parts["queueWait"] == 100.0 and parts["tickWait"] == 0.0, parts
+    # 長さの不整合は黙って受け付けない（位置対応が壊れている）
+    for kwargs in ({"states": ["ScannedToEnd"]}, {"heads": [None]}):
+        try:
+            decompose(0, 150, [-5, 100], **kwargs)
+        except ValueError:
+            continue
+        raise AssertionError("length mismatch accepted: %r" % (kwargs,))
+
+
+def latency_parts(request_ms, published_ms, first_scan_ms, safe_ms, completion_ms,
+                  measured_total_ms=None):
+    """5.3 の全体の和。順序不整合は理由を返す（0 埋めしない）。
+
+    ``residualTotal`` は「別経路で独立に記録された合計」（measured_total_ms）が
+    ある場合だけ計算する。4 成分は request / published / first_scan / safe /
+    completion の差から作られるため、その和は completion - request と構成上
+    一致する。独立観測が無いときに (completion - request) から引くと、常に 0 の
+    恒等式になり検査にならない。その場合は None を返し、0 として「一致した」
+    ことにしない。
+    """
     if published_ms and published_ms < request_ms:
         return {"error": "publishedOrder"}
     origin = published_ms or request_ms
@@ -142,13 +195,18 @@ def latency_parts(request_ms, published_ms, first_scan_ms, safe_ms, completion_m
     driver = first_scan_ms - origin
     ebr = safe_ms - first_scan_ms
     exe = completion_ms - safe_ms
+    if measured_total_ms is None:
+        residual = None
+    else:
+        residual = measured_total_ms - (enqueue + driver + ebr + exe)
     return {
         "enqueueDelay": enqueue,
         "driverWait": driver,
         "ebrWait": ebr,
         "execWait": exe,
         "enqueueDelayMeasured": published_ms != 0,
-        "residualTotal": (completion_ms - request_ms) - (enqueue + driver + ebr + exe),
+        "residualTotal": residual,
+        "residualTotalIndependent": measured_total_ms is not None,
     }
 
 
@@ -156,13 +214,23 @@ def check_latency_identity():
     parts = latency_parts(0.0, 2.0, 552.0, 600.0, 601.0)
     assert parts["enqueueDelay"] == 2.0 and parts["driverWait"] == 550.0, parts
     assert parts["ebrWait"] == 48.0 and parts["execWait"] == 1.0, parts
-    assert parts["residualTotal"] == 0.0 and parts["enqueueDelayMeasured"] is True, parts
+    # 独立した合計観測が無い: 残差は None（0 を「検査済み」にしない）
+    assert parts["residualTotal"] is None, parts
+    assert parts["residualTotalIndependent"] is False, parts
+    assert parts["enqueueDelayMeasured"] is True, parts
+    # 成分の和が completion - request を再現すること（検査ではなく構成の確認）
     assert abs(sum(parts[k] for k in ("enqueueDelay", "driverWait",
                                       "ebrWait", "execWait")) - 601.0) < 1e-9
+    # 独立に記録された合計が一致する場合だけ残差 0
+    parts = latency_parts(0.0, 2.0, 552.0, 600.0, 601.0, measured_total_ms=601.0)
+    assert parts["residualTotal"] == 0.0 and parts["residualTotalIndependent"] is True, parts
+    # 独立観測がずれれば残差は 0 にならない（この検査は失敗し得る）
+    parts = latency_parts(0.0, 2.0, 552.0, 600.0, 601.0, measured_total_ms=604.0)
+    assert parts["residualTotal"] == 3.0, parts
     # published 未記録 -> request 起点、enqueueDelay 0、未測定
     parts = latency_parts(0.0, 0.0, 550.0, 560.0, 561.0)
     assert parts["enqueueDelay"] == 0.0 and parts["driverWait"] == 550.0, parts
-    assert parts["enqueueDelayMeasured"] is False and parts["residualTotal"] == 0.0, parts
+    assert parts["enqueueDelayMeasured"] is False and parts["residualTotal"] is None, parts
     # 順序不整合は理由付きで落とす
     assert latency_parts(5.0, 4.0, 10.0, 20.0, 21.0) == {"error": "publishedOrder"}
     assert latency_parts(0.0, 4.0, 3.0, 20.0, 21.0) == {"error": "scanBeforePublish"}
@@ -218,6 +286,16 @@ def ebr_split(first_scan, entry_epoch, min_reader_at_scan, current_epoch_at_scan
             safe_ts.append(ts)
 
     if not safe_ts:
+        if destroy_ts is None:
+            # 観測サンプルも publish も無く、破棄時刻も未確定。安全時刻は決められない。
+            # None を時刻として差し引かず（旧実装は TypeError）、計算可能な値の
+            # ふりをしない。待ち時間は publish 側も含めて未確定として返す。
+            out = {"kind": "unavailable", "ebrPublishWait": None,
+                   "ebrReaderWait": None, "safeConditionTs": None,
+                   "publishIndexAtSafe": 0, "safeTimeUnavailable": True}
+            if not current_epoch_valid:
+                out["currentEpochMissing"] = True
+            return out
         safe = destroy_ts
         kind = "destroy_only"
     else:
@@ -275,6 +353,17 @@ def check_ebr_split():
     r = ebr_split(0, 5, min_reader_at_scan=5, current_epoch_at_scan=5,
                   samples=[(50, 5, 1)], publishes=[], destroy_ts=200)
     assert r["kind"] == "destroy_only" and r["ebrReaderWait"] == 200, r
+    # 6) 観測も publish も無く destroy も未確定 -> 安全時刻は決められない。
+    #    旧実装は None - first_scan で TypeError。unavailable として返す。
+    r = ebr_split(0, 5, min_reader_at_scan=5, current_epoch_at_scan=5,
+                  samples=[], publishes=[])
+    assert r["kind"] == "unavailable" and r.get("safeTimeUnavailable") is True, r
+    assert r["ebrPublishWait"] is None and r["ebrReaderWait"] is None, r
+    assert r["safeConditionTs"] is None, r
+    # 7) 同条件で currentEpoch 欠測も同時に報告する
+    r = ebr_split(0, 5, min_reader_at_scan=5, current_epoch_at_scan=0,
+                  samples=[], publishes=[], current_epoch_valid=False)
+    assert r["kind"] == "unavailable" and r.get("currentEpochMissing") is True, r
 
 
 class Ring:
@@ -645,6 +734,7 @@ if __name__ == "__main__":
     check_example()
     check_endpoints()
     check_attribution()
+    check_alignment()
     check_latency_identity()
     check_ebr_split()
     check_epoch_compare()
@@ -658,7 +748,8 @@ if __name__ == "__main__":
     check_slot_reuse()
     check_ring()
     check_random()
-    print("ok: example, 5 endpoints, attribution (4 head states), latency identity,"
+    print("ok: example, 5 endpoints, attribution (4 head states), alignment,"
+          " latency identity,"
           " ebr split (immediate/publish-first/reader-first/no-publish/domain/destroy),"
           " wrap-safe epoch compare, epoch zero validity, non-timer split, residuals,"
           " reset order, per-ring tls, tls exit,"

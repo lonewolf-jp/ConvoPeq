@@ -226,6 +226,14 @@ void NoiseShaperLearner::startLearning(bool resume)
     // 全フラグを明示リセット
     convo::publishAtomic(stopRequested, false, std::memory_order_release);
     convo::publishAtomic(errorMessage, nullptr, std::memory_order_release);
+    // ★ C09S-7 段階5 是正 (2026-12-11): 前回 Worker の停止時刻を引き継がない
+    //   （E9 の stop_req_ms）。初期化は「前回 Worker の join 完了後・新しい Worker の
+    //   起動前」であるここで 1 回だけ行う。Worker 起動処理の中で 0 に戻すと、
+    //   起動直後の停止要求が記録した時刻を上書きして消失させる（Owner 指摘）。
+    //   stopLearning() は shutdownWorkerThread() で join まで完結するため、この地点に
+    //   走行中の Worker は存在せず、初期化と停止要求は競合しない。
+    convo::publishAtomic(stopRequestedAtMs_, static_cast<std::uint64_t>(0),
+                         std::memory_order_release);
 
     WorkerState expectedState = WorkerState::Idle;
     // Transition:
@@ -946,9 +954,9 @@ void NoiseShaperLearner::workerThreadMain(std::stop_token stopToken)
         convo::publishAtomic(diagnosticLogEnabled_,
                              engine.isC09S7DiagnosticLogEnabled(),
                              std::memory_order_release);
-        // 前回 Worker の停止時刻を引き継がない（E9 の stop_req_ms）。
-        convo::publishAtomic(stopRequestedAtMs_, static_cast<std::uint64_t>(0),
-                             std::memory_order_release);
+        // ★ C09S-7 段階5 是正 (2026-12-11): 停止要求時刻はここで初期化しない。
+        //   起動処理中の初期化は、直後に届いた停止要求の時刻を 0 で上書きし得る。
+        //   初期化の所有は startLearning()（新しい Worker の起動前）へ移した。
         // ★ C09S-7 段階5 r3 (Owner 決定 §3.3): 評価回数は「周回単位」で測る。
         //   0 に戻すのは各周回の開始であり、Worker 開始時ではない。
         //   初期化は 0 のままでよい（最初の周回開始で改めて 0 になる）。

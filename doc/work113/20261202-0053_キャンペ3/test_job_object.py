@@ -33,13 +33,53 @@ import campaign3  # noqa: E402
 SANDBOX = os.path.join(os.environ["TEMP"], "c3-jobtests")
 results = []
 
+# ResumeThread returns (DWORD)-1 when it fails.
+RESUME_THREAD_FAILED = 0xFFFFFFFF
+
 
 def record(name, ok, detail=""):
     results.append((name, ok, detail))
     return ok
 
 
-def alive(pid):
+STILL_ACTIVE = 259  # GetExitCodeProcess: the process has not exited
+
+
+def alive(pid, created=None):
+    """True only when pid still names the same process and it is running.
+
+    A bare PID can be reused by an unrelated process once the child exits, so
+    callers pass the creation time captured at spawn. With a creation time the
+    check is exact: a different (or unreadable) creation time means the child
+    is gone. A terminated process can still be opened while a handle keeps its
+    object alive, so the exit code is checked as well. Without a creation time,
+    fall back to a plain existence check.
+    """
+    if created is not None:
+        k = win_job._bind_kernel32()
+        handle = k.OpenProcess(win_job.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False  # cannot open: the process object is gone
+        try:
+            created_ft = wintypes.FILETIME()
+            exit_ft = wintypes.FILETIME()
+            kernel_ft = wintypes.FILETIME()
+            user_ft = wintypes.FILETIME()
+            if not k.GetProcessTimes(handle, ctypes.byref(created_ft),
+                                     ctypes.byref(exit_ft),
+                                     ctypes.byref(kernel_ft),
+                                     ctypes.byref(user_ft)):
+                return False
+            ticks = (created_ft.dwHighDateTime << 32) | created_ft.dwLowDateTime
+            created_ms = (ticks - 116444736000000000) // 10000
+            if created_ms != created:
+                return False  # the pid now belongs to another process
+            code = wintypes.DWORD()
+            if not k.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            k.CloseHandle(handle)
     p = subprocess.run(["powershell", "-NoProfile", "-Command",
                         "(Get-Process -Id %d -ErrorAction SilentlyContinue) -ne $null" % pid],
                        capture_output=True, text=True, encoding="utf-8",
@@ -54,13 +94,23 @@ def alive(pid):
     return value == "true"
 
 
-def wait_gone(pid, seconds=10):
+def wait_gone(pid, created=None, seconds=10):
     deadline = time.time() + seconds
     while time.time() < deadline:
-        if not alive(pid):
+        if not alive(pid, created):
             return True
         time.sleep(0.25)
     return False
+
+
+def child_gone(seen, created):
+    """True when the one spawned pid no longer names that same process.
+
+    Requires the creation time captured at spawn so a reused PID cannot be
+    mistaken for the child.
+    """
+    return (len(seen) == 1 and len(created) == 1 and created[0] is not None
+            and not alive(seen[0], created[0]))
 
 
 def descendants_gone(root_pid, root_created=None, seconds=10):
@@ -159,7 +209,8 @@ def main():
         left = descendants_gone(seen[0], created[0])
         record("no descendant of the runner survives", not left,
                "survivors=%s" % (left,))
-        record("the runner itself is gone", wait_gone(seen[0]), "pid=%d" % seen[0])
+        record("the runner itself is gone", wait_gone(seen[0], created[0]),
+               "pid=%d" % seen[0])
     else:
         record("no descendant of the runner survives", False, "no runner pid")
         record("the runner itself is gone", False, "no runner pid")
@@ -400,7 +451,7 @@ def main():
            isinstance(raised, win_job.JobError) and "AssignProcessToJobObject" in str(raised),
            str(raised)[:80])
     record("the suspended child from a failed assignment is terminated",
-           len(seen) == 1 and not alive(seen[0]) and s["children_terminated"] == 1,
+           child_gone(seen, created) and s["children_terminated"] == 1,
            "seen=%s terminated=%s" % (seen, s["children_terminated"]))
 
     # ---- resume failure: assigned but not started, still killed
@@ -410,7 +461,7 @@ def main():
            isinstance(raised, win_job.JobError) and "ResumeThread" in str(raised),
            str(raised)[:80])
     record("the child from a failed resume is terminated",
-           len(seen) == 1 and not alive(seen[0]) and s["children_terminated"] == 1,
+           child_gone(seen, created) and s["children_terminated"] == 1,
            "seen=%s terminated=%s" % (seen, s["children_terminated"]))
 
     # ---- on_spawned raises: the child must still be terminated
@@ -462,7 +513,7 @@ def main():
            bool(s["wait_failures"]) and s["wait_failures"][-1].get("forced"),
            str(s["wait_failures"][-1:]))
     record("the child is gone after WAIT_FAILED",
-           len(seen) == 1 and not alive(seen[0]), str(seen))
+           child_gone(seen, created), str(seen))
 
     # ---- terminate failure during a timeout: root dies, the tree does not
     raised, seen, created, s = spawn_expecting_failure(
@@ -511,6 +562,7 @@ def main():
             self._null_thread = null_thread
             self._open_process_fails = open_process_fails
             self.saved = []
+            self.created = []
             self.open_process_calls = []
 
         def __getattr__(self, name):
@@ -528,9 +580,15 @@ def main():
             if not ok:
                 return ok
             info = ctypes.cast(args[-1], ctypes.POINTER(win_job._PROCESS_INFORMATION))
-            self.saved.append((int(info.contents.dwProcessId),
-                               int(info.contents.hProcess),
+            pid = int(info.contents.dwProcessId)
+            self.saved.append((pid, int(info.contents.hProcess),
                                int(info.contents.hThread)))
+            # Capture the identity now: the module closes its own handles before
+            # the test can look, and a later PID may be a different process.
+            try:
+                self.created.append(win_job.process_creation_time(pid))
+            except Exception:  # noqa: BLE001 - reported below by the check
+                self.created.append(None)
             if self._null_process:
                 info.contents.hProcess = None
             if self._null_thread:
@@ -554,14 +612,15 @@ def main():
             recovery_calls = list(wrapper.open_process_calls)
         # clean up the real handles the wrapper hid from the module
         pid, process_handle, thread_handle = wrapper.saved[0]
+        created_pid = wrapper.created[0]
         killed = False
         if "no process handle" in str(raised):
-            killed = not alive(pid)
+            killed = not alive(pid, created_pid)
             if process_handle:
                 real.TerminateProcess(process_handle, 1)
                 real.WaitForSingleObject(process_handle, 5000)
         else:
-            killed = not alive(pid)
+            killed = not alive(pid, created_pid)
         if thread_handle:
             real.CloseHandle(thread_handle)
         if process_handle:
@@ -598,7 +657,8 @@ def main():
         raised = exc
     s = win_job.stats()
     pid, process_handle, thread_handle = failing.saved[0]
-    was_alive = alive(pid)
+    # Its creation time is the reuse-proof identity; the module closed its handle.
+    was_alive = alive(pid, failing.created[0])
     record("A-03 a failed OpenProcess reports an unconfirmed exit",
            isinstance(raised, win_job.JobError)
            and "could not recover one" in str(raised)
@@ -985,7 +1045,7 @@ def main():
            raised is not None and "descendants" not in (str(raised) + notes),
            (str(raised) + " " + notes)[:100])
     record("the root is still killed under an external job",
-           len(seen) == 1 and not alive(seen[0]), str(seen))
+           child_gone(seen, created), str(seen))
     record("the external job is left open", caller_job.handle is not None, "")
     caller_job.close()
 
@@ -1009,7 +1069,7 @@ def main():
            and caller_job.handle is not None,
            "%s | notes=%s" % (type(raised).__name__, notes[:90]))
     record("the root of an assigned external job is still killed",
-           len(seen) == 1 and not alive(seen[0]), str(seen))
+           child_gone(seen, created), str(seen))
     caller_job.close()
 
     # ---- the child is in the job before it runs a single instruction
@@ -1028,11 +1088,53 @@ def main():
             try:
                 job.assign(info.hProcess)
                 in_job = wintypes.BOOL()
-                k32.IsProcessInJob(info.hProcess, job.handle, ctypes.byref(in_job))
-                record("the child is in the job before it runs", bool(in_job.value),
-                       "in_job=%s" % in_job.value)
-                k32.ResumeThread(info.hThread)
-                k32.WaitForSingleObject(info.hProcess, 15000)
+                queried = k32.IsProcessInJob(info.hProcess, job.handle,
+                                             ctypes.byref(in_job))
+                record("the child is in the job before it runs",
+                       bool(queried) and bool(in_job.value),
+                       "queried=%s in_job=%s err=%s"
+                       % (queried, in_job.value, ctypes.get_last_error()))
+
+                resumed = k32.ResumeThread(info.hThread)
+                if resumed == RESUME_THREAD_FAILED:
+                    # Waiting on a thread that never ran would burn the whole
+                    # timeout and hide the failure; report it, stop the child,
+                    # and still reach the CloseHandle calls below.
+                    record("the suspended child resumes", False,
+                           "ResumeThread failed (win32 error %d)"
+                           % ctypes.get_last_error())
+                    k32.TerminateProcess(info.hProcess, 1)
+                    record("a child that failed to resume is terminated",
+                           k32.WaitForSingleObject(info.hProcess, 5000)
+                           == win_job.WAIT_OBJECT_0, "cleanup wait")
+                else:
+                    record("the suspended child resumes", True,
+                           "previous suspend count=%d" % resumed)
+                    waited = k32.WaitForSingleObject(info.hProcess, 15000)
+                    if waited == win_job.WAIT_OBJECT_0:
+                        exit_code = wintypes.DWORD()
+                        got_code = k32.GetExitCodeProcess(
+                            info.hProcess, ctypes.byref(exit_code))
+                        record("the child ran to completion with exit 0",
+                               bool(got_code) and exit_code.value == 0,
+                               "GetExitCodeProcess=%s exit=%s"
+                               % (got_code, exit_code.value))
+                    elif waited == win_job.WAIT_TIMEOUT:
+                        record("the child ran to completion with exit 0", False,
+                               "WAIT_TIMEOUT after 15000 ms")
+                        k32.TerminateProcess(info.hProcess, 1)
+                        k32.WaitForSingleObject(info.hProcess, 5000)
+                    elif waited == win_job.WAIT_FAILED:
+                        record("the child ran to completion with exit 0", False,
+                               "WAIT_FAILED (win32 error %d)"
+                               % ctypes.get_last_error())
+                        k32.TerminateProcess(info.hProcess, 1)
+                        k32.WaitForSingleObject(info.hProcess, 5000)
+                    else:
+                        record("the child ran to completion with exit 0", False,
+                               "unexpected wait result=%s" % waited)
+                        k32.TerminateProcess(info.hProcess, 1)
+                        k32.WaitForSingleObject(info.hProcess, 5000)
             finally:
                 k32.CloseHandle(info.hThread)
                 k32.CloseHandle(info.hProcess)
