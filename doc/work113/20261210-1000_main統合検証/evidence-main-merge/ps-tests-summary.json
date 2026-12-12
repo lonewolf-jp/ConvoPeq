@@ -1,0 +1,37 @@
+[
+  {
+    "test": "test-isr-verify-evidence-provenance.ps1",
+    "rc": 0,
+    "elapsed_s": 9.1
+  },
+  {
+    "test": "test-isr-verify-evidence-consistency.ps1",
+    "rc": 0,
+    "elapsed_s": 15.1
+  },
+  {
+    "test": "test-isr-verify-proof-scope-lexer.ps1",
+    "rc": 0,
+    "elapsed_s": 0.7
+  },
+  {
+    "test": "test-isr-verify-proof-scope.ps1",
+    "rc": 0,
+    "elapsed_s": 42.4
+  },
+  {
+    "test": "test-isr-verify-v6.ps1",
+    "rc": 0,
+    "elapsed_s": 7.2
+  },
+  {
+    "test": "test-isr-finalize-runtime-evidence.ps1",
+    "rc": 0,
+    "elapsed_s": 12.6
+  },
+  {
+    "test": "test-isr-verifier-arguments.ps1",
+    "rc": 0,
+    "elapsed_s": 1.5
+  }
+]

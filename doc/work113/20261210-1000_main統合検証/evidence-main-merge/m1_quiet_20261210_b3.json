@@ -1,0 +1,165 @@
+{
+  "schema": "m1_quiet_remeasure_v1",
+  "generatedAt": "2026-12-10T10:35:33+0900",
+  "environment": "2026-12-10 10:35:34\n16",
+  "exe": "C:\\VSC_Project\\integ\\ConvoPeq\\build\\Release\\ISRSemanticValidationTests.exe",
+  "exe_sha256": "a56985bdbc15639d2893aa429c36c712a5bcf47c29f768944c843950fabba8a4",
+  "runs": 10,
+  "excluded": 0,
+  "contract": "postRecoveryFailureSignal max <= 20 us (n=90 valid, first 10 warmup)",
+  "records": [
+    {
+      "run": 1,
+      "rc": 0,
+      "elapsed_s": 3.293,
+      "cpu_load_before_pct": 40.0,
+      "m1_line": "[M1] postRecoveryFailureSignal latency: n=90 max=1 us median=1 us p95=1 us (warmup max=1 us)",
+      "m1": {
+        "n": 90,
+        "max": 1,
+        "median": 1,
+        "p95": 1,
+        "warmup max": 1
+      },
+      "passed": true
+    },
+    {
+      "run": 2,
+      "rc": 0,
+      "elapsed_s": 2.979,
+      "cpu_load_before_pct": 19.0,
+      "m1_line": "[M1] postRecoveryFailureSignal latency: n=90 max=1 us median=1 us p95=1 us (warmup max=1 us)",
+      "m1": {
+        "n": 90,
+        "max": 1,
+        "median": 1,
+        "p95": 1,
+        "warmup max": 1
+      },
+      "passed": true
+    },
+    {
+      "run": 3,
+      "rc": 0,
+      "elapsed_s": 3.097,
+      "cpu_load_before_pct": 30.0,
+      "m1_line": "[M1] postRecoveryFailureSignal latency: n=90 max=1 us median=1 us p95=1 us (warmup max=1 us)",
+      "m1": {
+        "n": 90,
+        "max": 1,
+        "median": 1,
+        "p95": 1,
+        "warmup max": 1
+      },
+      "passed": true
+    },
+    {
+      "run": 4,
+      "rc": 0,
+      "elapsed_s": 3.055,
+      "cpu_load_before_pct": 49.0,
+      "m1_line": "[M1] postRecoveryFailureSignal latency: n=90 max=1 us median=1 us p95=1 us (warmup max=1 us)",
+      "m1": {
+        "n": 90,
+        "max": 1,
+        "median": 1,
+        "p95": 1,
+        "warmup max": 1
+      },
+      "passed": true
+    },
+    {
+      "run": 5,
+      "rc": 0,
+      "elapsed_s": 3.118,
+      "cpu_load_before_pct": 47.0,
+      "m1_line": "[M1] postRecoveryFailureSignal latency: n=90 max=1 us median=1 us p95=1 us (warmup max=1 us)",
+      "m1": {
+        "n": 90,
+        "max": 1,
+        "median": 1,
+        "p95": 1,
+        "warmup max": 1
+      },
+      "passed": true
+    },
+    {
+      "run": 6,
+      "rc": 0,
+      "elapsed_s": 3.063,
+      "cpu_load_before_pct": 24.0,
+      "m1_line": "[M1] postRecoveryFailureSignal latency: n=90 max=1 us median=1 us p95=1 us (warmup max=44 us)",
+      "m1": {
+        "n": 90,
+        "max": 1,
+        "median": 1,
+        "p95": 1,
+        "warmup max": 44
+      },
+      "passed": true
+    },
+    {
+      "run": 7,
+      "rc": 0,
+      "elapsed_s": 2.914,
+      "cpu_load_before_pct": 29.0,
+      "m1_line": "[M1] postRecoveryFailureSignal latency: n=90 max=3 us median=1 us p95=1 us (warmup max=1 us)",
+      "m1": {
+        "n": 90,
+        "max": 3,
+        "median": 1,
+        "p95": 1,
+        "warmup max": 1
+      },
+      "passed": true
+    },
+    {
+      "run": 8,
+      "rc": 0,
+      "elapsed_s": 2.855,
+      "cpu_load_before_pct": 13.0,
+      "m1_line": "[M1] postRecoveryFailureSignal latency: n=90 max=1 us median=1 us p95=1 us (warmup max=1 us)",
+      "m1": {
+        "n": 90,
+        "max": 1,
+        "median": 1,
+        "p95": 1,
+        "warmup max": 1
+      },
+      "passed": true
+    },
+    {
+      "run": 9,
+      "rc": 0,
+      "elapsed_s": 3.138,
+      "cpu_load_before_pct": 29.0,
+      "m1_line": "[M1] postRecoveryFailureSignal latency: n=90 max=4 us median=1 us p95=1 us (warmup max=1 us)",
+      "m1": {
+        "n": 90,
+        "max": 4,
+        "median": 1,
+        "p95": 1,
+        "warmup max": 1
+      },
+      "passed": true
+    },
+    {
+      "run": 10,
+      "rc": 0,
+      "elapsed_s": 2.894,
+      "cpu_load_before_pct": 22.0,
+      "m1_line": "[M1] postRecoveryFailureSignal latency: n=90 max=1 us median=1 us p95=1 us (warmup max=1 us)",
+      "m1": {
+        "n": 90,
+        "max": 1,
+        "median": 1,
+        "p95": 1,
+        "warmup max": 1
+      },
+      "passed": true
+    }
+  ],
+  "pass_count": 10,
+  "max_of_max_us": 4,
+  "top_processes_at_end": "[{\"Name\":\"voicemeeterpro_x64\",\"CPU\":533.046875},{\"Name\":\"OpenChamber\",\"CPU\":160.453125},{\"Name\":\"opencode\",\"CPU\":145.734375},{\"Name\":\"ToppingTune\",\"CPU\":95.984375},{\"Name\":\"OpenChamber Server\",\"CPU\":94.953125}]"
+}

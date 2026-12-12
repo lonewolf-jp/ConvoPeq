@@ -31,6 +31,7 @@
 #include "RtAllocProbe.h"   // U3 (R-107 Stage 3): RT 経路の新規確保検出（テスト専用）
 #include "audioengine/RtMeasureRing.h"   // R-106 metric v2: 測定ドライバ（テスト専用）
 #include "audioengine/RuntimeBuilder.h"
+#include "audioengine/ISRLifecycle.h"   // ★ C-13: lifecycle token / abortPrepare 契約
 
 // Work91: soak シナリオ（SoakPublishIntegrationTests.cpp）の前方宣言
 namespace convo_soak {
@@ -67,9 +68,13 @@ int runSTG8RecoveryObligationTests();
 // V11ReaderReacquireTests.cpp (★ V-11 P0: reader protection re-established after
 //   registration close; ownership-checked re-acquire; contention A/B)
 int runV11ReaderReacquireTests();
+// ★ F2 変異試験用の限定入口 (2026-12-07)。テスト専用ファイルで定義する。
+int runF2QuarantineDestroyOnlyForTest();
 // V11EngineRetireProtectionTests.cpp (★ V-11 at engine level: closed registration +
 //   real router/domain/reclaim entry point)
 int runV11EngineRetireProtectionTests();
+// AudioEngineConvolverOwnershipTests.cpp (★ C-08: partial-build destruction ownership)
+int runAudioEngineConvolverOwnershipTests();
 // STG9ReclaimAccountingTests.cpp (★ STG-9-D1 / RC-1: reclaim accounting 終端回帰)
 int runSTG9ReclaimAccountingTests();
 // STG11D18CrossfadeTests.cpp (★ STG-11-D18-1: crossfade overlap guards)
@@ -819,6 +824,132 @@ public:
     }
 };
 
+// ── ★ C-13: LifecycleIsolationRuntime の prepare 失敗・stale token 契約 ──
+//   Engine を起動せず runtime 単体で検査する（決定的）。
+//   1) 引数順序: enterPrepare(sampleRate, blockSize) で同一 SR/BS collapse が成立する。
+//   2) 早期 return（リソース変更前）の abort は previousPhase へ戻る。
+//   3) rollback 後の abort は Prepared へ戻さず Released に整合する。
+//   4) 失敗後に再度 prepare しても abort しない。
+//   5) Shutdown 中の stale token abort は拒否される。
+bool testC13LifecyclePrepareFailure()
+{
+    using convo::isr::LifecycleIsolationRuntime;
+    using convo::isr::LifecyclePhase;
+
+    LifecycleIsolationRuntime rt;
+
+    // 1) 初回 prepare 成功
+    auto t1 = rt.enterPrepare(48000, 512);
+    if (t1.collapsed || t1.expectedPhase != LifecyclePhase::Preparing) return false;
+    rt.leavePrepare(t1);
+    if (rt.current() != LifecyclePhase::Prepared) return false;
+
+    // 2) 同一 SR/BS の duplicate prepare は collapse（prepare body を実行しない）
+    auto t2 = rt.enterPrepare(48000, 512);
+    if (!t2.collapsed) return false;
+    if (rt.current() != LifecyclePhase::Prepared) return false;
+
+    // 3) 異なる SR/BS は通常の re-prepare
+    auto t3 = rt.enterPrepare(44100, 256);
+    if (t3.collapsed) return false;
+    if (rt.current() != LifecyclePhase::Preparing) return false;
+
+    // 4) 早期 return の abort（restorePrevious=true）→ 開始前の Prepared へ戻る
+    if (!rt.abortPrepare(t3, true)) return false;
+    if (rt.current() != LifecyclePhase::Prepared) return false;
+
+    // 5) 失敗後に再度 prepare しても abort しない
+    auto t4 = rt.enterPrepare(44100, 256);
+    if (t4.collapsed) return false;
+    if (rt.current() != LifecyclePhase::Preparing) return false;
+
+    // 6) rollback 後の abort（restorePrevious=false）→ Prepared ではなく Released
+    if (!rt.abortPrepare(t4, false)) return false;
+    if (rt.current() != LifecyclePhase::Released) return false;
+
+    // 7) Released からの再 prepare が可能（遷移表: Released → Preparing）
+    auto t5 = rt.enterPrepare(44100, 256);
+    if (t5.collapsed) return false;
+    if (rt.current() != LifecyclePhase::Preparing) return false;
+
+    // 8) stale token の abort は拒否される
+    if (rt.abortPrepare(t3, true)) return false;   // 既に使用済みの token
+    if (rt.current() != LifecyclePhase::Preparing) return false;
+
+    // 9) 二重 abort は拒否される（最初の abort で Preparing を離れる）
+    if (!rt.abortPrepare(t5, true)) return false;
+    if (rt.abortPrepare(t5, true)) return false;
+
+    // 10) Shutdown 中の abort は拒否される
+    //     （Prepared へ戻した後、shutdown してから abort を試みる）
+    auto t6 = rt.enterPrepare(44100, 256);
+    if (t6.collapsed) return false;
+    rt.leavePrepare(t6);
+    rt.shutdown();
+    if (rt.current() != LifecyclePhase::Shutdown) return false;
+    // Shutdown 中の abort は phase を書き換えない。
+    if (rt.abortPrepare(t6, true)) return false;
+    if (rt.current() != LifecyclePhase::Shutdown) return false;
+
+    // 11) ★ C-13 (2026-12-04): abort は SR/BS を commit しない。
+    //     早期 return の abort 後、同じ SR/BS の prepare が collapse してはならない
+    //     （collapse すると prepare body が走らず、engine が未初期化のままになる）。
+    {
+        LifecycleIsolationRuntime rt2;
+        auto a = rt2.enterPrepare(48000, 512);
+        if (a.collapsed) return false;
+        rt2.leavePrepare(a);                       // lastPrepared = 48000/512
+        if (rt2.current() != LifecyclePhase::Prepared) return false;
+
+        auto b = rt2.enterPrepare(96000, 1024);    // 異なる SR/BS で re-prepare
+        if (b.collapsed) return false;
+        if (!rt2.abortPrepare(b, true)) return false;   // commit せず Prepared へ戻す
+        if (rt2.current() != LifecyclePhase::Prepared) return false;
+
+        // 中断した 96000/1024 は commit されていないので collapse しない。
+        auto c = rt2.enterPrepare(96000, 1024);
+        if (c.collapsed) return false;
+        if (rt2.current() != LifecyclePhase::Preparing) return false;
+        if (!rt2.abortPrepare(c, true)) return false;
+
+        // 最後に成功した 48000/512 は collapse する（lastPrepared が保持されている）。
+        auto d = rt2.enterPrepare(48000, 512);
+        if (!d.collapsed) return false;
+        if (rt2.current() != LifecyclePhase::Prepared) return false;
+    }
+
+    // 12) ★ C-13 (2026-12-04): Releasing 中の abort は拒否される。
+    //     Releasing を abort で上書きすると、releaseResources の完了（Released）が
+    //     失われ、次回 prepare の前提が崩れる。
+    {
+        LifecycleIsolationRuntime rt3;
+        auto p = rt3.enterPrepare(48000, 512);
+        if (p.collapsed) return false;
+        rt3.leavePrepare(p);
+        if (rt3.current() != LifecyclePhase::Prepared) return false;
+
+        auto rel = rt3.enterRelease();
+        if (rel.expectedPhase != LifecyclePhase::Releasing) return false;
+        if (rt3.current() != LifecyclePhase::Releasing) return false;
+
+        // Releasing 中の abort（stale token p / release token rel の両方）は拒否。
+        if (rt3.abortPrepare(p, false)) return false;
+        if (rt3.abortPrepare(rel, false)) return false;
+        if (rt3.current() != LifecyclePhase::Releasing) return false;
+
+        rt3.leaveRelease(rel);
+        if (rt3.current() != LifecyclePhase::Released) return false;
+
+        // 次回 prepare は正常に開始できる。
+        auto next = rt3.enterPrepare(44100, 256);
+        if (next.collapsed) return false;
+        if (rt3.current() != LifecyclePhase::Preparing) return false;
+    }
+
+    std::printf("  [PASS] C-13: prepare failure/stale-token transitions are consistent\n");
+    return true;
+}
+
 bool testD169DuplicatePrepareCollapseNoop()
 {
     AudioEngineHarness h;
@@ -1382,6 +1513,15 @@ int runNoiseShaperStateRaceTests();
 // B-07: 復元要求と公開値の同期（専用テスト・opt-in）
 int runNoiseShaperRestoreSyncTests();
 
+// ★ C09S-7 (2026-12-06): rollback 経路の RB テスト（opt-in）。
+//   CONVOPEQ_C09S7_ROLLBACK_TEST 付きのターゲットでだけリンクされる。
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+int runC09S7RollbackTests();
+// ★ C09S-7 段階7 (2026-12-07): RB-22 は補助テストとして独立した入口にする。
+//   必須テストの合否に影響させない（Owner 判断 §1.4）。
+int runC09S7RollbackAuxiliaryTests();
+#endif
+
 //=== U3 (R-107 Stage 3): RT 経路の新規確保プローブ測定 ======================
 //   CONVOPEQ_RT_ALLOC_PROBE=1（プローブ有効）と
 //   CONVOPEQ_RT_ALLOC_PROBE_RUN=<ms>（このモードの実行）で起動する。
@@ -1586,15 +1726,33 @@ static int runUiEqCoordinatorReclaimOnly()
     return ok ? 0 : 1;
 }
 
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+// C09S7RollbackTests.cpp: RB-56 J（プロセス終了時の最終回収）の専用入口。
+int runC09S7ProcessExitTest (const char* mode);
+#endif
+
 int main(int argc, char* argv[])
 {
     // 出力を無バッファにする。Debug で中断したとき、どの検査まで進んだかを失わないため。
     std::setvbuf (stdout, nullptr, _IONBF, 0);
 
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    // ★ C09S-7 段階10 RB-56 J (2026-12-10): 独立プロセスで最終回収を観測する。
+    //   reaped    : 通常 worker。supervisor の static デストラクタが終了を確認して回収する。
+    //   abandoned : threadShouldExit() を無視する seam。終了を確認できず手放す。
+    if (argc >= 3 && std::string(argv[1]) == "--c09s7-process-exit")
+        return runC09S7ProcessExitTest (argv[2]);
+#endif
+
     // N1 (PR #168): オフライン音声分析モード。エンジンやスレッドを起動せず、
     //   AudioEngineHarness --n1-analysis <出力先> <post|pre>
     if (argc >= 4 && std::string(argv[1]) == "--n1-analysis")
         return runN1BypassAudioAnalysis(juce::String(argv[2]), juce::String(argv[3]));
+
+    // ★ C-08 (2026-12-04): 部分構築破棄の所有権テストだけを実行する限定入口。
+    //   ASan の leak 検出（detect_leaks=1）で単独実行するために使う。
+    if (argc >= 2 && std::string(argv[1]) == "--c08-ownership")
+        return runAudioEngineConvolverOwnershipTests();
 
     // ★ 段階2: closure evidence の実測化テスト。既定スイートにも soak 分岐にも入れない
     //   （slot 容量を消費する T21h を最後に実行する専用の実行単位）。
@@ -1628,6 +1786,10 @@ int main(int argc, char* argv[])
     if (std::getenv("B2_DIAGSINK_TEST") != nullptr)
         return runB2DiagSinkTests();
 
+    // ★ F2 変異試験 (2026-12-07): F2 だけを実行する限定入口（opt-in）。
+    if (std::getenv("CONVOPEQ_F2_ONLY") != nullptr)
+        return runF2QuarantineDestroyOnlyForTest();
+
     // ★ A2 -> A3-a: 二重解放（V1）と誤状態処理（V2）の検証（opt-in）。
     if (std::getenv("A2A3A_TEST") != nullptr)
         return runA2A3aQuarantineTests();
@@ -1639,6 +1801,17 @@ int main(int argc, char* argv[])
     // ★ B-07: 復元要求（setState）と公開値・保存スナップショットの同期検証（opt-in）。
     if (std::getenv("CONVOPEQ_NS_RESTORE_SYNC_TEST") != nullptr)
         return runNoiseShaperRestoreSyncTests();
+
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    // ★ C09S-7 段階7 (2026-12-07): 補助テストは専用の環境変数で起動する。
+    //   必須テスト（下）より先に判定し、失敗しても必須側の終了コードに影響しない。
+    if (std::getenv("CONVOPEQ_C09S7_ROLLBACK_AUX_TEST") != nullptr)
+        return runC09S7RollbackAuxiliaryTests();
+
+    // ★ C09S-7 (2026-12-06): rollback 経路の RB テスト（opt-in）。
+    if (std::getenv("CONVOPEQ_C09S7_ROLLBACK_TEST") != nullptr)
+        return runC09S7RollbackTests();
+#endif
 
     // ★ Phase 3A′: uiEqEditor の coordinator 回収だけを実行する限定入口（opt-in）。
     if (std::getenv("CONVOPEQ_UIEQ_RECLAIM_ONLY") != nullptr)
@@ -1916,6 +2089,12 @@ int runFpmM2();
     // ★ D169-2-5: duplicate-prepare collapse = no-op targeted regression。
     //   同一 SR/BS 連続 prepare（旧コードでは abort 0xC0000409 の defect 経路）の
     //   修復検証。D167 テストが SR 交互で回避していた経路の coverage gap を埋める。
+    if (!testC13LifecyclePrepareFailure())
+    {
+        std::fprintf(stderr, "FAIL: testC13LifecyclePrepareFailure\n");
+        return 1;
+    }
+
     if (!testD169DuplicatePrepareCollapseNoop())
     {
         std::fprintf(stderr, "FAIL: testD169DuplicatePrepareCollapseNoop\n");
@@ -1932,6 +2111,10 @@ int runFpmM2();
     }
 
     if (runDeferredFlowIntegrationTests() != 0)
+        return 1;
+
+    // ★ C-08: init 成功 / 失敗 / descriptor 未コミット相当の破棄所有権。
+    if (runAudioEngineConvolverOwnershipTests() != 0)
         return 1;
 
     if (runDeferredPublishViewStateMachineTests() != 0)

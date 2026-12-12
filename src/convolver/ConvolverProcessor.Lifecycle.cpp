@@ -88,6 +88,18 @@ void ConvolverProcessor::retireStereoConvolver(StereoConvolver* conv, uint64_t /
 ConvolverProcessor::ConvolverProcessor()
     : mixSmoother(1.0)
 {
+    // ★ C-09 追加残存課題: UI 通知 callback の owner lease を確立する。
+    //   callback は owner を WeakReference で参照せず、この state の mutex 越しに
+    //   だけ owner を触る。デストラクタ先頭の detachOwner() が実行中 callback の
+    //   完了を待つため、owner 破棄との競合が成立しない。
+    if (latencyUiState_ != nullptr)
+        latencyUiState_->attachOwner(this);
+
+    // ★ C-09 (2026-12-04): 汎用 callback 用の owner lease。callback は owner ではなく
+    //   この shared state を保持し、withOwner() の中だけで owner を触る。
+    if (ownerLease_ != nullptr)
+        ownerLease_->attach(this);
+
     irConverter = convo::aligned_make_unique<IRConverter>();
 
     cacheManager = convo::aligned_make_unique<CacheManager>();
@@ -111,10 +123,27 @@ ConvolverProcessor::ConvolverProcessor()
 // ────────────────────────────────────────────────────────────────
 ConvolverProcessor::~ConvolverProcessor()
 {
+    // ★ C-09 (2026-12-04): callback と破棄の排他を確立する。
+    //   ownerLease_->detach() は
+    //     (1) 以後の withOwner() をすべて no-op にし、
+    //     (2) 実行中の withOwner() が完了するまで待つ。
+    //   したがって、これ以降 callback が *this のメンバへ触れることはなく、
+    //   JUCE WeakReference の get()/clear() を別スレッドで並行させる問題も無い。
+    //   まだ detach していない callback がメンバを触り終えるまで待ってから
+    //   スレッド停止・リソース解放へ進む。
+    if (ownerLease_ != nullptr)
+        ownerLease_->detach();
+
+    // ★ C-09 追加残存課題: UI 通知 callback の owner lease も先に外す。
+    //   detachOwner() は mutex を取るため、実行中の callback（consumeIfAttached 内）が
+    //   完了するまで待つ。以後の callback は owner に触れない。
+    if (latencyUiState_ != nullptr)
+        latencyUiState_->detachOwner();
+
     // ★ 2026-11-08: 旧 loaderGeneration_ の加算は削除した（読み出しが無く、owner-validity を
     //   何も保証していなかった）。loader の停止は stopUpgradeThread() / forceCleanup()
     //   （stopThread + 破棄）が担い、stale completion は convolverStateGeneration の
-    //   commit 直前ガードが破棄する。callAsync は WeakReference で owner 破棄後に何もしない。
+    //   commit 直前ガードが破棄する。callAsync は ownerLease_ の detach 後は no-op になる。
 
     stopUpgradeThread();
     stopTimer();
@@ -138,8 +167,13 @@ ConvolverProcessor::~ConvolverProcessor()
     }
 
     // Clean up latency snapshot pointer
+    // ★ P0-7 (C-09): dtor は deferred queue に積まない（final reclaim 後であり、
+    //   enqueue 先の寿命を保証できない）。ここは全 Reader が停止済みの前提で即時破棄する。
+    // ★ P0-7 残存課題: enqueue 失敗でレーンに残った snapshot も同じ前提の下で
+    //   Engine に依存せず解放する（終端処理）。
     auto* oldSnap = convo::exchangeAtomic(cachedLatency, nullptr, std::memory_order_acq_rel); // acq_rel: acquire で旧 snapshot 取得; release で null 公開
-    std::unique_ptr<LatencySnapshot> owned{oldSnap}; // RAII delete
+    delete oldSnap;
+    latencyRetireLane_.releaseAll([](LatencySnapshot* p) noexcept { delete p; });
 
     if (fftHandle.get() != nullptr) {
         fftHandle.reset();

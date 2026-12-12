@@ -78,7 +78,9 @@ private:
     bool doBuildStep();
 
     ConvolverProcessor& owner;
-    juce::WeakReference<ConvolverProcessor> weakOwner;
+    // ★ C-09 (2026-12-04): JUCE WeakReference ではなく owner lease。
+    //   async callback はこの shared state を値で保持し、withOwner() の中でだけ owner を触る。
+    ConvolverProcessor::OwnerLeasePtr ownerLease;
     juce::File file;
     juce::AudioBuffer<double> sourceIR;
     double sourceSampleRate = 0.0;

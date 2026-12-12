@@ -1,0 +1,195 @@
+{
+ "recorded_at": "2026-12-02 16:14:25",
+ "session_repo": {
+  "path": "C:\\VSC_Project\\integ\\ConvoPeq",
+  "head": "983e01c5aad5e6b8dbe4a1e2e8a2f46a8213aa49",
+  "branch": "impl/p0-20261129",
+  "head_at_recording": "983e01c5aad5e6b8dbe4a1e2e8a2f46a8213aa49",
+  "head_now": "668390d026b484f7b36b954f611a4624fe7ac57b",
+  "commits": {
+   "report_and_environment": "727c2a04",
+   "report_corrections": [
+    "1e49f70e",
+    "c75e25c3",
+    "3a2d762e",
+    "6d542790",
+    "f5906c2c",
+    "a6b23cb1",
+    "938ab041",
+    "e8e7f0ed"
+   ],
+   "note": "all are docs-only commits on impl/p0-20261129"
+  }
+ },
+ "build_worktree": {
+  "path": "C:\\VSC_Project\\ConvoPeq-main-icx-20261202",
+  "head": "6feb87eff0b92ca259ef079189dc04384c3cf477",
+  "upstream_main": "6feb87eff0b92ca259ef079189dc04384c3cf477",
+  "detached": true,
+  "source_revision_stamp": "6feb87ef"
+ },
+ "binary": {
+  "path": "C:\\VSC_Project\\ConvoPeq-main-icx-20261202\\build-icx\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+  "size": 49122816,
+  "sha256": "539288fdda3c87f6cac79035b75cc6a0acd3150324722a3cc350725b4695730b"
+ },
+ "toolchain": {
+  "icx": "Intel(R) oneAPI DPC++/C++ Compiler 2026.2.0 (2026.2.0.20261001)",
+  "cmake": "4.4.5",
+  "ninja": "1.13.2",
+  "generator": "Ninja Multi-Config",
+  "windows_sdk": "10.0.26100.0",
+  "architecture": "x64"
+ },
+ "graphify": {
+  "before": "0.9.123",
+  "after": "0.9.124",
+  "install_command": "uv tool install \"graphifyy[mcp]@latest\"",
+  "skill_versions": {
+   ".config/opencode/skills/graphify": "0.9.124",
+   ".codex/skills/graphify": "0.9.124",
+   ".claude/skills/graphify": "0.9.124",
+   ".copilot/skills/graphify": "0.9.124"
+  },
+  "graph": {
+   "nodes": 19163,
+   "edges": 35951,
+   "communities": 1000,
+   "graph_json_bytes": 20406892,
+   "first_build_after_upgrade": {
+    "nodes": 78124,
+    "edges": 109791,
+    "communities": 3328
+   }
+  },
+  "mcp_tools": 13,
+  "update_runs": {
+   "1": {
+    "nodes": 78124,
+    "edges": 109791,
+    "communities": 3328,
+    "note": "after the 0.9.124 install"
+   },
+   "2": {
+    "nodes": 78143,
+    "edges": 109809,
+    "communities": 3198,
+    "note": "after the first docs commit"
+   },
+   "3": {
+    "topology_changes": false,
+    "note": "'No code-graph topology changes detected; outputs left untouched'"
+   },
+   "4": {
+    "nodes": 78144,
+    "edges": 109810,
+    "communities": 3318,
+    "built_commit": "668390d0",
+    "rebuilt_at": "2026-12-02 18:49",
+    "elapsed_seconds": 60.4,
+    "note": "full rebuild so built_at_commit matches HEAD; 3 changed files re-extracted"
+   }
+  },
+  "rebuild": {
+   "command": "graphify update . --force",
+   "note": "forced full AST rebuild, run after the docs commit so built_at_commit equals HEAD; it drops INFERRED edges from earlier semantic extraction",
+   "before_force": {
+    "nodes": 78144,
+    "edges": 109810,
+    "communities": 3318
+   },
+   "elapsed_seconds_range": "67-100"
+  },
+  "corpus_scope": {
+   "change": ".graphifyignore += doc/ (whole tree)",
+   "before": {
+    "manifest_files": 3573,
+    "nodes": 78108,
+    "edges": 106343,
+    "communities": 3397
+   },
+   "after": {
+    "manifest_files": 1138,
+    "nodes": 29652,
+    "edges": 47153,
+    "communities": 1271
+   },
+   "pruned_nodes": 48241,
+   "pruned_files": 1866,
+   "force_rebuild_seconds": 52.3,
+   "noop_incremental_seconds": 3.2,
+   "kept": [
+    "doc/notes",
+    "doc/audit",
+    "doc/residual-20261101",
+    "doc/*.md",
+    "doc/INTEL-ICX-COMPILER-MANUAL",
+    "doc/Intel-IPP-Manual"
+   ],
+   "backup": "graphify-out/2026-12-02/ (5 files, 82 MB)",
+   "after_doc_root": {
+    "manifest_files": 1053,
+    "nodes": 28630,
+    "edges": 45603,
+    "communities": 1094,
+    "pruned_nodes": 2345,
+    "pruned_files": 83,
+    "force_rebuild_seconds": 41.2,
+    "noop_incremental_seconds": 3.2
+   },
+   "after_doc_tree": {
+    "manifest_files": 940,
+    "nodes": 19163,
+    "edges": 35951,
+    "communities": 1000,
+    "pruned_nodes": 9467,
+    "pruned_files": 107,
+    "force_rebuild_seconds": 31.9,
+    "noop_incremental_seconds": 2.7
+   }
+  }
+ },
+ "evidence": {
+  "icx-build-main.log": {
+   "bytes": 370600,
+   "sha256": "3646fc802cf13e1edbe9e63613104cb7f07e1bc74101c5e9ceab925c2b23780c"
+  },
+  "graphify-update.log": {
+   "bytes": 5722,
+   "sha256": "8a30339620dbb94cf8a2cc79c9b1c123fc0270bfbf6f1deaee89c7ab51b9586c"
+  },
+  "cli-smoke-a.log": {
+   "bytes": 12659,
+   "sha256": "beece4e77c6479b721c444d31878364595b69eb158e2919e499bc8ba5ddeddac"
+  },
+  "cli-smoke-b.log": {
+   "bytes": 12799,
+   "sha256": "19d682a5050cf4e8b9911c63d6d93a335bf8751cd09909fdacf687f9a98ecc6d"
+  },
+  "graphify-update-2.log": {
+   "bytes": 1052,
+   "sha256": "27cd552ab8888a07153c63c858e55704918ab7f54460d5a643ada204b0d79139"
+  },
+  "graphify-rebuild.log": {
+   "bytes": 1052,
+   "sha256": "26ef7eb2252d79bc806b12d80d0cdce682e67c1c15145f8453b21cd21ae1a8d1"
+  }
+ },
+ "report_sha256": "0ce01db6facb58263e58d95051d5add8d077eef83d6562e2de2f83d063eb89e7",
+ "knowledge_placement": {
+  "global_AGENTS_bytes": 4987,
+  "project_AGENTS_bytes": 6936,
+  "mcp_and_plugins_section_bytes": 3324,
+  "technical_notes_section_bytes": 1660
+ },
+ "mcp_recovery": {
+  "action": "POST /api/experimental/mcp/graphify/connect?location[directory]=<project>",
+  "http_status": 204,
+  "tools": 13,
+  "graph_nodes": 78144,
+  "graph_edges": 109810,
+  "opencode_server_pid": 23440,
+  "note": "server survived the app restart; the failed state was cached there"
+ },
+ "rebuilt_at": "2026-12-02 18:49"
+}

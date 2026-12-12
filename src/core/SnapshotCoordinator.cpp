@@ -73,9 +73,13 @@ void SnapshotCoordinator::startFade(GlobalSnapshot* target, int fadeSamples) noe
 		SnapshotFactory::destroy(static_cast<GlobalSnapshot*>(ptr));
 	};
 
+	// ★ P0-2 (C-02): target の差し替えも exchange → publishEpoch → retire の統一順序にする。
+	//   旧実装は currentEpoch()（前進なし）で退役させていたため、この経路だけ
+	//   保護境界が進まない非対称があった。fade 開始は Non-RT の 1 回なので、
+	//   epoch を 1 つ進めるコストは無視できる。
 	GlobalSnapshot* oldTarget = m_slots.exchangeTarget(target, std::memory_order_acq_rel);
 	if (oldTarget) {
-		const uint64_t retireEpoch = m_epochProvider->currentEpoch();
+		const uint64_t retireEpoch = m_epochProvider->publishEpoch();
 		// [work37 Phase 1.2] enqueueWithRetry を使用（startFade は NonRT Timer からのみ）
 bool snapshotRequestCreated = false;
 			const auto snapshotRequestId = convo::isr::RetireLatencyRecorder::instance().recordRequest (
@@ -156,10 +160,12 @@ void SnapshotCoordinator::completeFade() noexcept
 		SnapshotFactory::destroy(static_cast<GlobalSnapshot*>(ptr));
 	};
 
-	const uint64_t retireEpoch = m_epochProvider->publishEpoch();
+	// ★ P0-2 (C-02): target を current へ移す exchange を publishEpoch より先に行う。
+	//   bump 後・exchange 前に参加した Reader が旧 current を観測できる窓を閉じる。
 	GlobalSnapshot* old = m_slots.exchangeCurrent(target, std::memory_order_acq_rel);
 	if (old)
 	{
+		const uint64_t retireEpoch = m_epochProvider->publishEpoch();
 		// [work37 Phase 1.2] enqueueWithRetry を使用（completeFade は NonRT）
 bool snapshotRequestCreated = false;
 		const auto snapshotRequestId = convo::isr::RetireLatencyRecorder::instance().recordRequest (

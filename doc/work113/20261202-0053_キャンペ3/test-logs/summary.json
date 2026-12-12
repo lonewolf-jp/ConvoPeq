@@ -1,0 +1,101 @@
+{
+ "recorded_at": "2026-12-02 14:35:56",
+ "git_head": "6444e5b49bb365fe02ffda434a421eb751fa7d55",
+ "python": "3.15.2 (tags/v3.15.2:5e58eaa, Oct 25 2026, 17:27:03) [MSC v.1951 64 bit (AMD64)]",
+ "cwd": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3",
+ "suites": {
+  "test_campaign3.py": {
+   "command": [
+    "C:\\Python315\\python.exe",
+    "test_campaign3.py"
+   ],
+   "exit_code": 0,
+   "cases": 131,
+   "failures": 0,
+   "elapsed_s": 9.8,
+   "log": "test_campaign3.log",
+   "log_sha256": "70d43de723aa6fa0809046ca7bace06692199e040efea00ccc37676ac2da5982",
+   "log_bytes": 12470
+  },
+  "test_csv_and_judge.py": {
+   "command": [
+    "C:\\Python315\\python.exe",
+    "test_csv_and_judge.py"
+   ],
+   "exit_code": 0,
+   "cases": 56,
+   "failures": 0,
+   "elapsed_s": 2.1,
+   "log": "test_csv_and_judge.log",
+   "log_sha256": "fde0c166447011c500d232d85747a5a6b10cddae2da761d9864de57f7403b5ef",
+   "log_bytes": 5283
+  },
+  "test_verify_provenance.py": {
+   "command": [
+    "C:\\Python315\\python.exe",
+    "test_verify_provenance.py"
+   ],
+   "exit_code": 0,
+   "cases": 111,
+   "failures": 0,
+   "elapsed_s": 17.6,
+   "log": "test_verify_provenance.log",
+   "log_sha256": "dfb6b33159d9074e15077f22938ed94401d773aea4f5ef4f2615e1b56b64bf4b",
+   "log_bytes": 10481
+  },
+  "test_process_failures.py": {
+   "command": [
+    "C:\\Python315\\python.exe",
+    "test_process_failures.py"
+   ],
+   "exit_code": 0,
+   "cases": 31,
+   "failures": 0,
+   "elapsed_s": 6.9,
+   "log": "test_process_failures.log",
+   "log_sha256": "1741c02e09719a583b3493d0f550907fdc6e85a306233d858cae09051263937e",
+   "log_bytes": 2406
+  },
+  "test_job_object.py": {
+   "command": [
+    "C:\\Python315\\python.exe",
+    "test_job_object.py"
+   ],
+   "exit_code": 0,
+   "cases": 108,
+   "failures": 0,
+   "elapsed_s": 16.5,
+   "log": "test_job_object.log",
+   "log_sha256": "6226ffbcaba068747229b3ee405321cdd613cd472e1be3ed4aa3df5c3018135e",
+   "log_bytes": 11313
+  },
+  "test_success_path.py": {
+   "command": [
+    "C:\\Python315\\python.exe",
+    "test_success_path.py"
+   ],
+   "exit_code": 0,
+   "cases": 28,
+   "failures": 0,
+   "elapsed_s": 0.7,
+   "log": "test_success_path.log",
+   "log_sha256": "036db2106b09f28886e2322a8de50bd1960a6204fc6da86e40732940ea9286ad",
+   "log_bytes": 3020
+  },
+  "test_abnormal_exit.py": {
+   "command": [
+    "C:\\Python315\\python.exe",
+    "test_abnormal_exit.py"
+   ],
+   "exit_code": 0,
+   "cases": 23,
+   "failures": 0,
+   "elapsed_s": 5.8,
+   "log": "test_abnormal_exit.log",
+   "log_sha256": "f5f41eee52ec5a946409fd2f141bf475a31fd83de867f9463e7a4cd4e7ac4a8a",
+   "log_bytes": 1964
+  }
+ },
+ "total_cases": 488,
+ "total_failures": 0
+}

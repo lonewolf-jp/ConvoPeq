@@ -260,7 +260,7 @@ jobs:
 
   #-----------------------------------------------------------
   #-----------------------------------------------------------
-  # Debug-TSan: Linux Clang, shutdown substrate ThreadSanitizer
+  # TSan (Release + debug info): Linux Clang, shutdown substrate ThreadSanitizer
   #
   # ★ WORK113 (2026-11-18 Owner 承認): fail-closed 化。
   #   旧構成は job-level continue-on-error と exit 0 の握りつぶしにより、何も実行
@@ -274,7 +274,7 @@ jobs:
   #        それ以外の非 0 終了（runtime 起動失敗・無関係なクラッシュ）は失敗。
   #-----------------------------------------------------------
   debug-tsan:
-    name: "Debug TSan (Clang, substrate harness)"
+    name: "TSan (Clang, Release + debug info, substrate harness)"
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -284,12 +284,20 @@ jobs:
       - name: Install dependencies
         run: |
           # ★ ISR: azure.archive.ubuntu.com がタイムアウトする問題に対するリトライロジック
+          # ★ PR #310 Task 2: 全試行が失敗したら fail-closed（install へ進まない）。
+          update_ok=0
           for i in 1 2 3; do
-            sudo apt-get update && break || {
-              echo "apt-get update attempt $i failed, retrying in 10s..."
-              sleep 10
-            }
+            if sudo apt-get update; then
+              update_ok=1
+              break
+            fi
+            echo "apt-get update attempt $i failed, retrying in 10s..."
+            sleep 10
           done
+          if [ "$update_ok" -ne 1 ]; then
+            echo "apt-get update failed after 3 attempts; refusing to install with stale package lists."
+            exit 1
+          fi
           sudo apt-get install -y ninja-build clang cmake
 
       - name: Configure substrate TSan harness (standalone)
@@ -341,3 +349,235 @@ jobs:
           echo "- Harness: src/tests/tsan-substrate (standalone, JUCE/MKL/IPP free)" >> $GITHUB_STEP_SUMMARY
           echo "- TsanSubstrateRaceTests: 6 scenarios, race-free required" >> $GITHUB_STEP_SUMMARY
           echo "- TsanPositiveControl: detection capability check (fails if it does not trip)" >> $GITHUB_STEP_SUMMARY
+
+  #-----------------------------------------------------------
+  # TSan (Release + debug info) 5 targets: Linux Clang, repository CMake
+  #
+  # ★ 2026-12-11 Owner 指示: TSan ポータビリティ層でビルドした 5 ターゲットを
+  #   通常の Windows/MSVC ビルドから独立した専用ジョブで実行する。
+  #   MSVC のリンク・コンパイルオプション・atomic 初期化は変更しない。
+  #
+  #   記録は次の 4 項目を独立させる:
+  #     1. 5 ターゲットのビルド・実行結果
+  #     2. ThreadSanitizer の全警告検査結果
+  #     3. ISR semantic 検査結果
+  #     4. TSan 計装下の M1 latency 測定結果
+  #
+  #   TSan 計装下の M1 は 20 µs 契約を超える（実測: n=90, max=37 µs,
+  #   median=5 µs, p95=22 µs, warmup max=6 µs）。これは非計装 Windows M1 の
+  #   認定値ではない。M1 の超過を許容するのは、M1 マーカー、意味論 PASS、
+  #   終了コードが厳密に 1、TSan 警告なしの 4 条件がすべて成立する場合だけである。
+  #   それ以外は失敗する。TSan の全警告と ISR semantic 失敗も失敗条件である。
+  #-----------------------------------------------------------
+  debug-tsan-five-targets:
+    name: "TSan (Clang, Release + debug info, 5 targets; M1 timing recorded separately)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install TSan build dependencies
+        run: |
+          set -o pipefail
+          # 既存 debug-tsan と同じリトライ回数・待機時間に揃える（3 回、10 秒）。
+          # ★ PR #310 Task 2: 全試行が失敗したら fail-closed（install へ進まない）。
+          update_ok=0
+          for i in 1 2 3; do
+            if sudo apt-get update; then
+              update_ok=1
+              break
+            fi
+            echo "apt-get update attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          if [ "$update_ok" -ne 1 ]; then
+            echo "apt-get update failed after 3 attempts; refusing to install with stale package lists."
+            exit 1
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build clang cmake pkg-config \
+            libasound2-dev libcurl4-openssl-dev libfreetype6-dev libfontconfig1-dev \
+            libx11-dev libxext-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxcomposite-dev libxrender-dev libgl1-mesa-dev
+
+      - name: Configure TSan (repository CMake)
+        run: |
+          set -o pipefail
+          # ★ PR #310 Task 3: Release 最適化はそのままに、スタックトレース用の
+          #   デバッグ情報だけを足す（-g は CMAKE_CXX_FLAGS 側で全 TU に付く）。
+          cmake -S . -B build-tsan5 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS=-g \
+            -DENABLE_TSAN=ON \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            2>&1 | tee configure-tsan5.log
+
+      - name: Build TSan 5 targets
+        id: build
+        run: |
+          set -o pipefail
+          cmake --build build-tsan5 --target \
+            ISRRuntimeIdentityTests \
+            ScopedEpochReaderTests \
+            ScopedEpochReaderStructuralTests \
+            MpscBoundedRingTests \
+            ISRSemanticValidationTests \
+            -j 2 2>&1 | tee build-tsan5.log
+
+      - name: Run TSan 5 targets (race/semantic fail-closed; M1 recorded)
+        id: run
+        env:
+          TSAN_OPTIONS: "halt_on_error=1:exitcode=99:detect_leaks=0"
+        run: |
+          set -uo pipefail
+          mkdir -p tsan-logs
+          m1_status="not-run"
+          semantic_status="not-run"
+          overall=0
+
+          run_target() {
+            name="$1"
+            binary="build-tsan5/$name"
+            log="tsan-logs/$name.log"
+
+            set +e
+            "$binary" > "$log" 2>&1
+            rc=$?
+            set -e
+
+            echo "== $name (rc=$rc) =="
+            cat "$log"
+
+            tsan_warning=0
+            if grep -q "WARNING: ThreadSanitizer:" "$log"; then
+              tsan_warning=1
+              echo "::error::$name reported a TSan warning"
+              overall=1
+            fi
+
+            if [ "$name" = "ISRSemanticValidationTests" ]; then
+              semantic_pass=0
+              if grep -q "^ISRSemanticValidationTests: PASS" "$log"; then
+                semantic_status="PASS"
+                semantic_pass=1
+              else
+                semantic_status="FAIL"
+                echo "::error::ISRSemanticValidationTests: semantic PASS marker is missing"
+                overall=1
+              fi
+
+              # A non-M1 TEST FAILED means the semantic suite did not fully pass,
+              # even if the PASS marker was printed earlier.  Classify it as FAIL
+              # and do not let the M1 over-contract branch treat it as normal.
+              other_failed=$(grep "^TEST FAILED:" "$log" | grep -v "^TEST FAILED: M1:" || true)
+              if [ -n "$other_failed" ]; then
+                semantic_status="FAIL"
+                semantic_pass=0
+                echo "::error::ISRSemanticValidationTests reported an unexpected TEST FAILED"
+                overall=1
+              fi
+
+              m1_marker=0
+              if grep -q "^TEST FAILED: M1:" "$log"; then
+                m1_marker=1
+                m1_status="over-contract"
+              fi
+
+              # M1 over-contract is accepted only when all of the following hold:
+              #   - the M1 marker exists
+              #   - the semantic PASS marker exists
+              #   - the test process exits exactly 1
+              #   - no TSan warning exists
+              if [ "$m1_marker" -eq 1 ]; then
+                if [ "$rc" -eq 1 ] && [ "$semantic_pass" -eq 1 ] && [ "$tsan_warning" -eq 0 ]; then
+                  echo "::warning title=TSan M1 over contract::M1 latency exceeds 20 us under TSan instrumentation; recorded, not an M1 re-adjudication"
+                else
+                  echo "::error::$name has the M1 marker but rc=$rc semantic_pass=$semantic_pass tsan_warning=$tsan_warning"
+                  overall=1
+                fi
+              else
+                if [ "$rc" -ne 0 ]; then
+                  echo "::error::$name exited $rc without the M1 failure marker"
+                  overall=1
+                fi
+
+                if [ "$rc" -eq 0 ] && [ "$semantic_pass" -eq 1 ] && [ "$tsan_warning" -eq 0 ]; then
+                  m1_status="pass"
+                else
+                  m1_status="not-run"
+                fi
+              fi
+            else
+              if [ "$rc" -ne 0 ]; then
+                echo "::error::$name exited $rc"
+                overall=1
+              fi
+            fi
+          }
+
+          set -e
+          run_target ISRRuntimeIdentityTests
+          run_target ScopedEpochReaderTests
+          run_target ScopedEpochReaderStructuralTests
+          run_target MpscBoundedRingTests
+          run_target ISRSemanticValidationTests
+
+          echo "m1_status=$m1_status" >> "$GITHUB_OUTPUT"
+          echo "semantic_status=$semantic_status" >> "$GITHUB_OUTPUT"
+          echo "overall=$overall" >> "$GITHUB_OUTPUT"
+
+          # M1 の over-contract は TSan 計装下の既知の測定結果であり、
+          # 非計装 Windows M1 の認定値ではない。ここでは失敗にしない。
+          exit "$overall"
+
+      - name: Report TSan 5-target results
+        if: always()
+        run: |
+          build_outcome="${{ steps.build.outcome }}"
+          run_outcome="${{ steps.run.outcome }}"
+          m1_status="${{ steps.run.outputs.m1_status }}"
+          semantic_status="${{ steps.run.outputs.semantic_status }}"
+          overall_status="${{ steps.run.outputs.overall }}"
+          build_outcome="${build_outcome:-not-run}"
+          run_outcome="${run_outcome:-not-run}"
+          m1_status="${m1_status:-not-run}"
+          semantic_status="${semantic_status:-not-run}"
+          overall_status="${overall_status:-not-run}"
+
+          tsan_warning_logs=$(grep -l "WARNING: ThreadSanitizer:" tsan-logs/*.log 2>/dev/null || true)
+          tsan_warning_log_count=$(printf '%s\n' "$tsan_warning_logs" | grep -c . || true)
+          tsan_warning_lines=$(grep -h "WARNING: ThreadSanitizer:" tsan-logs/*.log 2>/dev/null | wc -l | tr -d ' ' || true)
+          data_race_lines=$(grep -h "WARNING: ThreadSanitizer: data race" tsan-logs/*.log 2>/dev/null | wc -l | tr -d ' ' || true)
+
+          {
+            echo "## TSan 5 targets (Clang, repository CMake)"
+            echo ""
+            echo "| record | result |"
+            echo "|---|---|"
+            echo "| 5-target build | ${build_outcome} |"
+            echo "| 5-target run | ${run_outcome} |"
+            echo "| run step decision | ${overall_status} |"
+            echo "| TSan warning logs | ${tsan_warning_log_count} |"
+            echo "| TSan warning lines | ${tsan_warning_lines} |"
+            echo "| TSan data race lines | ${data_race_lines} |"
+            echo "| ISR semantic | ${semantic_status} |"
+            echo "| M1 latency under TSan | ${m1_status} |"
+            echo ""
+            echo "Any TSan warning (WARNING: ThreadSanitizer:) fails the job."
+            echo "M1 over-contract is accepted only with rc=1, semantic PASS, and no TSan warning."
+            echo "The non-instrumented Windows M1 remains 29/30 and is not re-adjudicated here."
+          } | tee tsan-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload TSan 5-target logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tsan-5targets-logs
+          path: |
+            configure-tsan5.log
+            build-tsan5.log
+            tsan-logs/*.log
+            tsan-summary.md
+          if-no-files-found: warn

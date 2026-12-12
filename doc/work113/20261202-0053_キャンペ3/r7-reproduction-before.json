@@ -1,0 +1,79 @@
+{
+ "test_campaign3.py": {
+  "rc": 1,
+  "cases": 128,
+  "failures": 12,
+  "fails": [
+   "FAIL  H-2 --check leaves the existing tree byte-for-byte unchanged rc=0 ['work\\\\', 'app\\\\', 'work\\\\', 'app\\\\']",
+   "FAIL  H-2 --dry-run leaves the existing tree byte-for-byte unchanged rc=0 ['work\\\\', 'work\\\\', 'app\\\\', 'app\\\\']",
+   "FAIL  H-1 a source that cannot be read stops the publish could not publish the CSV as C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-sandbox\\h1\\srcfail\\rows",
+   "FAIL  H-1 a write failure stops the publish          could not publish the CSV as C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r | out=True closed=False",
+   "FAIL  H-1 a flush failure stops the publish          could not publish the CSV as C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r | out=True closed=False",
+   "FAIL  H-1 a fsync failure stops the publish          could not publish the CSV as C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r | out=True closed=False",
+   "FAIL  H-1 a KeyboardInterrupt during the copy is not hidden could not publish the CSV as C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-san",
+   "FAIL  H-1 a SystemExit during the copy is not hidden could not publish the CSV as C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-san",
+   "FAIL  H-1 a RuntimeError during the copy is not hidden could not publish the CSV as C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-san",
+   "FAIL  H-1 a rerun publishes after an earlier failed publish the output CSV appeared while the campaign was running: C:\\Users\\user\\AppData\\Local\\Temp\\c",
+   "FAIL  H-2 the read-only location check creates no file raised=the output path is not writable by this account: C:\\Users\\user\\AppData",
+   "FAIL  M-4 the header bounds the reservation attempts "
+  ]
+ },
+ "test_csv_and_judge.py": {
+  "rc": 1,
+  "cases": 54,
+  "failures": 2,
+  "fails": [
+   "FAIL  L-1 a row with an unknown cond is rejected           rc=3",
+   "FAIL  L-1 record_environment walks nested evidence directories "
+  ]
+ },
+ "test_verify_provenance.py": {
+  "rc": 1,
+  "cases": 91,
+  "failures": 26,
+  "fails": [
+   "FAIL  non-numeric S4 rejected                              rc=1 but no 'S4 is not a number' | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\nans4.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : device_settin",
+   "FAIL  M-1 a non-numeric S2_init is rejected                rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-text-S2_init.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : dev",
+   "FAIL  M-1 a non-numeric S2_noise is rejected               rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-text-S2_noise.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : de",
+   "FAIL  M-1 a non-numeric S1 is rejected                     rc=1 but no 'S1 is not a number' | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-text-S1.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : device_s",
+   "FAIL  M-1 a non-numeric wall_s is rejected                 rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-text-wall_s.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : devi",
+   "FAIL  M-1 a empty S2_init is rejected                      rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-empty-S2_init.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : de",
+   "FAIL  M-1 a negative S2_init is rejected                   rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-negative-S2_init.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha :",
+   "FAIL  M-1 a NaN S2_init is rejected                        rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-NaN-S2_init.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : devi",
+   "FAIL  M-1 a Inf S2_init is rejected                        rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-Inf-S2_init.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : devi",
+   "FAIL  M-1 a empty S2_noise is rejected                     rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-empty-S2_noise.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : d",
+   "FAIL  M-1 a negative S2_noise is rejected                  rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-negative-S2_noise.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha ",
+   "FAIL  M-1 a NaN S2_noise is rejected                       rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-NaN-S2_noise.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : dev",
+   "FAIL  M-1 a Inf S2_noise is rejected                       rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-Inf-S2_noise.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : dev",
+   "FAIL  M-1 a empty wall_s is rejected                       rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-empty-wall_s.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : dev",
+   "FAIL  M-1 a negative wall_s is rejected                    rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-negative-wall_s.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : ",
+   "FAIL  M-1 a NaN wall_s is rejected                         rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-NaN-wall_s.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : devic",
+   "FAIL  M-1 a Inf wall_s is rejected                         rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-Inf-wall_s.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : devic",
+   "FAIL  M-1 round='abc' is rejected                          rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-round-abc.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : device",
+   "FAIL  M-1 round='0' is rejected                            rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-round-0.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : device_s",
+   "FAIL  M-1 round='021' is rejected                          rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-round-021.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : device",
+   "FAIL  M-1 round='999' is rejected                          rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-round-999.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : device",
+   "FAIL  M-1 pos='abc' is rejected                            rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-pos-abc.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : device_s",
+   "FAIL  M-1 pos='-5' is rejected                             rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-pos-neg5.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : device_",
+   "FAIL  M-1 pos='5' is rejected                              rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-pos-5.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : device_set",
+   "FAIL  M-1 pos='03' is rejected                             rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-pos-03.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : device_se",
+   "FAIL  M-1 the audit's combined bad row is rejected         rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r8\\test-verify-sandbox\\m1-audit.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7 fixtures_sha : device_set"
+  ]
+ },
+ "test_job_object.py": {
+  "rc": 1,
+  "cases": 108,
+  "failures": 9,
+  "fails": [
+   "FAIL  M-2 a bool root pid is refused                             accepted",
+   "FAIL  M-2 a bool root creation time is refused                   accepted",
+   "FAIL  M-2 a bool known pid is refused                            accepted",
+   "FAIL  M-2 a bool known creation time is refused                  accepted",
+   "FAIL  M-2 a bool pid in the listing is refused                   ",
+   "FAIL  M-2 a bool creation time in the listing is refused         ",
+   "FAIL  M-5 a completed run with a close failure still returns its code rc=None raised=MeasurementError",
+   "FAIL  M-5 the close failure is reported once, as a warning       ",
+   "FAIL  L-2 a close failure during job construction reaches the sink SetInformationJobObject failed (forced for test) | sink=[]"
+  ]
+ }
+}

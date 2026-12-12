@@ -52,8 +52,12 @@ struct DiagSink;
 #include "core/ConvolverRuntimeCompatTypes.h"
 #include "DeferredDeletionQueue.h"
 #include "core/EpochDomain.h"
+#include "core/RetainedRetireLane.h"
+#include "core/LatencyDisplayNotifier.h"
+#include "core/OwnerLease.h"
 #include "DspNumericPolicy.h"
 #include "DftiHandle.h"
+#include "audioengine/AtomicAccess.h"
 
 class AudioEngine;
 namespace convo::isr { class RuntimeIntentCoordinator; }
@@ -549,6 +553,9 @@ public:
         int32_t irPeakLatencySamples = 0;
         int32_t totalLatencySamples = 0;
         bool hasParallelDryPath = false;
+        // ★ P0-7 (C-09): enqueue 失敗時に RetainedRetireLane が使う侵入型リンク。
+        //   公開中は常に nullptr（所有権は lane にだけ存在する）。
+        LatencySnapshot* laneNext = nullptr;
     };
 
     [[nodiscard]] LatencyBreakdown getLatencyBreakdown() const;
@@ -714,6 +721,14 @@ public:
         return convolverStateGeneration.isCurrentGeneration(generation);
     }
 
+    // ★ C-09 (2026-12-04): callback が owner の寿命をまたいで安全にアクセスするための lease。
+    //   callback はこの shared state を値で保持し、withOwner() の中だけで owner を触る。
+    //   破棄側はデストラクタ先頭の detach() で「以後の callback を no-op」にし、
+    //   「実行中の callback の完了」を待つ。JUCE WeakReference は使わない。
+    using OwnerLeasePtr = std::shared_ptr<convo::OwnerLease<ConvolverProcessor>>;
+
+    [[nodiscard]] OwnerLeasePtr ownerLease() const noexcept { return ownerLease_; }
+
 private:
     static std::atomic<int> latencyClampCounterStorage_;
     static std::atomic<int>& latencyClampCounter() noexcept;
@@ -767,11 +782,14 @@ private:
     //   （本体は src/tests/AudioEngineHarness/ConvolverStateRoundTripTests.cpp。production 影响なし）
     friend struct M02NonFiniteTestAccess;
     friend struct N1CrossfadeTestAccess;
+    // ★ C-08 (2026-12-04): StereoConvolver の部分構築破棄の所有権テスト用シーム。
+    //   init 成功後・descriptor 未コミット相当の状態を作り、destroyStereoConvolver が
+    //   IR 配列 / NUC エンジン / descriptor を二重解放もリークもせず破棄することを
+    //   実測する（本体は src/tests/AudioEngineConvolverOwnershipTests.cpp）。
+    friend struct C08StereoConvolverTestAccess;
 
     struct StereoConvolver;
 #include "convolver/ConvolverProcessor.LoaderThreadInline.h"
-
-#include "audioengine/AtomicAccess.h"
 
     struct IncrementalRebuildJob
     {
@@ -814,6 +832,33 @@ private:
     void updateLatencyCache() noexcept;
     void requestHostDisplayUpdate();
     void debugCheckAtomicLockFree() const;
+
+    // ★ P0-7 (C-09): cachedLatency の旧スナップショットを寿命安全に破棄する。
+    //   旧実装は exchange 直後に unique_ptr で delete していたため、Reader が
+    //   load 済みのポインタを逆参照する窓が残った（UAF）。
+    //   provider がある場合は deferred delete に載せ、Reader の退出（epoch）まで
+    //   解放しない。provider 不在（単一スレッド構成）のときだけ即時破棄する。
+    void retireLatencySnapshot(LatencySnapshot* snap) noexcept;
+    // ★ P0-7 残存課題: 保持中の snapshot の enqueue を再試行する（Non-RT）。
+    void flushRetainedLatencySnapshots() noexcept;
+
+    // ★ P0-7 (C-09): cachedLatency の Reader 用 guard。
+    //   index 2 は getLatencyBreakdown / shareConvolutionEngineFrom と同じ
+    //   「cache 安全判定」ドメイン。enterGlobalReader は provider 不在なら no-op。
+    struct LatencyReaderGuard
+    {
+        const ConvolverProcessor& cp;
+        explicit LatencyReaderGuard(const ConvolverProcessor& cp_) noexcept : cp(cp_)
+        {
+            cp.enterGlobalReader(2);
+        }
+        ~LatencyReaderGuard() noexcept
+        {
+            cp.exitGlobalReader(2);
+        }
+        LatencyReaderGuard(const LatencyReaderGuard&) = delete;
+        LatencyReaderGuard& operator=(const LatencyReaderGuard&) = delete;
+    };
     bool runIncrementalBuildStep(IncrementalRebuildJob& job);
     bool runIncrementalFinalizeStep(IncrementalRebuildJob& job);
 
@@ -967,6 +1012,17 @@ private:
                 return false;
             }
 
+            // ★ P0-1 (C-08): descriptor 未コミットのまま成功を返さない。
+            //   init の成功は「Audio Thread が FFT plan を使える」ことを意味する。
+            //   m_ready だけが立って plan が invalid という状態を作らない。
+            //   ここで false を返すと、IR は newIrL/newIrR の RAII が 1 回だけ解放し、
+            //   NUC は unique_ptr が破棄する。呼出し元は IR を所有しない（入口で移譲済み）。
+            if (!newNuc0->areFftDescriptorsCommitted() || !newNuc1->areFftDescriptorsCommitted())
+            {
+                DBG("Convolver: init failed - FFT descriptors not committed");
+                return false;
+            }
+
             // ============================================================
             // Phase 2: 全成功 — メンバーを一括更新（commit）
             //
@@ -1091,7 +1147,7 @@ private:
     //   実際の契約は次の 2 系統で成立している:
     //   - currency（古い結果の破棄）: convolverStateGeneration（要求開始で bump /
     //     finalize・commit 直前で isCurrentGeneration 判定）
-    //   - owner lifetime: forceCleanup() の stopThread + callAsync の WeakReference
+    //   - owner lifetime: ownerLease_ の detach + forceCleanup() の stopThread
     //   詳細は doc の作業報告（2026-11-08 loaderGeneration 調査）を参照。
     std::atomic<bool> isRebuilding { false };
     std::atomic<bool> irFinalized { false };
@@ -1141,8 +1197,49 @@ private:
     std::atomic<bool> uiDirectHeadActive { false };
 
     std::atomic<LatencySnapshot*> cachedLatency { new LatencySnapshot() };
-    std::atomic<bool> latencyChangePending { false };
-    int lastReportedLatency = -1;
+    // ★ P0-7 (C-09): 旧スナップショットの遅延解放（deferred delete）。
+    //   cachedLatency の Writer は Non-RT で直列、Reader は LatencyReaderGuard で
+    //   epoch に参加する。交換で外した旧ポインタは enqueueDeferredDeleteNonRt で
+    //   epoch 保護下に置き、Reader が退出するまで解放しない。
+    //   refreshLatency は IR ロード/rebuild ごとに呼ばれるため、内容が変わらない
+    //   ときは交換自体を行わない（不要な retire entry を積まない）。
+    //
+    // ★ P0-7 残存課題: enqueue が QueueFull / Shutdown で false を返した場合、
+    //   所有権は呼出し側に残る。旧実装は戻り値を無視してポインタを失った。
+    //   失敗したポインタはこのレーンが保持し、次の retire 時に再試行する。
+    //   dtor では Reader 停止済みの契約の下で解放する（Engine 寿命に依存しない）。
+    convo::RetainedRetireLane<LatencySnapshot> latencyRetireLane_;
+    // ★ P0-7 残存課題: coalescing の読出しと exchange を直列化する。
+    //   並行し得る Writer（updateLatencyCache / shareConvolutionEngineFrom）が
+    //   同じフラグを取る。Non-RT のみ。dtor は全スレッド停止済みの終端契約なので
+    //   取らない（他スレッドが生存したままの破棄は既存契約違反）。
+    std::atomic<bool> latencyCacheWriterBusy_ { false };
+    struct LatencyCacheWriterGuard
+    {
+        std::atomic<bool>& busy;
+        explicit LatencyCacheWriterGuard (std::atomic<bool>& b) noexcept : busy (b)
+        {
+            while (convo::exchangeAtomic (busy, true, std::memory_order_acquire))
+            {
+            }
+        }
+        ~LatencyCacheWriterGuard() noexcept
+        {
+            convo::publishAtomic (busy, false, std::memory_order_release);
+        }
+        LatencyCacheWriterGuard (const LatencyCacheWriterGuard&) = delete;
+        LatencyCacheWriterGuard& operator= (const LatencyCacheWriterGuard&) = delete;
+    };
+
+    // ★ P0-7 残存課題: UI 通知の lost update を防ぐ状態機械（seq_cst handshake）。
+    // ★ C-09 追加残存課題: owner の寿命は WeakReference ではなく明示的な
+    //   owner lease（shared state + detach）で守る。callback は owner を保持せず、
+    //   shared state だけを保持する。detach は実行中 callback の終了を待つ。
+    std::shared_ptr<convo::LatencyUiState<ConvolverProcessor>> latencyUiState_
+        { std::make_shared<convo::LatencyUiState<ConvolverProcessor>>() };
+    // ★ C-09: WeakReference の代わりに使う owner lease。callback は owner ではなく
+    //   この shared state を保持する。dtor 先頭の detach() が callback を静止させる。
+    OwnerLeasePtr ownerLease_ { std::make_shared<convo::OwnerLease<ConvolverProcessor>>() };
     int lastReportedClampCount_ = 0;
     int lastReportedOversizedCount_ = 0;   // ★ M-04 (G-3) reporter ヒステリシス
     int lastReportedNonFiniteCount_ = 0;   // ★ M-02 (C-1) reporter ヒステリシス（M-04 と同一方式）
@@ -1554,7 +1651,11 @@ public: // Added for AudioEngine access
     // GenerationManager: IR ロードタスクの世代管理（陳腐化チェック用）
     GenerationManager convolverStateGeneration;
 
-    JUCE_DECLARE_WEAK_REFERENCEABLE(ConvolverProcessor)
+    // ★ C-09 (2026-12-04): JUCE_DECLARE_WEAK_REFERENCEABLE を削除した。
+    //   juce::WeakReference はスレッドセーフではなく、get() と clear() が別スレッドで
+    //   並行すると data race / UAF になる。callback の owner アクセスは
+    //   ownerLease_（core/OwnerLease.h）へ一本化した。ConvolverProcessor を指す
+    //   juce::WeakReference を使うコードは存在しない（ScopedEpochReaderStructuralTests が検査する）。
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ConvolverProcessor)
 
 };

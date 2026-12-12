@@ -1,0 +1,14 @@
+[PASS] T1-v1-verified (exit=0)
+[PASS] T2-v4-verified (exit=0)
+[PASS] T3-v4-unverified (exit=1)
+[PASS] T4-v4-transition-violations (exit=1)
+[PASS] T5-v4-pending-retire (exit=1)
+[PASS] T5b-v4-late-callback-contradiction (exit=1)
+[PASS] T6-v4-missing-transition-violations (exit=1)
+[PASS] T7-unknown-schema (exit=1)
+[PASS] T8-v4-missing-verified (exit=1)
+[PASS] R1-single-schema-pass (exit=0)
+[PASS] R2-single-schema-message (exit=1)
+ALL CASES PASSED
+
+--- stderr ---

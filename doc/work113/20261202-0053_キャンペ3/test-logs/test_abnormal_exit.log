@@ -1,0 +1,32 @@
+# command: C:\Python315\python.exe test_abnormal_exit.py
+# cwd: C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3
+# started: 2026-12-02 14:36:50
+# elapsed: 5.8 s
+# exit code: 0
+# ---- output ----
+==============================================================================
+PASS  judge-only runs on a judgeable CSV                       rc=0
+PASS  judge-only reports VERDICT: PASS                         VERDICT: PASS
+PASS  judge-only printed no traceback                          
+PASS  judge-only stops cleanly when the campaign CSV is missing rc=2
+PASS  judge-only stops cleanly when the measurement binary is missing rc=2
+PASS  judge-only stops cleanly when the reference CSV is missing rc=2
+PASS  judge-only stops when a fixture no longer matches        rc=2
+PASS  a run that stalls on the second measurement stops        rc=2
+PASS  the stall is reported as a timeout                       
+PASS  no finished CSV is produced                              
+PASS  no .tmp is left behind                                   
+PASS  the first measured row is preserved                      1 row(s)
+PASS  the preserved file is not the finished CSV name          
+PASS  a write failure propagates instead of being swallowed    OSError
+PASS  a write failure leaves no .tmp                           
+PASS  a write failure leaves no finished CSV                   
+PASS  the rows written before the failure are preserved        1 row(s)
+PASS  an unexpected exception propagates                       ValueError
+PASS  an unexpected exception leaves no .tmp                   
+PASS  an unexpected exception preserves a .incomplete          
+PASS  a stale .tmp is kept aside                               kept=True
+PASS  a stale .tmp does not block the new CSV                  rc=0
+PASS  no .tmp remains after publishing                         
+==============================================================================
+23 case(s), 0 failure(s)

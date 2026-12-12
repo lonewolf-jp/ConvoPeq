@@ -1,0 +1,47 @@
+{
+ "report": "report.md",
+ "report_sha256": "be97c446606986ab1a73de7c52b679d2eb7404777c1346de2ab9333b43593786",
+ "report_bytes": 22260,
+ "corrected_files": {
+  "r8-reaudit-response.md": {
+   "bytes": 37426,
+   "sha256": "3d9aedd7114d768081a1adde09c8c25ea6bfc5ab2374421e2c9a8a700c547549"
+  },
+  "environment.json": {
+   "bytes": 11578,
+   "sha256": "fcc8449ce0126daae1e3546ee793a3f7cd9028647f7c8e6bf333e6a59e4e383f"
+  },
+  "phase-a-state-after-correction.json": {
+   "bytes": 2408,
+   "sha256": "4a7cf32538878ac0d10f2b115a61d02b18d5b8aa5694b637c049091407861998"
+  },
+  "r8-test-run-20261202.log": {
+   "bytes": 1767,
+   "sha256": "15be10ad699c73fcc29a1d3cc32de669a905fce534b4110523ac8ea38515b062"
+  }
+ },
+ "implementation_changed": false,
+ "tests_changed": false,
+ "phase_a": "approved by owner on 2026-12-02 (13 enumerated B-14..B-17 items treated as the full set)",
+ "phase_b": "not started",
+ "pushed": false,
+ "merged": false,
+ "gitignore_finding": ".gitignore line 38 is '*.log', which is the structural reason the suite logs were never tracked",
+ "commits": {
+  "correction": "cd7e2537"
+ },
+ "note": "this report's own commit hash is deliberately not embedded, to avoid a permanently stale self-reference",
+ "phase_a_approval": {
+  "decided_at": "2026-12-02",
+  "by": "owner",
+  "statement": "B-14〜B-17 は既に修正・確認済みの 13 項目で全量とみなし、Phase A を承認する",
+  "original_text_found": false,
+  "search_paths": [
+   "local repo + full history",
+   "E:/opencode_data/archives (40 tar)",
+   "Dropbox",
+   "GitHub issues+PRs+review comments+code search"
+  ],
+  "note": "approval rests on the owner's determination, not on a recovered document; the search record stays"
+ }
+}

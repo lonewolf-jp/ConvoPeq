@@ -106,7 +106,14 @@ $c4ForbiddenAudioEngineOps = Count-RegexMatches -Files $files -Pattern '\bAudioE
 # ISR Bridge 正規関数を除外（commitOrRollbackProbe, publishIdleWorldOnly, retirePublishedDSP）
 # ★ P0-A (2026-11-30): publishIdleWorldForDeferredNonRt は deferred rebuild 待ちのときだけ
 #   tryPublishIdleWorldFireAndForget で idle World を出す正規の ISR Bridge 経路である。
-$c4IsrBridgeOps = Count-RegexMatches -Files $files -Pattern '\bAudioEngine::(?:commitOrRollbackProbe|publishIdleWorldOnly|retirePublishedDSP|publishIdleWorldForDeferredNonRt)\s*\('
+# ★ 2026-12-10: C09S-7 Healthy Snapshot の 2 API だけを名前で追加する。
+#   publishHealthySnapshot は HealthySnapshotWorker（専用 NonRT スレッド）から
+#   learnerSnapshotMutex_ の内側で呼ばれる learner snapshot の書き込みであり、
+#   RuntimePublishWorld の publication authority（commit/retire）ではない。
+#   publishInvalidSnapshotOnShutdown は shutdown 時に同じ mutex の下で invalid を
+#   書くだけで、world を publish しない。legacy operation の包括許可はしない
+#   （正規表現は完全名の列挙のまま）。
+$c4IsrBridgeOps = Count-RegexMatches -Files $files -Pattern '\bAudioEngine::(?:commitOrRollbackProbe|publishIdleWorldOnly|retirePublishedDSP|publishIdleWorldForDeferredNonRt|publishHealthySnapshot|publishInvalidSnapshotOnShutdown)\s*\('
 $c4ForbiddenAudioEngineOps = [Math]::Max(0, $c4ForbiddenAudioEngineOps - $c4IsrBridgeOps)
 $c4Status = if ($c4LegacyCommit -eq 0 -and $c4LegacyExecute -eq 0 -and $c4LegacyCommitNewDsp -eq 0 -and $c4CommitAuthority -ge 1 -and $c4BridgeRetire -ge 1 -and $c4ForbiddenAudioEngineOps -eq 0) { 'pass' } else { 'fail' }
 $c4Evidence = "legacyPrepareCommit=$c4LegacyCommit legacyExecuteCommit=$c4LegacyExecute legacyCommitNewDSP=$c4LegacyCommitNewDsp commitAuthorityPath=$c4CommitAuthority bridgeRetire=$c4BridgeRetire forbiddenAudioEngineOps=$c4ForbiddenAudioEngineOps"

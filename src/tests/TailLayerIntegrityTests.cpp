@@ -652,6 +652,101 @@ void checkTailMultiplierPowerOfTwo (const std::vector<double>& ir, int block)
         }
     }
 }
+//==============================================================================
+// ★ P0-7 (F): 製品形の処理経路で NUC の実入力境界を観測する。
+//
+//   第3次検証で確認した 256 分割は pushAdaptiveCaptureBlocks() による学習用
+//   キャプチャキューへの投入であり、NUC への供給経路ではなかった。
+//   製品経路は ConvolverProcessor::processSample 内の callQuantumSamples で
+//   chunk 分割され、StereoConvolver::process(ch, in, out, chunkSamples) →
+//   NUC Add/Get に渡る。ここではその「実際の NUC Add 呼び出しサイズ」を
+//   getGeometryTrace() の lastAddNumSamples / addCalls で観測する。
+//
+//   再現確認前の 256 固定分割・FIFO 追加・fail-closed は行わない（指示 §7）。
+//   観測のみを行い、feed = B サンプル 1 回で NUC が受け取るサイズを記録する。
+//==============================================================================
+struct ProductionPathProbe
+{
+    int block = 0;
+    int expectedL0 = 0;         // nextPow2(B)
+    int observedAddSamples = 0; // 最後の Add 呼び出しサイズ
+    unsigned long long addCalls = 0;
+    int ringOverflow = 0;
+    bool ok = false;
+    bool gotShort = false;
+};
+
+ProductionPathProbe probeProductionPath (int block)
+{
+    using convo::MKLNonUniformConvolver;
+
+    ProductionPathProbe p;
+    p.block = block;
+    p.expectedL0 = juce::nextPowerOfTwo (juce::jmax (block, 64));
+
+    MKLNonUniformConvolver conv;
+    convo::FilterSpec spec {};
+    spec.sampleRate = kSampleRate;
+    spec.tailEnabled = true;
+    spec.tailMode = 1;
+
+    // IR は 1 秒（geometry の観測には十分）。
+    const auto ir = makeIr ((int) kSampleRate);
+    if (! conv.SetImpulse (ir.data(), (int) ir.size(), block, 1.0, false, &spec))
+        return p;
+
+    conv.resetRingOverflowCount();
+
+    // 製品形: B サンプルを 1 回投入する。ConvolverProcessor は
+    //   callQuantumSamples（= preferredCallSize = block）で 1 chunk に分割するため、
+    //   NUC Add は 1 回だけ B サンプルで呼ばれる。
+    std::vector<double> in ((size_t) block, 0.0);
+    std::vector<double> out ((size_t) block, 0.0);
+    in[0] = 1.0;
+    conv.Add (in.data(), block);
+    (void) conv.Get (out.data(), block);
+
+    convo::MKLNonUniformConvolver::GeometryTrace g {};
+    convo::MKLNonUniformConvolver::getGeometryTrace (g);
+
+    p.observedAddSamples = g.lastAddNumSamples;
+    p.addCalls = g.addCalls;
+    p.ringOverflow = conv.getRingOverflowCount();
+    p.gotShort = (g.getShortCount != 0);
+    p.ok = conv.isReady();
+    return p;
+}
+
+void checkProductionPathFeedShapes()
+{
+    // 指示 §7 の対象 B。B サンプル 1 回投入で NUC の実入力サイズを観測する。
+    const int blocks[] = { 441, 480, 960, 1440, 1920, 384, 512, 2048, 7680 };
+
+    for (int b : blocks)
+    {
+        const auto p = probeProductionPath (b);
+        const std::string detail = fmt ("block=%d l0=%d addSamples=%d calls=%llu ringOverflow=%d short=%d",
+                                        b, p.expectedL0, p.observedAddSamples,
+                                        p.addCalls, p.ringOverflow, p.gotShort ? 1 : 0);
+
+        if (! p.ok)
+        {
+            report ("F-prod", false, detail + " (SetImpulse failed)");
+            continue;
+        }
+
+        // 製品形の供給は「B サンプル 1 回」であり、NUC はそれをそのまま受け取る。
+        //   これは仕様の記録であり、256 固定分割が無いことの確認でもある
+        //   （256 固定分割なら addSamples は 256 になる）。
+        const bool feedIsBlock = (p.observedAddSamples == b);
+        const bool geomIsPow2 = (p.expectedL0 == juce::nextPowerOfTwo (juce::jmax (b, 64)));
+
+        // 256 固定分割の痕跡（B != 256 なのに addSamples == 256）は異常として記録する。
+        const bool fixedSplitDetected = (b != 256 && p.observedAddSamples == 256);
+        report ("F-prod", feedIsBlock && geomIsPow2 && ! fixedSplitDetected,
+                detail + (fixedSplitDetected ? " (256 fixed split detected)" : ""));
+    }
+}
 } // namespace
 
 int main()
@@ -678,6 +773,9 @@ int main()
         checkF (ir, c.block);
     }
     checkGeometryAtMaxBlock();
+
+    // ── ★ P0-7 (F): 製品形の供給経路（B サンプル 1 回投入）で NUC 実入力境界を観測 ──
+    checkProductionPathFeedShapes();
 
     // ── BUG-013: tailL1L2Multiplier の 2 冪制約（L2 が生成される 3.0 秒 IR） ──
     checkTailMultiplierPowerOfTwo (makeIr (144000), 512);

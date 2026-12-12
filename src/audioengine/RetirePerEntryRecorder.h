@@ -346,16 +346,16 @@ private:
             // C3: writer の inflight 加算 → closed 読みは store-buffer リトマスであり、
             // acquire/release へ弱めると「writer が closed を見落とし、waiter が inflight==0 を見る」
             // 結果が許される。seq_cst を維持する（計画 §5.2）。
-            inflight.fetch_add (1, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            inflight.fetch_add (1, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 
             // 閉鎖は記録全体で 1 つのフラグ（spec 2.6 の recordingClosed）。
-            if (recordingClosed.load (std::memory_order_seq_cst))   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            if (recordingClosed.load (std::memory_order_seq_cst))   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
             {
                 convo::fetchSubAtomic (inflight, 1, std::memory_order_release);
                 return;
             }
 
-            const std::uint64_t genNow = generation.load (std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            const std::uint64_t genNow = generation.load (std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 
             if (tls.ring == kInvalidRing || tls.generation != genNow)
             {
@@ -382,10 +382,10 @@ private:
         void release (std::uint32_t ring, std::uint64_t gen,
                       const std::atomic<bool>& recordingClosed) noexcept
         {
-            inflight.fetch_add (1, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            inflight.fetch_add (1, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 
-            if (recordingClosed.load (std::memory_order_seq_cst)   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
-                || generation.load (std::memory_order_seq_cst) != gen   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            if (recordingClosed.load (std::memory_order_seq_cst)   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+                || generation.load (std::memory_order_seq_cst) != gen   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
                 || ring == kInvalidRing)
             {
                 convo::fetchSubAtomic (inflight, 1, std::memory_order_release);
@@ -398,13 +398,13 @@ private:
 
         [[nodiscard]] bool isIdle() const noexcept
         {
-            return inflight.load (std::memory_order_seq_cst) == 0;   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            return inflight.load (std::memory_order_seq_cst) == 0;   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
         }
 
         // 絶対期限まで待つ（全リングで 1 つの期限を共有する）。
         [[nodiscard]] bool waitIdleUntil (std::uint64_t deadlineNs) const noexcept
         {
-            while (inflight.load (std::memory_order_seq_cst) != 0)   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            while (inflight.load (std::memory_order_seq_cst) != 0)   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
             {
                 if (clockNowNs() >= deadlineNs)
                     return false;
@@ -701,7 +701,7 @@ inline RetirePerEntryRecorder* RetirePerEntryRecorder::instance() noexcept
 inline bool RetirePerEntryRecorder::enableAndReset() noexcept
 {
     // 1) 記録全体を閉じる（1 つのフラグ）。
-    recordingClosed_.store (true, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+    recordingClosed_.store (true, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 
     // 2) 全リングで 1 つの期限を共有する（spec 2.6: 全体で 50 ms）。
     const std::uint64_t deadline = RingSetOf<PerEntryRecord, kEntryRings, kEntryCapacity>::clockNowNs()
@@ -731,13 +731,13 @@ inline bool RetirePerEntryRecorder::enableAndReset() noexcept
 
     // 5) 再開は 1 つの境界で行う（リングごとに順番に開かない）。
     convo::publishAtomic (enabled_, true, std::memory_order_release);
-    recordingClosed_.store (false, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+    recordingClosed_.store (false, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
     return true;
 }
 
 inline void RetirePerEntryRecorder::closeForDump() noexcept
 {
-    recordingClosed_.store (true, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+    recordingClosed_.store (true, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 }
 
 inline void RetirePerEntryRecorder::recordEntry (const PerEntryRecord& r) noexcept

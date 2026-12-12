@@ -25,7 +25,7 @@ ProgressiveUpgradeThread::ProgressiveUpgradeThread(ConvolverProcessor& p,
                                                    CacheManager& cache,
                                                    ThreadAffinityManager* affinityMgr)
     : juce::Thread("ConvolverProgressiveUpgrade"),
-      processor(p),
+      ownerLease(p.ownerLease()),
       irFile(file),
             sampleRate(sr),
             currentFFTSize(currentFft),
@@ -59,8 +59,17 @@ void ProgressiveUpgradeThread::cancel()
 
 bool ProgressiveUpgradeThread::isGenerationValid() const
 {
-    return !convo::consumeAtomic(cancelled, std::memory_order_acquire)
-        && processor.isConvolverGenerationCurrent(taskGeneration);
+    if (convo::consumeAtomic(cancelled, std::memory_order_acquire))
+        return false;
+
+    // ★ C-09 (2026-12-04): owner へのアクセスは lease の中だけで行う。
+    //   detach 済みなら false（= 世代無効として停止）。
+    bool valid = false;
+    ownerLease->withOwner([this, &valid](ConvolverProcessor& p)
+    {
+        valid = p.isConvolverGenerationCurrent(taskGeneration);
+    });
+    return valid;
 }
 
 bool ProgressiveUpgradeThread::checkAndCancel()
@@ -112,11 +121,10 @@ bool ProgressiveUpgradeThread::upgradeStep(int nextFFTSize)
     auto prepared = cacheManager.loadPreparedState(stepKey, nextFFTSize, taskGeneration);
     if (!prepared)
     {
-        juce::WeakReference<ConvolverProcessor> weakOwner(&processor);
-        // cancelled へのローカル参照。convertToHighRes は同期的に実行されるため、
-        // upgradeStep のスタックフレーム生存期間内で完結する。
-        // cancel() が他スレッドから cancelled を true に設定すると、
-        // ラムダ内の cancelledRef がそれを観測し、早期復帰する。
+        // ★ C-09 (2026-12-04): owner は JUCE WeakReference ではなく lease で参照する。
+        //   convertToHighRes は同期的に実行されるため、lease のコピーはこのスタック
+        //   フレーム内でのみ使われる。detach 済みなら cancel（true）を返す。
+        auto lease = ownerLease;
         std::atomic<bool>& cancelledRef = cancelled;
         const uint64_t expectedGeneration = taskGeneration;
 
@@ -126,15 +134,19 @@ bool ProgressiveUpgradeThread::upgradeStep(int nextFFTSize)
                                                   nextFFTSize,
                                                   taskGeneration,
                                                   stepKey,
-                                                  [weakOwner, &cancelledRef, expectedGeneration]()
+                                                  [lease, &cancelledRef, expectedGeneration]()
                                                   {
-                                                      auto* owner = weakOwner.get();
-                                                      if (owner == nullptr)
+                                                      if (juce::Thread::currentThreadShouldExit())
+                                                          return true;
+                                                      if (convo::consumeAtomic(cancelledRef, std::memory_order_acquire))
                                                           return true;
 
-                                                      return juce::Thread::currentThreadShouldExit()
-                                                          || convo::consumeAtomic(cancelledRef, std::memory_order_acquire)
-                                                          || !owner->isConvolverGenerationCurrent(expectedGeneration);
+                                                      bool stale = true; // detached も cancel 扱い
+                                                      lease->withOwner([&stale, expectedGeneration](ConvolverProcessor& owner)
+                                                      {
+                                                          stale = !owner.isConvolverGenerationCurrent(expectedGeneration);
+                                                      });
+                                                      return stale;
                                                   });
         }
         if (!prepared)
@@ -148,7 +160,14 @@ bool ProgressiveUpgradeThread::upgradeStep(int nextFFTSize)
         try
         {
             cacheManager.save(stepKey, nextFFTSize, *prepared);
-            cacheManager.evictLRU(processor.getMaxCacheEntries());
+            // ★ C-09: owner アクセスは lease の中だけで行う。
+            size_t maxEntries = 0;
+            const bool attached = ownerLease->withOwner([&maxEntries](ConvolverProcessor& p)
+            {
+                maxEntries = p.getMaxCacheEntries();
+            });
+            if (attached)
+                cacheManager.evictLRU(maxEntries);
         }
         catch (const std::bad_alloc&)
         {
@@ -194,20 +213,20 @@ bool ProgressiveUpgradeThread::upgradeStep(int nextFFTSize)
     const bool isFinalStep = (nextFFTSize >= targetFFTSize);
     if (isFinalStep)
     {
-        juce::WeakReference<ConvolverProcessor> weakProcessor(&processor);
+        // ★ C-09 (2026-12-04): owner lease。callback は owner ではなく lease を保持する。
+        auto lease = ownerLease;
         const uint64_t expectedGeneration = taskGeneration;
         auto* preparedRaw = prepared.release();
-        juce::MessageManager::callAsync([weakProcessor, expectedGeneration, preparedRaw]()
+        juce::MessageManager::callAsync([lease, expectedGeneration, preparedRaw]()
         {
             std::unique_ptr<PreparedIRState> prepared(preparedRaw);
-            auto* owner = weakProcessor.get();
-            if (owner == nullptr)
-                return;
+            lease->withOwner([&prepared, expectedGeneration](ConvolverProcessor& owner)
+            {
+                if (!owner.isConvolverGenerationCurrent(expectedGeneration))
+                    return;
 
-            if (!owner->isConvolverGenerationCurrent(expectedGeneration))
-                return;
-
-            owner->applyComputedIR(std::move(prepared));
+                owner.applyComputedIR(std::move(prepared));
+            });
         });
     }
 

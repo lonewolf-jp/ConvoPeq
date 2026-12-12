@@ -1,0 +1,17 @@
+=== build p2 summary ===
+log bytes: 74798602
+PHASE1_EXIT=0
+PHASE2_EXIT=0
+FAILED: 0
+fatal error: 0
+error C: 0
+warning C: 89
+--- tail ---
+[801/808] Linking CXX executable Release\AudioEngineHarness.exe
+[802/808] Building CXX object CMakeFiles\PolyphaseGainFidelityTests.dir\Release\JUCE\modules\juce_gui_basics\juce_gui_basics.cpp.obj
+[803/808] Linking CXX executable Release\PolyphaseGainFidelityTests.exe
+[804/808] Building CXX object CMakeFiles\PolyphaseGainMetrics.dir\Release\JUCE\modules\juce_graphics\juce_graphics_Harfbuzz.cpp.obj
+[805/808] Building CXX object CMakeFiles\PolyphaseGainMetrics.dir\Release\JUCE\modules\juce_graphics\juce_graphics.cpp.obj
+[806/808] Building CXX object CMakeFiles\PolyphaseGainMetrics.dir\Release\JUCE\modules\juce_gui_basics\juce_gui_basics.cpp.obj
+[807/808] Linking CXX executable Release\PolyphaseGainMetrics.exe
+PHASE2_EXIT=0

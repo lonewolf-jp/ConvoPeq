@@ -6,6 +6,8 @@
 
 #include <JuceHeader.h>
 
+#include "core/OwnerLease.h"
+
 class ConvolverProcessor;
 class IRConverter;
 class CacheManager;
@@ -36,7 +38,10 @@ private:
     bool checkAndCancel();
     bool upgradeStep(int nextFFTSize);
 
-    ConvolverProcessor& processor;
+    // ★ C-09 (2026-12-04): owner は WeakReference ではなく lease で参照する。
+    //   upgrade thread の owner アクセスはすべて withOwner() の中で行い、
+    //   ConvolverProcessor のデストラクタは detach() で実行中のアクセスを待つ。
+    std::shared_ptr<convo::OwnerLease<ConvolverProcessor>> ownerLease;
     juce::File irFile;
     double sampleRate = 0.0;
     int currentFFTSize = 0;

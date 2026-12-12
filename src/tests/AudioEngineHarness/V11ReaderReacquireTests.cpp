@@ -17,10 +17,13 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 #include "core/EpochDomain.h"
 #include "core/RCUReader.h"
@@ -193,36 +196,745 @@ bool checkV11ForeignReacquireRefused()
     return true;
 }
 
-struct V11ConcResult
-{
-    long long reads      = 0;
-    long long detections = 0;
-    long long enterFail  = 0;
-    long long reclaims   = 0;
-};
-
+// ★ PR #310 Task 4 (2026-12-12): magic は atomic。旧実装は素の uint64_t を
+//   reader が読み、deleter が同じフィールドへ書いていたため、テスト自身に
+//   data race（C++ の UB）があった。deleter は release、reader は acquire。
+//   seq は生成後に読み書きしないため持たない。
 struct V11Payload
 {
-    uint64_t magic = kV11ValidMagic;
-    uint64_t seq   = 0;
+    std::atomic<uint64_t> magic{kV11ValidMagic};
 };
 
 void v11PayloadDeleter(void* p) noexcept
 {
     if (p != nullptr)
-        static_cast<V11Payload*>(p)->magic = kV11FreedMagic;
+        static_cast<V11Payload*>(p)->magic.store(kV11FreedMagic, std::memory_order_release);
 }
 
-// registeredBeforeClose == false models the pre-fix / unprotected reader (it can never
-// obtain a slot, so nothing pins the epoch); true exercises the re-acquire path.
-V11ConcResult v11RunConcurrency(bool registeredBeforeClose, long long iterations)
+// 有限時間の待機。固定 sleep ではなく条件成立を待ち、上限で false を返す。
+bool v11WaitFor(const std::atomic<bool>& flag, int timeoutMs = 3000)
+{
+    const auto deadline = std::chrono::steady_clock::now()
+                        + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (flag.load(std::memory_order_acquire))
+            return true;
+        std::this_thread::yield();
+    }
+    return flag.load(std::memory_order_acquire);
+}
+
+// 全 allocation を所有する台帳。物理 free は quarantine の drain 完了後だけ行う。
+class V11Ledger
+{
+public:
+    V11Payload* make()
+    {
+        auto* p = new V11Payload();
+        items_.push_back(p);
+        ++allocations_;
+        return p;
+    }
+
+    [[nodiscard]] std::size_t allocations() const noexcept { return allocations_; }
+    [[nodiscard]] std::size_t live() const noexcept { return items_.size(); }
+    [[nodiscard]] std::size_t freed() const noexcept { return freed_; }
+
+    // ちょうど 1 回ずつ delete する。返り値はこの呼出しで解放した数。
+    std::size_t freeAll() noexcept
+    {
+        std::size_t deleted = 0;
+        for (auto* p : items_)
+        {
+            delete p;
+            ++freed_;
+            ++deleted;
+        }
+        items_.clear();
+        return deleted;
+    }
+
+    // quarantine に entry が残ったまま物理 free すると deleter が UAF する。
+    // drain を確認できない場合だけ、意図的に leak して所有権を放棄する。
+    void abandon() noexcept { releaseOnDestruct_ = false; }
+
+    ~V11Ledger()
+    {
+        if (releaseOnDestruct_)
+            freeAll();
+    }
+
+private:
+    std::vector<V11Payload*> items_;
+    std::size_t allocations_ = 0;
+    std::size_t freed_ = 0;
+    bool releaseOnDestruct_ = true;
+};
+
+// 早期 return でも「join 済みの reader → quarantine drain → 物理 free」の順を守る。
+struct V11QuarantineCleanup
+{
+    convo::isr::RetireQuarantineStore& store;
+    V11Ledger& ledger;
+    bool done = false;
+
+    ~V11QuarantineCleanup()
+    {
+        if (done)
+            return;
+        store.drainAllUnsafe(convo::RetireDomainId::Unknown);
+        const std::size_t remaining = store.residentCount();
+        if (remaining != 0)
+        {
+            ledger.abandon();
+            std::fprintf(stderr,
+                         "  v11 cleanup: quarantine still holds %zu entries; allocations are not freed\n",
+                         remaining);
+            return;
+        }
+        const std::size_t before = ledger.freed();
+        ledger.freeAll();
+        const std::size_t deleted = ledger.freed() - before;
+        if (deleted != 0)
+            std::fprintf(stderr,
+                         "  v11 cleanup: freed %zu allocations after an early return\n",
+                         deleted);
+    }
+};
+
+struct V11WaveResult
+{
+    bool ok = false;
+    bool readerEntered = false;
+    bool readerSawRetired = false;
+    bool writerRetired = false;
+    bool reclaimedWhileProtected = false;
+    bool reclaimedAfterRelease = false;
+    bool handshakeTimeout = false;
+    long long detections = 0;
+    long long validMarkers = 0;
+    long long enterFail = 0;
+    long long reclaims = 0;
+};
+
+// 陽性ウェーブ: 保護の無い reader が P を取得した後、writer が P を retire/reclaim し、
+//   reader が FREED marker を観測する。物理 delete はしない（論理 marker のみ）。
+V11WaveResult v11RunPositiveWave(convo::EpochDomain& domain,
+                                 convo::isr::RetireQuarantineStore& store,
+                                 V11Ledger& ledger)
+{
+    V11WaveResult r;
+
+    // 保護の無い reader: 登録を閉じてから起動する（guard は必ず失敗する）。
+    domain.closeReaderRegistration();
+
+    auto* first = ledger.make();
+    std::atomic<V11Payload*> world{first};
+
+    std::atomic<V11Payload*> probe{nullptr};
+    std::atomic<bool> probeReady{false};
+    std::atomic<bool> writerDone{false};
+    std::atomic<bool> handshakeTimeout{false};
+
+    std::thread reader([&]
+    {
+        convo::RCUReader rcu(domain);
+        {
+            // 登録は閉じているため enter は失敗する。これが「保護なし」の証明である。
+            convo::RCUReaderGuard g(rcu);
+            if (!g.rootEnterSucceeded())
+                ++r.enterFail;
+        }
+
+        V11Payload* p = world.load(std::memory_order_acquire);
+        probe.store(p, std::memory_order_release);
+        probeReady.store(true, std::memory_order_release);
+
+        if (!v11WaitFor(writerDone))
+        {
+            handshakeTimeout.store(true, std::memory_order_release);
+            return;
+        }
+
+        if (p != nullptr)
+        {
+            const uint64_t m1 = p->magic.load(std::memory_order_acquire);
+            std::this_thread::yield();
+            const uint64_t m2 = p->magic.load(std::memory_order_acquire);
+            if (m1 != kV11ValidMagic || m2 != kV11ValidMagic)
+                ++r.detections;
+            else
+                ++r.validMarkers;
+        }
+    });
+
+    if (!v11WaitFor(probeReady))
+        handshakeTimeout.store(true, std::memory_order_release);
+    V11Payload* const retired = probe.load(std::memory_order_acquire);
+    r.readerEntered = (retired != nullptr);
+    r.readerSawRetired = (retired == first);
+
+    auto* second = ledger.make();
+    world.store(second, std::memory_order_release);
+
+    if (retired != nullptr)
+    {
+        const uint64_t retireEpoch = domain.currentEpoch();
+        if (store.quarantine(retired, v11PayloadDeleter, retireEpoch,
+                             DeletionEntryType::Generic, "v11-positive"))
+        {
+            r.writerRetired = true;
+        }
+        domain.publishEpoch();
+        const std::size_t before = store.residentCount();
+        store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
+                    convo::RetireDomainId::Unknown);
+        const std::size_t after = store.residentCount();
+        r.reclaims = static_cast<long long>(before - after);
+    }
+
+    writerDone.store(true, std::memory_order_release);
+    reader.join();
+    r.handshakeTimeout = handshakeTimeout.load(std::memory_order_acquire);
+    world.store(nullptr, std::memory_order_release);
+
+    r.ok = r.readerEntered && r.writerRetired && r.readerSawRetired
+        && r.detections >= 1 && r.reclaims >= 1 && r.enterFail >= 1
+        && !r.handshakeTimeout;
+    return r;
+}
+
+// 陰性ウェーブ: reader が guard を保持している間は reclaim されず、VALID を観測する。
+//   reader の退出後に同じ drain で reclaim される。
+V11WaveResult v11RunNegativeWave(convo::EpochDomain& domain,
+                                 convo::isr::RetireQuarantineStore& store,
+                                 V11Ledger& ledger)
+{
+    V11WaveResult r;
+
+    auto* first = ledger.make();
+    std::atomic<V11Payload*> world{first};
+
+    std::atomic<V11Payload*> probe{nullptr};
+    std::atomic<bool> probeReady{false};
+    std::atomic<bool> drained{false};
+    std::atomic<bool> readDone{false};
+    std::atomic<bool> allowExit{false};
+    std::atomic<bool> handshakeTimeout{false};
+
+    std::thread reader([&]
+    {
+        convo::RCUReader rcu(domain);
+        {
+            convo::RCUReaderGuard g(rcu);
+            if (!g.rootEnterSucceeded())
+            {
+                ++r.enterFail;
+                probeReady.store(true, std::memory_order_release);
+                readDone.store(true, std::memory_order_release);
+                return;
+            }
+
+            V11Payload* p = world.load(std::memory_order_acquire);
+            probe.store(p, std::memory_order_release);
+            probeReady.store(true, std::memory_order_release);
+
+            if (!v11WaitFor(drained))
+            {
+                handshakeTimeout.store(true, std::memory_order_release);
+                readDone.store(true, std::memory_order_release);
+                return;
+            }
+
+            if (p != nullptr)
+            {
+                const uint64_t m1 = p->magic.load(std::memory_order_acquire);
+                std::this_thread::yield();
+                const uint64_t m2 = p->magic.load(std::memory_order_acquire);
+                if (m1 != kV11ValidMagic || m2 != kV11ValidMagic)
+                    ++r.detections;
+                else
+                    ++r.validMarkers;
+            }
+            readDone.store(true, std::memory_order_release);
+            if (!v11WaitFor(allowExit))
+                handshakeTimeout.store(true, std::memory_order_release);
+        }
+    });
+
+    if (!v11WaitFor(probeReady))
+        handshakeTimeout.store(true, std::memory_order_release);
+    V11Payload* const retired = probe.load(std::memory_order_acquire);
+    r.readerEntered = (retired != nullptr);
+    r.readerSawRetired = (retired == first);
+
+    auto* second = ledger.make();
+    world.store(second, std::memory_order_release);
+
+    if (retired != nullptr)
+    {
+        const uint64_t retireEpoch = domain.currentEpoch();
+        if (store.quarantine(retired, v11PayloadDeleter, retireEpoch,
+                             DeletionEntryType::Generic, "v11-negative"))
+        {
+            r.writerRetired = true;
+        }
+        domain.publishEpoch();
+        const std::size_t before = store.residentCount();
+        store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
+                    convo::RetireDomainId::Unknown);
+        const std::size_t after = store.residentCount();
+        r.reclaimedWhileProtected = (after < before);
+    }
+
+    drained.store(true, std::memory_order_release);
+    if (!v11WaitFor(readDone))
+        handshakeTimeout.store(true, std::memory_order_release);
+    allowExit.store(true, std::memory_order_release);
+    reader.join();
+    r.handshakeTimeout = handshakeTimeout.load(std::memory_order_acquire);
+
+    // guard 解放後は同じ drain で回収できる。
+    const std::size_t before2 = store.residentCount();
+    store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
+                convo::RetireDomainId::Unknown);
+    const std::size_t after2 = store.residentCount();
+    r.reclaimedAfterRelease = (after2 < before2);
+
+    if (retired != nullptr)
+        r.reclaims = static_cast<long long>(before2 - after2);
+
+    world.store(nullptr, std::memory_order_release);
+
+    r.ok = r.readerEntered && r.writerRetired && r.readerSawRetired
+        && !r.reclaimedWhileProtected && r.reclaimedAfterRelease
+        && r.detections == 0 && r.validMarkers >= 1 && r.enterFail == 0
+        && !r.handshakeTimeout;
+    return r;
+}
+
+// v11_7/v11_8: 保護の無い reader は reclaim を観測し、保護された reader は観測しない。
+//   順序は handshake で固定する（確率・yield 頼みにしない）。
+bool checkV11Concurrency()
 {
     convo::EpochDomain domain(convo::RetireDomainId::Unknown);
     convo::isr::RetireQuarantineStore store;
-    std::atomic<V11Payload*> world{nullptr};
+    V11Ledger ledger;
+    V11QuarantineCleanup cleanup{store, ledger};
 
-    std::atomic<bool>      start{false};
-    std::atomic<bool>      readerReady{false};
+    // ★ 順序: 保護された reader（negative）を先に実行する。登録を閉じるのは
+    //   positive の役割であり、閉じた後に新しい reader の slot は取得できない。
+    const V11WaveResult negative = v11RunNegativeWave(domain, store, ledger);
+    const V11WaveResult positive = v11RunPositiveWave(domain, store, ledger);
+
+    // 残留 entry を全て回収してから、ledger の各 allocation をちょうど 1 回 delete する。
+    store.drainAllUnsafe(convo::RetireDomainId::Unknown);
+    const std::size_t remaining = store.residentCount();
+    const std::size_t allocations = ledger.allocations();
+    std::size_t freed = 0;
+    if (remaining == 0)
+    {
+        freed = ledger.freeAll();
+        cleanup.done = true;
+    }
+    else
+    {
+        ledger.abandon();
+    }
+
+    if (!positive.ok)
+    {
+        std::printf("  v11_7: positive wave failed"
+                    " (entered=%d retired=%d sawRetired=%d detections=%lld"
+                    " reclaims=%lld enterFail=%lld timeout=%d"
+                    " allocations=%zu freed=%zu quarantine=%zu)\n",
+                    positive.readerEntered ? 1 : 0,
+                    positive.writerRetired ? 1 : 0,
+                    positive.readerSawRetired ? 1 : 0,
+                    positive.detections, positive.reclaims, positive.enterFail,
+                    positive.handshakeTimeout ? 1 : 0,
+                    allocations, freed, remaining);
+        return false;
+    }
+    if (!negative.ok)
+    {
+        std::printf("  v11_8: negative wave failed"
+                    " (entered=%d retired=%d sawRetired=%d detections=%lld"
+                    " valid=%lld reclaimedWhileProtected=%d reclaimedAfterRelease=%d"
+                    " enterFail=%lld timeout=%d allocations=%zu freed=%zu quarantine=%zu)\n",
+                    negative.readerEntered ? 1 : 0,
+                    negative.writerRetired ? 1 : 0,
+                    negative.readerSawRetired ? 1 : 0,
+                    negative.detections, negative.validMarkers,
+                    negative.reclaimedWhileProtected ? 1 : 0,
+                    negative.reclaimedAfterRelease ? 1 : 0,
+                    negative.enterFail, negative.handshakeTimeout ? 1 : 0,
+                    allocations, freed, remaining);
+        return false;
+    }
+
+    if (remaining != 0)
+    {
+        std::printf("  v11_7/v11_8: quarantine still holds %zu entries\n", remaining);
+        return false;
+    }
+    if (freed != allocations || ledger.live() != 0)
+    {
+        std::printf("  v11_7/v11_8: allocation mismatch (allocations=%zu freed=%zu live=%zu)\n",
+                    allocations, freed, ledger.live());
+        return false;
+    }
+
+    std::printf("  v11_7/v11_8: positive detections=%lld reclaims=%lld,"
+                " protected detections=%lld reclaims=%lld,"
+                " allocations=%zu freed=%zu\n",
+                positive.detections, positive.reclaims,
+                negative.detections, negative.reclaims,
+                allocations, freed);
+    return true;
+}
+
+//------------------------------------------------------------------------------
+// v11_13: close 後の同一 reader / 同一 owner thread による再取得と、その guard を
+//   保持したままの並行 reclaim を、決定的な handshake で検証する。
+//------------------------------------------------------------------------------
+struct V11ReacquireResult
+{
+    bool ok = false;
+    bool initialEnterOk = false;
+    bool reacquireOk = false;
+    bool readerHasP = false;
+    bool writerClosed = false;
+    bool writerRetired = false;
+    bool reclaimedWhileProtected = false;
+    bool reclaimedAfterRelease = false;
+    bool validMarker = false;
+    bool detection = false;
+    bool markerFreedAfterRelease = false;
+    bool identity = false;
+    bool handshakeTimeout = false;
+    long long reclaims = 0;
+    std::size_t allocations = 0;
+    std::size_t freed = 0;
+    std::size_t quarantineResident = 0;
+};
+
+V11ReacquireResult v11RunReacquireAfterClose(
+    int timeoutMs = 3000, bool dropCloseSignal = false,
+    bool dropFirstRelease = false)
+{
+    convo::EpochDomain domain(convo::RetireDomainId::Unknown);
+    convo::isr::RetireQuarantineStore store;
+    V11Ledger ledger;
+    V11QuarantineCleanup cleanup{store, ledger};
+
+    V11ReacquireResult r;
+    std::atomic<bool> firstReleased{false};
+    std::atomic<bool> closeDone{false};
+    std::atomic<bool> reacquireHeld{false};
+    std::atomic<bool> probeReady{false};
+    std::atomic<bool> drained{false};
+    std::atomic<bool> readDone{false};
+    std::atomic<bool> allowExit{false};
+    std::atomic<bool> handshakeTimeout{false};
+    std::atomic<V11Payload*> probe{nullptr};
+
+    V11Payload* const first = ledger.make();
+    std::atomic<V11Payload*> world{first};
+
+    std::thread reader([&]
+    {
+        convo::RCUReader rcu(domain);
+
+        // 1〜4: RCUReader を作り、最初の guard で slot を登録して解放する。
+        {
+            convo::RCUReaderGuard g(rcu);
+            if (!g.rootEnterSucceeded())
+            {
+                firstReleased.store(true, std::memory_order_release);
+                readDone.store(true, std::memory_order_release);
+                return;
+            }
+            r.initialEnterOk = true;
+        }
+
+        if (dropFirstRelease)
+        {
+            // timeout 経路の検証: firstReleased を立てず、main の wait を
+            // 実際にタイムアウトさせる。main の allowExit で終了する。
+            if (!v11WaitFor(allowExit, timeoutMs))
+                handshakeTimeout.store(true, std::memory_order_release);
+            readDone.store(true, std::memory_order_release);
+            return;
+        }
+
+        firstReleased.store(true, std::memory_order_release);
+
+        // 5: writer が closeReaderRegistration() を終えるまで待つ。
+        if (!v11WaitFor(closeDone, timeoutMs))
+        {
+            handshakeTimeout.store(true, std::memory_order_release);
+            readDone.store(true, std::memory_order_release);
+            return;
+        }
+
+        // 6〜8: 同じ reader・同じ owner thread で 2 回目の guard を取得する。
+        {
+            convo::RCUReaderGuard g(rcu);
+            if (!g.rootEnterSucceeded())
+            {
+                r.reacquireOk = false;
+                reacquireHeld.store(true, std::memory_order_release);
+                readDone.store(true, std::memory_order_release);
+                return;
+            }
+            r.reacquireOk = true;
+            reacquireHeld.store(true, std::memory_order_release);
+
+            V11Payload* p = world.load(std::memory_order_acquire);
+            probe.store(p, std::memory_order_release);
+            r.readerHasP = (p != nullptr);
+            probeReady.store(true, std::memory_order_release);
+
+            // 9〜10: writer の quarantine + publish + drain を待つ。
+            if (!v11WaitFor(drained, timeoutMs))
+            {
+                handshakeTimeout.store(true, std::memory_order_release);
+                readDone.store(true, std::memory_order_release);
+                return;
+            }
+
+            if (p != nullptr)
+            {
+                const uint64_t m1 = p->magic.load(std::memory_order_acquire);
+                std::this_thread::yield();
+                const uint64_t m2 = p->magic.load(std::memory_order_acquire);
+                r.validMarker = (m1 == kV11ValidMagic && m2 == kV11ValidMagic);
+                r.detection = (m1 != kV11ValidMagic || m2 != kV11ValidMagic);
+            }
+            readDone.store(true, std::memory_order_release);
+
+            // 11: writer が guard 解放を観測するまで保持する。
+            if (!v11WaitFor(allowExit, timeoutMs))
+                handshakeTimeout.store(true, std::memory_order_release);
+        }
+    });
+
+    // A-2: firstReleased の wait が成功したときだけ initialEnterOk を読む。
+    const bool firstReleasedOk = v11WaitFor(firstReleased, timeoutMs);
+    if (!firstReleasedOk)
+        handshakeTimeout.store(true, std::memory_order_release);
+
+    bool initialEnterOk = false;
+    if (firstReleasedOk)
+        initialEnterOk = r.initialEnterOk;
+
+    // 5: 最初の guard 解放後に close する。firstReleased を観測できない場合は
+    // close の前提が崩れているため、close せずに reader の待機だけ解除する。
+    if (initialEnterOk)
+        domain.closeReaderRegistration();
+
+    // A-4: dropCloseSignal のときだけ closeDone を立てず、reader の close wait を
+    // 実際にタイムアウトさせる。それ以外は必ず解除する。
+    if (!initialEnterOk || !dropCloseSignal)
+        closeDone.store(true, std::memory_order_release);
+
+    // A-3: reacquireHeld の wait が成功したときだけ reacquireOk を読む。
+    bool reacquireOk = false;
+    if (initialEnterOk)
+    {
+        r.writerClosed = true;
+        const bool reacquireHeldOk = v11WaitFor(reacquireHeld, timeoutMs);
+        if (!reacquireHeldOk)
+            handshakeTimeout.store(true, std::memory_order_release);
+        if (reacquireHeldOk)
+            reacquireOk = r.reacquireOk;
+
+        if (reacquireOk)
+        {
+            const bool probeReadyOk = v11WaitFor(probeReady, timeoutMs);
+            if (!probeReadyOk)
+                handshakeTimeout.store(true, std::memory_order_release);
+
+            if (probeReadyOk)
+            {
+                V11Payload* const retired = probe.load(std::memory_order_acquire);
+                if (retired != nullptr)
+                {
+                    // 8〜10: guard 保持中に quarantine + publish + drain。
+                    const uint64_t retireEpoch = domain.currentEpoch();
+                    if (store.quarantine(retired, v11PayloadDeleter, retireEpoch,
+                                         DeletionEntryType::Generic,
+                                         "v11-close-reacquire"))
+                    {
+                        r.writerRetired = true;
+                    }
+                    domain.publishEpoch();
+                    const std::size_t before = store.residentCount();
+                    store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
+                                convo::RetireDomainId::Unknown);
+                    const std::size_t after = store.residentCount();
+                    r.reclaimedWhileProtected = (after < before);
+                }
+            }
+        }
+    }
+
+    // A-4: どの待機がタイムアウトしても reader を待機から解放し、join する。
+    drained.store(true, std::memory_order_release);
+    if (!v11WaitFor(readDone, timeoutMs))
+        handshakeTimeout.store(true, std::memory_order_release);
+    allowExit.store(true, std::memory_order_release);
+    reader.join();
+
+    // join 後は reader が書いた plain field を安全に読める。待機が成立しな
+    // かった場合は、main が観測した値（false）で集約する。
+    r.initialEnterOk = initialEnterOk;
+    r.reacquireOk = reacquireOk;
+    r.handshakeTimeout = handshakeTimeout.load(std::memory_order_acquire);
+
+    if (r.initialEnterOk && r.reacquireOk)
+    {
+        const std::size_t before2 = store.residentCount();
+        store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
+                    convo::RetireDomainId::Unknown);
+        const std::size_t after2 = store.residentCount();
+        r.reclaimedAfterRelease = (after2 < before2);
+        r.reclaims = static_cast<long long>(before2 - after2);
+
+        V11Payload* const retired = probe.load(std::memory_order_acquire);
+        if (retired != nullptr)
+            r.markerFreedAfterRelease =
+                (retired->magic.load(std::memory_order_acquire) == kV11FreedMagic);
+    }
+
+    r.identity = (probe.load(std::memory_order_acquire) == first);
+    world.store(nullptr, std::memory_order_release);
+
+    store.drainAllUnsafe(convo::RetireDomainId::Unknown);
+    r.quarantineResident = store.residentCount();
+    r.allocations = ledger.allocations();
+    if (r.quarantineResident == 0)
+    {
+        r.freed = ledger.freeAll();
+        cleanup.done = true;
+    }
+    else
+    {
+        ledger.abandon();
+        r.freed = ledger.freed();
+    }
+
+    r.ok = r.initialEnterOk && r.reacquireOk && r.readerHasP && r.writerClosed
+        && r.writerRetired && !r.reclaimedWhileProtected && r.reclaimedAfterRelease
+        && r.validMarker && !r.detection && r.markerFreedAfterRelease
+        && r.identity && !r.handshakeTimeout
+        && r.quarantineResident == 0 && r.freed == r.allocations
+        && ledger.live() == 0;
+    return r;
+}
+
+bool checkV11ReacquireAfterClose()
+{
+    const V11ReacquireResult r = v11RunReacquireAfterClose();
+    if (!r.ok)
+    {
+        std::printf("  v11_13: close/reacquire reclaim test failed"
+                    " (initialEnter=%d reacquire=%d hasP=%d closed=%d retired=%d"
+                    " reclaimedWhileProtected=%d reclaimedAfterRelease=%d valid=%d"
+                    " detection=%d markerFreed=%d identity=%d timeout=%d"
+                    " quarantine=%zu allocations=%zu freed=%zu)\n",
+                    r.initialEnterOk ? 1 : 0,
+                    r.reacquireOk ? 1 : 0,
+                    r.readerHasP ? 1 : 0,
+                    r.writerClosed ? 1 : 0,
+                    r.writerRetired ? 1 : 0,
+                    r.reclaimedWhileProtected ? 1 : 0,
+                    r.reclaimedAfterRelease ? 1 : 0,
+                    r.validMarker ? 1 : 0,
+                    r.detection ? 1 : 0,
+                    r.markerFreedAfterRelease ? 1 : 0,
+                    r.identity ? 1 : 0,
+                    r.handshakeTimeout ? 1 : 0,
+                    r.quarantineResident, r.allocations, r.freed);
+        return false;
+    }
+
+    std::printf("  v11_13: close/reacquire reclaim test: reacquire=ok,"
+                " protected reclaims=0, after-release reclaims=%lld,"
+                " allocations=%zu freed=%zu, quarantine=0\n",
+                r.reclaims, r.allocations, r.freed);
+    return true;
+}
+
+bool checkV11TimeoutCleanup()
+{
+    // A-4: 2 つの timeout 経路を実際に発生させる（100 ms）。
+    //   first: firstReleased の wait をタイムアウトさせる。
+    //   close: reader の closeDone wait をタイムアウトさせる。
+    const V11ReacquireResult first =
+        v11RunReacquireAfterClose(100, false, true);
+    const V11ReacquireResult close =
+        v11RunReacquireAfterClose(100, true, false);
+
+    const bool ok = ! first.ok && first.handshakeTimeout
+        && first.quarantineResident == 0
+        && first.freed == first.allocations
+        && ! close.ok && close.handshakeTimeout
+        && close.quarantineResident == 0
+        && close.freed == close.allocations;
+
+    if (! ok)
+    {
+        std::printf("  v11_15: timeout cleanup failed"
+                    " (first: ok=%d timeout=%d alloc=%zu free=%zu q=%zu;"
+                    " close: ok=%d timeout=%d alloc=%zu free=%zu q=%zu)\n",
+                    first.ok ? 1 : 0, first.handshakeTimeout ? 1 : 0,
+                    first.allocations, first.freed, first.quarantineResident,
+                    close.ok ? 1 : 0, close.handshakeTimeout ? 1 : 0,
+                    close.allocations, close.freed, close.quarantineResident);
+        return false;
+    }
+
+    std::printf("  v11_15: timeout cleanup: firstRelease timeout=%d, close timeout=%d,"
+                " allocations=%zu freed=%zu, quarantine=0\n",
+                first.handshakeTimeout ? 1 : 0,
+                close.handshakeTimeout ? 1 : 0,
+                first.allocations + close.allocations,
+                first.freed + close.freed);
+    return true;
+}
+
+//------------------------------------------------------------------------------
+// v11_14: 従来の反復ストレステスト。決定的 wave とは目的が異なるため、
+//   同じ 50,000 回・同じ合格条件（unprotected detections > 0、
+//   protected detections == 0、protected enterFail == 0、reclaims > 0）を維持する。
+//   magic は atomic 化し、payload は ledger で最後に物理解放する。
+//------------------------------------------------------------------------------
+struct V11StressResult
+{
+    long long reads = 0;
+    long long detections = 0;
+    long long enterFail = 0;
+    long long reclaims = 0;
+    bool handshakeTimeout = false;
+    std::size_t allocations = 0;
+    std::size_t freed = 0;
+    std::size_t quarantineResident = 0;
+};
+
+V11StressResult v11RunStress(bool registeredBeforeClose, long long iterations)
+{
+    convo::EpochDomain domain(convo::RetireDomainId::Unknown);
+    convo::isr::RetireQuarantineStore store;
+    V11Ledger ledger;
+    V11QuarantineCleanup cleanup{store, ledger};
+
+    std::atomic<V11Payload*> world{nullptr};
+    std::atomic<bool> start{false};
+    std::atomic<bool> readerReady{false};
+    std::atomic<bool> handshakeTimeout{false};
     std::atomic<long long> reads{0};
     std::atomic<long long> detections{0};
     std::atomic<long long> enterFail{0};
@@ -237,14 +949,17 @@ V11ConcResult v11RunConcurrency(bool registeredBeforeClose, long long iterations
 
         if (registeredBeforeClose)
         {
-            { convo::RCUReaderGuard g(rcu);
-              if (!g.rootEnterSucceeded())
-                  enterFail.fetch_add(1, std::memory_order_relaxed); }
+            convo::RCUReaderGuard g(rcu);
+            if (!g.rootEnterSucceeded())
+                enterFail.fetch_add(1, std::memory_order_relaxed);
         }
 
         readerReady.store(true, std::memory_order_release);
-        while (!start.load(std::memory_order_acquire))
-            std::this_thread::yield();
+        if (!v11WaitFor(start))
+        {
+            handshakeTimeout.store(true, std::memory_order_release);
+            return;
+        }
 
         for (long long i = 0; i < iterations; ++i)
         {
@@ -256,38 +971,41 @@ V11ConcResult v11RunConcurrency(bool registeredBeforeClose, long long iterations
             if (p != nullptr)
             {
                 reads.fetch_add(1, std::memory_order_relaxed);
-                const uint64_t m1 = p->magic;
+                const uint64_t m1 = p->magic.load(std::memory_order_acquire);
                 std::this_thread::yield();     // widen the read window
-                const uint64_t m2 = p->magic;
+                const uint64_t m2 = p->magic.load(std::memory_order_acquire);
                 if (m1 != kV11ValidMagic || m2 != kV11ValidMagic)
                     detections.fetch_add(1, std::memory_order_relaxed);
             }
         }
     });
 
-    while (!readerReady.load(std::memory_order_acquire))
-        std::this_thread::yield();
+    if (!v11WaitFor(readerReady))
+        handshakeTimeout.store(true, std::memory_order_release);
 
     if (registeredBeforeClose)
         domain.closeReaderRegistration();
 
-    world.store(new V11Payload{kV11ValidMagic, 0}, std::memory_order_release);
+    world.store(ledger.make(), std::memory_order_release);
     start.store(true, std::memory_order_release);
 
     for (long long i = 0; i < iterations; ++i)
     {
-        V11Payload* np = new V11Payload{kV11ValidMagic, static_cast<uint64_t>(i) + 1};
+        V11Payload* np = ledger.make();
         V11Payload* old = world.exchange(np, std::memory_order_acq_rel);
 
         const uint64_t retireEpoch = domain.currentEpoch();
         if (old != nullptr)
+        {
             store.quarantine(old, v11PayloadDeleter, retireEpoch,
-                             DeletionEntryType::Generic, "v11-harness-conc");
+                             DeletionEntryType::Generic, "v11-harness-stress");
+        }
 
         domain.publishEpoch();
 
         const std::size_t residentBefore = store.residentCount();
-        store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder, convo::RetireDomainId::Unknown);
+        store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
+                    convo::RetireDomainId::Unknown);
         const std::size_t residentAfter = store.residentCount();
         if (residentAfter < residentBefore)
             reclaims.fetch_add(static_cast<long long>(residentBefore - residentAfter),
@@ -296,38 +1014,72 @@ V11ConcResult v11RunConcurrency(bool registeredBeforeClose, long long iterations
 
     reader.join();
 
-    V11ConcResult r;
-    r.reads      = reads.load();
+    store.drainAllUnsafe(convo::RetireDomainId::Unknown);
+
+    V11StressResult r;
+    r.reads = reads.load();
     r.detections = detections.load();
-    r.enterFail  = enterFail.load();
-    r.reclaims   = reclaims.load();
+    r.enterFail = enterFail.load();
+    r.reclaims = reclaims.load();
+    r.handshakeTimeout = handshakeTimeout.load();
+    r.quarantineResident = store.residentCount();
+    r.allocations = ledger.allocations();
+    if (r.quarantineResident == 0)
+    {
+        r.freed = ledger.freeAll();
+        cleanup.done = true;
+    }
+    else
+    {
+        ledger.abandon();
+        r.freed = ledger.freed();
+    }
     return r;
 }
 
-// v11_7/v11_8: under real thread contention the unprotected reader is caught reading a
-// reclaimed object, and the re-acquiring reader never is.
-bool checkV11Concurrency()
+bool checkV11StressConcurrency()
 {
-    constexpr long long kIters = 50000;
+    constexpr long long kIters = 50000;   // 従来の反復数から変更しない
 
-    const V11ConcResult unprotected = v11RunConcurrency(false, kIters);
+    const V11StressResult unprotected = v11RunStress(false, kIters);
     if (unprotected.detections <= 0)
     {
-        std::printf("  v11_7: detector did not fire on the unprotected path (reads=%lld)\n",
-                    unprotected.reads);
+        std::printf("  v11_14: detector did not fire on the unprotected path"
+                    " (reads=%lld timeout=%d)\n",
+                    unprotected.reads, unprotected.handshakeTimeout ? 1 : 0);
         return false;
     }
 
-    const V11ConcResult protectedRun = v11RunConcurrency(true, kIters);
-    if (protectedRun.detections != 0 || protectedRun.enterFail != 0 || protectedRun.reclaims <= 0)
+    const V11StressResult protectedRun = v11RunStress(true, kIters);
+    if (protectedRun.detections != 0 || protectedRun.enterFail != 0
+        || protectedRun.reclaims <= 0 || protectedRun.handshakeTimeout)
     {
-        std::printf("  v11_8: protected path detections=%lld enterFail=%lld reclaims=%lld\n",
-                    protectedRun.detections, protectedRun.enterFail, protectedRun.reclaims);
+        std::printf("  v11_14: protected path failed"
+                    " (detections=%lld enterFail=%lld reclaims=%lld timeout=%d)\n",
+                    protectedRun.detections, protectedRun.enterFail,
+                    protectedRun.reclaims, protectedRun.handshakeTimeout ? 1 : 0);
         return false;
     }
 
-    std::printf("  v11_7/v11_8: unprotected detections=%lld, protected detections=0 (reads=%lld)\n",
-                unprotected.detections, protectedRun.reads);
+    if (unprotected.quarantineResident != 0 || unprotected.freed != unprotected.allocations
+        || protectedRun.quarantineResident != 0
+        || protectedRun.freed != protectedRun.allocations)
+    {
+        std::printf("  v11_14: allocation cleanup mismatch"
+                    " (unprotected %zu/%zu q=%zu, protected %zu/%zu q=%zu)\n",
+                    unprotected.freed, unprotected.allocations,
+                    unprotected.quarantineResident,
+                    protectedRun.freed, protectedRun.allocations,
+                    protectedRun.quarantineResident);
+        return false;
+    }
+
+    std::printf("  v11_14: stress 50k: unprotected detections=%lld,"
+                " protected detections=0, protected reclaims=%lld,"
+                " allocations=%zu freed=%zu\n",
+                unprotected.detections, protectedRun.reclaims,
+                unprotected.allocations + protectedRun.allocations,
+                unprotected.freed + protectedRun.freed);
     return true;
 }
 
@@ -576,6 +1328,21 @@ int runV11ReaderReacquireTests()
     if (!checkV11CapacityRefusalRecovers())
     {
         std::fprintf(stderr, "FAIL: checkV11CapacityRefusalRecovers\n");
+        ok = false;
+    }
+    if (!checkV11ReacquireAfterClose())
+    {
+        std::fprintf(stderr, "FAIL: checkV11ReacquireAfterClose\n");
+        ok = false;
+    }
+    if (!checkV11StressConcurrency())
+    {
+        std::fprintf(stderr, "FAIL: checkV11StressConcurrency\n");
+        ok = false;
+    }
+    if (!checkV11TimeoutCleanup())
+    {
+        std::fprintf(stderr, "FAIL: checkV11TimeoutCleanup\n");
         ok = false;
     }
 

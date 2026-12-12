@@ -242,14 +242,14 @@ constexpr Expected kExpected[10] = {
     using convo::WarmupRetryAction;
     using Action = WarmupRetryAction::Value;
 
-    // --- T-CRα-2: normative default {10,80,2} + max = 3（recovery K=4 と別ドメイン・別値） ---
+    // --- T-CRα-2: normative default {10,80,2} + max = 3（obligation-level K=5 と別ドメイン・別値） ---
     {
         constexpr RetryBackoffPolicy p = convo::kDefaultWarmupRetryBackoff;
         CHECK(p.initialDelayMs == 10, "T-CRα-2: default initialDelayMs must be 10");
         CHECK(p.maxDelayMs == 80, "T-CRα-2: default maxDelayMs must be 80");
         CHECK(p.multiplier == 2, "T-CRα-2: default multiplier must be 2");
         CHECK(convo::kMaxWarmupConsecutiveRetries == 3,
-              "T-CRα-2: Site 3 warmup retry bound must be 3 (deliberately distinct from recovery K=4)");
+              "T-CRα-2: Site 3 warmup retry bound must be 3 (deliberately distinct from obligation-level K=5 and Builder-local 4)");
     }
 
     // --- T-CRα-1: retryBackoffDelayMs table + saturation ---

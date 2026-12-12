@@ -50,7 +50,8 @@ uint64_t AudioEngine::advanceRetireEpoch() noexcept
 [[nodiscard]] convo::isr::RuntimeIntentCoordinator::PublishDecisionSnapshot AudioEngine::makePublishDecisionSnapshot(
     const RuntimePublishWorld* newWorld,
     const convo::isr::DSPHandle& newHandle,
-    const convo::isr::DSPHandle& oldHandle) noexcept
+    const convo::isr::DSPHandle& oldHandle,
+    bool idleMirror) noexcept
 {
     // ★ R-13 (reader memory safety): this producer helper is reached from the Message
     //   thread, the RebuildThread and CoordinatorLoop workers. Register a reader before
@@ -63,6 +64,7 @@ uint64_t AudioEngine::advanceRetireEpoch() noexcept
     convo::isr::RuntimeIntentCoordinator::PublishDecisionSnapshot snapshot;
     snapshot.newHandle = newHandle;
     snapshot.oldHandle = oldHandle;
+    snapshot.idleMirror = idleMirror;
 
     if (newWorld == nullptr || oldHandle.isNull())
     {

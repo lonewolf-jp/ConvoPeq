@@ -52,7 +52,20 @@ Write-Host "[INFO] Strict runtime evidence mode: launching $exe"
 #   環境では live 証跡が書かれないため、その場合だけ従来の exporter 単体モードへ落とす。
 #   live を試すこと自体は「実測を増やす」方向であり、fixture を実測扱いにはしない。
 $exporterOnlyNeeded = $true
-$process = Start-Process -FilePath $exe -ArgumentList "--verify-runtime-evidence-live --cli-run --cli-exit-ms 3000" -PassThru -WindowStyle Hidden
+# ★ 段階2: live 起動で IR を 1 回だけロードし、実 publish を起こして closure_graph を実測にする。
+#   `--cli-ir` の相対パスはアプリの current_path() 基準で解決され（MainWindow.cpp）、
+#   ClosureGraphWalker の出力先も current_path()/evidence/closure_graph.json である
+#   （ISRClosureGraphWalker.cpp）。collector が見る evidence と同じ場所に落とすため、
+#   起動時の作業ディレクトリを repo ルートに固定する。IR は 1 ファイル・1 回のみ
+#   （reload 系の引数は渡さない）。
+$irRelativePath = "sampledata/impulse.wav"
+$irAbsolutePath = Join-Path $repoRoot $irRelativePath
+if (-not (Test-Path -LiteralPath $irAbsolutePath)) {
+    throw "IR file for live runtime evidence was not found: $irAbsolutePath"
+}
+
+$liveArguments = "--verify-runtime-evidence-live --cli-run --cli-exit-ms 3000 --cli-ir $irRelativePath"
+$process = Start-Process -FilePath $exe -ArgumentList $liveArguments -WorkingDirectory $repoRoot -PassThru -WindowStyle Hidden
 try {
     Wait-Process -Id $process.Id -Timeout 90 -ErrorAction Stop
 }
@@ -69,7 +82,7 @@ else {
 }
 
 if ($exporterOnlyNeeded) {
-    $process = Start-Process -FilePath $exe -ArgumentList "--verify-runtime-evidence" -PassThru -WindowStyle Hidden
+    $process = Start-Process -FilePath $exe -ArgumentList "--verify-runtime-evidence" -WorkingDirectory $repoRoot -PassThru -WindowStyle Hidden
     try {
         Wait-Process -Id $process.Id -Timeout 20 -ErrorAction Stop
     }

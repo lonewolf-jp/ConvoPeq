@@ -110,13 +110,27 @@ Assert-AllowlistContract -Entries @($policy.requestRebuildDirectCall.requiredAdm
 Assert-AllowlistContract -Entries @($policy.requestRebuildDirectCall.requiredCollapseSafetyApplications) -Context 'requestRebuildDirectCall.requiredCollapseSafetyApplications' -RequiredFields @('pathRegex', 'lineRegex', 'owner', 'issue', 'rationale', 'expiry')
 Assert-AllowlistContract -Entries @($policy.suppressionAuthorityFunctions) -Context 'suppressionAuthorityFunctions' -RequiredFields @('pathRegex', 'functionNameContains', 'domain', 'owner', 'issue', 'rationale', 'expiry')
 Assert-AllowlistContract -Entries @($policy.suppressionDomainTags) -Context 'suppressionDomainTags' -RequiredFields @('pathRegex', 'lineRegex', 'domain', 'owner', 'issue', 'rationale', 'expiry')
-Assert-AllowlistContract -Entries @($policy.forbiddenExecutionSemanticExclusions) -Context 'forbiddenExecutionSemanticExclusions' -RequiredFields @('pathRegex', 'owner', 'issue', 'rationale', 'expiry')
+Assert-AllowlistContract -Entries @($policy.forbiddenExecutionSemanticExclusions) -Context 'forbiddenExecutionSemanticExclusions' -RequiredFields @('pathRegex', 'lineRegex', 'tokenRegex', 'owner', 'issue', 'rationale', 'expiry')
 Assert-RegexFields -Entries @($policy.requestRebuildDirectCall.allowlist) -Context 'requestRebuildDirectCall.allowlist' -Fields @('pathRegex', 'lineRegex')
 Assert-RegexFields -Entries @($policy.requestRebuildDirectCall.requiredAdmissionGateApplications) -Context 'requestRebuildDirectCall.requiredAdmissionGateApplications' -Fields @('pathRegex', 'lineRegex')
 Assert-RegexFields -Entries @($policy.requestRebuildDirectCall.requiredCollapseSafetyApplications) -Context 'requestRebuildDirectCall.requiredCollapseSafetyApplications' -Fields @('pathRegex', 'lineRegex')
 Assert-RegexFields -Entries @($policy.suppressionAuthorityFunctions) -Context 'suppressionAuthorityFunctions' -Fields @('pathRegex')
 Assert-RegexFields -Entries @($policy.suppressionDomainTags) -Context 'suppressionDomainTags' -Fields @('pathRegex', 'lineRegex')
-Assert-RegexFields -Entries @($policy.forbiddenExecutionSemanticExclusions) -Context 'forbiddenExecutionSemanticExclusions' -Fields @('pathRegex', 'lineRegex')
+Assert-RegexFields -Entries @($policy.forbiddenExecutionSemanticExclusions) -Context 'forbiddenExecutionSemanticExclusions' -Fields @('pathRegex', 'lineRegex', 'tokenRegex')
+
+foreach ($entry in @($policy.forbiddenExecutionSemanticExclusions)) {
+    $tokenRegex = "$($entry.tokenRegex)"
+    $matchesAny = $false
+    foreach ($token in @($policy.forbiddenExecutionSemantics)) {
+        if ([System.Text.RegularExpressions.Regex]::IsMatch("$token", $tokenRegex)) {
+            $matchesAny = $true
+            break
+        }
+    }
+    if (-not $matchesAny) {
+        throw "forbiddenExecutionSemanticExclusions tokenRegex matches no forbiddenExecutionSemantics token: $tokenRegex"
+    }
+}
 
 foreach ($requiredPattern in @($policy.requestRebuildDirectCall.requiredAdmissionGatePatterns)) {
     Assert-RegexCompiles -Pattern "$requiredPattern" -Context 'requestRebuildDirectCall.requiredAdmissionGatePatterns[]'
@@ -322,28 +336,36 @@ if (-not [string]::IsNullOrWhiteSpace($forbiddenSemanticsRegex)) {
             $hits = Select-String -Path $f.FullName -Pattern $forbiddenSemanticsRegex -AllMatches -CaseSensitive -Encoding UTF8
             foreach ($h in $hits) {
                 $relativePath = Get-RelativePathCompat -BasePath $repoRoot -TargetPath $h.Path
+                $lineText = "$($h.Line)"
+                $tokenMatches = [System.Text.RegularExpressions.Regex]::Matches($lineText, $forbiddenSemanticsRegex)
 
-                $excluded = $false
-                foreach ($exclude in @($policy.forbiddenExecutionSemanticExclusions)) {
-                    $pathOk = [System.Text.RegularExpressions.Regex]::IsMatch($relativePath, "$($exclude.pathRegex)")
-                    $lineRegex = "$($exclude.lineRegex)"
-                    $lineOk = [string]::IsNullOrWhiteSpace($lineRegex) -or [System.Text.RegularExpressions.Regex]::IsMatch("$($h.Line)", $lineRegex)
-                    if ($pathOk -and $lineOk) {
-                        $excluded = $true
-                        break
+                foreach ($tokenMatch in $tokenMatches) {
+                    $token = $tokenMatch.Value
+                    $excluded = $false
+                    foreach ($exclude in @($policy.forbiddenExecutionSemanticExclusions)) {
+                        $pathOk = [System.Text.RegularExpressions.Regex]::IsMatch($relativePath, "$($exclude.pathRegex)")
+                        $lineRegex = "$($exclude.lineRegex)"
+                        $lineOk = [string]::IsNullOrWhiteSpace($lineRegex) -or [System.Text.RegularExpressions.Regex]::IsMatch($lineText, $lineRegex)
+                        $tokenRegex = "$($exclude.tokenRegex)"
+                        $tokenOk = -not [string]::IsNullOrWhiteSpace($tokenRegex) -and [System.Text.RegularExpressions.Regex]::IsMatch($token, $tokenRegex)
+                        if ($pathOk -and $lineOk -and $tokenOk) {
+                            $excluded = $true
+                            break
+                        }
                     }
-                }
 
-                if ($excluded) {
-                    continue
-                }
+                    if ($excluded) {
+                        continue
+                    }
 
-                $forbiddenSemanticViolations += [ordered]@{
-                    file    = $relativePath
-                    line    = $h.LineNumber
-                    snippet = "$($h.Line)".Trim()
-                    checkId = 'CI-ADMISSION-002'
-                    message = 'forbidden execution semantic token detected'
+                    $forbiddenSemanticViolations += [ordered]@{
+                        file    = $relativePath
+                        line    = $h.LineNumber
+                        token   = $token
+                        snippet = $lineText.Trim()
+                        checkId = 'CI-ADMISSION-002'
+                        message = "forbidden execution semantic token detected: $token"
+                    }
                 }
             }
         }

@@ -1,0 +1,199 @@
+Test project C:/VSC_Project/integ/ConvoPeq/build
+      Start  1: PublicationAdmissionTests
+ 1/94 Test  #1: PublicationAdmissionTests .................   Passed    0.14 sec
+      Start  2: D8_1_WrapperCacheTests
+ 2/94 Test  #2: D8_1_WrapperCacheTests ....................   Passed    0.13 sec
+      Start  3: CorruptSampleGuardTests
+ 3/94 Test  #3: CorruptSampleGuardTests ...................   Passed    0.14 sec
+      Start  4: SimplePeakLimiterKneeTests
+ 4/94 Test  #4: SimplePeakLimiterKneeTests ................   Passed    0.14 sec
+      Start  5: D8_2_B_2_Tests
+ 5/94 Test  #5: D8_2_B_2_Tests ............................   Passed    0.15 sec
+      Start  6: TerminalTelemetryContract
+ 6/94 Test  #6: TerminalTelemetryContract .................   Passed    0.14 sec
+      Start  7: RuntimeHealthMonitorTierTests
+ 7/94 Test  #7: RuntimeHealthMonitorTierTests .............   Passed    0.17 sec
+      Start  8: CpuFeatureCheck
+ 8/94 Test  #8: CpuFeatureCheck ...........................   Passed    0.14 sec
+      Start  9: CpuFeatureCheckStructural
+ 9/94 Test  #9: CpuFeatureCheckStructural .................   Passed    0.20 sec
+      Start 10: OverflowRateState
+10/94 Test #10: OverflowRateState .........................   Passed    0.15 sec
+      Start 11: OverflowRateIntegration
+11/94 Test #11: OverflowRateIntegration ...................   Passed    0.14 sec
+      Start 12: C09SaveStructural
+12/94 Test #12: C09SaveStructural .........................   Passed    0.11 sec
+      Start 13: C09S7RetryPathRegression
+13/94 Test #13: C09S7RetryPathRegression ..................   Passed    0.13 sec
+      Start 14: C09S7DiagnosticLog
+14/94 Test #14: C09S7DiagnosticLog ........................   Passed    0.17 sec
+      Start 15: C09S7PurePolicy
+15/94 Test #15: C09S7PurePolicy ...........................   Passed    0.13 sec
+      Start 16: C09S7Structural
+16/94 Test #16: C09S7Structural ...........................   Passed    0.17 sec
+      Start 17: C09S7ProducerContract
+17/94 Test #17: C09S7ProducerContract .....................   Passed    0.34 sec
+      Start 18: OwnerLease
+18/94 Test #18: OwnerLease ................................   Passed    0.77 sec
+      Start 19: SafeStateSwapper
+19/94 Test #19: SafeStateSwapper ..........................   Passed    0.15 sec
+      Start 20: DrainContract
+20/94 Test #20: DrainContract .............................   Passed    0.39 sec
+      Start 21: ISRSoakTests
+21/94 Test #21: ISRSoakTests ..............................   Passed    0.30 sec
+      Start 22: OwnerChannel
+22/94 Test #22: OwnerChannel ..............................   Passed    1.44 sec
+      Start 23: BuildErrorClassificationTests
+23/94 Test #23: BuildErrorClassificationTests .............   Passed    0.14 sec
+      Start 24: RetrySchedulerTests
+24/94 Test #24: RetrySchedulerTests .......................   Passed    0.65 sec
+      Start 25: DeferredDeletionQueueReclaimTests
+25/94 Test #25: DeferredDeletionQueueReclaimTests .........   Passed    3.15 sec
+      Start 26: DomainTagTests
+26/94 Test #26: DomainTagTests ............................   Passed    1.30 sec
+      Start 27: CoordinatorRetireAdvanceGateTests
+27/94 Test #27: CoordinatorRetireAdvanceGateTests .........   Passed    0.13 sec
+      Start 28: CoordinatorReaderContractTests
+28/94 Test #28: CoordinatorReaderContractTests ............   Passed    0.13 sec
+      Start 29: MpscBoundedRingTests
+29/94 Test #29: MpscBoundedRingTests ......................   Passed    0.14 sec
+      Start 30: SequenceArithmeticTests
+30/94 Test #30: SequenceArithmeticTests ...................   Passed    0.12 sec
+      Start 31: DSPHandleTableTests
+31/94 Test #31: DSPHandleTableTests .......................   Passed    0.12 sec
+      Start 32: GainStagingContractTests
+32/94 Test #32: GainStagingContractTests ..................   Passed    0.13 sec
+      Start 33: IRRuntimeContractTests
+33/94 Test #33: IRRuntimeContractTests ....................   Passed    0.12 sec
+      Start 34: EQProcessorMaxGainTests
+34/94 Test #34: EQProcessorMaxGainTests ...................   Passed    0.14 sec
+      Start 35: EQAnalysisUnitTests
+35/94 Test #35: EQAnalysisUnitTests .......................   Passed    0.14 sec
+      Start 36: FFTBackendTests
+36/94 Test #36: FFTBackendTests ...........................   Passed    0.23 sec
+      Start 37: TailLayerMultiplierTests
+37/94 Test #37: TailLayerMultiplierTests ..................   Passed    0.13 sec
+      Start 38: Fix55ContractTests
+38/94 Test #38: Fix55ContractTests ........................   Passed    0.13 sec
+      Start 39: ReaderTagTableTests
+39/94 Test #39: ReaderTagTableTests .......................   Passed    0.28 sec
+      Start 40: ReaderMeasureRegistryTests
+40/94 Test #40: ReaderMeasureRegistryTests ................   Passed    0.10 sec
+      Start 41: ReaderTagEntryTests
+41/94 Test #41: ReaderTagEntryTests .......................   Passed    0.14 sec
+      Start 42: PendingPublishPinRegistryTests
+42/94 Test #42: PendingPublishPinRegistryTests ............   Passed    0.57 sec
+      Start 43: EQBoundExcessBenchmark
+43/94 Test #43: EQBoundExcessBenchmark ....................   Passed    0.17 sec
+      Start 44: ISRRuntimeIdentityGenerators
+44/94 Test #44: ISRRuntimeIdentityGenerators ..............   Passed    0.13 sec
+      Start 45: RuntimePublicationCoordinatorRejects
+45/94 Test #45: RuntimePublicationCoordinatorRejects ......   Passed    0.16 sec
+      Start 46: ISRSemanticValidationRejects
+46/94 Test #46: ISRSemanticValidationRejects ..............   Passed    1.13 sec
+      Start 47: InvariantINV3INV5
+47/94 Test #47: InvariantINV3INV5 .........................   Passed    0.16 sec
+      Start 48: LoaderCurrencyContract
+48/94 Test #48: LoaderCurrencyContract ....................   Passed    0.13 sec
+      Start 49: AdmissionPackedState
+49/94 Test #49: AdmissionPackedState ......................   Passed    0.49 sec
+      Start 50: RetireGraceSemantics
+50/94 Test #50: RetireGraceSemantics ......................   Passed    0.13 sec
+      Start 51: ShutdownRetireIntentDrain
+51/94 Test #51: ShutdownRetireIntentDrain .................   Passed    0.13 sec
+      Start 52: StuckReaderFallbackDrain
+52/94 Test #52: StuckReaderFallbackDrain ..................   Passed    0.17 sec
+      Start 53: STG10ReaderQuarantine
+53/94 Test #53: STG10ReaderQuarantine .....................   Passed    0.14 sec
+      Start 54: ScopedEpochReader
+54/94 Test #54: ScopedEpochReader .........................   Passed    0.13 sec
+      Start 55: ScopedEpochReaderStructural
+55/94 Test #55: ScopedEpochReaderStructural ...............   Passed    0.14 sec
+      Start 56: STG11EQRetire
+56/94 Test #56: STG11EQRetire .............................   Passed    0.69 sec
+      Start 57: STG11D2SnapshotRetire
+57/94 Test #57: STG11D2SnapshotRetire .....................   Passed    0.20 sec
+      Start 58: NormalRetireDSPHandleCompare
+58/94 Test #58: NormalRetireDSPHandleCompare ..............   Passed    0.54 sec
+      Start 59: RuntimeSemanticSchemaValidation
+59/94 Test #59: RuntimeSemanticSchemaValidation ...........   Passed    0.16 sec
+      Start 60: ObservePathSingleSource
+60/94 Test #60: ObservePathSingleSource ...................   Passed    0.11 sec
+      Start 61: OverlapAuthoritySingular
+61/94 Test #61: OverlapAuthoritySingular ..................   Passed    0.09 sec
+      Start 62: ShadowCompareContract
+62/94 Test #62: ShadowCompareContract .....................   Passed    0.13 sec
+      Start 63: CrossfadeExecutorLocalContract
+63/94 Test #63: CrossfadeExecutorLocalContract ............   Passed    0.09 sec
+      Start 64: RuntimeWorldAuthorityProjectionContract
+64/94 Test #64: RuntimeWorldAuthorityProjectionContract ...   Passed    0.40 sec
+      Start 65: PartialPublicationReject
+65/94 Test #65: PartialPublicationReject ..................   Passed    0.12 sec
+      Start 66: RebuildAdmissionRegression
+66/94 Test #66: RebuildAdmissionRegression ................   Passed    0.11 sec
+      Start 67: HeadlessAudioPathVerification
+67/94 Test #67: HeadlessAudioPathVerification .............   Passed    6.22 sec
+      Start 68: BuildInputSemanticContract
+68/94 Test #68: BuildInputSemanticContract ................   Passed    0.12 sec
+      Start 69: PriorityIntegration
+69/94 Test #69: PriorityIntegration .......................   Passed    0.13 sec
+      Start 70: MTNUPCMeasurement
+70/94 Test #70: MTNUPCMeasurement .........................   Passed    3.71 sec
+      Start 71: TailLayerIntegrityTests
+71/94 Test #71: TailLayerIntegrityTests ...................   Passed    7.21 sec
+      Start 72: ISREvidenceExporterTests
+72/94 Test #72: ISREvidenceExporterTests ..................   Passed  157.00 sec
+      Start 73: AudioSegmentBufferTests
+73/94 Test #73: AudioSegmentBufferTests ...................   Passed    0.51 sec
+      Start 74: AllpassDesignerCmaesTests
+74/94 Test #74: AllpassDesignerCmaesTests .................   Passed    0.61 sec
+      Start 75: TailLayerPerfTests
+75/94 Test #75: TailLayerPerfTests ........................   Passed    5.27 sec
+      Start 76: CacheManagerHeaderValidationTests
+76/94 Test #76: CacheManagerHeaderValidationTests .........   Passed    0.61 sec
+      Start 77: AsioBlacklistSetupTests
+77/94 Test #77: AsioBlacklistSetupTests ...................   Passed    0.18 sec
+      Start 78: InputInspectionTests
+78/94 Test #78: InputInspectionTests ......................   Passed    0.32 sec
+      Start 79: LearnedStateMigrationTests
+79/94 Test #79: LearnedStateMigrationTests ................   Passed    0.21 sec
+      Start 80: PersistentCacheV3Phase0SRTests
+80/94 Test #80: PersistentCacheV3Phase0SRTests ............   Passed    0.41 sec
+      Start 81: PersistentCacheV3Phase0StateTests
+81/94 Test #81: PersistentCacheV3Phase0StateTests .........   Passed    0.13 sec
+      Start 82: PersistentCacheV3Phase0FailureTests
+82/94 Test #82: PersistentCacheV3Phase0FailureTests .......   Passed    1.20 sec
+      Start 83: PersistentCacheV3Phase2Tests
+83/94 Test #83: PersistentCacheV3Phase2Tests ..............   Passed    0.23 sec
+      Start 84: AudioEngineHarness
+84/94 Test #84: AudioEngineHarness ........................   Passed  133.30 sec
+      Start 85: C09S7Rollback
+85/94 Test #85: C09S7Rollback .............................   Passed   31.22 sec
+      Start 86: C09S7RollbackAux
+86/94 Test #86: C09S7RollbackAux ..........................   Passed    0.06 sec
+      Start 87: BulkParameterRestoreContract
+87/94 Test #87: BulkParameterRestoreContract ..............   Passed    1.54 sec
+      Start 88: RetireLatencyReport
+88/94 Test #88: RetireLatencyReport .......................   Passed    2.06 sec
+      Start 89: PayloadTierEvidence
+89/94 Test #89: PayloadTierEvidence .......................   Passed    0.24 sec
+      Start 90: PolyphaseGainFidelityTests
+90/94 Test #90: PolyphaseGainFidelityTests ................   Passed    0.83 sec
+      Start 91: PolyphaseGainMetrics
+91/94 Test #91: PolyphaseGainMetrics ......................   Passed    0.43 sec
+      Start 92: RetirePerEntryRecorderTests
+92/94 Test #92: RetirePerEntryRecorderTests ...............   Passed    1.32 sec
+      Start 93: RetirePerEntryPublishEpochTests
+93/94 Test #93: RetirePerEntryPublishEpochTests ...........   Passed    0.54 sec
+      Start 94: RtMeasureOverheadTests
+94/94 Test #94: RtMeasureOverheadTests ....................   Passed    0.14 sec
+
+100% tests passed out of 94
+
+Label Time Summary:
+auxiliary    =   0.06 sec*proc (1 test)
+c09s7        =   0.06 sec*proc (1 test)
+perf         =   5.27 sec*proc (1 test)
+
+Total Test time (real) = 375.64 sec
+CTEST_EXIT=0

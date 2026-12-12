@@ -1,0 +1,19 @@
+[PASS] T1-all-measured (exit=0)
+[PASS] T7-scenario-not-declared-but-measured (exit=0)
+[PASS] T10-shutdown-trace-v4 (exit=0)
+[PASS] T12-unknown-schema-measured (exit=0)
+[PASS] T2-mixed-run-id (exit=1)
+[PASS] T3-measured-claim-on-seed (exit=1)
+[PASS] T4-synthesized-claims-measured (exit=1)
+[PASS] T5-scenario-without-id (exit=1)
+[PASS] T6-scenario-artifact-not-measured (exit=1)
+[PASS] T8-undeclared-file (exit=1)
+[PASS] T9-empty-directory (exit=1)
+[PASS] T13-empty-run-id (exit=1)
+[PASS] T11a-all-measured (both exit=0)
+[PASS] T11b-seed-artifact (both exit=1)
+[PASS] T11c-placeholder-status (both exit=1)
+[PASS] T11d-missing-required-file (both exit=1)
+ALL CASES PASSED
+
+--- stderr ---

@@ -511,6 +511,11 @@ void MainWindow::runCommandLineAutomation(const juce::String& commandLine)
             juce::Logger::setCurrentLogger(cliFileLogger.get());
         }
         juce::Logger::writeToLog("[CLI] Log file: " + logFile.getFullPathName());
+
+        // ★ C09S-7 段階5 (2026-12-06): 観測ログは --cli-log-file 指定時だけ有効化する。
+        //   通常 GUI と、--cli-log-file を伴わない CLI 自動化では false のまま。
+        //   学習開始（後段の startLearning 経路）より前に確定させる。
+        audioEngine.setC09S7DiagnosticLogEnabled(true);
     }
 
     if (!hasAutomationFlags)

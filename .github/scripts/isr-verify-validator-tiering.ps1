@@ -154,8 +154,47 @@ function Resolve-ArtifactTimestampUtc {
         [Parameter(Mandatory = $true)][string]$ArtifactPath
     )
 
-    if ($null -ne $Artifact.generatedAtNs -and [long]$Artifact.generatedAtNs -gt 0) {
-        $generatedAtMs = [long][math]::Floor(([double]$Artifact.generatedAtNs) / 1000000.0)
+    # ★ Phase 3A (P1-A): generatedAtNs は Unix epoch ns に統一され、clockDomain を必須とする。
+    #   fail-closed: 型・欠落・未知 domain・範囲外はすべて例外にし、PASS 扱いにしない。
+    $names = @($Artifact.PSObject.Properties.Name)
+
+    if ($names -contains 'generatedAtNs') {
+        $raw = $Artifact.generatedAtNs
+        if ($null -eq $raw) {
+            throw "generatedAtNs is null: $ArtifactPath"
+        }
+        if ($raw -is [bool]) {
+            throw "generatedAtNs must be numeric, not boolean: $ArtifactPath"
+        }
+
+        $parsed = [long]0
+        if (-not [long]::TryParse([string]$raw, [System.Globalization.NumberStyles]::Integer,
+                                  [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsed)) {
+            throw "generatedAtNs is not an integer: $ArtifactPath (value=$raw)"
+        }
+        if ($parsed -le 0) {
+            throw "generatedAtNs must be positive: $ArtifactPath (value=$parsed)"
+        }
+
+        if (-not ($names -contains 'clockDomain')) {
+            throw "clockDomain is missing for generatedAtNs: $ArtifactPath"
+        }
+        $domain = $Artifact.clockDomain
+        if ($null -eq $domain -or -not ($domain -is [string])) {
+            throw "clockDomain must be a string: $ArtifactPath"
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$domain)) {
+            throw "clockDomain must not be empty: $ArtifactPath"
+        }
+        if ([string]$domain -cne 'unix-epoch-ns') {
+            throw "clockDomain is unknown: $ArtifactPath (value=$domain)"
+        }
+
+        $generatedAtMs = [long][math]::Floor(([double]$parsed) / 1000000.0)
+        # steady_clock 由来の値（起動からの経過）は 1970 年付近になる。妥当な epoch 範囲の下限で拒否する。
+        if ($generatedAtMs -lt 1577836800000) {
+            throw "generatedAtNs is outside the plausible Unix epoch range (steady clock?): $ArtifactPath (value=$parsed)"
+        }
         return ([DateTimeOffset]::FromUnixTimeMilliseconds($generatedAtMs)).UtcDateTime
     }
 

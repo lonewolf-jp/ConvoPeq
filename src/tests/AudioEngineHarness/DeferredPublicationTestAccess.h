@@ -259,6 +259,25 @@ public:
     {
         return e.dspHandleRuntime_.destroyQuarantineSlot(slot, generation);
     }
+    // ★ F2 決定論化 (2026-12-07): Free List への登録を直接観測する。
+    //   「Deferred が 0 になった」＝「Free List に返った」ではないため、
+    //   回収完了の判定はこの 3 つで行う。
+    static bool hasFreeSlotForTest(AudioEngine& e, std::uint32_t slot) noexcept
+    {
+        return e.dspHandleRuntime_.hasFreeSlotForTest(slot);
+    }
+    static std::size_t freeSlotCountForTest(AudioEngine& e) noexcept
+    {
+        return e.dspHandleRuntime_.freeSlotCountForTest();
+    }
+    static std::size_t freeSlotMultiplicityForTest(AudioEngine& e, std::uint32_t slot) noexcept
+    {
+        return e.dspHandleRuntime_.freeSlotMultiplicityForTest(slot);
+    }
+    static bool isQuarantineDeferredForTest(AudioEngine& e, std::uint32_t slot) noexcept
+    {
+        return e.dspHandleRuntime_.isQuarantineDeferred(slot);
+    }
     static void quarantineSlotForTest(AudioEngine& e, std::uint32_t slot) noexcept
     {
         e.dspHandleRuntime_.quarantineSlot(slot);
@@ -275,6 +294,50 @@ public:
     static void drainDeferredRetireQueuesForTest(AudioEngine& e) noexcept
     {
         e.drainDeferredRetireQueues(true);
+    }
+
+    // ===== C-C (2026-12-04): rollback deferred の shutdown 接続 =====
+    //   rollback の deferred 終端は production では
+    //     (a) 通常 tick: tryReclaimResources -> retryDeferredRollbackDestroy
+    //     (b) shutdown: releaseResources の最終 retry
+    //   の 2 経路で行う。ここでは production と同じ関数をテストから直接駆動し、
+    //   「pin 残留 → 何もしない」「pin 解放後 → 1 回だけ終端」を観測する。
+    static bool rollbackRegistrationForTest(AudioEngine& e,
+                                            const convo::isr::DSPHandle& h) noexcept
+    {
+        return e.rollbackDSPHandleRegistration(h);
+    }
+    static std::uint32_t deferredRollbackCountForTest(AudioEngine& e) noexcept
+    {
+        return e.dspHandleRuntime_.deferredRollbackCount();
+    }
+    static std::uint64_t deferredRollbackGenerationForTest(
+        AudioEngine& e, std::uint32_t slot) noexcept
+    {
+        return e.dspHandleRuntime_.deferredRollbackGenerationOf(slot);
+    }
+    static std::size_t retryDeferredRollbackForTest(AudioEngine& e) noexcept
+    {
+        return e.dspHandleRuntime_.retryDeferredRollbackDestroy();
+    }
+    static std::uint64_t deferredRollbackResidentForTest(AudioEngine& e) noexcept
+    {
+        return e.collectDrainAudit().deferredRollbackResident;
+    }
+    // retry が marker を取得した回数を数える（shutdown drain が rollback retry に
+    // 到達したことの観測。既定は nullptr）。
+    static void setRollbackRetryObserverForTest(
+        AudioEngine& e,
+        convo::isr::DSPHandleRuntime::DeferredRollbackRetryObserver observer,
+        void* context) noexcept
+    {
+        e.dspHandleRuntime_.setDeferredRollbackRetryObserverForTest(observer, context);
+    }
+    // rollback で終端した handle の台帳エントリを掃除する（テスト後始末専用）。
+    static void eraseHandleMapForTest(AudioEngine& e,
+                                      const convo::isr::DSPHandle& h) noexcept
+    {
+        static_cast<void>(e.eraseByHandle(h));
     }
 
     // G (2026-10-26): retirement epoch of the oldest pending reclaim identity. The safety
