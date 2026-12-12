@@ -260,7 +260,7 @@ jobs:
 
   #-----------------------------------------------------------
   #-----------------------------------------------------------
-  # Debug-TSan: Linux Clang, shutdown substrate ThreadSanitizer
+  # TSan (Release + debug info): Linux Clang, shutdown substrate ThreadSanitizer
   #
   # ★ WORK113 (2026-11-18 Owner 承認): fail-closed 化。
   #   旧構成は job-level continue-on-error と exit 0 の握りつぶしにより、何も実行
@@ -274,7 +274,7 @@ jobs:
   #        それ以外の非 0 終了（runtime 起動失敗・無関係なクラッシュ）は失敗。
   #-----------------------------------------------------------
   debug-tsan:
-    name: "Debug TSan (Clang, substrate harness)"
+    name: "TSan (Clang, Release + debug info, substrate harness)"
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -284,12 +284,20 @@ jobs:
       - name: Install dependencies
         run: |
           # ★ ISR: azure.archive.ubuntu.com がタイムアウトする問題に対するリトライロジック
+          # ★ PR #310 Task 2: 全試行が失敗したら fail-closed（install へ進まない）。
+          update_ok=0
           for i in 1 2 3; do
-            sudo apt-get update && break || {
-              echo "apt-get update attempt $i failed, retrying in 10s..."
-              sleep 10
-            }
+            if sudo apt-get update; then
+              update_ok=1
+              break
+            fi
+            echo "apt-get update attempt $i failed, retrying in 10s..."
+            sleep 10
           done
+          if [ "$update_ok" -ne 1 ]; then
+            echo "apt-get update failed after 3 attempts; refusing to install with stale package lists."
+            exit 1
+          fi
           sudo apt-get install -y ninja-build clang cmake
 
       - name: Configure substrate TSan harness (standalone)
@@ -343,7 +351,7 @@ jobs:
           echo "- TsanPositiveControl: detection capability check (fails if it does not trip)" >> $GITHUB_STEP_SUMMARY
 
   #-----------------------------------------------------------
-  # Debug-TSan 5 targets: Linux Clang, repository CMake
+  # TSan (Release + debug info) 5 targets: Linux Clang, repository CMake
   #
   # ★ 2026-12-11 Owner 指示: TSan ポータビリティ層でビルドした 5 ターゲットを
   #   通常の Windows/MSVC ビルドから独立した専用ジョブで実行する。
@@ -362,7 +370,7 @@ jobs:
   #   それ以外は失敗する。TSan の全警告と ISR semantic 失敗も失敗条件である。
   #-----------------------------------------------------------
   debug-tsan-five-targets:
-    name: "Debug TSan (Clang, 5 targets; M1 timing recorded separately)"
+    name: "TSan (Clang, Release + debug info, 5 targets; M1 timing recorded separately)"
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -373,12 +381,20 @@ jobs:
         run: |
           set -o pipefail
           # 既存 debug-tsan と同じリトライ回数・待機時間に揃える（3 回、10 秒）。
+          # ★ PR #310 Task 2: 全試行が失敗したら fail-closed（install へ進まない）。
+          update_ok=0
           for i in 1 2 3; do
-            sudo apt-get update && break || {
-              echo "apt-get update attempt $i failed, retrying in 10s..."
-              sleep 10
-            }
+            if sudo apt-get update; then
+              update_ok=1
+              break
+            fi
+            echo "apt-get update attempt $i failed, retrying in 10s..."
+            sleep 10
           done
+          if [ "$update_ok" -ne 1 ]; then
+            echo "apt-get update failed after 3 attempts; refusing to install with stale package lists."
+            exit 1
+          fi
           sudo apt-get install -y --no-install-recommends \
             ninja-build clang cmake pkg-config \
             libasound2-dev libcurl4-openssl-dev libfreetype6-dev libfontconfig1-dev \
@@ -388,8 +404,11 @@ jobs:
       - name: Configure TSan (repository CMake)
         run: |
           set -o pipefail
+          # ★ PR #310 Task 3: Release 最適化はそのままに、スタックトレース用の
+          #   デバッグ情報だけを足す（-g は CMAKE_CXX_FLAGS 側で全 TU に付く）。
           cmake -S . -B build-tsan5 -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS=-g \
             -DENABLE_TSAN=ON \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
