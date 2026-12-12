@@ -2,10 +2,10 @@
 
 - 作業日時: 2026-12-12 15:38 開始
 - 作業場所: 隔離 worktree `C:\VSC_Project\integ\ConvoPeq-pr310-review`
-- 作業ブランチ: PR #310 `integ/main-20261210`（worktree は detached）
+- 作業ブランチ: `pr310-final`（PR #310 `integ/main-20261210` へ push）
 - 開始 HEAD: `7d31172678c29551363bcfda2b867133f0479287`
-- 終了 HEAD: `63912fe289281fc22c0a19c0396e51ea2278f1e9`（コードは `a5982529` まで、報告書 commit を含む）
-- 正本ツリー `C:\VSC_Project\integ\ConvoPeq` と main は変更していない。
+- 現在の HEAD: `01989f2e`（`652c1b0b` idleMirror 既定値、`01989f2e` timeout 修正）
+- 正本ツリーの製品コードと main は変更していない。
 - merge は行っていない。
 
 ## 0. 結論
@@ -206,7 +206,7 @@ v11_13: close/reacquire reclaim test: reacquire=ok,
 | `src/tests/C09S7PurePolicyTests.cpp` | +182 / -0 | RB-44、RB-42 #6d/#6e |
 | `src/tests/C09S7RetryPathRegressionTests.cpp` | +160 / -0 | E 節（Task 1A）、F 節（Task 1B） |
 | `src/tests/C09S7DiagnosticLogTests.cpp` | +15 / -1 | B-4 の修正、B-4b |
-| `src/tests/AudioEngineHarness/V11ReaderReacquireTests.cpp` | +725 / -46 | v11_13、RAII、50k stress 復元、整理 |
+| `src/tests/AudioEngineHarness/V11ReaderReacquireTests.cpp` | +813 / -46（timeout 追加是正を含む） | v11_13、RAII、50k stress 復元、timeout 経路修正 |
 | `.github/workflows/sanitizer-ci.yml` | +31 / -12 | Task 2 fail-closed、Task 3 job 名と `-g`（前ラウンド分） |
 
 ## 5. commit / push
@@ -216,23 +216,26 @@ v11_13: close/reacquire reclaim test: reacquire=ok,
 | `b59e637c` | `fix(retry): harden the failedKey and drain wildcard contracts` |
 | `0e4f16e3` | `ci(tsan): fail closed on apt failure and align job names` |
 | `a5982529` | `test(v11): make reclaim tests deterministic and clean up payloads` |
-| `63912fe2` | `docs: record the PR #310 Task 1A and Task 4 follow-up`（本報告書） |
+| `63912fe2` | `docs: record the PR #310 Task 1A and Task 4 follow-up` |
+| `a34fc079` | `docs: record the PR #310 CI results` |
 
 push 先: `gh`（`https://github.com/lonewolf-jp/ConvoPeq.git`）の
-`integ/main-20261210`。`7d311726..63912fe2` の fast-forward で push 済み。
-PR #310 の状態: OPEN / 非 Draft / MERGEABLE / 未 merge（head `63912fe2`）。
+`integ/main-20261210`。`7d311726..a34fc079` の fast-forward で push 済み。
+PR #310 の状態: OPEN / 非 Draft / MERGEABLE / 未 merge（head `a34fc079`）。
+timeout 追加修正は未コミットであり、PR HEAD には含まれていない。
 
 ## 6. TSan / ASan / CI
 
 ローカルでは TSan / ASan を実行していない（Windows の TSan 非対応、ASan は CI 構成）。
-push `63912fe2` で起動した GitHub Actions の結果は次のとおり。
+push `63912fe2` と `a34fc079` で起動した GitHub Actions の結果は次のとおり。
 
 | Workflow / job | 結果 |
 |---|---|
 | Windows MSVC Build（Windows MSVC / Release） | success（ConvoPeq と AudioEngineHarness の Release ビルド） |
 | Sanitizer CI / TSan 5 targets | success（5/5 targets、ISR semantic PASS、TSan 警告なし） |
 | Sanitizer CI / TSan substrate harness | success（6 シナリオ race-free、positive control は exit 99 + data race 警告） |
-| Sanitizer CI / RelWithDebInfo ASan | success（93/93 tests PASS、AudioEngineHarness 197.74 s、ASan エラーなし。job 1h32m） |
+| Sanitizer CI / ASan（`63912fe2`） | success（93/93 tests PASS、AudioEngineHarness 197.74 s、ASan エラーなし。job 1h32m） |
+| Sanitizer CI / ASan（`a34fc079`） | success（93/93 tests PASS、AudioEngineHarness 203.31 s、ASan エラーなし。job 1h52m） |
 | ISR Verification | success |
 | ISR Authority Compliance v6.4 | success |
 | audioengine-lint | success |
@@ -275,3 +278,214 @@ use-after-free / out-of-bounds エラーはログに無い。
 - `10_ctest_final.txt`
 - `11_gates.txt`
 - `12_numstat.txt`
+- `13_timeout_fix.diff`（v11_13 timeout 経路の追加修正、HEAD からの差分）
+- `14_asan_a34fc079.txt`（a34fc079 の ASan 結果）
+
+
+## 9. 追加是正（v11_13 タイムアウト経路、2026-12-12）
+
+Owner 指摘の 3 点を修正した。変更は
+`src/tests/AudioEngineHarness/V11ReaderReacquireTests.cpp` 内だけであり、
+製品側（`EpochDomain` / `RCUReader` / `RCUReaderGuard`）は変更していない。
+追加是正の開始 HEAD は `a34fc079`（docs-only）。修正は未コミットで、
+worktree のみに存在する。commit / push は行っていない。
+
+最新 head `a34fc079` の required checks（Windows MSVC / Release、
+AudioEngine lint gate）は pass。ASan は docs-only commit に対して再実行中だが、
+コードは `63912fe2` と同一であり、`63912fe2` の ASan は 93/93 PASS である。
+
+### 9.1 handshakeTimeout の競合解消
+
+`V11ReacquireResult::handshakeTimeout` を reader thread と main thread が
+非 atomic に書いていた。v11_13 では関数ローカルの
+`std::atomic<bool> handshakeTimeout` を両スレッドの唯一の共有タイムアウト状態とし、
+`join()` 後に `r.handshakeTimeout` へ 1 回だけコピーする形にした。
+same pattern があった positive / negative wave も同じく atomic 化した。
+
+### 9.2 initialEnterOk の安全な取得
+
+`firstReleased` の wait が成功した場合だけ `r.initialEnterOk` を読む。
+タイムアウトした場合は reader thread の終了・`join()` 前に読まず、
+main が観測した `initialEnterOk = false` を join 後に結果へ集約する。
+`firstReleased` を立てない `dropFirstRelease` 経路を追加し、この分岐を
+実際に実行できるようにした。
+
+### 9.3 reacquireOk の安全な取得
+
+`reacquireHeld` の wait が成功した場合だけ `r.reacquireOk` を読む。
+タイムアウトした場合は join 前に読まず、main が観測した `reacquireOk = false`
+を join 後に結果へ集約する。reader の close wait をタイムアウトさせる
+`dropCloseSignal` 経路を追加した。
+
+### 9.4 timeout 時の終了・join・cleanup
+
+2 つの timeout 経路は、reader の待機状態が異なる。
+
+- `dropFirstRelease`: reader は `firstReleased` を通知せず、`allowExit` を待つ。
+  main は `firstReleased` の timeout 後に close せず、後始末として `closeDone` を
+  設定するが、reader の解除は `allowExit` である。`drained` は main の後続処理用。
+- `dropCloseSignal`: 最初の guard 解放後に `closeReaderRegistration()` を実行するが、
+  `closeDone` を通知しない。reader の close wait が timeout し、main の
+  `reacquireHeld` wait も timeout する。main は `drained` / `allowExit` で
+  reader の後続を解除する。
+- 通常経路: close 後に `closeDone` を通知し、quarantine/drain 後に
+  `drained` / `allowExit` を通知する。
+
+したがって「両経路が同じ `closeDone` / `drained` / `allowExit` の組み合わせで
+解除される」とは説明しない。共通なのは、timeout 時に reader を待機から解放して
+`join()` し、join 後に plain field を集約する点である。
+
+`reader.join()` 自体は無期限待ちである。今回の有限 wait の経路では 3 回とも
+正常終了したが、将来のあらゆる reader 処理に対して deadlock が存在しないことを
+証明したものではない。`ledger.abandon()` は quarantine 残留時に物理 free を
+中止する安全側の処理であり、今回の 3 回は残留が無かったが、すべての異常条件で
+リークが発生しないと一般化はしない。
+
+`v11_15` は 100 ms の短い timeout で `dropFirstRelease` と `dropCloseSignal` の
+両方を実際に発生させる。
+
+実行結果（3 回）:
+
+```
+v11_13: close/reacquire reclaim test: reacquire=ok,
+        protected reclaims=0, after-release reclaims=1,
+        allocations=1 freed=1, quarantine=0
+v11_14: stress 50k: unprotected detections=15/11/15,
+        protected detections=0, protected reclaims=50000/50000/49999,
+        allocations=100002 freed=100002
+v11_15: timeout cleanup: firstRelease timeout=1, close timeout=1,
+        allocations=2 freed=2, quarantine=0
+```
+
+3/3 exit 0、`FAIL:` 0。`ctest -R AudioEngineHarness` も
+**PASS（149.60 s）**。v11_14 の試行回数・判定条件は変更していない。
+修正後の AudioEngine lint、atomic dot-call（336 files）、C1-C15、
+`git diff --check` も PASS。
+
+### 9.5 証跡一覧の整合
+
+evidence に `10_ctest_final.txt` を追加し、報告書の一覧と実ファイルを一致させた。
+同ファイルは **timeout 修正前**の全体 CTest 94/94（364.70 s）のログである。
+修正後は `AudioEngineHarness` を `ctest -R` で再実行して PASS を確認した。
+全体 CTest を 10 回繰り返したという主張はしない。
+
+### 9.6 制約
+
+TSan 5-target CI は `AudioEngineHarness` の v11_13 timeout 経路を直接実行しない。
+したがって TSan 5/5 PASS を今回のデータ競合修正の証明には流用しない。
+今回の証明は、共有状態のコード監査（atomic 化、wait 成功時だけの読み取り、
+join 後の集約）と、`v11_15` による実 timeout 経路の実行である。
+
+
+## 10. Owner 追加承認と ASan 結果（a34fc079）
+
+### 10.1 Task 4 の完了承認
+
+Owner は Task 4 の timeout／データ競合修正を技術的に完了として承認した。
+承認範囲は Task 4 の完了認定と、今回の同期・cleanup 設計の今後の改修への採用である。
+commit / push / PR #310 の merge は今回の承認に含まれていない。
+
+### 10.2 RelWithDebInfo ASan（MSVC, /MD）の結果
+
+- 対象 SHA: `a34fc07924fc16727b7698a483da820f7b015cb1`
+- Workflow: Sanitizer CI（run `48956300534`）
+- Job: RelWithDebInfo ASan (MSVC, /MD)（job `150574990906`）
+- 実行時刻: 2026-12-12T09:11:28Z → 2026-12-12T11:03:36Z
+- 最終 conclusion: **success**
+- テスト結果: **93/93 tests PASS**
+- `AudioEngineHarness`: **Passed 203.31 s**
+- `AddressSanitizer` のエラー: ログに無し
+
+この ASan は HEAD `a34fc079` に対する結果であり、**未コミットの timeout 修正を
+含まない**。timeout 修正を含む新しい HEAD に対する CI は未実行である。
+したがって、この ASan 成功を timeout 修正の検証結果として扱わない。
+
+### 10.3 作業ツリーの状態
+
+| 種別 | ファイル |
+|---|---|
+| tracked modified | `src/tests/AudioEngineHarness/V11ReaderReacquireTests.cpp` |
+| tracked modified | `doc/work113/20261212-1538_PR310追加是正/report.md` |
+| untracked | `doc/work113/20261211-2125_PR310追加審査/report.md` |
+| untracked | `doc/work113/20261212-1117_PR310実装/report.md` |
+
+HEAD は `a34fc079`、remote の `integ/main-20261210` も `a34fc079` のままである。
+commit / push / merge は行っていない。正本 worktree も変更していない。
+
+## 11. Owner 承認後の commit / push（2026-12-12）
+
+§9〜§10 は commit 前の記録である。本節が現在の状態を示す。
+
+Owner は PR #310 の限定修正（SegFault `3319cd94`、`idleMirror=false` の明示指定、
+Task 4 timeout 修正、必要なテスト・検証証跡）の commit/push を条件付きで承認した。
+正本 worktree の製品コードは変更せず、PR review worktree の承認対象だけを commit した。
+
+### 11.1 commit
+
+| commit | 内容 | ファイル |
+|---|---|---|
+| `652c1b0b` | `fix(publish): default PublishDecisionSnapshot::idleMirror to false` | `src/audioengine/ISRRuntimePublicationCoordinator.h`（+1/−1） |
+| `01989f2e` | `test(v11): bound the reacquire handshake and cover timeout cleanup` | `src/tests/AudioEngineHarness/V11ReaderReacquireTests.cpp`（+129/−41） |
+
+- `3319cd94` は `a34fc079` の ancestor であり、PR #310 に既に含まれる。
+- 2 commit の合計は 2 ファイル、+130/−42。
+- commit 前の `git status` / `git diff --stat` / 全文差分は
+  `C:\Users\user\AppData\Local\Temp\opencode\pr310_precommit_state.txt` に保存した。
+- 正本 worktree の製品コードは変更していない。`ISRRuntimePublicationCoordinator.h` は
+  `7171da21` の状態に戻した。正本の未追跡監査報告は残している。
+
+### 11.2 ローカル検証（commit 対象の内容）
+
+- `AudioEngineHarness`（Release、review worktree）: exit 0、全 publish pipeline tests PASS。
+  v11_13 / v11_14 / v11_15 の出力を確認。
+- `C09S7ProducerContractTests`: 231 checks / 0 failure。
+- `git diff --check`: PASS。
+- ビルドは `C09S7ProducerContractTests` と `AudioEngineHarness` を Release で実行。
+
+### 11.3 push と PR
+
+- push: `a34fc079..01989f2e` → `gh` `integ/main-20261210`。
+- PR #310: OPEN / 非 Draft / head `01989f2e`。
+- merge は行っていない。
+
+### 11.4 CI
+
+`01989f2e` に対する GitHub Actions は 7 workflow すべて success だった。
+
+| Workflow / job | 結果 |
+|---|---|
+| Windows MSVC Build | success |
+| Sanitizer CI / RelWithDebInfo ASan (MSVC, /MD) | success（93/93 tests PASS、AudioEngineHarness 194.70 s、ASan エラーなし） |
+| Sanitizer CI / TSan 5 targets | success（5/5 build・run、TSan 警告 0、ISR semantic PASS、M1 over-contract） |
+| Sanitizer CI / TSan substrate harness | success |
+| ISR Verification | success |
+| ISR Authority Compliance v6.4 | success |
+| audioengine-lint | success |
+| CodeQL | success |
+| list-compliance | success |
+
+- Sanitizer CI の run ID: `48975844816`。
+- TSan 5-target の job ID: `150636998185`。artifact `tsan-5targets-logs` の
+  `tsan-summary.md` は warning logs 0 / warning lines 0 / data race lines 0 /
+  ISR semantic PASS / M1 over-contract を記録している。
+- ASan の job ID: `150636986707`。`93/93 Test ... Passed`、
+  `AudioEngineHarness 194.70 sec`、`AddressSanitizer` のエラー行なし。
+
+### 11.5 M1 性能契約
+
+- 今回の CI（`01989f2e`）の TSan 5-target は
+  `n=90 max=41 µs median=12 µs p95=17 µs`（warmup max 17 µs）で、
+  max が 20 µs 契約を超過した（`m1_status=over-contract`、ISR semantic PASS）。
+- Stage 3 の `max=37 µs p95=22 µs` とは別標本である。どちらも 20 µs 契約を
+  満たさず、TSan M1 は未認定のままである。
+- Windows 非計装 M1: 29/30、未認定。
+- 閾値・標本数・warmup・判定条件は変更していない。
+- TSan semantic PASS を M1 PASS と読み替えない。
+
+### 11.6 未解決事項
+
+- CI は 7 workflow すべて success（§11.4）。ASan 93/93、TSan 警告 0。
+- PR #310 の merge は Owner の別途判断。
+- Timer 2 経路の残余 UAF 対策は Issue #313 で独立管理し、PR #310 merge 後に
+  独立ブランチ・PR として進める。
+- M1 性能契約は未認定のまま。
