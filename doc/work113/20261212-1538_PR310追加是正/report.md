@@ -4,7 +4,7 @@
 - 作業場所: 隔離 worktree `C:\VSC_Project\integ\ConvoPeq-pr310-review`
 - 作業ブランチ: PR #310 `integ/main-20261210`（worktree は detached）
 - 開始 HEAD: `7d31172678c29551363bcfda2b867133f0479287`
-- 終了 HEAD: 本報告書 commit（コードは `a5982529` まで、報告書 commit を追加）
+- 終了 HEAD: `63912fe289281fc22c0a19c0396e51ea2278f1e9`（コードは `a5982529` まで、報告書 commit を含む）
 - 正本ツリー `C:\VSC_Project\integ\ConvoPeq` と main は変更していない。
 - merge は行っていない。
 
@@ -216,18 +216,39 @@ v11_13: close/reacquire reclaim test: reacquire=ok,
 | `b59e637c` | `fix(retry): harden the failedKey and drain wildcard contracts` |
 | `0e4f16e3` | `ci(tsan): fail closed on apt failure and align job names` |
 | `a5982529` | `test(v11): make reclaim tests deterministic and clean up payloads` |
-| 本報告書 commit | `docs: record the PR #310 Task 1A and Task 4 follow-up` |
+| `63912fe2` | `docs: record the PR #310 Task 1A and Task 4 follow-up`（本報告書） |
 
 push 先: `gh`（`https://github.com/lonewolf-jp/ConvoPeq.git`）の
-`integ/main-20261210`。fast-forward の refspec のみを使う。
-PR #310 の状態: push 後に確認（OPEN / 非 Draft / 未 merge の予定）
+`integ/main-20261210`。`7d311726..63912fe2` の fast-forward で push 済み。
+PR #310 の状態: OPEN / 非 Draft / MERGEABLE / 未 merge（head `63912fe2`）。
 
-## 6. TSan / ASan
+## 6. TSan / ASan / CI
 
-- ローカルでは TSan / ASan を実行していない（Windows の TSan 非対応、ASan は CI 構成）。
-- 既存の TSan 計装 M1 は p95 22 µs で 20 µs 契約を超える。この値を PASS へ読み替えず、
-  非計装 Windows M1 の 29/30 も認定済みとして扱わない。
-- CI 結果: push 後に確認（本報告書の時点では未実行）
+ローカルでは TSan / ASan を実行していない（Windows の TSan 非対応、ASan は CI 構成）。
+push `63912fe2` で起動した GitHub Actions の結果は次のとおり。
+
+| Workflow / job | 結果 |
+|---|---|
+| Windows MSVC Build（Windows MSVC / Release） | success（ConvoPeq と AudioEngineHarness の Release ビルド） |
+| Sanitizer CI / TSan 5 targets | success（5/5 targets、ISR semantic PASS、TSan 警告なし） |
+| Sanitizer CI / TSan substrate harness | success（6 シナリオ race-free、positive control は exit 99 + data race 警告） |
+| Sanitizer CI / RelWithDebInfo ASan | success（93/93 tests PASS、AudioEngineHarness 197.74 s、ASan エラーなし。job 1h32m） |
+| ISR Verification | success |
+| ISR Authority Compliance v6.4 | success |
+| audioengine-lint | success |
+| list-compliance | success |
+| CodeQL | success |
+| 全体 | 7 workflows すべて success。required checks（Windows MSVC / Release、AudioEngine lint gate）も pass |
+
+TSan 5-target の今回の M1 は
+`n=90 max=5 us median=4 us p95=4 us (warmup max=6 us)` で、over-contract 分岐は
+使われなかった（`m1_status=pass`）。これは今回の新しい測定値であり、過去に記録された
+TSan 計装 M1 の p95 22 µs / 20 µs 契約超過を PASS へ読み替えるものではない。
+非計装 Windows M1 の 29/30 も認定済みとして扱わない。
+
+ASan は 93/93 tests PASS。`AudioEngineHarness` は ASan 下で 197.74 s で PASS し、
+`v11_7/8`、`v11_13`、`v11_14` を含む V11 サブテストも実行された。ASan の
+use-after-free / out-of-bounds エラーはログに無い。
 
 ## 7. 未解決・対象外
 
