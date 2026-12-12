@@ -335,6 +335,7 @@ V11WaveResult v11RunPositiveWave(convo::EpochDomain& domain,
     std::atomic<V11Payload*> probe{nullptr};
     std::atomic<bool> probeReady{false};
     std::atomic<bool> writerDone{false};
+    std::atomic<bool> handshakeTimeout{false};
 
     std::thread reader([&]
     {
@@ -352,7 +353,7 @@ V11WaveResult v11RunPositiveWave(convo::EpochDomain& domain,
 
         if (!v11WaitFor(writerDone))
         {
-            r.handshakeTimeout = true;
+            handshakeTimeout.store(true, std::memory_order_release);
             return;
         }
 
@@ -369,7 +370,7 @@ V11WaveResult v11RunPositiveWave(convo::EpochDomain& domain,
     });
 
     if (!v11WaitFor(probeReady))
-        r.handshakeTimeout = true;
+        handshakeTimeout.store(true, std::memory_order_release);
     V11Payload* const retired = probe.load(std::memory_order_acquire);
     r.readerEntered = (retired != nullptr);
     r.readerSawRetired = (retired == first);
@@ -395,6 +396,7 @@ V11WaveResult v11RunPositiveWave(convo::EpochDomain& domain,
 
     writerDone.store(true, std::memory_order_release);
     reader.join();
+    r.handshakeTimeout = handshakeTimeout.load(std::memory_order_acquire);
     world.store(nullptr, std::memory_order_release);
 
     r.ok = r.readerEntered && r.writerRetired && r.readerSawRetired
@@ -419,6 +421,7 @@ V11WaveResult v11RunNegativeWave(convo::EpochDomain& domain,
     std::atomic<bool> drained{false};
     std::atomic<bool> readDone{false};
     std::atomic<bool> allowExit{false};
+    std::atomic<bool> handshakeTimeout{false};
 
     std::thread reader([&]
     {
@@ -439,7 +442,7 @@ V11WaveResult v11RunNegativeWave(convo::EpochDomain& domain,
 
             if (!v11WaitFor(drained))
             {
-                r.handshakeTimeout = true;
+                handshakeTimeout.store(true, std::memory_order_release);
                 readDone.store(true, std::memory_order_release);
                 return;
             }
@@ -456,12 +459,12 @@ V11WaveResult v11RunNegativeWave(convo::EpochDomain& domain,
             }
             readDone.store(true, std::memory_order_release);
             if (!v11WaitFor(allowExit))
-                r.handshakeTimeout = true;
+                handshakeTimeout.store(true, std::memory_order_release);
         }
     });
 
     if (!v11WaitFor(probeReady))
-        r.handshakeTimeout = true;
+        handshakeTimeout.store(true, std::memory_order_release);
     V11Payload* const retired = probe.load(std::memory_order_acquire);
     r.readerEntered = (retired != nullptr);
     r.readerSawRetired = (retired == first);
@@ -487,9 +490,10 @@ V11WaveResult v11RunNegativeWave(convo::EpochDomain& domain,
 
     drained.store(true, std::memory_order_release);
     if (!v11WaitFor(readDone))
-        r.handshakeTimeout = true;
+        handshakeTimeout.store(true, std::memory_order_release);
     allowExit.store(true, std::memory_order_release);
     reader.join();
+    r.handshakeTimeout = handshakeTimeout.load(std::memory_order_acquire);
 
     // guard 解放後は同じ drain で回収できる。
     const std::size_t before2 = store.residentCount();
@@ -616,7 +620,9 @@ struct V11ReacquireResult
     std::size_t quarantineResident = 0;
 };
 
-V11ReacquireResult v11RunReacquireAfterClose()
+V11ReacquireResult v11RunReacquireAfterClose(
+    int timeoutMs = 3000, bool dropCloseSignal = false,
+    bool dropFirstRelease = false)
 {
     convo::EpochDomain domain(convo::RetireDomainId::Unknown);
     convo::isr::RetireQuarantineStore store;
@@ -631,6 +637,7 @@ V11ReacquireResult v11RunReacquireAfterClose()
     std::atomic<bool> drained{false};
     std::atomic<bool> readDone{false};
     std::atomic<bool> allowExit{false};
+    std::atomic<bool> handshakeTimeout{false};
     std::atomic<V11Payload*> probe{nullptr};
 
     V11Payload* const first = ledger.make();
@@ -651,12 +658,23 @@ V11ReacquireResult v11RunReacquireAfterClose()
             }
             r.initialEnterOk = true;
         }
+
+        if (dropFirstRelease)
+        {
+            // timeout 経路の検証: firstReleased を立てず、main の wait を
+            // 実際にタイムアウトさせる。main の allowExit で終了する。
+            if (!v11WaitFor(allowExit, timeoutMs))
+                handshakeTimeout.store(true, std::memory_order_release);
+            readDone.store(true, std::memory_order_release);
+            return;
+        }
+
         firstReleased.store(true, std::memory_order_release);
 
         // 5: writer が closeReaderRegistration() を終えるまで待つ。
-        if (!v11WaitFor(closeDone))
+        if (!v11WaitFor(closeDone, timeoutMs))
         {
-            r.handshakeTimeout = true;
+            handshakeTimeout.store(true, std::memory_order_release);
             readDone.store(true, std::memory_order_release);
             return;
         }
@@ -680,9 +698,9 @@ V11ReacquireResult v11RunReacquireAfterClose()
             probeReady.store(true, std::memory_order_release);
 
             // 9〜10: writer の quarantine + publish + drain を待つ。
-            if (!v11WaitFor(drained))
+            if (!v11WaitFor(drained, timeoutMs))
             {
-                r.handshakeTimeout = true;
+                handshakeTimeout.store(true, std::memory_order_release);
                 readDone.store(true, std::memory_order_release);
                 return;
             }
@@ -698,56 +716,83 @@ V11ReacquireResult v11RunReacquireAfterClose()
             readDone.store(true, std::memory_order_release);
 
             // 11: writer が guard 解放を観測するまで保持する。
-            if (!v11WaitFor(allowExit))
-                r.handshakeTimeout = true;
+            if (!v11WaitFor(allowExit, timeoutMs))
+                handshakeTimeout.store(true, std::memory_order_release);
         }
     });
 
-    if (!v11WaitFor(firstReleased))
-        r.handshakeTimeout = true;
+    // A-2: firstReleased の wait が成功したときだけ initialEnterOk を読む。
+    const bool firstReleasedOk = v11WaitFor(firstReleased, timeoutMs);
+    if (!firstReleasedOk)
+        handshakeTimeout.store(true, std::memory_order_release);
 
-    if (r.initialEnterOk)
-    {
-        // 5: 最初の guard 解放後に close する。
+    bool initialEnterOk = false;
+    if (firstReleasedOk)
+        initialEnterOk = r.initialEnterOk;
+
+    // 5: 最初の guard 解放後に close する。firstReleased を観測できない場合は
+    // close の前提が崩れているため、close せずに reader の待機だけ解除する。
+    if (initialEnterOk)
         domain.closeReaderRegistration();
-        r.writerClosed = true;
+
+    // A-4: dropCloseSignal のときだけ closeDone を立てず、reader の close wait を
+    // 実際にタイムアウトさせる。それ以外は必ず解除する。
+    if (!initialEnterOk || !dropCloseSignal)
         closeDone.store(true, std::memory_order_release);
 
-        if (!v11WaitFor(reacquireHeld))
-            r.handshakeTimeout = true;
+    // A-3: reacquireHeld の wait が成功したときだけ reacquireOk を読む。
+    bool reacquireOk = false;
+    if (initialEnterOk)
+    {
+        r.writerClosed = true;
+        const bool reacquireHeldOk = v11WaitFor(reacquireHeld, timeoutMs);
+        if (!reacquireHeldOk)
+            handshakeTimeout.store(true, std::memory_order_release);
+        if (reacquireHeldOk)
+            reacquireOk = r.reacquireOk;
 
-        if (r.reacquireOk)
+        if (reacquireOk)
         {
-            if (!v11WaitFor(probeReady))
-                r.handshakeTimeout = true;
+            const bool probeReadyOk = v11WaitFor(probeReady, timeoutMs);
+            if (!probeReadyOk)
+                handshakeTimeout.store(true, std::memory_order_release);
 
-            V11Payload* const retired = probe.load(std::memory_order_acquire);
-            if (retired != nullptr)
+            if (probeReadyOk)
             {
-                // 8〜10: guard 保持中に quarantine + publish + drain。
-                const uint64_t retireEpoch = domain.currentEpoch();
-                if (store.quarantine(retired, v11PayloadDeleter, retireEpoch,
-                                     DeletionEntryType::Generic,
-                                     "v11-close-reacquire"))
+                V11Payload* const retired = probe.load(std::memory_order_acquire);
+                if (retired != nullptr)
                 {
-                    r.writerRetired = true;
+                    // 8〜10: guard 保持中に quarantine + publish + drain。
+                    const uint64_t retireEpoch = domain.currentEpoch();
+                    if (store.quarantine(retired, v11PayloadDeleter, retireEpoch,
+                                         DeletionEntryType::Generic,
+                                         "v11-close-reacquire"))
+                    {
+                        r.writerRetired = true;
+                    }
+                    domain.publishEpoch();
+                    const std::size_t before = store.residentCount();
+                    store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
+                                convo::RetireDomainId::Unknown);
+                    const std::size_t after = store.residentCount();
+                    r.reclaimedWhileProtected = (after < before);
                 }
-                domain.publishEpoch();
-                const std::size_t before = store.residentCount();
-                store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
-                            convo::RetireDomainId::Unknown);
-                const std::size_t after = store.residentCount();
-                r.reclaimedWhileProtected = (after < before);
             }
         }
     }
 
-    // 11〜12: reader を退出させ、join 後に drain する。
+    // A-4: どの待機がタイムアウトしても reader を待機から解放し、join する。
     drained.store(true, std::memory_order_release);
-    if (!v11WaitFor(readDone))
-        r.handshakeTimeout = true;
+    if (!v11WaitFor(readDone, timeoutMs))
+        handshakeTimeout.store(true, std::memory_order_release);
     allowExit.store(true, std::memory_order_release);
     reader.join();
+
+    // join 後は reader が書いた plain field を安全に読める。待機が成立しな
+    // かった場合は、main が観測した値（false）で集約する。
+    r.initialEnterOk = initialEnterOk;
+    r.reacquireOk = reacquireOk;
+    r.handshakeTimeout = handshakeTimeout.load(std::memory_order_acquire);
 
     if (r.initialEnterOk && r.reacquireOk)
     {
@@ -820,6 +865,44 @@ bool checkV11ReacquireAfterClose()
                 " protected reclaims=0, after-release reclaims=%lld,"
                 " allocations=%zu freed=%zu, quarantine=0\n",
                 r.reclaims, r.allocations, r.freed);
+    return true;
+}
+
+bool checkV11TimeoutCleanup()
+{
+    // A-4: 2 つの timeout 経路を実際に発生させる（100 ms）。
+    //   first: firstReleased の wait をタイムアウトさせる。
+    //   close: reader の closeDone wait をタイムアウトさせる。
+    const V11ReacquireResult first =
+        v11RunReacquireAfterClose(100, false, true);
+    const V11ReacquireResult close =
+        v11RunReacquireAfterClose(100, true, false);
+
+    const bool ok = ! first.ok && first.handshakeTimeout
+        && first.quarantineResident == 0
+        && first.freed == first.allocations
+        && ! close.ok && close.handshakeTimeout
+        && close.quarantineResident == 0
+        && close.freed == close.allocations;
+
+    if (! ok)
+    {
+        std::printf("  v11_15: timeout cleanup failed"
+                    " (first: ok=%d timeout=%d alloc=%zu free=%zu q=%zu;"
+                    " close: ok=%d timeout=%d alloc=%zu free=%zu q=%zu)\n",
+                    first.ok ? 1 : 0, first.handshakeTimeout ? 1 : 0,
+                    first.allocations, first.freed, first.quarantineResident,
+                    close.ok ? 1 : 0, close.handshakeTimeout ? 1 : 0,
+                    close.allocations, close.freed, close.quarantineResident);
+        return false;
+    }
+
+    std::printf("  v11_15: timeout cleanup: firstRelease timeout=%d, close timeout=%d,"
+                " allocations=%zu freed=%zu, quarantine=0\n",
+                first.handshakeTimeout ? 1 : 0,
+                close.handshakeTimeout ? 1 : 0,
+                first.allocations + close.allocations,
+                first.freed + close.freed);
     return true;
 }
 
@@ -1255,6 +1338,11 @@ int runV11ReaderReacquireTests()
     if (!checkV11StressConcurrency())
     {
         std::fprintf(stderr, "FAIL: checkV11StressConcurrency\n");
+        ok = false;
+    }
+    if (!checkV11TimeoutCleanup())
+    {
+        std::fprintf(stderr, "FAIL: checkV11TimeoutCleanup\n");
         ok = false;
     }
 
