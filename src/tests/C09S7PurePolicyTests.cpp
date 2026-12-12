@@ -943,6 +943,28 @@ void runRb42()
                "RB-42 #6c a bank change clears the wildcard");
     }
 
+    // #6d wildcard 中に active の ID へ戻る -> 解除して active の ID で drain。
+    //   ★ PR #310 Task 1B: 同一 active session への復帰。ID が一致しているため、
+    //   active の ID で drain しても同じ DSP のブロックを取りこぼさない。
+    {
+        const auto d = convo::advanceDrainSession (d1.nextState, active, true,
+                                                   makeKey (42, 44100, 24, kBank44100_24_mode0));
+        check (d.drainSessionId == 42,
+               "RB-42 #6d returning to the active id drains the active id");
+        check (! d.nextState.wildcard && d.nextState.lastObservedSessionId == 0,
+               "RB-42 #6d the wildcard is cleared");
+        check (d.nextState.hardResetGeneration == d1.nextState.hardResetGeneration,
+               "RB-42 #6d the generation is kept as history (not zeroed for the clear)");
+
+        // 解除後に別の新 DSP を観測すると、新しい HardReset として数える。
+        const auto e = convo::advanceDrainSession (d.nextState, active, true,
+                                                   makeKey (77, 44100, 24, kBank44100_24_mode0));
+        check (e.drainSessionId == 0 && e.nextState.wildcard,
+               "RB-42 #6e a new dsp after the clear starts a new wildcard");
+        check (e.nextState.hardResetGeneration == d1.nextState.hardResetGeneration + 1,
+               "RB-42 #6e the generation advances from the preserved history");
+    }
+
     // #8 候補の ID が 0 -> 解除しない。
     {
         const auto d = convo::advanceDrainSession (d1.nextState, active, true,
@@ -1041,6 +1063,165 @@ void runRb43()
     }
 }
 
+bool isZeroFailedKey (const RollbackSessionKey& key) noexcept
+{
+    return key.sessionId == 0 && key.sampleRateHz == 0
+        && key.bitDepth == 0 && key.adaptiveCoeffBankIndex == 0;
+}
+
+//==============================================================================
+// RB-44: reason 遷移と failedKey の不変条件（★ PR #310 Task 1A）
+//   state.reason == UnstableCapture なら failedKey は全 0。
+//   初期化・失敗記録・reason 遷移のすべてで維持する。
+//==============================================================================
+void runRb44FailedKeyInvariant()
+{
+    beginCase ("RB-44 failedKey invariant across reason transitions");
+
+    const auto valid = makeKey (42, 44100, 24, kBank44100_24_mode0);
+    const auto changed = makeKey (43, 48000, 24, kBank48000_24);
+
+    // #1 初期化: 最終 reason が Unstable なら capturedIsStable が true でも全 0。
+    {
+        const auto input = makeInput (valid, 44100, true, 1000);
+        const auto state = convo::makeInitialRetryState (
+            input, true, SessionInitFailureReason::UnstableCapture);
+        check (isZeroFailedKey (state.failedKey),
+               "RB-44 #1 initialization clears failedKey when the final reason is Unstable");
+        check (state.reason == SessionInitFailureReason::UnstableCapture,
+               "RB-44 #1 the final reason is UnstableCapture");
+        check (state.failedEngineRateHz == 44100,
+               "RB-44 #1 the engine rate is still recorded");
+    }
+
+    // #1b 初期化: Unstable 以外で安定していれば failedKey は有効。
+    {
+        const auto input = makeInput (valid, 44100, true, 1000);
+        const auto state = convo::makeInitialRetryState (
+            input, true, SessionInitFailureReason::InconsistentSignature);
+        check (! isZeroFailedKey (state.failedKey),
+               "RB-44 #1b a non-Unstable initial failure keeps a valid failedKey");
+        check (state.failedKey.sampleRateHz == 44100
+                   && state.failedKey.bitDepth == 24
+                   && state.failedKey.adaptiveCoeffBankIndex == kBank44100_24_mode0,
+               "RB-44 #1b the normalized candidate is recorded");
+    }
+
+    // #2 旧 Inconsistent（有効 failedKey） -> 新 Unstable。
+    {
+        SessionInitRetryState state = armedState (
+            SessionInitFailureReason::InconsistentSignature, valid, 44100, 1000);
+        state.backoffMs = 2000;
+        state.nextAttemptMs = 2000;
+        const auto input = makeInput (changed, 48000, false, 3000);
+        const auto evaluation = convo::evaluateSessionInitRetry (state, input);
+        const auto next = convo::advanceRetryAfterFailure (
+            state, input, evaluation.normalizedCandidate,
+            SessionInitFailureReason::UnstableCapture);
+        check (isZeroFailedKey (next.failedKey),
+               "RB-44 #2 a transition into UnstableCapture clears failedKey");
+        check (next.reason == SessionInitFailureReason::UnstableCapture,
+               "RB-44 #2 the new reason is UnstableCapture");
+        check (next.failedEngineRateHz == 48000,
+               "RB-44 #2 the new engine rate is recorded");
+        check (next.backoffMs == convo::kSessionInitRetryInitialDelayMs,
+               "RB-44 #2 the candidate-change reset is preserved for this transition");
+    }
+
+    // #3 旧 Unstable -> 新 Unstable。
+    {
+        SessionInitRetryState state = armedState (
+            SessionInitFailureReason::UnstableCapture, {}, 44100, 1250);
+        state.backoffMs = 250;
+        state.nextAttemptMs = 1250;
+        const auto input = makeInput (changed, 48000, false, 1250);
+        const auto evaluation = convo::evaluateSessionInitRetry (state, input);
+        check (evaluation.decision == SessionInitRetryDecision::Attempt,
+               "RB-44 #3 the deadline permits the retry");
+        const auto next = convo::advanceRetryAfterFailure (
+            state, input, evaluation.normalizedCandidate,
+            SessionInitFailureReason::UnstableCapture);
+        check (isZeroFailedKey (next.failedKey),
+               "RB-44 #3 consecutive Unstable failures keep failedKey zero");
+        check (next.backoffMs == 500,
+               "RB-44 #3 consecutive Unstable failures double the backoff");
+        check (next.nextAttemptMs == 1750,
+               "RB-44 #3 the next deadline uses the doubled backoff");
+    }
+
+    // #4 旧 Unstable -> 新 Inconsistent（条件 2 の安定回復）。
+    {
+        SessionInitRetryState state = armedState (
+            SessionInitFailureReason::UnstableCapture, {}, 44100, 1250);
+        state.backoffMs = 250;
+        state.nextAttemptMs = 1250;
+        const auto input = makeInput (valid, 44100, true, 1250);
+        const auto evaluation = convo::evaluateSessionInitRetry (state, input);
+        check (evaluation.decision == SessionInitRetryDecision::Attempt
+                   && evaluation.matchedCondition == SessionInitRetryCondition::UnstableRecovered,
+               "RB-44 #4 condition 2 still permits the retry");
+        const auto next = convo::advanceRetryAfterFailure (
+            state, input, evaluation.normalizedCandidate,
+            SessionInitFailureReason::InconsistentSignature);
+        check (! isZeroFailedKey (next.failedKey),
+               "RB-44 #4 a transition out of Unstable records a valid failedKey");
+        check (next.failedKey.sampleRateHz == evaluation.normalizedCandidate.sampleRateHz
+                   && next.failedKey.bitDepth == evaluation.normalizedCandidate.bitDepth
+                   && next.failedKey.adaptiveCoeffBankIndex
+                          == evaluation.normalizedCandidate.adaptiveCoeffBankIndex,
+               "RB-44 #4 the shared normalized candidate is recorded");
+        check (next.backoffMs == convo::kSessionInitRetryInitialDelayMs,
+               "RB-44 #4 condition 2 still resets the backoff");
+        check (next.reason == SessionInitFailureReason::InconsistentSignature,
+               "RB-44 #4 the new reason is applied after the recording");
+    }
+
+    // #5 旧 Inconsistent -> 新 Inconsistent（同一候補、条件 5 のみ）。
+    {
+        SessionInitRetryState state = armedState (
+            SessionInitFailureReason::InconsistentSignature, valid, 44100, 1000);
+        state.backoffMs = 1000;
+        state.nextAttemptMs = 1000;
+        const auto input = makeInput (valid, 44100, true, 1000);
+        const auto evaluation = convo::evaluateSessionInitRetry (state, input);
+        check (evaluation.decision == SessionInitRetryDecision::Attempt,
+               "RB-44 #5 the deadline permits the retry");
+        const auto next = convo::advanceRetryAfterFailure (
+            state, input, evaluation.normalizedCandidate,
+            SessionInitFailureReason::InconsistentSignature);
+        check (! isZeroFailedKey (next.failedKey)
+                   && next.failedKey.sampleRateHz == 44100,
+               "RB-44 #5 a non-Unstable failure keeps the comparable failedKey");
+        check (next.backoffMs == 2000,
+               "RB-44 #5 a condition-5-only retry still doubles the backoff");
+    }
+
+    // #6 3 引数の純粋関数でも Unstable の failedKey を残さない。
+    {
+        SessionInitRetryState state = armedState (
+            SessionInitFailureReason::UnstableCapture, {}, 44100, 1250);
+        state.backoffMs = 250;
+        state.nextAttemptMs = 1250;
+        const auto normalized = convo::normalizeForComparison (valid, 44100);
+        convo::recordSessionInitFailure (
+            state, makeInput (valid, 44100, true, 1250), normalized);
+        check (isZeroFailedKey (state.failedKey),
+               "RB-44 #6 the 3-argument pure function also enforces the invariant");
+        check (state.reason == SessionInitFailureReason::UnstableCapture,
+               "RB-44 #6 the pure function still leaves the reason unchanged");
+    }
+
+    // #7 成功時のクリアでも不変条件を維持する。
+    {
+        SessionInitRetryState state;
+        state.reason = SessionInitFailureReason::UnstableCapture;
+        state.failedKey = valid;   // 防御的に不正な状態を作る
+        convo::clearSessionInitRetry (state);
+        check (isZeroFailedKey (state.failedKey),
+               "RB-44 #7 clearing a state with an Unstable reason also clears failedKey");
+    }
+}
+
 } // namespace
 
 int main()
@@ -1059,6 +1240,7 @@ int main()
     runRb40();
     runRb42();
     runRb43();
+    runRb44FailedKeyInvariant();
 
     if (g_failures != 0)
     {

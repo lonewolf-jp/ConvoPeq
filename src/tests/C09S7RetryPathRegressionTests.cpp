@@ -345,6 +345,164 @@ void runFabricatedKeyGuard()
            "D-2 condition 3 allows the retry for a newly captured candidate");
 }
 
+//------------------------------------------------------------------------------
+// E. ★ PR #310 Task 1A: UnstableCapture が継続している間、候補値が毎回変わっても
+//    条件 3（候補値の変化）で再試行せず、backoff もリセットしない。
+//    候補は毎回変える（単一値の繰り返しでは不具合を検出できない）。
+//------------------------------------------------------------------------------
+void runUnstableContinuousBackoff()
+{
+    std::printf ("E. unstable backoff is not bypassed by changing candidates\n");
+
+    const Capture unstable { false, {} };
+    SessionInitRetryState state =
+        initialRetryState (inputFromCapture (unstable, 44100, 1000, true), unstable,
+                           SessionInitFailureReason::UnstableCapture);
+
+    check (state.backoffMs == convo::kSessionInitRetryInitialDelayMs,
+           "E-1 the initial backoff is 250 ms");
+    check (state.nextAttemptMs == 1250, "E-1 the deadline is now + 250 ms");
+    check (state.failedKey.sampleRateHz == 0 && state.failedKey.bitDepth == 0
+               && state.failedKey.adaptiveCoeffBankIndex == 0,
+           "E-2 the initial Unstable failure keeps failedKey invalid");
+
+    // 期限前: 候補値が変わっていても Attempt にならない（条件 3 の抑止）。
+    const SessionInitRetryInput early = inputFromCapture (
+        Capture { false, key (7, 0, 24, kBank48000_24) }, 44100,
+        state.nextAttemptMs - 10, true);
+    const auto earlyEval = convo::evaluateSessionInitRetry (state, early);
+    check (earlyEval.decision == convo::SessionInitRetryDecision::Wait,
+           "E-3 a changed unstable candidate does not bypass the backoff");
+    check (earlyEval.matchedCondition == convo::SessionInitRetryCondition::None,
+           "E-3 the early evaluation matches no condition");
+
+    // 期限ごとに候補を変えながら失敗させる。backoff は 250 -> 500 -> 1000 -> ...
+    const long long expected[] = { 500, 1000, 2000, 4000 };
+    for (int i = 0; i < 4; ++i)
+    {
+        const auto bank = (i % 2 == 0) ? kBank44100_24 : kBank48000_24;
+        const SessionInitRetryInput in = inputFromCapture (
+            Capture { false, key (10 + static_cast<std::uint64_t> (i), 0, 24, bank) },
+            44100, state.nextAttemptMs, true);
+        const auto eval = convo::evaluateSessionInitRetry (state, in);
+        check (eval.decision == convo::SessionInitRetryDecision::Attempt
+                   && eval.matchedCondition == convo::SessionInitRetryCondition::BackoffElapsed,
+               "E-4 the retry is allowed only by the elapsed backoff");
+        state = advanceAfterFailure (state, in, eval.normalizedCandidate,
+                                     SessionInitFailureReason::UnstableCapture);
+        check (state.backoffMs == expected[i], "E-5 the backoff doubles on each unstable failure");
+        check (state.failedKey.sampleRateHz == 0,
+               "E-6 an unstable failure does not overwrite failedKey with a candidate");
+    }
+
+    // 上限 5000 ms で頭打ち。
+    {
+        const SessionInitRetryInput in = inputFromCapture (
+            Capture { false, key (21, 0, 24, kBank44100_24) }, 44100,
+            state.nextAttemptMs, true);
+        const auto eval = convo::evaluateSessionInitRetry (state, in);
+        check (eval.decision == convo::SessionInitRetryDecision::Attempt,
+               "E-7 the retry at the cap is allowed");
+        state = advanceAfterFailure (state, in, eval.normalizedCandidate,
+                                     SessionInitFailureReason::UnstableCapture);
+        check (state.backoffMs == convo::kSessionInitRetryMaxDelayMs,
+               "E-7 the backoff is capped at 5000 ms");
+    }
+
+    // 安定回復: 条件 2 は維持され、backoff は初期値へ戻る。
+    {
+        const SessionInitRetryInput healed = inputFromCapture (
+            Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100,
+            state.nextAttemptMs, true);
+        const auto eval = convo::evaluateSessionInitRetry (state, healed);
+        check (eval.decision == convo::SessionInitRetryDecision::Attempt
+                   && eval.matchedCondition == convo::SessionInitRetryCondition::UnstableRecovered,
+               "E-8 a stable capture still recovers through condition 2");
+        state = advanceAfterFailure (state, healed, eval.normalizedCandidate,
+                                     SessionInitFailureReason::InconsistentSignature);
+        check (state.backoffMs == convo::kSessionInitRetryInitialDelayMs,
+               "E-9 the backoff resets after the condition-2 permitted retry fails");
+        check (state.failedKey.sampleRateHz > 0,
+               "E-9 the recovered failure records a comparable failedKey");
+    }
+
+    // 安定回復後は通常の候補値変化（条件 3）が再び効く。
+    {
+        const SessionInitRetryInput changed = inputFromCapture (
+            Capture { true, key (0, 48000, 24, kBank48000_24) }, 44100,
+            state.nextAttemptMs - 1, true);
+        const auto eval = convo::evaluateSessionInitRetry (state, changed);
+        check (eval.decision == convo::SessionInitRetryDecision::Attempt
+                   && eval.matchedCondition == convo::SessionInitRetryCondition::CandidateChanged,
+               "E-10 a candidate change after recovery still allows the retry");
+    }
+}
+
+//------------------------------------------------------------------------------
+// F. ★ PR #310 Task 1B: drain wildcard の解除（製品関数 advanceDrainSession）。
+//    Pure Policy 側の RB-42 と同じ遷移を、Retry/Drain 経路の回帰スイートからも
+//    実際の製品関数を通して確認する。
+//------------------------------------------------------------------------------
+void runDrainWildcardReturnsToActive()
+{
+    std::printf ("F. drain wildcard returns to the active session\n");
+
+    const RollbackSessionKey active = key (42, 44100, 24, kBank44100_24);
+    const RollbackSessionKey newDsp = key (99, 44100, 24, kBank44100_24);
+
+    // 1. 通常状態 -> wildcard 開始。
+    const auto d1 = convo::advanceDrainSession ({}, active, true, newDsp);
+    check (d1.drainSessionId == 0 && d1.nextState.wildcard,
+           "F-1 a new dsp starts the wildcard");
+    check (d1.nextState.lastObservedSessionId == 99
+               && d1.nextState.hardResetGeneration == 1,
+           "F-1 the new id and the first generation are recorded");
+
+    // 2. 同じ新 DSP を継続観測 -> 維持（世代は進めない）。
+    const auto d2 = convo::advanceDrainSession (d1.nextState, active, true, newDsp);
+    check (d2.drainSessionId == 0 && d2.nextState.lastObservedSessionId == 99
+               && d2.nextState.hardResetGeneration == 1,
+           "F-2 the same new dsp keeps the wildcard and the generation");
+
+    // 3. 別の新 DSP -> 次の HardReset（世代 +1）。
+    const auto d3 = convo::advanceDrainSession (d2.nextState, active, true,
+                                                key (123, 44100, 24, kBank44100_24));
+    check (d3.drainSessionId == 0 && d3.nextState.lastObservedSessionId == 123
+               && d3.nextState.hardResetGeneration == 2,
+           "F-3 a different new dsp advances the generation");
+
+    // 4. active の ID へ戻る -> wildcard 解除、active の ID で drain。
+    const auto d4 = convo::advanceDrainSession (d3.nextState, active, true,
+                                                key (42, 44100, 24, kBank44100_24));
+    check (d4.drainSessionId == 42 && ! d4.nextState.wildcard,
+           "F-4 returning to the active id clears the wildcard");
+    check (d4.nextState.lastObservedSessionId == 0
+               && d4.nextState.hardResetGeneration == 2,
+           "F-4 the generation is kept as history when the wildcard is cleared");
+
+    // 5. 解除後の新しい DSP は、保持した履歴から次の世代になる。
+    const auto d5 = convo::advanceDrainSession (d4.nextState, active, true,
+                                                key (77, 44100, 24, kBank44100_24));
+    check (d5.drainSessionId == 0 && d5.nextState.wildcard
+               && d5.nextState.hardResetGeneration == 3,
+           "F-5 a new dsp after the clear advances from the preserved history");
+
+    // 6. Unstable は状態を保持する。
+    const auto d6 = convo::advanceDrainSession (d5.nextState, active, false,
+                                                key (88, 44100, 24, kBank44100_24));
+    check (d6.drainSessionId == 0 && d6.nextState.wildcard
+               && d6.nextState.lastObservedSessionId == 77
+               && d6.nextState.hardResetGeneration == 3,
+           "F-6 an unstable capture keeps the wildcard state");
+
+    // 7. 論理セッションの変更は既存どおり全解除。
+    const auto d7 = convo::advanceDrainSession (d6.nextState, active, true,
+                                                key (99, 48000, 24, kBank48000_24));
+    check (d7.drainSessionId == 42 && ! d7.nextState.wildcard
+               && d7.nextState.hardResetGeneration == 0,
+           "F-7 a logical session change still clears the wildcard");
+}
+
 } // namespace
 
 int main()
@@ -355,6 +513,8 @@ int main()
     runNoValidRateRecovery();
     runConditionPaths();
     runFabricatedKeyGuard();
+    runUnstableContinuousBackoff();
+    runDrainWildcardReturnsToActive();
 
     if (g_failures != 0)
     {

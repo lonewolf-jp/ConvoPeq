@@ -147,6 +147,24 @@ struct SessionInitRetryEvaluation
         && failedKey.adaptiveCoeffBankIndex == candidate.adaptiveCoeffBankIndex;
 }
 
+// 比較不能な failedKey（全 0）か。UnstableCapture の契約をテストからも確認できる。
+[[nodiscard]] constexpr bool isZeroRetryKey(const RollbackSessionKey& key) noexcept
+{
+    return key.sessionId == 0 && key.sampleRateHz == 0
+        && key.bitDepth == 0 && key.adaptiveCoeffBankIndex == 0;
+}
+
+// ★ PR #310 Task 1A: 不変条件
+//   state.reason == UnstableCapture なら failedKey は全 0。
+//   初期化・失敗記録・reason 遷移のすべての出口でこれを維持する。
+constexpr void enforceUnstableFailedKeyInvariant(SessionInitRetryState& state) noexcept
+{
+    if (state.reason == SessionInitFailureReason::UnstableCapture)
+    {
+        state.failedKey = {};
+    }
+}
+
 // activeSession との同一性比較に使う 3 要素比較。sessionId は見ない。
 [[nodiscard]] constexpr bool sameSessionForCompare(
     const RollbackSessionKey& a, const RollbackSessionKey& b) noexcept
@@ -204,7 +222,17 @@ struct SessionInitRetryEvaluation
         return result;
     }
 
-    if (!isSameRetryCandidate(state.failedKey, candidate))
+    // ★ PR #310 Task 1A (2026-12-12): UnstableCapture が継続している間は
+    //   候補値の比較（条件 3）を行わない。Unstable の failedKey は無効値
+    //   （全 0）のまま保持する契約なので、正規化後の candidate と必ず不一致に
+    //   なり、条件 3 が毎回成立して 250 ms の backoff を迂回してしまう。
+    //   安定回復（条件 2）は上で評価済みであり、この抑止は影響しない。
+    const bool unstableStillUnstable =
+        state.reason == SessionInitFailureReason::UnstableCapture
+        && !input.captureIsStable;
+
+    if (!unstableStillUnstable
+        && !isSameRetryCandidate(state.failedKey, candidate))
     {
         result.decision = SessionInitRetryDecision::Attempt;   // 条件 3
         result.matchedCondition = SessionInitRetryCondition::CandidateChanged;
@@ -244,24 +272,34 @@ struct SessionInitRetryEvaluation
 //   倍にして 5,000 で頭打ちにする（RB-34 #1〜#8）。
 constexpr void recordSessionInitFailure(
     SessionInitRetryState& state, const SessionInitRetryInput& input,
-    const RollbackSessionKey& normalizedCandidate) noexcept
+    const RollbackSessionKey& normalizedCandidate,
+    SessionInitFailureReason nextReason) noexcept
 {
-    // ★ C09S-7 (2026-12-06) 修正2: バックオフのリセット判定は、呼び出し前の
-    //   state（旧 reason / 旧 failedKey / 旧 failedEngineRateHz）だけで決まる。
-    //   条件 2〜4 のどれかで試行が許可されていたなら初期値へ戻し、
-    //   同一条件の連続失敗（条件 5 のみ）なら倍にする。
-    //   ここで条件 2 も扱うことで、Learner 側の呼び出し順序に依存しない。
+    // 旧 reason は「許可された試行の失敗か」の判定にだけ使う（C-4 の順序）。
+    // 新しい reason は「次の状態で failedKey を有効にしてよいか」を決める。
+    const bool oldUnstable =
+        state.reason == SessionInitFailureReason::UnstableCapture;
+    const bool nextUnstable =
+        nextReason == SessionInitFailureReason::UnstableCapture;
+    const bool unstableContinues = oldUnstable && nextUnstable;
+
+    // 条件 2: 旧 reason が Unstable で、今回の失敗が Unstable ではない。
+    //   failedKey を無効値のまま保持しているため、候補比較では回復を判定できない。
     const bool permittedByUnstableRecovery =
-        state.reason == SessionInitFailureReason::UnstableCapture
-        && input.captureIsStable
+        oldUnstable && !nextUnstable && input.captureIsStable
         && normalizedCandidate.sampleRateHz > 0
         && normalizedCandidate.sampleRateHz != kRateCaptureFailed;
 
+    // 条件 3: Unstable の継続中は failedKey が全 0 であり、候補比較を行わない。
     const bool keyChanged =
-        !state.armed || !isSameRetryCandidate(state.failedKey, normalizedCandidate);
+        !state.armed
+        || (!unstableContinues
+            && !isSameRetryCandidate(state.failedKey, normalizedCandidate));
 
+    // 条件 4: 外部レートの回復。次の失敗が Unstable なら回復として扱わない。
     const bool recoveredEngineRate =
         state.reason == SessionInitFailureReason::NoValidSampleRate
+        && !nextUnstable
         && input.engineRateHz != kRateCaptureFailed
         && input.engineRateHz > 0
         && input.engineRateHz != state.failedEngineRateHz;
@@ -275,9 +313,24 @@ constexpr void recordSessionInitFailure(
         state.backoffMs = kSessionInitRetryMaxDelayMs;
 
     state.armed = true;
-    state.failedKey = normalizedCandidate;
+
+    // ★ Task 1A: 最終 reason が Unstable なら failedKey は全 0。
+    //   Unstable 以外では、評価済みの normalizedCandidate をそのまま記録する。
+    if (nextUnstable)
+        state.failedKey = {};
+    else
+        state.failedKey = normalizedCandidate;
+
     state.failedEngineRateHz = input.engineRateHz;
     state.nextAttemptMs = input.nowMs + state.backoffMs;
+}
+
+// 既存の 3 引数呼出し（純粋関数テスト）は「次の reason = 現在の reason」として扱う。
+constexpr void recordSessionInitFailure(
+    SessionInitRetryState& state, const SessionInitRetryInput& input,
+    const RollbackSessionKey& normalizedCandidate) noexcept
+{
+    recordSessionInitFailure(state, input, normalizedCandidate, state.reason);
 }
 
 // ★ PR #310 P1 (2026-12-11): 製品とテストが同じ実装を通るための純粋関数。
@@ -309,13 +362,17 @@ constexpr void recordSessionInitFailure(
     state.backoffMs = kSessionInitRetryInitialDelayMs;
     state.nextAttemptMs = input.nowMs + kSessionInitRetryInitialDelayMs;
 
-    // Unstable では failedKey を全 0（無効値）のまま残す。正規化すると
-    // 実在しないセッションを failedKey として捏造する（修正1）。
-    if (capturedIsStable)
+    // ★ PR #310 Task 1A: 最終 reason が UnstableCapture なら failedKey は全 0。
+    //   capturedIsStable だけで決めず、reason を基準にする。Unstable 以外で
+    //   取得が安定している場合だけ正規化した candidate を記録する。
+    if (reason == SessionInitFailureReason::UnstableCapture)
+        state.failedKey = {};
+    else if (capturedIsStable)
         state.failedKey = normalizeForComparison(input.candidate, input.engineRateHz);
     else
         state.failedKey = {};
 
+    enforceUnstableFailedKeyInvariant(state);
     return state;
 }
 
@@ -324,10 +381,12 @@ constexpr void recordSessionInitFailure(
     const RollbackSessionKey& normalizedCandidate,
     SessionInitFailureReason reason) noexcept
 {
-    // 記録処理は「呼び出し前の state」だけを見る。reason と resume は後で設定する（修正2）。
-    recordSessionInitFailure(state, input, normalizedCandidate);
+    // 記録処理は「呼び出し前の state」と「新しい reason」の両方を見る。
+    // 旧 reason は条件 2/4 の回復判定に、新 reason は failedKey の有効性に使う。
+    recordSessionInitFailure(state, input, normalizedCandidate, reason);
     state.resume = input.resume;
     state.reason = reason;
+    enforceUnstableFailedKeyInvariant(state);
     return state;
 }
 
@@ -338,6 +397,7 @@ constexpr void clearSessionInitRetry(SessionInitRetryState& state) noexcept
     state.armed = false;
     state.backoffMs = 0;
     state.nextAttemptMs = 0;
+    enforceUnstableFailedKeyInvariant(state);
 }
 
 // HardReset 後の drain wildcard（設計 §4.7.3.2）。
@@ -411,6 +471,20 @@ struct DrainSessionDecision
     if (normalizedCandidate.sessionId == 0)
     {
         // 新しい ID を観測していない。ワイルドカードを開始しない。
+        return decision;
+    }
+
+    // ★ PR #310 Task 1B (2026-12-12): wildcard 中に候補の sessionId が
+    //   active と同じ値へ戻った場合は、wildcard を解除して通常の drain に戻す。
+    //   ID が一致しているため active の ID で drain しても同じ DSP のブロックを
+    //   取りこぼさない（3 要素が同一であることは上で確認済み）。
+    //   hardResetGeneration は「同一 activeSession 中の HardReset 回数」の履歴
+    //   なので、解除だけを理由にゼロクリアしない。
+    if (state.wildcard && normalizedCandidate.sessionId == activeKey.sessionId)
+    {
+        decision.nextState = {};
+        decision.nextState.hardResetGeneration = state.hardResetGeneration;
+        decision.drainSessionId = activeKey.sessionId;
         return decision;
     }
 

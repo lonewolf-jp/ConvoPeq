@@ -149,11 +149,25 @@ void runMatchedCondition()
     }
 
     // B-4: 条件 3（候補の変化）。
+    //   ★ PR #310 Task 1A (2026-12-12): UnstableCapture の継続中は条件 3 を
+    //   評価しない（failedKey が無効値のままで、候補との比較が成立しないため）。
+    //   条件 3 自体の報告は、署名不一致の失敗状態で確認する。
+    {
+        SessionInitRetryState changed = armed;
+        changed.reason = convo::SessionInitFailureReason::InconsistentSignature;
+        const auto eval = convo::evaluateSessionInitRetry (
+            changed, makeInput (key (0, 48000, 24, kBank48000_24), 48000, 500, true, false));
+        check (eval.matchedCondition == SessionInitRetryCondition::CandidateChanged,
+               "B-4 a different candidate reports CandidateChanged");
+    }
+
+    // B-4b: Unstable の継続中は、候補が変わっても条件 3 を報告しない。
     {
         const auto eval = convo::evaluateSessionInitRetry (
             armed, makeInput (key (0, 48000, 24, kBank48000_24), 48000, 500, false, false));
-        check (eval.matchedCondition == SessionInitRetryCondition::CandidateChanged,
-               "B-4 a different candidate reports CandidateChanged");
+        check (eval.decision == convo::SessionInitRetryDecision::Wait
+                   && eval.matchedCondition == SessionInitRetryCondition::None,
+               "B-4b an unstable candidate change does not report CandidateChanged");
     }
 
     // B-5: 条件 4（外部レートの回復）。
