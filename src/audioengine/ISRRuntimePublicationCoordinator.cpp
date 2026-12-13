@@ -1163,52 +1163,135 @@ bool RuntimeIntentCoordinator::resolveRecoveryObligation(std::uint64_t obligatio
 //   pending は K を超えて増加しない（5 に達した後の 6 件目は saturated で捨てる）。
 //   Builder-local の kMaxRecoveryConsecutiveFailures=4 (AudioEngine.RebuildDispatch.cpp)
 //   は別ドメインのカウンタであり、この K とは無関係である。
-void RuntimeIntentCoordinator::postRecoveryFailureSignal(std::uint64_t obligationId) noexcept
+// ── ★ Issue #309 C 案: shared matched-slot processing ──────────────────────────────
+//   Baseline postRecoveryFailureSignal() steps 1.c〜1.j are moved HERE verbatim:
+//     (1) CAS budget read   — only after the caller confirmed the full-ID match
+//     (2) budget exhaustion — casExhausted +1, drop
+//     (3) attempts++
+//     (4) terminal check    — droppedTerminal +1, drop
+//     (5) saturation check  — saturated +1, drop
+//     (6) full-word CAS (pending + 1) — posted
+//     (7) CAS-failure ID re-check — slot reuse → droppedStale +1, drop
+//     (8) retry with the CAS-updated word (benign contention)
+//   `w` is the word the CALLER just read; this helper never reloads it (identical load
+//   count and ordering to the baseline). Returns true iff the pending CAS was won.
+bool RuntimeIntentCoordinator::signalMatchedSlot(std::size_t slotIndex,
+                                                 std::uint64_t obligationId,
+                                                 RecoveryLifecycleWord w) noexcept
 {
+    auto& life = recoveryAdmissions_.slot(slotIndex).lifecycle;
+    // ★ 段階10 (設計 §2.8.3 項目 4): CAS 再試行を有界にする（現行の位置・意味を維持）。
+    const std::uint32_t casBudget =
+        convo::consumeAtomic(recoverySignalCasBudgetForTest_, std::memory_order_acquire);
+    std::uint32_t attempts = 0;
+    for (;;) {
+        if (attempts >= casBudget) {
+            convo::fetchAddAtomic(recoveryFailureSignalCasExhaustedCount_, std::uint64_t{1}, std::memory_order_release);
+            return false;
+        }
+        ++attempts;
+        if (w.state != static_cast<std::uint8_t>(ObligationState::Live)) {
+            convo::fetchAddAtomic(recoveryFailureSignalDroppedTerminalCount_, std::uint64_t{1}, std::memory_order_release);
+            return false;
+        }
+        if (w.pending >= kMaxObligationConsecutiveFailures) {
+            convo::fetchAddAtomic(recoveryFailureSignalSaturatedCount_, std::uint64_t{1}, std::memory_order_release);
+            return false;
+        }
+        RecoveryLifecycleWord desired = w;
+        desired.pending = static_cast<std::uint8_t>(w.pending + 1);
+        if (life.compare_exchange_strong(w, desired, std::memory_order_acq_rel)) // NOLINT(atomic-dot-call): T3c 16B full-word CAS (D152-R2) — helper 置換不可の設計固定プロトコル
+            return true;   // posted
+        if (w.obligationId != obligationId) {
+            // slot reused (id monotonic) → this observation belongs to a dead obligation
+            convo::fetchAddAtomic(recoveryFailureSignalDroppedStaleCount_, std::uint64_t{1}, std::memory_order_release);
+            return false;
+        }
+        // benign contention (adjudicate/attach changed the word) → retry with updated w
+    }
+}
+
+// ── ★ Issue #309 C 案: production path (advisory index + unchanged linear fallback) ──
+//   Index hit (full-ID re-verified) → shared processing. Empty / alias / stale / corrupt
+//   entries miss → the unchanged 0..31 linear scan. The index never updates pending by
+//   itself (I-C1), and there is no invalidate (stale entries only cost one fallback).
+//   kReportPath is TEST-ONLY: `if constexpr` makes the production instantiation branch-free.
+template <bool kReportPath>
+bool RuntimeIntentCoordinator::postRecoveryFailureSignalImpl(std::uint64_t obligationId,
+                                                             SignalPath* pathOut) noexcept
+{
+    (void)pathOut;   // unused in the production instantiation
+
     if (obligationId == 0) {
         convo::fetchAddAtomic(recoveryFailureSignalDroppedInvalidCount_, std::uint64_t{1}, std::memory_order_release);
-        return;
+        return false;
     }
-    for (std::size_t i = 0; i < recoveryAdmissions_.kCapacity; ++i) {
-        auto& life = recoveryAdmissions_.slot(i).lifecycle;
-        RecoveryLifecycleWord w = life.load(std::memory_order_acquire); // NOLINT(atomic-dot-call): T3c 16B full-word CAS (D152-R2) — helper 置換不可の設計固定プロトコル
+
+    // ONE lifecycle load site (index hit and linear fallback share it), so the reviewed
+    // NOLINT allowance for this file stays unchanged. The helper never reloads the word.
+    auto trySlot = [&](std::size_t slot) -> std::optional<bool> {
+        RecoveryLifecycleWord w = recoveryAdmissions_.slot(slot).lifecycle.load(std::memory_order_acquire); // NOLINT(atomic-dot-call): T3c 16B full-word CAS (D152-R2) — helper 置換不可の設計固定プロトコル
         if (w.obligationId != obligationId)
-            continue;
-        // ★ 段階10 (設計 §2.8.3 項目 4): CAS 再試行を有界にする。
-        //   数え方は総試行回数（成功 1 回 + 失敗 n 回）。上限に達したら signal を捨てて計数する。
-        //   ★ 捨てる方向は安全側である（budget の進行が 1 遅れる = retry が 1 回増える）。
-        const std::uint32_t casBudget =
-            convo::consumeAtomic(recoverySignalCasBudgetForTest_, std::memory_order_acquire);
-        std::uint32_t attempts = 0;
-        for (;;) {
-            if (attempts >= casBudget) {
-                convo::fetchAddAtomic(recoveryFailureSignalCasExhaustedCount_, std::uint64_t{1}, std::memory_order_release);
-                return;
+            return std::nullopt;                                  // miss / alias / stale tag
+        return signalMatchedSlot(slot, obligationId, w);
+    };
+
+    if (const auto hint = recoveryAdmissions_.lookupIndex(obligationId)) {
+        if (const auto posted = trySlot(*hint)) {
+            if constexpr (kReportPath) {
+                if (pathOut != nullptr)
+                    *pathOut = SignalPath::IndexHit;
             }
-            ++attempts;
-            if (w.state != static_cast<std::uint8_t>(ObligationState::Live)) {
-                convo::fetchAddAtomic(recoveryFailureSignalDroppedTerminalCount_, std::uint64_t{1}, std::memory_order_release);
-                return;
-            }
-            if (w.pending >= kMaxObligationConsecutiveFailures) {
-                convo::fetchAddAtomic(recoveryFailureSignalSaturatedCount_, std::uint64_t{1}, std::memory_order_release);
-                return;
-            }
-            RecoveryLifecycleWord desired = w;
-            desired.pending = static_cast<std::uint8_t>(w.pending + 1);
-            if (life.compare_exchange_strong(w, desired, std::memory_order_acq_rel)) // NOLINT(atomic-dot-call): T3c 16B full-word CAS (D152-R2) — helper 置換不可の設計固定プロトコル
-                return;   // posted
-            if (w.obligationId != obligationId) {
-                // slot reused (id monotonic) → this observation belongs to a dead obligation
-                convo::fetchAddAtomic(recoveryFailureSignalDroppedStaleCount_, std::uint64_t{1}, std::memory_order_release);
-                return;
-            }
-            // benign contention (adjudicate/attach changed the word) → retry with updated w
+            return *posted;
         }
+        // full-ID mismatch (alias / stale entry) → fall through to the linear scan
+    }
+
+    if constexpr (kReportPath) {
+        if (pathOut != nullptr)
+            *pathOut = SignalPath::Fallback;
+    }
+
+    for (std::size_t i = 0; i < recoveryAdmissions_.kCapacity; ++i) {
+        if (const auto posted = trySlot(i))
+            return *posted;
     }
     // no slot carries this id → stale/unknown observation
     convo::fetchAddAtomic(recoveryFailureSignalDroppedStaleCount_, std::uint64_t{1}, std::memory_order_release);
+    return false;
 }
+
+void RuntimeIntentCoordinator::postRecoveryFailureSignal(std::uint64_t obligationId) noexcept
+{
+    (void)postRecoveryFailureSignalImpl<false>(obligationId, nullptr);
+}
+
+// ★ TEST-ONLY: identical path, reports which route supplied the slot.
+bool RuntimeIntentCoordinator::postRecoveryFailureSignalForTest(std::uint64_t obligationId,
+                                                               SignalPath& pathOut) noexcept
+{
+    SignalPath tmp = SignalPath::Fallback;
+    const bool posted = postRecoveryFailureSignalImpl<true>(obligationId, &tmp);
+    pathOut = tmp;
+    return posted;
+}
+
+// ★ TEST-ONLY: advisory index observation / injection (no production caller).
+std::uint64_t RuntimeIntentCoordinator::indexRawForTest(std::uint64_t obligationId) const noexcept
+{
+    return recoveryAdmissions_.rawIndexForTest(obligationId);
+}
+
+void RuntimeIntentCoordinator::setIndexRawForTest(std::uint64_t obligationId, std::uint64_t raw) noexcept
+{
+    recoveryAdmissions_.setRawIndexForTest(obligationId, raw);
+}
+
+bool RuntimeIntentCoordinator::indexAtomicLockFreeForTest() noexcept
+{
+    return RecoveryAdmissionTable<kMaxLogicalRecoveryObligations>::indexAtomicLockFree();
+}
+
 
 // T2 consumer (CoordinatorLoop ONLY — runCoordinatorPhase, after processIntent, before redrive):
 //   per slot with pending>0:

@@ -893,8 +893,12 @@ static void runRb45 (const std::string& root)
            "RB-45 L1: the obligation-level bound is not 4");
 
     // saturation と終端の両方が同じ K を参照している（B 案の欠陥を構造で排除）。
+    // ★ Issue #309 C 案: the signal path is split into post → impl (index/fallback) →
+    //   signalMatchedSlot (the 1.c〜1.j sequence). All three bodies are inspected as a unit.
     const auto postBody =
-        bodyOf (coordinatorCpp, "void RuntimeIntentCoordinator::postRecoveryFailureSignal");
+        bodyOf (coordinatorCpp, "void RuntimeIntentCoordinator::postRecoveryFailureSignal")
+        + bodyOf (coordinatorCpp, "bool RuntimeIntentCoordinator::signalMatchedSlot")
+        + bodyOf (coordinatorCpp, "bool RuntimeIntentCoordinator::postRecoveryFailureSignalImpl");
     check (contains (postBody, "w.pending >= kMaxObligationConsecutiveFailures"),
            "RB-45 L1: saturation uses the shared K");
     const auto adjudicateBody =
@@ -996,7 +1000,11 @@ static void runRb55 (const std::string& root)
         readFileUtf8 (root + "/src/audioengine/ISRRuntimePublicationCoordinator.cpp");
     check (! coordinatorCpp.empty(), "RB-55 the coordinator source is readable");
 
-    const auto post = bodyOf (coordinatorCpp, "void RuntimeIntentCoordinator::postRecoveryFailureSignal");
+    // ★ Issue #309 C 案: the matched-slot sequence now lives in signalMatchedSlot and the
+    //   route selection in postRecoveryFailureSignalImpl. Inspect all three bodies together.
+    const auto post = bodyOf (coordinatorCpp, "void RuntimeIntentCoordinator::postRecoveryFailureSignal")
+                    + bodyOf (coordinatorCpp, "bool RuntimeIntentCoordinator::signalMatchedSlot")
+                    + bodyOf (coordinatorCpp, "bool RuntimeIntentCoordinator::postRecoveryFailureSignalImpl");
     check (! post.empty(), "RB-55 postRecoveryFailureSignal is found");
 
     // C3: 終端済みには届かない（state != Live で droppedTerminal）。

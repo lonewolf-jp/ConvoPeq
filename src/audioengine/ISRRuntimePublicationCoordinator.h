@@ -481,6 +481,18 @@ public:
     public:
         static constexpr std::size_t kCapacity = Capacity;
 
+        // ── ★ Issue #309 C 案: advisory obligation index (8 byte / entry) ─────────────
+        //   Encoding: index = id & 63 selects the entry; raw = (id & ~63) | (slot + 1).
+        //   raw != 0 marks an occupied entry (slot + 1 never yields 0).
+        //   The index is ADVISORY: the lifecycle word's full obligationId remains the only
+        //   authority — a hit must be re-verified before any pending update (I-C1).
+        //   No invalidate: stale entries simply miss the full-ID check and fall back.
+        static constexpr std::size_t kIndexSize = 2 * Capacity;
+        static_assert(Capacity > 0 && Capacity <= 63,
+                      "C plan: the index encoding reserves 6 bits for slot+1");
+        static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
+                      "C plan: the 8-byte index atomic must be lock-free (Windows x64 / MSVC)");
+
         // ★ D152-R1 §4 / D152-R2 §3: runtime is_lock_free() probe of the 16-byte lifecycle atomic.
         //   Follows the ISRDSPHandle.cpp:12-27 precedent EXACTLY: on MSVC, atomic<16B by-value>
         //   uses the STL lock-pool backend and is_lock_free()==false is an ACCURATE report
@@ -498,6 +510,26 @@ public:
                 return ok;
             }();
             (void)isLockFree;   // unused in Release
+            // ★ Issue #309 C 案: the 8-byte index probe is a SEPARATE item (do not conflate
+            //   with the 16-byte lifecycle probe above).
+            (void)indexAtomicLockFree();
+            // Deterministic empty index (advisory): zero every entry before first use.
+            for (auto& entry : index_)
+                convo::publishAtomic(entry, std::uint64_t{0}, std::memory_order_release);
+        }
+
+        // ★ Issue #309 C 案: runtime lock-free probe for the 8-byte index atomic.
+        //   Independent of the 16-byte lifecycle probe (whose MSVC value is false/lock-pool).
+        static bool indexAtomicLockFree() noexcept {
+            static const bool v = [] {
+                std::atomic<std::uint64_t> test{0};
+                const bool ok = test.is_lock_free();
+#if !defined(_MSC_VER)
+                assert(ok && "C plan: atomic<uint64_t> index must be lock-free on the target");
+#endif
+                return ok;
+            }();
+            return v;
         }
 
         // Find a Live obligation by coalesce key (for coalescing a new attempt onto an existing O).
@@ -562,6 +594,8 @@ public:
                     continue; // slot became Live (single-inserter CL makes this unreachable; defensive)
                 // (3) liveCount_ ONLY on the Live-publishing winner
                 convo::fetchAddAtomic(liveCount_, std::uint64_t{1}, std::memory_order_release);
+                // (4) ★ Issue #309 C 案: publish the advisory index AFTER Live publication.
+                publishIndex(id, i);
                 return i;
             }
             return std::nullopt; // invariant guard (unreachable while L < Capacity)
@@ -612,8 +646,46 @@ public:
             return slots_[i].lifecycle.load(std::memory_order_acquire).adjudicated; // NOLINT(atomic-dot-call): T3c 16B full-word CAS (D152-R2) — helper 置換不可の設計固定プロトコル
         }
 
+        // ── ★ Issue #309 C 案: advisory index (see the encoding note above) ──────────
+        static constexpr std::uint64_t encodeIndexEntry(std::uint64_t id, std::size_t slot) noexcept {
+            return (id & ~std::uint64_t{63}) | (static_cast<std::uint64_t>(slot) + 1u);
+        }
+        static constexpr std::size_t indexEntrySlot(std::uint64_t raw) noexcept {
+            return static_cast<std::size_t>((raw & std::uint64_t{63}) - 1u);
+        }
+
+        // Advisory hint lookup. Returns the slot ONLY when the entry's 58-bit id tag matches.
+        // Empty / alias / corrupt / out-of-range entries return nullopt → linear fallback.
+        std::optional<std::size_t> lookupIndex(std::uint64_t id) const noexcept {
+            const auto raw = convo::consumeAtomic(index_[static_cast<std::size_t>(id & std::uint64_t{63})],
+                                                  std::memory_order_acquire);
+            const auto low = raw & std::uint64_t{63};
+            if (low == 0 || low > static_cast<std::uint64_t>(kCapacity))
+                return std::nullopt;                                  // empty / corrupt
+            if ((raw & ~std::uint64_t{63}) != (id & ~std::uint64_t{63}))
+                return std::nullopt;                                  // alias / stale tag
+            return indexEntrySlot(raw);
+        }
+
+        // Publish AFTER the Live-publishing CAS and liveCount_ (tryInsert step 4).
+        void publishIndex(std::uint64_t id, std::size_t slot) noexcept {
+            convo::publishAtomic(index_[static_cast<std::size_t>(id & std::uint64_t{63})],
+                                 encodeIndexEntry(id, slot), std::memory_order_release);
+        }
+
+        // TEST-ONLY observation / injection (no production caller).
+        std::uint64_t rawIndexForTest(std::uint64_t id) const noexcept {
+            return convo::consumeAtomic(index_[static_cast<std::size_t>(id & std::uint64_t{63})],
+                                        std::memory_order_acquire);
+        }
+        void setRawIndexForTest(std::uint64_t id, std::uint64_t raw) noexcept {
+            convo::publishAtomic(index_[static_cast<std::size_t>(id & std::uint64_t{63})],
+                                 raw, std::memory_order_release);
+        }
+
     private:
         std::array<LogicalRecoveryObligation, kCapacity> slots_{};
+        std::array<std::atomic<std::uint64_t>, kIndexSize> index_{};   // ★ Issue #309 C 案 (advisory)
         std::atomic<std::uint64_t> liveCount_{0};
         LogicalRecoveryObligationId nextId_{1}; // single-writer (CoordinatorLoop)
         RecoveryGeneration nextRecoveryGeneration_{1}; // ★ G-4.2: single-writer, monotonic in-episode recovery ordinal (!= intentId)
@@ -652,6 +724,18 @@ public:
        //   convention (D152 §8: no jassert — the TEST-ONLY wrapper legitimately runs on other threads).
        void postRecoveryFailureSignal(std::uint64_t obligationId) noexcept;
        void adjudicateRecoveryFailureSignals() noexcept;
+
+       // ── ★ Issue #309 C 案 (TEST-ONLY observation of the advisory index) ──────────
+       //   SignalPath reports whether the advisory index supplied the slot (IndexHit) or the
+       //   linear fallback did (Fallback). The production instantiation has no path branch.
+       enum class SignalPath : std::uint8_t { Fallback = 0, IndexHit = 1 };
+       // TEST-ONLY: runs the identical production path and reports the path taken.
+       //   Returns true iff this call won the pending CAS (same meaning as the counters).
+       bool postRecoveryFailureSignalForTest(std::uint64_t obligationId, SignalPath& pathOut) noexcept;
+       // TEST-ONLY: advisory index entry observation / injection (no production caller).
+       std::uint64_t indexRawForTest(std::uint64_t obligationId) const noexcept;
+       void setIndexRawForTest(std::uint64_t obligationId, std::uint64_t raw) noexcept;
+       static bool indexAtomicLockFreeForTest() noexcept;
 
        // ★ TEST-ONLY (D152 §7; h:147 setRetireAcceptedCount precedent): synchronous compatibility
        //   wrapper = postRecoveryFailureSignal + immediate adjudicate on the CALLING thread.
@@ -1242,6 +1326,14 @@ private:
     //   CoordinatorLoop-only callers (submit attach / redrive attach). Benign contention (a
     //   concurrent postSignal changed pending) retries with the CAS-updated current word.
     bool casDelivery(std::size_t slotIdx, std::uint64_t oblId, ObligationDeliveryState to) noexcept;
+
+    // ★ Issue #309 C 案: shared matched-slot processing (the existing 9-step order, unchanged)
+    //   + the path-reporting implementation. `w` is the lifecycle word the caller just read;
+    //   the helper MUST NOT reload it (load count and ordering stay identical to the baseline).
+    bool signalMatchedSlot(std::size_t slotIndex, std::uint64_t obligationId,
+                           RecoveryLifecycleWord w) noexcept;
+    template <bool kReportPath>
+    bool postRecoveryFailureSignalImpl(std::uint64_t obligationId, SignalPath* pathOut) noexcept;
 
     // ── ★ D105-R5-8: Logical Recovery Obligation table (capacity-enforced, lock-free) ──
     RecoveryAdmissionTable<kMaxLogicalRecoveryObligations> recoveryAdmissions_;

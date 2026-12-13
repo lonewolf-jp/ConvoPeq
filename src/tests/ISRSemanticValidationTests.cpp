@@ -3267,10 +3267,323 @@ namespace {
     return coordinator.getState() == convo::isr::RuntimeIntentCoordinator::CoordinatorState::Faulted;
 }
 
+// =============================================================================
+// ★ Issue #309 C 案: advisory obligation index (T-C1〜T-C8)
+//   The index is advisory; the lifecycle word stays the only authority.
+// =============================================================================
+namespace {
+
+using CPlanCoordinator = convo::isr::RuntimeIntentCoordinator;
+using CPlanSignalPath = convo::isr::RuntimeIntentCoordinator::SignalPath;
+
+constexpr std::uint64_t kCPlanIndexMask = 63ull;
+
+[[nodiscard]] bool cplanPeekPending(CPlanCoordinator& c, std::uint64_t id, std::uint8_t& out)
+{
+    const auto w = c.peekLifecycleForTest(id);
+    if (!w)
+        return false;
+    out = w->pending;
+    return true;
+}
+
+// T-C1: an inserted obligation is published to the advisory index and a matching signal
+// takes the index path (full-ID re-verified) and increments pending.
+[[nodiscard]] bool testTC1_indexHit()
+{
+    // 8B index atomic: runtime probe (independent of the 16B lifecycle probe).
+    if (!CPlanCoordinator::indexAtomicLockFreeForTest())
+        return false;
+
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9001);
+    if (!id)
+        return false;
+
+    const auto raw = c->indexRawForTest(*id);
+    if (raw == 0)
+        return false;
+    if ((raw & kCPlanIndexMask) != 1ull)   // first insert lands at slot 0 → slot + 1 == 1
+        return false;
+    if ((raw & ~kCPlanIndexMask) != (*id & ~kCPlanIndexMask))
+        return false;
+
+    CPlanSignalPath path = CPlanSignalPath::Fallback;
+    if (!c->postRecoveryFailureSignalForTest(*id, path))
+        return false;
+    if (path != CPlanSignalPath::IndexHit)
+        return false;
+
+    std::uint8_t pending = 0;
+    return cplanPeekPending(*c, *id, pending) && pending == 1;
+}
+
+// T-C2: two live ids that alias to the same index entry. The older one misses the full-ID
+// check and falls back; both signals reach the right obligation (no misdelivery).
+[[nodiscard]] bool testTC2_aliasAndFallback()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto older = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9100);
+    if (!older)
+        return false;
+
+    std::optional<std::uint64_t> newer;
+    for (std::uint64_t k = 2; k <= 65; ++k)
+    {
+        auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9100 + k);
+        if (!id)
+            return false;
+        if (k < 65)
+        {
+            if (!c->resolveRecoveryObligation(*id, CPlanCoordinator::RecoveryOutcome::Published))
+                return false;
+        }
+        else
+        {
+            newer = id;
+        }
+    }
+    if (!newer)
+        return false;
+    if (((*older) & kCPlanIndexMask) != ((*newer) & kCPlanIndexMask))
+        return false;   // both must alias to the same entry
+    if (c->liveLogicalRecoveryObligationCount() != 2)
+        return false;
+
+    CPlanSignalPath path = CPlanSignalPath::IndexHit;
+    if (!c->postRecoveryFailureSignalForTest(*older, path))
+        return false;
+    if (path != CPlanSignalPath::Fallback)   // entry now describes `newer` → tag mismatch
+        return false;
+
+    path = CPlanSignalPath::Fallback;
+    if (!c->postRecoveryFailureSignalForTest(*newer, path))
+        return false;
+    if (path != CPlanSignalPath::IndexHit)
+        return false;
+
+    std::uint8_t pOlder = 0;
+    std::uint8_t pNewer = 0;
+    if (!cplanPeekPending(*c, *older, pOlder) || pOlder != 1)
+        return false;
+    if (!cplanPeekPending(*c, *newer, pNewer) || pNewer != 1)
+        return false;
+    return true;
+}
+
+// T-C3: after resolve the entry still exists; a matching signal goes straight to the
+// existing droppedTerminal path (no linear fallback) and pending stays 0.
+[[nodiscard]] bool testTC3_terminalAfterResolve()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9200);
+    if (!id)
+        return false;
+    if (!c->resolveRecoveryObligation(*id, CPlanCoordinator::RecoveryOutcome::Published))
+        return false;
+
+    const auto before = c->recoveryFailureSignalDroppedTerminalCount();
+    CPlanSignalPath path = CPlanSignalPath::Fallback;
+    if (c->postRecoveryFailureSignalForTest(*id, path))
+        return false;   // nothing posted
+    if (path != CPlanSignalPath::IndexHit)
+        return false;   // id still matches the entry → direct terminal path
+    if (c->recoveryFailureSignalDroppedTerminalCount() != before + 1)
+        return false;
+
+    std::uint8_t pending = 0;
+    return cplanPeekPending(*c, *id, pending) && pending == 0;
+}
+
+// T-C4: slot reuse leaves a stale entry. The old id falls back, is classified stale, and
+// NEVER touches the new obligation's pending.
+[[nodiscard]] bool testTC4_reuseAndStaleId()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto oldId = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9300);
+    if (!oldId)
+        return false;
+    if (!c->resolveRecoveryObligation(*oldId, CPlanCoordinator::RecoveryOutcome::Published))
+        return false;
+
+    auto newId = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9301);
+    if (!newId)
+        return false;
+    if (c->liveLogicalRecoveryObligationCount() != 1)
+        return false;
+
+    const auto before = c->recoveryFailureSignalDroppedStaleCount();
+    CPlanSignalPath path = CPlanSignalPath::IndexHit;
+    if (c->postRecoveryFailureSignalForTest(*oldId, path))
+        return false;
+    if (path != CPlanSignalPath::Fallback)
+        return false;
+    if (c->recoveryFailureSignalDroppedStaleCount() != before + 1)
+        return false;
+
+    std::uint8_t pendingNew = 0;
+    return cplanPeekPending(*c, *newId, pendingNew) && pendingNew == 0;
+}
+
+// T-C5: corrupt / out-of-range / wrong-slot entries never cause a wrong write; every case
+// falls back and still posts to the right obligation.
+[[nodiscard]] bool testTC5_corruptIndex()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9400);
+    if (!id)
+        return false;
+
+    const std::uint64_t tag = (*id & ~kCPlanIndexMask);
+
+    // (a) out of range slot (40 > capacity 32)
+    c->setIndexRawForTest(*id, tag | 40ull);
+    CPlanSignalPath path = CPlanSignalPath::IndexHit;
+    if (!c->postRecoveryFailureSignalForTest(*id, path))
+        return false;
+    if (path != CPlanSignalPath::Fallback)
+        return false;
+
+    // (b) tag mismatch (a different 64-block)
+    c->setIndexRawForTest(*id, ((*id + 64ull) & ~kCPlanIndexMask) | 1ull);
+    path = CPlanSignalPath::IndexHit;
+    if (!c->postRecoveryFailureSignalForTest(*id, path))
+        return false;
+    if (path != CPlanSignalPath::Fallback)
+        return false;
+
+    // (c) correct tag, wrong slot (slot 5 does not carry this id)
+    c->setIndexRawForTest(*id, tag | 6ull);
+    path = CPlanSignalPath::IndexHit;
+    if (!c->postRecoveryFailureSignalForTest(*id, path))
+        return false;
+    if (path != CPlanSignalPath::Fallback)
+        return false;
+
+    std::uint8_t pending = 0;
+    return cplanPeekPending(*c, *id, pending) && pending == 3;
+}
+
+// T-C6: concurrent post while the target is resolved and its slot reused. Old signals must
+// never reach the new obligation.
+[[nodiscard]] bool testTC6_postVsResolveReuse()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto oldId = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9500);
+    if (!oldId)
+        return false;
+
+    std::atomic<bool> stop{false};
+    std::thread poster([&c, id = *oldId, &stop] {
+        int guard = 0;
+        while (!stop.load(std::memory_order_acquire) && guard < 200000)
+        {
+            c->postRecoveryFailureSignal(id);
+            ++guard;
+        }
+    });
+
+    // Give the poster a moment, then terminalise and reuse the slot.
+    for (volatile int spin = 0; spin < 20000; ++spin) {}
+    if (!c->resolveRecoveryObligation(*oldId, CPlanCoordinator::RecoveryOutcome::Published))
+    {
+        stop.store(true, std::memory_order_release);
+        poster.join();
+        return false;
+    }
+    auto newId = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9501);
+    for (volatile int spin = 0; spin < 20000; ++spin) {}
+    stop.store(true, std::memory_order_release);
+    poster.join();
+
+    if (!newId)
+        return false;
+    if (c->liveLogicalRecoveryObligationCount() != 1)
+        return false;
+    std::uint8_t pendingNew = 0;
+    return cplanPeekPending(*c, *newId, pendingNew) && pendingNew == 0;
+}
+
+// T-C7: the index is published before tryInsert returns, so an immediate signal hits it.
+[[nodiscard]] bool testTC7_publishOrdering()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9600);
+    if (!id)
+        return false;
+    CPlanSignalPath path = CPlanSignalPath::Fallback;
+    if (!c->postRecoveryFailureSignalForTest(*id, path))
+        return false;
+    return path == CPlanSignalPath::IndexHit;
+}
+
+// T-C8: the CAS budget is read ONCE per call and is not a shared token that depletes
+// across calls. With budget = 1: an index hit posts, a second index hit posts, and a
+// fallback post posts — and the exhaustion counter stays 0 (one attempt each).
+[[nodiscard]] bool testTC8_budgetSingleConsumption()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9700);
+    if (!id)
+        return false;
+
+    c->setRecoverySignalCasBudgetForTest(1);
+    const auto exhaustedBefore = c->recoveryFailureSignalCasExhaustedCount();
+
+    // (a) index hit, first call
+    CPlanSignalPath path = CPlanSignalPath::Fallback;
+    if (!c->postRecoveryFailureSignalForTest(*id, path) || path != CPlanSignalPath::IndexHit)
+        return false;
+
+    // (b) index hit, second call — would exhaust if the budget were a depleted token
+    path = CPlanSignalPath::Fallback;
+    if (!c->postRecoveryFailureSignalForTest(*id, path) || path != CPlanSignalPath::IndexHit)
+        return false;
+
+    // (c) fallback path — same single-read semantics (the budget is not read twice)
+    c->setIndexRawForTest(*id, ((*id + 64ull) & ~kCPlanIndexMask) | 1ull);
+    path = CPlanSignalPath::IndexHit;
+    if (!c->postRecoveryFailureSignalForTest(*id, path) || path != CPlanSignalPath::Fallback)
+        return false;
+
+    if (c->recoveryFailureSignalCasExhaustedCount() != exhaustedBefore)
+        return false;   // budget=1 must allow exactly one attempt per call
+
+    std::uint8_t pending = 0;
+    if (!cplanPeekPending(*c, *id, pending) || pending != 3)
+        return false;   // one increment per call, no double consumption
+
+    c->setRecoverySignalCasBudgetForTest(0);   // restore the default
+    return true;
+}
+
+} // namespace
+
 int main()
 {
     try
     {
+    // --- ★ Issue #309 C 案: advisory index (T-C1〜T-C8) ---
+    std::printf("[C-PLAN] 8B index atomic is_lock_free=%d ; 16B lifecycle atomic is_lock_free=%d\n",
+                static_cast<int>(CPlanCoordinator::indexAtomicLockFreeForTest()),
+                static_cast<int>(std::atomic<convo::isr::RecoveryLifecycleWord>{}.is_lock_free()));
+    if (!testTC1_indexHit())
+        throw std::runtime_error("C plan T-C1: index hit path failed");
+    if (!testTC2_aliasAndFallback())
+        throw std::runtime_error("C plan T-C2: alias fallback failed");
+    if (!testTC3_terminalAfterResolve())
+        throw std::runtime_error("C plan T-C3: terminal signal path failed");
+    if (!testTC4_reuseAndStaleId())
+        throw std::runtime_error("C plan T-C4: stale id after reuse failed");
+    if (!testTC5_corruptIndex())
+        throw std::runtime_error("C plan T-C5: corrupt index handling failed");
+    if (!testTC6_postVsResolveReuse())
+        throw std::runtime_error("C plan T-C6: concurrent post vs reuse failed");
+    if (!testTC7_publishOrdering())
+        throw std::runtime_error("C plan T-C7: index publish ordering failed");
+    if (!testTC8_budgetSingleConsumption())
+        throw std::runtime_error("C plan T-C8: CAS budget double consumption detected");
+
     if (!testInvalidClosureRejected())
         throw std::runtime_error("invalid closure must be rejected");
 
