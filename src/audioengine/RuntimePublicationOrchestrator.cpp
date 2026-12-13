@@ -353,8 +353,12 @@ PublicationAdmission::Decision RuntimePublicationOrchestrator::trySubmitImpl(
 
     juce::Logger::writeToLog("[DIAG] trySubmit: executor_.publish SUCCEEDED gen="
         + juce::String(req.generation));
-    // ★ D105-R5-8: Route A completion authority — publish succeeded ⇒ resolve obligation.
-    engine_.runtimePublicationBridge_.resolveRecoveryObligation(req.recoveryObligationId, RuntimeIntentCoordinator::RecoveryOutcome::Published);
+    // ★ C09S-7 段階10 (設計 §3.4.2 (b)): ここにあった resolveRecoveryObligation(Published) を削除した。
+    //   executor_.publish の成功は enqueue の成功であり、commit の成立ではない。
+    //   enqueue に成功して commit に失敗した publish を Published として解決していた欠陥を
+    //   ここで閉じる。Published の解決点は onPublishCommitted の 1 か所だけである。
+    //   commit 失敗は executePublish の ISR tail から onPublishCommitFailed →
+    //   postRecoveryFailureSignal として 1 回だけ通知される。
     // ★ v19: StateOwner + TelemetryRecorder: Published 記録
     stateOwner_.onPublished(correlationId.shortValue());
     telemetryRecorder_.recordProgress(correlationId,
@@ -384,11 +388,52 @@ void RuntimePublicationOrchestrator::onPublishCommitted(PublicationSequenceId se
     //   Audio-thread trySubmit keeps its own inline completion path.
     convo::publishAtomic(m_lastObservedSequence, seqId, std::memory_order_release);
     convo::publishAtomic(m_lastProgressTimestampUs, getCurrentTimeUs(), std::memory_order_release);
-    // ★ B3/C2: per-receipt completion — Producer はこの seqId で自分の publish 完了を待てるようになる。
-    engine_.notifyPublishReceipt(seqId);
+    // ★ C09S-7 段階10 (設計 §3.4.2 (a)): commit の事実を engine にも記録する。
+    //   commitRuntimePublication は receipt 待ちの後にこの値で commitConfirmed を決める。
+    engine_.noteCommitObserved(seqId);
+    // ★ C09S-7 段階10 (設計 §3.4.3): ここでは Receipt を送らない。
+    //   Receipt は onPublishProcessed が排他分岐の後で 1 回だけ送る。
+    //   「commit の成立」と「intent を処理し終えた」を同じ関数で送ると、
+    //   commit 失敗時に Receipt の送信元が 2 か所になる（r2.2 の誤り）。
     // ★ D105-R5-8: Route B completion authority. recoveryObligationId == 0 for non-recovery
     //   publishes ⇒ resolveRecoveryObligation early-returns (no-op).
+    //   ★ C09S-7 段階10 (設計 §3.4.2 (c)): Published を出すのはここ 1 か所だけである。
+    //     commit が成立したことを観測したのはこの関数だけであり、enqueue の成功
+    //     （trySubmitImpl の executor_.publish 成功）は commit の成立ではない。
     engine_.runtimePublicationBridge_.resolveRecoveryObligation(recoveryObligationId, RuntimeIntentCoordinator::RecoveryOutcome::Published);
+
+    // ★ C09S-7 段階10 (設計 §3.3): Healthy 通知の「要求」。取得は worker が行う。
+    //   seqId は commit した publish の sequence である。
+    (void)engine_.notifyHealthyPublication(seqId);
+}
+
+// ★ C09S-7 段階10 (設計 §3.4): commit が成立しなかった publish の通知。
+//   行うことは postRecoveryFailureSignal の 1 つだけである（§3.4.4）。
+//   ★ ここで行わないこと（すべて意図的）:
+//     - DSP 遷移（onPublishCompleted）: 公開されていない DSP を activate しない
+//     - advanceRetireEpoch: 公開されていない world の retire を進めない
+//     - Published としての obligation 解決: commit していない
+//     - Healthy 通知（engine の notify 入口）: commit していない publish を Healthy にしない
+//     - commit 進捗（m_lastObservedSequence / m_lastProgressTimestampUs）の更新
+//   cause はログにだけ使う（RecoveryOutcome は増やさない）。
+void RuntimePublicationOrchestrator::onPublishCommitFailed(PublicationSequenceId seqId,
+                                                            std::uint64_t recoveryObligationId,
+                                                            PublishCompletionCause cause) noexcept {
+    // ★ D105-R18 / D152: 失敗の観測は signal として 1 回だけ投稿する。
+    //   obligation の終端（ResolvedFailed）は裁定（adjudicateRecoveryFailureSignals）だけが出す。
+    //   recoveryObligationId == 0（通常 publish）では post 側が invalid として捨てる。
+    engine_.runtimePublicationBridge_.postRecoveryFailureSignal(recoveryObligationId);
+
+    juce::Logger::writeToLog("[DIAG] onPublishCommitFailed: seq="
+        + juce::String(static_cast<juce::int64>(seqId))
+        + " cause=" + juce::String(cause == PublishCompletionCause::OwnerUnavailable
+                                       ? "OwnerUnavailable"
+                                       : "CommitRejected"));
+}
+
+// ★ C09S-7 段階10 (設計 §3.2): Receipt だけ。他は一切触らない。
+void RuntimePublicationOrchestrator::onPublishProcessed(PublicationSequenceId seqId) noexcept {
+    engine_.notifyPublishReceipt(seqId);
 }
 
 void RuntimePublicationOrchestrator::submitPublishRequest(

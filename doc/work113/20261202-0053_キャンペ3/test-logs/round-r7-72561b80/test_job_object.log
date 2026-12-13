@@ -1,0 +1,117 @@
+# command: C:\Python315\python.exe test_job_object.py
+# cwd: C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3
+# started: 2026-12-02 13:57:27
+# elapsed: 16.5 s
+# exit code: 0
+# ---- output ----
+==============================================================================
+PASS  exit code is returned unchanged                            rc=7
+PASS  a job was created and assigned                             {'jobs_created': 1, 'jobs_assigned': 1, 'job_terminations': 0, 'kill_fallbacks': 0, 'handles_closed': 6, 'children_terminated': 0, 'close_failures': [], 'termination_failures': [], 'wait_failures': [], 'external_job_untouched': 0}
+PASS  all six handles were closed                                closed=6
+PASS  no handle close failed                                     []
+PASS  taskkill was never used                                    0
+PASS  a timeout is raised as TimeoutError                        timed out after 3s
+PASS  the timeout fires near the limit                           3.0s
+PASS  the timeout was handled by the job, not a fallback         {'jobs_created': 1, 'jobs_assigned': 1, 'job_terminations': 1, 'kill_fallbacks': 0, 'handles_closed': 6, 'children_terminated': 1, 'close_failures': [], 'termination_failures': [], 'wait_failures': [], 'external_job_untouched': 0}
+PASS  every handle was closed on the timeout path                closed=6 close_failures=[]
+PASS  the runner pid and creation time were reported             [1796187448007]
+PASS  no descendant of the runner survives                       survivors=[]
+PASS  the runner itself is gone                                  pid=45684
+PASS  a null process listing is an error                         
+PASS  an empty process listing is an error                       
+PASS  a non-JSON process listing is an error                     
+PASS  a failed process listing is an error                       
+PASS  the root is never its own descendant                       
+PASS  M-3 a cycle back to the root terminates and is walked once [{'pid': 2, 'name': 'b', 'created': 120}, {'pid': 3, 'name': 'c', 'created': 130}, {'pid': 4, 'name': 'a', 'created': 110}]
+PASS  M-3 the root is not reported inside its own cycle          [2, 3, 4]
+PASS  M-3 the cycle edges are closed                             
+PASS  M-3 a cycle not through the root terminates via visited    [5, 6, 7]
+PASS  M-3 the non-root cycle edges are closed                    
+PASS  a child created before its claimed parent is not attributed [{'pid': 3, 'name': 'new', 'created': 1100}]
+PASS  M-2 a bool root pid is refused                             root pid must be an integer, got True
+PASS  M-2 a bool root creation time is refused                   root creation time must be an integer, got True
+PASS  M-2 a bool known pid is refused                            known entry must be an integer pid and creation time, got True: 100
+PASS  M-2 a bool known creation time is refused                  known entry must be an integer pid and creation time, got 2: True
+PASS  M-2 a bool pid in the listing is refused                   
+PASS  M-2 a bool creation time in the listing is refused         
+PASS  M-2 a seed reachable twice is expanded once                [2, 3]
+PASS  M-2 a remembered creation time is not overwritten          {1: 100, 3: 120}
+PASS  M-2 a parent missing from the snapshot is still walked     [{'pid': 4, 'name': 'child of a dead parent', 'created': 130}]
+PASS  M-2 an unknown root creation time still walks from the root [{'pid': 2, 'name': 'a', 'created': 110}]
+PASS  the same snapshot twice still misses no live descendant    first=[2, 3] second=[2, 3]
+PASS  two-hop descendants are found in one poll                  [2, 3]
+PASS  an observed grandchild survives its parent's exit          [3]
+PASS  a descendant is dropped only after it exits                []
+PASS  a reused descendant PID is not treated as the same process []
+PASS  a reused root PID is not walked as the root                []
+PASS  polling four times never loses a live descendant           [[2, 3], [2, 3], [2, 3], [2, 3]]
+PASS  an entry that is not an object is an error                 
+PASS  an entry without integer pid/parent is an error            
+PASS  null fields in an entry are an error                       
+PASS  CreateJobObjectW failure is raised                         CreateJobObjectW failed (forced for test)
+PASS  CreateJobObjectW failure starts no child                   []
+PASS  SetInformationJobObject failure is raised                  SetInformationJobObject failed (forced for test)
+PASS  SetInformationJobObject failure starts no child            []
+PASS  an assignment failure is raised                            AssignProcessToJobObject failed (forced for test)
+PASS  the suspended child from a failed assignment is terminated seen=[756] terminated=1
+PASS  a resume failure is raised                                 ResumeThread failed (forced for test)
+PASS  the child from a failed resume is terminated               seen=[50068] terminated=1
+PASS  an on_spawned failure propagates                           RuntimeError
+PASS  an on_spawned failure terminates the child                 1
+PASS  KeyboardInterrupt during spawn propagates                  KeyboardInterrupt
+PASS  KeyboardInterrupt during spawn still terminates the child  1
+PASS  WAIT_FAILED is raised, not treated as a timeout            JobError: WaitForSingleObject failed (win32 error 1450); the wait outcome is unk
+PASS  WAIT_FAILED is recorded separately                         [{'what': 'measurement wait', 'handle': 608, 'win32_error': 1450, 'forced': True}]
+PASS  the child is gone after WAIT_FAILED                        [23368]
+PASS  a terminate failure during a timeout is reported           TimeoutError: cleanup after the timeout also failed; pid 18112 may still be running: TerminateJobObject 
+PASS  no process survives a failed TerminateJobObject            survivors=[]
+PASS  a failed close of the thread is recorded                   [{'what': 'thread', 'handle': 640, 'win32_error': 0, 'forced': True}]
+PASS  a failed close of the thread is not hidden                 closed=5 rc=None raised=CloseFailure
+PASS  a failed close of the process is recorded                  [{'what': 'process', 'handle': 612, 'win32_error': 0, 'forced': True}]
+PASS  a failed close of the process is not hidden                closed=5 rc=None raised=CloseFailure
+PASS  a failed close of the job is recorded                      [{'what': 'job', 'handle': 668, 'win32_error': 0, 'forced': True}]
+PASS  a failed close of the job is not hidden                    closed=5 rc=None raised=CloseFailure
+PASS  A-03 NULL hProcess is reported without a secondary fault   CreateProcessW succeeded but returned no process handle (pid 36004); a
+PASS  A-03 NULL hProcess leaves no live child and no double close alive=False close_failures=[]
+PASS  A-03 NULL hThread is reported without a secondary fault    CreateProcessW succeeded but returned no thread handle (pid 44308); th
+PASS  A-03 NULL hThread leaves no live child and no double close alive=False close_failures=[]
+PASS  A-03 the recovered handle asks for query and synchronize   [(1052673, False, 36004)]
+PASS  A-03 a failed OpenProcess reports an unconfirmed exit      CreateProcessW returned no process handle for pid 27476 and OpenProcess could not recover one (win32 error 5);
+PASS  A-03 a failed OpenProcess does not terminate an empty job  terminations=0 assigned=0
+PASS  A-03 a failed OpenProcess leaves the child to be cleaned outside alive=True
+PASS  A-03 a failed OpenProcess leaves no handle-close failure   []
+PASS  A-03 a failed TerminateProcess is reported, not assumed    the child (pid 4244) did not exit after TerminateProcess while handling test; TerminateProcess ok=False, win32 error 5, 
+PASS  A-04 a foreign close failure does not fail this call       rc=4 raised=None
+PASS  A-04 a close failure during a timeout reaches the caller   timed out after 2s 1 handle(s) could not be closed: process (handle 616, win32 error 0)
+PASS  R6-04 a close failure inside a caller's except is still raised CloseFailure / outer notes=None
+PASS  R6-04 a JobError keeps the original failure and the close failure ResumeThread failed (forced for test) | notes=1 handle(s) could not be closed: thread (handle 692, win32 error 6)
+PASS  R6-04 only the handle that failed is named                 calls=6 failed=[692]
+PASS  M-5 a completed run with a close failure still returns its code rc=0 raised=None
+PASS  M-5 the close failure is reported once, as a warning       WARNING: the measurement finished (rc=0) but 1 handle(s) could not be closed: process (handle 616, win32 error
+PASS  M-5 the global statistics still record the close failure   
+PASS  M-5 a failed measurement keeps the original JobError as its cause MeasurementError <- JobError
+PASS  R6-07 a timeout keeps the cleanup failure in its message   TimeoutError | measurement timed out after 2s (cond=E0 round=1 pos=1). The job object terminated the process tree; 
+PASS  L-2 a close failure during job construction reaches the sink SetInformationJobObject failed (forced for test) | sink=['job']
+PASS  a failed close is not retried on the same handle           first=False second=False calls=1 state=failed
+PASS  closing a job twice after success is safe                  first=True second=True closed=1->1
+PASS  a failed exit-code read is not counted as terminated       GetExitCodeProcess failed after the child (pid 4242) exited while handling test 
+PASS  WAIT_FAILED during cleanup is an error                     WaitForSingleObject failed while cleanup (pid 4243, win32 error 6); cannot confi
+PASS  a caller-owned job is used                                 rc=5 assigned=1
+PASS  a caller-owned job is not closed by spawn_in_job           closed=5 handle=652
+PASS  the caller can close its own job                           closed=True
+PASS  an external job is not terminated                          AssignProcessToJobObject failed (forced for test) | notes=
+PASS  an unassigned child does not claim descendants remain      AssignProcessToJobObject failed (forced for test) 
+PASS  the root is still killed under an external job             [30048]
+PASS  the external job is left open                              
+PASS  an assigned external job is not terminated on timeout      TimeoutError | notes=cleanup after the timeout also failed; pid 29008 may still be running: the external job wa
+PASS  the root of an assigned external job is still killed       [29008]
+PASS  a suspended child can be created                           ok=1
+PASS  the child is in the job before it runs                     in_job=1
+PASS  the stdio probe ran                                        rc=0 stderr='PROBE_DONE\n'
+PASS  the child cannot write into the parent's stdout            stdout=''
+PASS  the child cannot write into the parent's stderr            stderr='PROBE_DONE\n'
+PASS  the child's stdin is NUL, not the parent's pipe            "b''"
+PASS  the inheritable fd 3 reaches a plain child                 control='OK' leak='C3_FD_LEAK\n'
+PASS  the child does not inherit the unrelated handle            guarded='FAILED:6' leak=''
+==============================================================================
+108 case(s), 0 failure(s)

@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <functional>
 #include "AtomicAccess.h"
+#include "OverflowRateState.h"    // ★ BUG-3: MonitorState の単一定義
+#include "core/TimeUtils.h"      // ★ BUG-3: currentTimeUs() の既定実装
 #include "RuntimePolicyEngine.h"  // ★ work37 Phase 4: PolicyEngine 連携
 
 class AudioSegmentBuffer;  // ★ Work39: Learner FIFO 監視用（global scope）
@@ -88,7 +90,7 @@ static constexpr double kReaderSlotCriticalThreshold = 0.75;
 static constexpr uint64_t kRetireAgeWarningUs  = 5'000'000;   // 5秒
 static constexpr uint64_t kRetireAgeCriticalUs = 30'000'000;  // 30秒
 
-enum class MonitorState : uint8_t { Normal, Warning, Error };
+// ★ BUG-3 (2026-12-04): MonitorState は OverflowRateState.h の単一定義を使う。
 using HealthEventCallback = std::function<void(const HealthEvent&)>;
 
 // [work39 Phase 7] CriticalExitBlocker — Critical 出口ブロック理由（診断用）
@@ -340,6 +342,14 @@ private:
     //   Grants the contract-test access struct entry to the tier state machine and its
     //   latches. No public API change; no behavior change in production builds.
     friend struct RuntimeHealthMonitorTierTestAccess;
+
+    // ★ BUG-3 (2026-12-04): 統合テスト用の時刻プロバイダー。nullptr なら実時刻。
+    //   公開 API は増やさない。設定は friend のテストアクセス経由だけ。
+    uint64_t currentTimeUs() noexcept
+    {
+        return m_timeProviderForTest_ ? m_timeProviderForTest_() : convo::getCurrentTimeUs();
+    }
+    std::function<uint64_t()> m_timeProviderForTest_;
     std::atomic<ISRHealthState> m_healthState_{ISRHealthState::Healthy};
     // ★ P1-C/Practical-2/4/5/6: 監視用参照
     const convo::isr::CrossfadeRuntime* m_crossfadeRuntime = nullptr;
@@ -362,10 +372,10 @@ private:
     uint64_t m_lastOverflowCheckTimeUs = 0;
     uint64_t m_overflowRateStableSinceUs = 0; // ★ ヒステリシス: 安定状態到達時刻
     static constexpr uint64_t kOverflowRateWindowUs = 1'000'000; // 1秒窓
-    static constexpr uint32_t kOverflowRateCriticalThreshold = 5; // 5回/秒超 → Critical
-    static constexpr uint32_t kOverflowRateWarningThreshold = 1;  // 1回/秒以上 → Warning
-    static constexpr uint64_t kOverflowHysteresisCriticalToDegradedUs = 10'000'000; // Critical→Degraded: 10秒安定
-    static constexpr uint64_t kOverflowHysteresisDegradedToHealthyUs = 30'000'000; // Degraded→Healthy: 30秒安定
+    // ★ BUG-3 (2026-12-04): 閾値とヒステリシスは OverflowRateStateMachine.h に集約。
+    //   kOverflowRateCriticalThreshold / kOverflowRateWarningThreshold /
+    //   kOverflowHysteresisCriticalToDegradedUs / kOverflowHysteresisDegradedToHealthyUs
+    //   は convo 名前空間の定数を使う。
 
     // ★ Practical-4: Reclaim rate limit
     [[maybe_unused]] uint64_t m_lastForcedReclaimTimeUs = 0;

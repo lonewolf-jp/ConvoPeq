@@ -792,19 +792,28 @@ void ConvolverProcessor::finalizeNUCEngineOnMessageThread(convo::ScopedAlignedPt
             spec.tailL1L2Multiplier = buildSnapshot.tailL1L2Multiplier;
         }
 
-        double* irLRaw = irL.get();
-        double* irRRaw = irR.get();
+        // ★ P0-1 (C-08): init は入口で IR の所有権を取る。
+        //   「成功時だけ移す」契約にすると、失敗時に init の RAII と呼出し元の
+        //   ScopedAlignedPtr が同じ IR を解放して二重解放になる。
+        //   clone / LoaderThread / Lifecycle の 3 呼出し元も release 渡しであり、
+        //   ここだけが非対称だった。release を init の前に移す。
+        double* irLRaw = irL.release();
+        double* irRRaw = irR.release();
         if (newConv->init(irLRaw, irRRaw, length, sr, peakDelay,
                   knownBlockSize, preferredCallSize, scaleFactor,
                   getExperimentalDirectHeadEnabled(),
                   &spec, this))
         {
-            irL.release();
-            irR.release();
             jassert(newConv->areNUCDescriptorsCommitted());
             // ★ [P0-3] Release 安全ガード: descriptor 未コミットでも処理継続
             if (!newConv->areNUCDescriptorsCommitted()) [[unlikely]]
             {
+                // ★ C-08 残存課題: init 成功後に commit 検査で落ちる経路。
+                //   newConv は NUC エンジンと IR 配列を内部に所有している。
+                //   unique_ptr の通常デストラクタは StereoConvolver::~StereoConvolver
+                //   （空。リソース解放は retire 専用処理）を呼ぶだけなので、
+                //   ここで専用破棄処理へ所有権を明示的に移してから解放する。
+                StereoConvolver::destroyStereoConvolver(newConv.release());
                 handleLoadError("NUC descriptors not committed - aborting load");
                 return;
             }
@@ -812,6 +821,11 @@ void ConvolverProcessor::finalizeNUCEngineOnMessageThread(convo::ScopedAlignedPt
         }
         else
         {
+            // ★ C-08: init 失敗時。init は入口で IR 所有権を取り、失敗時は自身の
+            //   RAII（ScopedAlignedArray / unique_ptr<NUC>）で解放する（Phase 1 は
+            //   メンバー未更新）。StereoConvolver 側に残るリソースは無いが、
+            //   将来 init が部分構築を残す変更をしても漏れないよう専用破棄処理を通す。
+            StereoConvolver::destroyStereoConvolver(newConv.release());
             handleLoadError("Failed to initialize NUC engine (Memory allocation or MKL setup failed).");
         }
     }
@@ -857,8 +871,7 @@ void ConvolverProcessor::applyNewState(StereoConvolver* newConv,
     commit->requestGenId = requestGen;
 
     // Phase 2: Message Thread でコミット実行
-    // WeakReference は callAsync 後のオブジェクト破棄に対する最後の安全弁。
-    //安全性は forceCleanup() による LoaderThread 停止との組み合わせで成立。
+    // 非同期パスの owner 破棄は owner lease（core/OwnerLease.h）で排他する。
     auto* commitPtr = commit.release();
 
     if (!async)
@@ -870,19 +883,21 @@ void ConvolverProcessor::applyNewState(StereoConvolver* newConv,
     }
 
     // 非同期パス: callAsync で Message Thread にディスパッチ
-    // WeakReference は callAsync 後のオブジェクト破棄に対する最後の安全弁。
-    // 安全性は forceCleanup() による LoaderThread 停止との組み合わせで成立。
-    auto weakThis = juce::WeakReference<ConvolverProcessor>(this);
+    // ★ C-09 (2026-12-04): JUCE WeakReference ではなく owner lease を使う。
+    //   callback は owner の shared state を値で保持し、withOwner() の中でだけ
+    //   owner を触る。dtor の detach() が実行中 callback を待つため、
+    //   owner 破棄後の callback は no-op になり、UAF も data race も無い。
+    auto lease = ownerLease_;
 
     const bool queued = juce::MessageManager::callAsync(
-        [weakThis, commitPtr]()
+        [lease, commitPtr]()
         {
             auto ownedCommit = std::unique_ptr<PendingCommit>(commitPtr);
-            if (auto* self = weakThis.get())
+            lease->withOwner([&ownedCommit](ConvolverProcessor& self)
             {
                 try
                 {
-                    self->executePendingCommit(std::move(ownedCommit));
+                    self.executePendingCommit(std::move(ownedCommit));
                 }
                 catch (...)
                 {
@@ -891,11 +906,11 @@ void ConvolverProcessor::applyNewState(StereoConvolver* newConv,
                     // 例外時は ~PendingCommit (noexcept) で engine は安全に解放される。
                     // Phase 4+ で例外が発生した場合、isLoading/isRebuilding が
                     // true のまま残るのを防ぐため、明示的にリセットする。
-                    convo::publishAtomic(self->isLoading, false, std::memory_order_release);
-                    convo::publishAtomic(self->isRebuilding, false, std::memory_order_release);
+                    convo::publishAtomic(self.isLoading, false, std::memory_order_release);
+                    convo::publishAtomic(self.isRebuilding, false, std::memory_order_release);
                     DBG("executePendingCommit exception — isLoading/isRebuilding reset to false");
                 }
-            }
+            });
             // 破棄済みの場合: ~PendingCommit → releaseEngine() で自動解放
         });
 
@@ -983,10 +998,14 @@ void ConvolverProcessor::executePendingCommit(std::unique_ptr<PendingCommit> com
 
     if (convo::exchangeAtomic(rebuildPendingAfterLoad, false, std::memory_order_acq_rel) && isIRLoaded())
     {
-        const bool queued = juce::MessageManager::callAsync([weakThis = juce::WeakReference<ConvolverProcessor>(this)]()
+        // ★ C-09 (2026-12-04): WeakReference ではなく owner lease。
+        auto lease = ownerLease_;
+        const bool queued = juce::MessageManager::callAsync([lease]()
         {
-            if (auto* self = weakThis.get())
-                self->rebuildAllIRs();
+            lease->withOwner([](ConvolverProcessor& self)
+            {
+                self.rebuildAllIRs();
+            });
         });
         if (!queued)
             convo::publishAtomic(rebuildPendingAfterLoad, true, std::memory_order_release);

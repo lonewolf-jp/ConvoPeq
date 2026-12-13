@@ -1,0 +1,20 @@
+{
+ "recorded_at": "2026-12-02T22:36:19",
+ "files": [
+  {
+   "path": "C:\\Users\\user\\AppData\\Local\\Temp\\c3-build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+   "bytes": 48205824,
+   "sha256": "adff800327e322b712ba54f7bfea6de073467d3e4a436bbee0211a6292c4f3f0"
+  },
+  {
+   "path": "D:\\DATA\\ConvoPeq-evidence\\20261202_phase-b\\ConvoPeq.exe",
+   "bytes": 48205824,
+   "sha256": "adff800327e322b712ba54f7bfea6de073467d3e4a436bbee0211a6292c4f3f0"
+  },
+  {
+   "path": "C:\\VSC_Project\\ConvoPeq-evidence\\20261202_phase-b\\ConvoPeq.exe",
+   "bytes": 48205824,
+   "sha256": "adff800327e322b712ba54f7bfea6de073467d3e4a436bbee0211a6292c4f3f0"
+  }
+ ]
+}

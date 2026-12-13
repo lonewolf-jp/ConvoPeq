@@ -127,6 +127,14 @@ private:
 //
 // ★ v19: StateOwner + TelemetryRecorder の両方を保持。
 //   Orchestrator が stateOwner.onXxx() + telemetryRecorder.recordXxx() を呼ぶ。
+// ★ C09S-7 段階10 (設計 §3.1): commit が成立しなかった理由の区別（診断用）。
+//   RecoveryOutcome とは別型であり、RecoveryOutcome の値は増やさない。
+enum class PublishCompletionCause : std::uint8_t
+{
+    OwnerUnavailable = 0,   // S1: OwnerChannel から取得できなかった
+    CommitRejected          // S2: publish() が commit を成立させなかった
+};
+
 class RuntimePublicationOrchestrator {
 public:
     explicit RuntimePublicationOrchestrator(AudioEngine& engine, uint64_t engineInstanceId) noexcept;
@@ -152,8 +160,19 @@ public:
     // ★ (a) Completion layer — ISR post-commit notifier.
     //   Single seam for "publish committed"; the ISR PublishExecutor routes here
     //   (NOT via IntentHandlerContext), keeping intent handlers HANDLER-1 (pure).
-    //   Audio-thread trySubmit retains its inline completion (unchanged).
     void onPublishCommitted(PublicationSequenceId seqId, std::uint64_t recoveryObligationId) noexcept;
+
+    // ★ C09S-7 段階10 (設計 §3.4): commit が成立しなかったときの通知。
+    //   cause は診断用の区別であり、RecoveryOutcome の値を増やさない（別型）。
+    //   行うことは postRecoveryFailureSignal の 1 つだけである。
+    void onPublishCommitFailed(PublicationSequenceId seqId,
+                               std::uint64_t recoveryObligationId,
+                               PublishCompletionCause cause) noexcept;
+
+    // ★ C09S-7 段階10 (設計 §3.2): Receipt だけを送る。
+    //   commit 進捗も Obligation も Healthy も触らない。
+    //   K1〜K3 の排他分岐のそれぞれが 1 回だけ呼ぶ（K4 は publish に到達しないため呼ばない）。
+    void onPublishProcessed(PublicationSequenceId seqId) noexcept;
 
     // ★ A3 Step 5-3: access to the stateless publish-completion facade (ADR-D2), owned by
     //   the orchestrator (audio-thread world-publish path). Bound into IntentHandlerContext

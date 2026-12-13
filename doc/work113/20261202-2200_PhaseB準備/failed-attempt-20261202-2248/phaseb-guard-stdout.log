@@ -1,0 +1,5 @@
+INCOMPLETE: trace is missing 4 required mark(s) (cond=E0 round=1 pos=1): init_begin, init_end, parse_begin, parse_end
+partial rows kept at C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\campaign3.csv.incomplete (0 complete measurement(s))
+STOP: trace is missing 4 required mark(s) (cond=E0 round=1 pos=1): init_begin, init_end, parse_begin, parse_end
+campaign 3: exe=C:\Users\user\AppData\Local\Temp\c3-build\ConvoPeq_artefacts\Release\ConvoPeq.exe
+            out=C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\campaign3.csv

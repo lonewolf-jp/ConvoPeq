@@ -2613,8 +2613,9 @@ void AudioEngine::executeRecoveryAction(convo::RecoveryAction action) noexcept
             tryReclaimResources();
             drainDeferredRetireQueues(false);
             // Learner Rollback
-            if (lastKnownGoodNoiseShaper_.isValid && noiseShaperLearner)
-                noiseShaperLearner->setState(lastKnownGoodNoiseShaper_.state);
+            //   ★ C09S-7 (2026-12-06): 4 要素の照合を伴う適用へ切り出した。
+            //   snapshot mutex を解放してから Learner を呼ぶ（設計 §7.2）。
+            applyLearnerRollbackFromSnapshot();
             // DeferredPublicationFlush
             if (runtimeOrchestrator_)
                 runtimeOrchestrator_->requestDeferredClear();

@@ -1,0 +1,66 @@
+# command: C:\Python315\python.exe test_csv_and_judge.py
+# cwd: C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3
+# started: 2026-12-02 13:57:05
+# elapsed: 1.8 s
+# exit code: 0
+# ---- output ----
+==============================================================================
+PASS  well-formed CSV accepted                             rows=80
+PASS  empty CSV rejected                                   CSV is empty: C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_
+PASS  header-only CSV rejected                             CSV has 0 data rows, expected 80
+PASS  too few rows rejected                                CSV has 39 data rows, expected 80
+PASS  missing column rejected                              CSV header does not match the campaign definition:
+  expected round,po
+PASS  row with a dropped field rejected                    CSV row 2 has 26 fields, expected 27
+PASS  wrong header rejected                                CSV header does not match the campaign definition:
+  expected round,po
+PASS  non-numeric S2 rejected                              CSV row 2 has a non-numeric S2 ('abc')
+PASS  non-finite S2 rejected                               CSV row 2 has a non-finite S2 ('inf')
+PASS  negative S2 rejected                                 CSV row 2 has a negative S2 ('-1.0')
+PASS  S4=0 (missing mark) rejected                         CSV row 2 has S4='0'; a missing mark is not a timing
+PASS  S2_init=0 (missing mark) rejected                    CSV row 2 has S2_init='0'; a missing mark is not a timing
+PASS  an empty timing cell rejected                        CSV row 2 has a non-numeric S2_restore ('')
+PASS  a legitimately zero interval is accepted             S2_close/S2_channel
+PASS  duplicate row rejected                               CSV has 81 data rows, expected 80
+PASS  duplicate round/pos rejected                         CSV row 3 repeats round=1 pos=1
+PASS  unknown condition rejected                           CSV row 2 has an unknown condition 'E9'
+PASS  unbalanced conditions rejected                       CSV row 3 is E0 at round=1 pos=2, but the campaign order puts E1 there
+PASS  empty run_id rejected                                CSV row 2 has an empty run_id
+PASS  empty exe_sha rejected                               CSV row 2 has an empty exe_sha
+PASS  empty fixtures_sha rejected                          CSV row 2 has an empty fixtures_sha
+PASS  a non-integer round is rejected                      CSV row 2 has a non-integer round ('1.0')
+PASS  a zero-padded position is rejected                   CSV row 2 has a non-integer pos ('05')
+PASS  a condition outside the campaign order is rejected   CSV row 2 is E1 at round=1 pos=1, but the campaign order puts E0 there
+PASS  a row with the wrong fixture hash is rejected        CSV row 4 (E2) has nsl_sha='ffffffffffffffff', expected 556068237729cb
+PASS  a row with the wrong device hash is rejected         CSV row 2 (E0) has ds_sha='ffffffffffffffff', expected a101915f8ae34a1
+PASS  a row that changes the run id is rejected            CSV row 3 changes run_id from 'another-run' to 'campaign3-test'; prove
+PASS  a quoted field with commas is read as one field      rows=80
+PASS  judge accepts a well-formed CSV                      rc=0
+PASS  the verdict is PASS                                  VERDICT: PASS
+PASS  the median gate is PASS                              gate line missing
+PASS  the per-row fixture gate is PASS                     fixture gate missing
+PASS  judge fails when --expect-exe does not match         rc=1
+PASS  the exe mismatch is named                            
+PASS  judge's gate does not depend on S2_final_rebuild     rc=0
+PASS  validate_csv refuses the renamed header              CSV header does not match the campaign definition:
+  expecte
+PASS  judge fails a CSV without provenance columns         rc=1
+PASS  judge fails a CSV with one empty exe_sha             rc=1
+PASS  judge fails a CSV with two binaries                  rc=1
+PASS  judge fails a CSV with the wrong fixtures_sha        rc=1
+PASS  judge fails a row carrying the wrong fixture         rc=1
+PASS  judge fails a CSV without the ds_sha column          rc=1
+PASS  judge fails a CSV without the ls_sha column          rc=1
+PASS  judge fails a CSV without the nsl_sha column         rc=1
+PASS  judge fails an incomplete fixture definition         rc=1
+PASS  L-1 a row with an unknown cond is rejected           rc=3
+PASS  L-1 record_environment walks nested evidence directories 
+PASS  judge reports a missing CSV as unusable input        rc=3
+PASS  B-14 a row with an extra field is unusable           rc=3
+PASS  B-14 a row with a missing field is unusable          rc=3
+PASS  B-14 a blank header name is unusable                 rc=3
+PASS  B-14 a repeated header name is unusable              rc=3
+PASS  B-14 a malformed expected fingerprint is unusable    rc=3
+PASS  B-14 a malformed fixtures_sha in the CSV is unusable rc=3
+==============================================================================
+54 case(s), 0 failure(s)

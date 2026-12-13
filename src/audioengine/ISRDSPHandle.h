@@ -6,6 +6,7 @@
 #include <vector>
 #include <filesystem>
 #include <mutex>  // ★ FUTURE-5 (work88): フリーリスト保護用
+#include <cassert>  // ★ P0-6 (C-B): free list の二重 push 検出
 #include "AtomicAccess.h"  // ★ work88 (Phase 3): isRetired の atomic 状態参照用（consumeAtomic）
 
 namespace convo {
@@ -298,6 +299,79 @@ public:
     // Number of quarantine slots whose destruction is deferred (observation only).
     [[nodiscard]] std::uint32_t deferredQuarantineDestroyCount() const noexcept;
 
+#if defined(CONVOPEQ_UNIT_TESTS)
+    // ★ F2 決定論化 (2026-12-07): Free List の直接観測（テスト専用・NonRT）。
+    //
+    //   背景: 従来の F2 は「回収した slot を有界回数の登録で取り直せること」で
+    //   Free List への返却を推定していた。ところが Free List は LIFO であり、
+    //   稼働中のエンジン自身も同じリストから pop する。したがって
+    //     「まだ返っていない」と「他者が先に取り出した」が区別できず、
+    //   回収が正しく完了していても探索窓を超えると FAIL していた。
+    //
+    //   本 API は push 済みかどうかを freeListMutex_ の保護下で直接返す。
+    //   製品の push/pop には一切触れない（読み取りのみ）。
+    //   製品ターゲット（CONVOPEQ_UNIT_TESTS 未定義）には宣言も定義も存在しない。
+    //
+    //   hasFreeSlotForTest : slot が Free List に登録されているか。
+    //   freeSlotCountForTest : 現在の Free List 長（二重 push の検出に使う）。
+    //   freeSlotMultiplicityForTest : slot が Free List に現れる回数
+    //                                 （0 = 未返却 / 1 = 正常 / 2 以上 = 二重 push）。
+    [[nodiscard]] bool hasFreeSlotForTest(std::uint32_t slot) const noexcept;
+    [[nodiscard]] std::size_t freeSlotCountForTest() const noexcept;
+    [[nodiscard]] std::size_t freeSlotMultiplicityForTest(std::uint32_t slot) const noexcept;
+#endif
+
+    // ★ P0-7 残存課題 (C-C): rollback の deferred 終端。
+    //   所有者: slot（Constructing のまま保持）/ 再試行: AudioEngine の reclaim tick と
+    //   shutdown drain。pin が残っている間は slot を再利用しない。RT 不可（NonRT 専用）。
+    //
+    //   ★ C-C generation 競合の是正（2026-12-04）:
+    //   marker は slot 単位の bit ではなく「deferred 対象の generation」を保持する。
+    //   旧 bit mask は世代を持たないため、retry が marker 確認後に registry から
+    //   generation を読み直すと、その間に slot が再利用された場合に **新世代** を
+    //   rollback し得た（C-C-2 違反）。世代を marker 自体に持たせ、retry は
+    //   marker の世代だけを対象にする。
+    //   不変条件:
+    //     C-C-1: deferred 対象は marker を作成した世代に限定する。
+    //     C-C-2: 古い世代の retry は新しい世代の slot を rollback しない。
+    //     C-C-3: marker の解除は対象 generation との CAS 一致時のみ行う。
+    //     C-C-4: marker 確認から rollback 実行までの slot 再利用で世代を取り違えない。
+    //     C-C-5: pin 残存時は slot を再利用しない（従来どおり）。
+    //     C-C-6: 世代不一致で作用しない場合も、**自分の世代** の marker は解除する
+    //            （clearRollbackDeferred の CAS が新世代 marker を保護する）。
+    //            rollbackRegistration の pin 確認と mark の間に slot が再利用されると、
+    //            古い世代の marker が残留し得るため。
+    [[nodiscard]] std::size_t retryDeferredRollbackDestroy() noexcept;
+    [[nodiscard]] std::uint32_t deferredRollbackCount() const noexcept;
+    [[nodiscard]] bool isRollbackDeferred(std::uint32_t slot) const noexcept;
+    // 観測用: その slot の deferred 対象 generation（0 = deferred なし）。
+    [[nodiscard]] std::uint64_t deferredRollbackGenerationOf(std::uint32_t slot) const noexcept;
+    // rollback の deferred マーク操作（NonRT）。rollbackRegistration が使う。
+    //   mark は世代を記録し、clear は **同じ世代のときだけ** 解除する（CAS）。
+    void markRollbackDeferred(std::uint32_t slot, std::uint64_t generation) noexcept;
+    void clearRollbackDeferred(std::uint32_t slot, std::uint64_t generation) noexcept;
+
+    // ★ C-C テスト用観測点（NonRT 専用）。retry が deferred generation を取得した直後、
+    //   registry を読む前に 1 回だけ呼ばれる。製品経路では nullptr（何もしない）。
+    //   呼出し側は「marker 取得 → slot 再利用 → retry 再開」を決定論的に作るために使う。
+    //   スレッド安全: 設定は retry を呼ぶ前に単一スレッドから行うこと（NonRT）。
+    using DeferredRollbackRetryObserver = void (*) (std::uint32_t slot,
+                                                    std::uint64_t deferredGeneration,
+                                                    void* context);
+    void setDeferredRollbackRetryObserverForTest (DeferredRollbackRetryObserver observer,
+                                                  void* context) noexcept;
+
+    // ★ C-C-6 テスト用観測点（NonRT 専用）。rollbackRegistration が pin 残留を確認し、
+    //   markRollbackDeferred を呼ぶ直前に 1 回だけ呼ばれる。製品経路では nullptr。
+    //   「pin 確認 → mark」の間に slot が再利用される競合を決定論的に作るために使う。
+    //   呼出しは freeListMutex_ の外（pin 残留分岐）だけであり、hook 内から
+    //   registry 操作を呼んでもデッドロックしない。
+    using RollbackDeferredMarkObserver = void (*) (std::uint32_t slot,
+                                                   std::uint64_t generation,
+                                                   void* context);
+    void setRollbackDeferredMarkObserverForTest (RollbackDeferredMarkObserver observer,
+                                                 void* context) noexcept;
+
     // ★ A3-a: スロット単位マークの操作。RT からは呼ばない（破棄・再試行は NonRT）。
     void markQuarantineDeferred(std::uint32_t slot) noexcept;
     void clearQuarantineDeferred(std::uint32_t slot) noexcept;
@@ -348,8 +422,32 @@ private:
     //   create() はフリーリスト pop（O(1)）、reclaim/rollbackRegistration は push（O(1)）。
     //   全操作は NonRT（registerDSPHandleForRuntime / Coordinator reclaim）のため mutex 保護で十分。
     mutable std::mutex freeListMutex_;
+
     std::array<uint32_t, MAX_DSP_SLOTS> freeSlots_{};
     uint32_t freeSize_ = 0;
+
+    // ★ P0-6 (C-B): free list への push は 1 か所だけを通す。
+    //   freeListMutex_ を保持した状態で呼ぶこと（呼出し側で LockScope を取る）。
+    //   不変条件: freeSlots_ に同じ slot が 2 回入らない。
+    //   push してよいのは「Reclaimed へ遷移させた唯一の所有者」だけであり、
+    //   DestroyPending は他者が終端中を意味するため push しない。
+    void pushFreeSlotLocked(uint32_t slot) noexcept
+    {
+        if (slot == 0 || freeSize_ >= MAX_DSP_SLOTS)
+            return;
+        // 二重 push の最終防壁（Debug では検出、Release では挿入しない）。
+        for (std::size_t i = 0; i < freeSize_; ++i)
+        {
+            if (freeSlots_[i] == slot)
+            {
+                assert(false && "DSPHandleRuntime: slot pushed to the free list twice");
+                return;
+            }
+        }
+        freeSlots_[freeSize_++] = slot;
+    }
+
+
     // F-2 (2026-10-25): non-zero while at least one quarantined slot could not be destroyed
     // ★ A3-a (2026-11-01): スロット単位の deferred マーク（MAX_DSP_SLOTS = 256 -> 4 words）。
     //   グローバルカウンタをやめ、「どのスロットが pin 残留で破棄できなかったか」を保持する。
@@ -357,6 +455,17 @@ private:
     static constexpr std::uint32_t kDeferredMaskWords =
         static_cast<std::uint32_t>(MAX_DSP_SLOTS / 64);
     std::array<std::atomic<std::uint64_t>, kDeferredMaskWords> deferredQuarantineMask_{};
+    // ★ P0-7 残存課題 (C-C) / generation 競合是正:
+    //   rollbackRegistration が pin 残留で終端できなかった slot の **世代** を保持する。
+    //   0 = deferred なし。create() の初回 generation は 1 なので 0 は予約値として安全。
+    //   旧 bit mask（世代なし）は廃止した。1 slot = 8 bytes の素直な配列で、
+    //   mark / clear は単一ワード CAS のため世代と marker の対応が原子的に決まる。
+    std::array<std::atomic<std::uint64_t>, MAX_DSP_SLOTS> deferredRollbackGeneration_{};
+    // ★ C-C テスト用観測点（NonRT）。既定は無効。
+    DeferredRollbackRetryObserver deferredRollbackRetryObserver_ = nullptr;
+    void* deferredRollbackRetryObserverContext_ = nullptr;
+    RollbackDeferredMarkObserver rollbackDeferredMarkObserver_ = nullptr;
+    void* rollbackDeferredMarkObserverContext_ = nullptr;
     // ★ ADR-005 / (A6): compile-time invariants for the ISR DSPHandle runtime.
     //   DSPHandle is a 16-byte POD; its atomic requires atomic 16-byte CAS semantics
     //   (MSVC: lock-pool backend, is_lock_free()==false is accurate; all consumers NonRT).

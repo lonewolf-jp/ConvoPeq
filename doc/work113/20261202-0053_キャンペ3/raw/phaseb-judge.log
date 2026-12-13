@@ -1,0 +1,37 @@
+command: C:\Python315\python.exe C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\judge_campaign3.py C:\VSC_Project\integ\ConvoPeq\doc\work113\20261122-1944_236ゲート改定\campaign236_c2.csv C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\campaign3.csv --expect-exe adff800327e322b7 --expect-fixtures device_settings.xml=a101915f8ae34a1b;learned_state.xml=af93fe777ff9ef59;noise_shaper_learn.xml=556068237729cb42 --expect-run-id campaign3-20261202 --expect-rows 20
+== reference
+  S2 E0 median=533.1 p95=543.4 IQR/median=1.5% max=592.2
+  S2 E1 median=536.4 p95=555.9 IQR/median=2.6% max=601.0
+  S2 E2 median=542.9 p95=555.5 IQR/median=1.4% max=606.2
+  S2 E3 median=545.0 p95=570.7 IQR/median=2.5% max=610.0
+  S4 E2 median=32.6 p95=36.6
+== campaign 3
+  S2 E0 median=580.2 p95=628.2 IQR/median=6.9% max=640.4
+  S2 E1 median=574.0 p95=628.3 IQR/median=5.5% max=635.3
+  S2 E2 median=592.2 p95=638.5 IQR/median=5.9% max=638.8
+  S2 E3 median=582.8 p95=603.4 IQR/median=4.1% max=615.8
+  S4 E2 median=41.0 p95=42.6
+  S2 drift (campaign 3): E2 half=-14.6 reg=-15.5 | E0 half=-2.8 reg=-6.9
+
+== gate
+  S2 E2 median <= 600 (reference)                PASS      542.9 ms
+  S2 E2 median <= 600 (campaign 3)               PASS      592.2 ms
+  S2 IQR/median <= 30% (reference)               PASS      1.4%
+  S2 IQR/median <= 30% (campaign 3)              PASS      5.9%
+  campaign medians differ <= 10%                 PASS      49.4 ms (8.3%)
+  S4 E2 median <= 300                            PASS      41.0 ms
+  S4 E2-E0 <= 150                                PASS      12.4 ms
+  provenance run_id matches the declared value   PASS      expected 'campaign3-20261202', CSV has 'campaign3-20261202'
+  provenance exe_sha matches the declared value  PASS      expected 'adff800327e322b7', CSV has 'adff800327e322b7'
+  provenance fixtures_sha matches the declared value PASS      expected 'device_settings.xml=a101915f8ae34a1b;learned_state.xml=af93fe777ff9ef59;noise_shaper_learn.xml=556068237729cb42', CSV has 'device_settings.xml=a101915f8ae34a1b;learned_state.xml=af93fe777ff9ef59;noise_shaper_learn.xml=556068237729cb42'
+  each row used the declared fixtures            PASS      OK
+  S2 E2-E0 verdict                               UNDECIDED 12.0 ms, undecidable (drift 15.5 ms > 20% of 12.0 ms)
+
+  400 ms gate (history): reference 542.9 ms -> FAIL
+  formal pass needs the two campaigns to be at least two days apart
+
+
+[stderr]
+
+VERDICT: UNDECIDED
+

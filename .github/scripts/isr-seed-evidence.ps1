@@ -6,6 +6,8 @@ New-Item -Path $root -ItemType Directory -Force | Out-Null
 
 $runId = [guid]::NewGuid().ToString("N")
 $generatedAtNs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() * 1000000
+# ★ Phase 3A (P1-A): seed artifact も unix-epoch-ns（ms 精度）に統一する。
+$clockDomain = 'unix-epoch-ns'
 
 Get-ChildItem -Path $root -File -Filter "*.json" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
@@ -17,6 +19,7 @@ $artifacts = @{
     descriptorCoverageComplete  = $true
     externalMutableDependencies = 0
     generatedAtNs               = $generatedAtNs
+    clockDomain                 = $clockDomain
     runId                       = $runId
   }
   "mutation_fault_trace.json"  = @{
@@ -25,6 +28,7 @@ $artifacts = @{
     status        = "generated"
     violations    = 0
     generatedAtNs = $generatedAtNs
+    clockDomain   = $clockDomain
     runId         = $runId
   }
   "hb_graph_trace.json"        = @{
@@ -38,6 +42,7 @@ $artifacts = @{
       @{ ts = ($generatedAtNs + 4); from = 4; to = 5; fromEpoch = 11; toEpoch = 12; mo = 3; release = $true;  acquire = $true  }
     )
     generatedAtNs = $generatedAtNs
+    clockDomain   = $clockDomain
     runId         = $runId
   }
   "hb_violation_report.json"   = @{
@@ -52,6 +57,7 @@ $artifacts = @{
       @{ name = "observe_race"; result = "pass" }
     )
     generatedAtNs   = $generatedAtNs
+    clockDomain     = $clockDomain
     runId           = $runId
   }
   "retire_timeline.json"       = @{
@@ -69,6 +75,7 @@ $artifacts = @{
       @{ slot = 1; state = "visible" }
     )
     generatedAtNs    = $generatedAtNs
+    clockDomain      = $clockDomain
     runId            = $runId
   }
   "shadow_compare_cadence.json" = @{
@@ -84,6 +91,7 @@ $artifacts = @{
     escalationCount           = 0
     lastSequenceId            = 1
     generatedAtNs    = $generatedAtNs
+    clockDomain      = $clockDomain
     runId            = $runId
   }
   "shutdown_trace.json"        = @{
@@ -98,6 +106,7 @@ $artifacts = @{
     sh5_lateCallbackCount    = 0
     sh6_postStopEnqueueCount = 0
     generatedAtNs            = $generatedAtNs
+    clockDomain              = $clockDomain
     runId                    = $runId
   }
   "retire_latency_report.json" = @{
@@ -105,6 +114,7 @@ $artifacts = @{
     provenance      = "seed"
     withinThreshold = $true
     generatedAtNs   = $generatedAtNs
+    clockDomain     = $clockDomain
     runId           = $runId
   }
   "payload_tier_report.json"   = @{
@@ -149,6 +159,7 @@ $artifacts = @{
     violations           = 0
     rtLocalLeaks         = 0
     generatedAtNs        = $generatedAtNs
+    clockDomain          = $clockDomain
     runId                = $runId
   }
   "runtime_budget_report.json" = @{
@@ -156,6 +167,7 @@ $artifacts = @{
     provenance         = "seed"
     artifactTotalBytes = 1
     generatedAtNs      = $generatedAtNs
+    clockDomain        = $clockDomain
     runId              = $runId
   }
 }
@@ -169,6 +181,7 @@ $manifest = @{
   schema         = 'evidence_manifest_v1'
   runId          = $runId
   generatedAtNs  = $generatedAtNs
+  clockDomain    = $clockDomain
   generator      = 'isr-seed-evidence.ps1'
   generationMode = 'seed'
   artifacts      = @($artifacts.Keys | Sort-Object)

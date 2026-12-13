@@ -5,6 +5,8 @@
 #include "core/RuntimeReaderContext.h"
 #include "RuntimePublicationOrchestrator.h"
 #include "NoiseShaperLearner.h"
+#include "HealthySnapshotPipeline.h"
+#include "HealthySnapshotWorkerSupervisor.h"
 #include "ISRRetireRouter.h"
 #include "DSPLifetimeManager.h"
 #include "ISRRetireLatency.h"
@@ -56,6 +58,12 @@ AudioEngine::AudioEngine()
     , worldAuthority_(runtimePublicationBridge_)
     , shutdownRuntime_(runtimePublicationBridge_)  // ★ dash2 §2.2 (Step 14 — Authority Singularization 完了): constructor 固定注入（setReclaimAuthority 廃止 — immutable association）
 {
+    // ★ C-09 (2026-12-04): callback 用の owner lease を確立する。
+    //   callback は owner ではなくこの shared state を保持し、withOwner() の中でだけ
+    //   AudioEngine を触る。デストラクタ先頭の detach() が実行中 callback の完了を待つ。
+    if (ownerLease_ != nullptr)
+        ownerLease_->attach(this);
+
 #if CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS
     // ★ WORK113 変更1: 識別レジストリのログ出力先を 1 回だけ設定する（以後は読み取り専用）。
     convo::diag::registry().setLogSink ([] (const char* line)
@@ -177,6 +185,12 @@ AudioEngine::AudioEngine()
 
 AudioEngine::~AudioEngine()
 {
+    // ★ C-09 (2026-12-04): callback と破棄の排他を確立する。
+    //   detach() は (1) 以後の withOwner() を no-op にし、(2) 実行中の withOwner() が
+    //   完了するまで待つ。これ以降 callback が *this のメンバへ触れることはない。
+    if (ownerLease_ != nullptr)
+        ownerLease_->detach();
+
     // ★ F2' (2026-10-25): 所有者の解除は「DSPCore を解放し終えた後」でなければならない。
     //   dtor の後半（drainDeferredRetireQueues / drainAllQuarantineStore）も
     //   destroyDSPCoreNode を呼ぶため、冒頭で解除すると teardown 経由の解放だけ HL-1 が
@@ -191,6 +205,12 @@ AudioEngine::~AudioEngine()
     convo::publishAtomic(lifecycleState, EngineLifecycleState::Releasing, std::memory_order_release); // release: isShuttingDown の acquire と HB
     cancelPendingUpdate();
     runtimePublicationBridge_.requestShutdown();
+
+    // ★ C09S-7 段階10 (設計 §2.5.3 項目 5): releaseResources 経由で既に停止済みなら冪等。
+    //   CoordinatorLoop と rebuild thread が停止した後、ここで worker を確実に止める。
+    //   requestShutdown の直後である理由は、CoordinatorLoop がまだ生存している間に
+    //   slot を閉じ（以後の Healthy 通知は false）、worker を detach するため。
+    (void)shutdownHealthySnapshotPipeline();
 
     // 終了順序を固定化して、終了時フリーズを防ぐ。
     setShutdownPhase(ShutdownPhase::StopAudio, "~AudioEngine");
@@ -691,20 +711,418 @@ AudioEngine::~AudioEngine()
     (void)convo::fetchSubAtomic(s_engineInstanceCount_, 1, std::memory_order_acq_rel);
 }
 
-// [work37 Phase 9.16/9.44] 正常 publish 完了時 — RollbackToLastHealthyWorld + LearnerRollback
-void AudioEngine::notifyHealthyPublication(uint64_t worldId) noexcept
+// ═══════════════════════════════════════════════════════════════════════════
+// ★ C09S-7 段階10: Healthy Snapshot の Producer 接続（設計 §2.5・§3.5〜§3.9）
+//
+//   責務の分離（設計 §2.2）:
+//     - commit が成立したことを観測した者（ISR tail）が「要求」を出す。
+//     - 専用 worker が「取得」を実行する。
+//     - 取得の判定（epoch・worker ID・isRunning）は publishHealthySnapshot が
+//       1 つの臨界区間で行う。
+//   ★ 呼び出し元は onPublishCommitted の 1 か所だけである（RB-9 / RB-54 C）。
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 設計 §3.5: Healthy 通知の要求。取得はしない。
+//   入口で isRunning() も sessionId も見ない（判定は worker の責務）。
+//   停止判定と slot 更新の線形化点は slot().request() の内側 1 か所（設計 §4.3）。
+bool AudioEngine::notifyHealthyPublication(convo::isr::PublicationSequenceId publishedSequence) noexcept
 {
-    convo::publishAtomic(lastHealthyWorldId_, worldId, std::memory_order_release);
     convo::publishAtomic(lastHealthyPublicationTimestampUs_, convo::getCurrentTimeUs(),
                          std::memory_order_release);
-    // [work37 Phase 9.44] Learner 正常状態を定期保存
-    if (noiseShaperLearner && noiseShaperLearner->isRunning()) {
-        convo::NoiseShaperLearnerState current;
-        noiseShaperLearner->getState(current);
-        lastKnownGoodNoiseShaper_.state = current;
-        lastKnownGoodNoiseShaper_.timestampUs = convo::getCurrentTimeUs();
-        lastKnownGoodNoiseShaper_.publicationSequence =
-            convo::consumeAtomic(publicationSequenceCounter_, std::memory_order_acquire);
-        lastKnownGoodNoiseShaper_.isValid = true;
+
+    // atomic<shared_ptr> の load は参照カウントを 1 増やしたコピーを返す（C++20）。
+    //   shutdown が直後に exchange(nullptr) しても、このローカルコピーが
+    //   slot の寿命を保持する（設計 §2.5.5）。
+    const std::shared_ptr<convo::isr::HealthySnapshotPipeline> pipeline =
+        convo::consumeAtomic(healthySnapshotPipeline_, std::memory_order_acquire);
+    if (pipeline == nullptr)
+        return false;                                   // 未起動 / 停止済み
+
+    return pipeline->slot().request(publishedSequence);
+}
+
+// 設計 §3.9.3 契約 2: 公開条件の再確認と書き込みを 1 臨界区間に入れる。
+//   ★ 段階10 r2（是正 #2）: 臨界区間の外側で Snapshot を取得する。
+//     取得は sessionMutex → optimizerMutex を取り、Learner 側の処理状況によっては
+//     XML parse I/O の影響も受ける。r1 はこの取得を learnerSnapshotMutex_ の
+//     内側で行っていたため、Message Thread が learnerSnapshotMutex_ を取る際に
+//     取得 1 回分（場合により I/O 1 回分）待たされていた。
+//   ★ 段階10 r2（是正 #3）: Learner が停止中なら capture を呼ばず空を使う。
+//     r1 は停止中でも capture を呼んでいたため、stopLearning() 後も
+//     lifecycle が Active のまま残る場合に古い sessionId と state が返り、
+//     isValid=false でも Snapshot の内部に古い Session 情報が残った。
+//   ★ ロック順序（設計 §4.5.2）: ownerMutex_（withOwner の内側） → learnerSnapshotMutex_
+//     → Learner のセッションロック。本関数は取得を外へ出したため、3 番目を
+//     learnerSnapshotMutex_ の内側で取らない（入れ子は 1 段だけ）。
+bool AudioEngine::publishHealthySnapshot(convo::isr::WorkerId writerId,
+                                         std::uint64_t epochAtTake,
+                                         convo::isr::PublicationSequenceId publishedSequence) noexcept
+{
+    // (1) mutex の外で Learner の稼働状態を確認する（是正 #2 の手順 1）。
+    //     isSnapshotSourceLive() は atomic 2 個の読みであり、sessionMutex を取らない。
+    NoiseShaperLearner* const learner = noiseShaperLearner.get();
+    const bool liveAtStart = learner != nullptr && learner->isSnapshotSourceLive();
+
+    // (2) 稼働中のときだけ取得する（是正 #2 の手順 2・是正 #3）。
+    //     停止中は capture を呼ばない。空の Snapshot を使う。
+    //     ★ captureLearnedStateSnapshot() は sessionMutex を取り、戻る瞬間の
+    //       currentSession_ を読む。取得中に停止が始まっても、返る値は
+    //       「その時点の session」である。したがって公開可否は戻った後に決める。
+    NoiseShaperLearner::LearnedStateSnapshot snapshot{};
+    if (liveAtStart)
+    {
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+        // ★ C09S-7 段階10 r4: capture 開始直前（公開 lock の外）をテストへ通知する。
+        //   テストはここで実際の stopLearning() を走らせ、停止開始の境界と
+        //   capture の前後関係を決定論的に固定する（設計 §7.4.4.2）。
+        //   製品ビルドでは呼び出しが存在しない（RB-31）。
+        convo::c09s7test::onSnapshotCaptureStarted();
+#endif
+        snapshot = learner->captureLearnedStateSnapshot();   // ★ mutex の外
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+        // ★ C09S-7 段階10 r3: capture 完了直後（公開 lock の外）をテストへ通知する。
+        //   capture と公開の間に停止・Session 切替を差し込むための seam。
+        //   製品ビルドでは呼び出しが存在しない（RB-31）。
+        convo::c09s7test::onSnapshotCaptureCompleted();
+#endif
     }
+
+    // (3) ここから先が公開の線形化点である（是正 #2 の手順 4）。
+    //     書き込むのは取得済みの値のメモリコピーだけであり、この区間で
+    //     sessionMutex・optimizerMutex・I/O を待たない。
+    const std::lock_guard<std::mutex> lock(learnerSnapshotMutex_);
+
+    // (a) 取得中に shutdown が始まっていないか。epoch は mutex の内側で読み直す。
+    if (convo::consumeAtomic(healthySnapshotEpoch_, std::memory_order_acquire) != epochAtTake)
+        return false;
+
+    // (b) 自分が今の worker か。古い worker の遅延完了をここで弾く（設計 §4.5.1 命題 3）。
+    //     ★ 是正 #1: ID は atomic である。learnerSnapshotMutex_ とは別の mutex で
+    //       読み書きされていた r1 の Data Race を無くした。
+    const std::uint64_t currentWriter =
+        convo::consumeAtomic(healthySnapshotWorkerId_, std::memory_order_acquire);
+    if (currentWriter == 0 || currentWriter != writerId.value)
+        return false;
+
+    // (b2) 取得した Snapshot が同じ Session run token か（段階10 r3/r4・設計 §7.4.4.2）。
+    //      capture の後に stopLearning() / startLearning() / beginSessionSwitch() が
+    //      起きた場合、token が変わる。live 判定（c）は「その時点で走っているか」しか
+    //      見ないため、停止せずに Session だけが差し替わる経路はここで弾く。
+    //      sessionMutex は取らない（atomic 1 個の読み。ロック順序を変えない）。
+    //      ★ r4: token の完全一致を要求し、さらに capture 時点で停止境界ビット
+    //      （bit0）が立っていないことを要求する。bit0 は stopLearning() の最初の
+    //      RMW で立ち、startLearning() まで下りない。したがって
+    //        - 停止開始より前に capture し、停止開始後に公開する
+    //          → token 不一致で落ちる
+    //        - 停止開始後に capture した（bit0 が立っている）
+    //          → token が一致していても落ちる（停止中の取得を公開しない）
+    //      の両方を 1 回の読みで判定できる（Owner 指摘の競合。設計 §7.4.4.2）。
+    const std::uint64_t currentRunToken = learner != nullptr
+        ? learner->sessionRunToken() : std::uint64_t { 0 };
+    if (learner != nullptr
+        && (snapshot.sessionRunToken != currentRunToken
+            || NoiseShaperLearner::isRunStopBoundary (snapshot.sessionRunToken)))
+        snapshot = NoiseShaperLearner::LearnedStateSnapshot{};
+
+    // (c) 公開条件の再確認（是正 #2 の手順 3・5・7。是正 #3）。
+    //     ★ ここが「停止開始と公開のどちらを先に成立させるか」を決める唯一の点である。
+    //     mutex の内側で読み直すため、取得中に stopLearning() が始まっていれば
+    //     learnerRunning は false になり、取得済みの snapshot は空へ落ちる。
+    //       停止中  : sessionId == 0、state == {}、isValid == false
+    //     取得中に停止が始まった場合も、同じ理由で公開されない（古い Session を
+    //     有効な Snapshot として残さない）。
+    //     ★ 停止の「開始」は workerState == Stopping で観測する
+    //       （isRunning() だけでは join 中に true のままになる）。
+    const bool learnerRunning = learner != nullptr && learner->isSnapshotSourceLive();
+    if (! learnerRunning || ! liveAtStart)
+        snapshot = NoiseShaperLearner::LearnedStateSnapshot{};
+
+    // (b3) ★ C09S-7 段階10 r4 (P0-B #3 / Owner 是正): 公開の線形化点。**atomic RMW**。
+    //      (b2) の照合から (e) の書き込みまでの間に stopLearning() が始まると、
+    //      (c) の live 再確認が true のままでも、その後に停止が入り得る。
+    //      ここで **`sessionRunToken_` に対する atomic RMW**（no-op の fetch_or 0）を
+    //      実行し、変更前の token を受け取る。RMW なので停止開始の fetchOrAtomic と
+    //      Modification Order 上で全順序になり、次のどちらかに必ずなる。
+    //        - この RMW が先  → 返る token に停止境界は無い（公開は停止より前に線形化）
+    //        - 停止 RMW が先  → 返る token の bit0 が立っている（必ず空へ落ちる）
+    //      ★ 単なる acquire load（sessionRunToken()）ではこの保証が無い。
+    //        load は Modification Order に参加しないため、停止 RMW を観測する保証が
+    //        無く、「停止開始 → 旧 Session の valid 公開」を排除できない（Owner 指摘）。
+    //      なお、(b2) の照合は capture 時点の token を記録した後、この RMW までの
+    //      停止を弾く。両方を残す（どちらか一方に依存しない）。
+    //      mutex は取らない。sessionMutex も learnerSnapshotMutex_ も追加取得しない
+    //      （RT スレッドからも呼ばない）。
+    //      ★ 製品ビルドではフックの呼び出しが存在しない（RB-31）。
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    convo::c09s7test::onPublishBeforeFinalTokenCheck();
+#endif
+    const std::uint64_t finalRunToken = learner != nullptr
+        ? learner->linearizeSnapshotPublish() : std::uint64_t { 0 };
+    if (learner != nullptr
+        && (snapshot.sessionRunToken != finalRunToken
+            || NoiseShaperLearner::isRunStopBoundary (finalRunToken)))
+    {
+        snapshot = NoiseShaperLearner::LearnedStateSnapshot{};
+        if (learnerRunning)
+            snapshot.sessionRunToken = finalRunToken;   // valid にしない（sessionId == 0 のまま）
+    }
+
+    // (d) 単調性。後退する sequence は書かない。
+    if (lastKnownGoodNoiseShaper_.publicationSequence != 0
+        && !convo::isr::isAfter(publishedSequence,
+                                lastKnownGoodNoiseShaper_.publicationSequence))
+        return false;
+
+    // (e) 4 要素・state・isValid をまとめて書く。invalid でも書く（古い valid を残さない）。
+    //     learnerRunning が false のとき snapshot は空であるため、
+    //     sessionId == 0 / state == {} / isValid == false が同時に成立する（是正 #3）。
+    const bool valid = (snapshot.sessionId != 0) && learnerRunning;
+    lastKnownGoodNoiseShaper_.state = snapshot.state;
+    lastKnownGoodNoiseShaper_.sessionId = snapshot.sessionId;
+    lastKnownGoodNoiseShaper_.sampleRateHz = static_cast<int>(snapshot.sampleRate);
+    lastKnownGoodNoiseShaper_.bitDepth = snapshot.bitDepth;
+    lastKnownGoodNoiseShaper_.adaptiveCoeffBankIndex = snapshot.adaptiveCoeffBankIndex;
+    lastKnownGoodNoiseShaper_.timestampUs = convo::getCurrentTimeUs();
+    lastKnownGoodNoiseShaper_.publicationSequence = publishedSequence;
+    lastKnownGoodNoiseShaper_.isValid = valid;
+    return true;
+}
+
+// 設計 §3.9.3 契約 3: 停止後の最初の取得で invalid を明示的に書く。
+//   shutdown 自身が書くため writer の照合は通さない。epoch は既に進んでいるので
+//   worker からの書き込みは (a) で弾かれる。
+void AudioEngine::publishInvalidSnapshotOnShutdown() noexcept
+{
+    const std::lock_guard<std::mutex> lock(learnerSnapshotMutex_);
+
+    lastKnownGoodNoiseShaper_.state = convo::NoiseShaperLearnerState{};
+    lastKnownGoodNoiseShaper_.sessionId = 0;
+    lastKnownGoodNoiseShaper_.sampleRateHz = 0;
+    lastKnownGoodNoiseShaper_.bitDepth = 0;
+    lastKnownGoodNoiseShaper_.adaptiveCoeffBankIndex = 0;
+    lastKnownGoodNoiseShaper_.timestampUs = convo::getCurrentTimeUs();
+    // publicationSequence は現在値を維持する（設計 §3.9.3 契約 3）。
+    lastKnownGoodNoiseShaper_.isValid = false;
+}
+
+// 設計 §3.7: 起動。起動失敗を Running として公開しない（§2.5.4 項目 7）。
+//   ★ 段階10 r2（是正 #1）: 起動順序を 3 段階にする。
+//     reserve()          … ID を確定し worker オブジェクトを作る（スレッドは動かない）
+//     publishWriter(id)  … engine が ID を公開する（起動ゲート）
+//     launch()           … スレッドを開始し、entry へ移す
+//   r1 は「スレッド開始 → 保存」の順だったため、worker が ID 公開前に要求を
+//   処理し得る競合窓があった。順序を逆にすることで窓自体を無くす。
+void AudioEngine::startHealthySnapshotPipeline() noexcept
+{
+    {
+        const std::lock_guard<std::mutex> lock(snapshotShutdownMutex_);
+
+        if (convo::consumeAtomic(snapshotPipelineState_, std::memory_order_acquire)
+                == SnapshotPipelineState::Running
+            || convo::consumeAtomic(snapshotPipelineState_, std::memory_order_acquire)
+                == SnapshotPipelineState::Stopping)
+            return;                                     // 既に起動済み / 停止中は触らない
+
+        auto pipeline = std::make_shared<convo::isr::HealthySnapshotPipeline>();
+        pipeline->attach(this);
+
+        // (1) ID を確定する。この時点では worker のスレッドは動いていない。
+        auto& supervisor = convo::isr::HealthySnapshotWorkerSupervisor::instance();
+        auto reservation = supervisor.reserve(pipeline);
+
+        if (! reservation.id.valid())
+        {
+            // ★ 起動できなかった。Running を公開せず、pipeline も残さない。
+            convo::publishAtomic(healthySnapshotWorkerId_, std::uint64_t{0},
+                                 std::memory_order_release);
+            convo::publishAtomic(snapshotPipelineState_, SnapshotPipelineState::NotStarted,
+                                 std::memory_order_release);
+            return;
+        }
+
+        // (2) ID を pipeline へ公開する（worker の起動ゲート）。
+        pipeline->publishWriter(reservation.id);
+
+        // (3) engine 側の ID も launch より前に公開する。
+        //     worker は「pipeline の ID」と「engine の ID」の両方が自分と一致して
+        //     初めて書き込みを受理される。両方を launch より前に置くことで、
+        //     起動直後の 1 件目を取りこぼさない（取りこぼしても安全側だが、
+        //     「起動直後の要求が無視される」という別の観測を作らない）。
+        convo::publishAtomic(healthySnapshotWorkerId_, reservation.id.value,
+                             std::memory_order_release);
+
+        // (4) ここから先だけが「要求を処理してよい」状態である。
+        const convo::isr::WorkerId id = supervisor.launch(std::move(reservation));
+
+        if (! id.valid())
+        {
+            convo::publishAtomic(healthySnapshotWorkerId_, std::uint64_t{0},
+                                 std::memory_order_release);
+            pipeline->publishWriter(convo::isr::WorkerId{});
+            convo::publishAtomic(snapshotPipelineState_, SnapshotPipelineState::NotStarted,
+                                 std::memory_order_release);
+            return;
+        }
+
+        // (5) pipeline を公開する。順序は ID → pipeline であり、逆にしない。
+        //     Healthy 通知の入口は pipeline を読んで slot へ要求を入れる。
+        //     pipeline が見えた時点で ID は既に公開済みである必要がある。
+        //     （RB-9 が識別子の出現回数を数えるため、ここでは名前を書かない。）
+        convo::publishAtomic(healthySnapshotPipeline_, pipeline, std::memory_order_release);
+        convo::publishAtomic(snapshotPipelineState_, SnapshotPipelineState::Running,
+                             std::memory_order_release);
+    }
+}
+
+// 設計 §2.5.6 / §3.7 の表をそのまま実装する。
+//   ★ 本関数は learnerSnapshotMutex_ も Learner のセッションロックも保持しない。
+//     保持したまま呼ぶと detach が相互待ちになる（設計 §2.5.6）。
+AudioEngine::SnapshotPipelineState AudioEngine::shutdownHealthySnapshotPipeline() noexcept
+{
+    const std::lock_guard<std::mutex> shutdownLock(snapshotShutdownMutex_);   // 同時呼び出しを直列化
+
+    // 冪等: 2 回目以降は既存の完了状態を返す。
+    if (convo::consumeAtomic(snapshotPipelineState_, std::memory_order_acquire)
+            == SnapshotPipelineState::Stopped
+        || convo::consumeAtomic(snapshotPipelineState_, std::memory_order_acquire)
+            == SnapshotPipelineState::DetachedRunning)
+        return convo::consumeAtomic(snapshotPipelineState_, std::memory_order_acquire);
+
+    const std::shared_ptr<convo::isr::HealthySnapshotPipeline> pipeline =
+        convo::exchangeAtomic(healthySnapshotPipeline_,
+                              std::shared_ptr<convo::isr::HealthySnapshotPipeline>{nullptr},
+                              std::memory_order_acq_rel);
+
+    if (convo::consumeAtomic(snapshotPipelineState_, std::memory_order_acquire)
+            == SnapshotPipelineState::NotStarted
+        && pipeline == nullptr)
+        return SnapshotPipelineState::NotStarted;       // 起動していない
+
+    // ★ 是正 #1: ID は atomic。以後の書き込みは ID 不一致で拒否される。
+    //   supervisor には「自分が起動した worker の ID」だけを渡す。
+    const convo::isr::WorkerId id {
+        convo::consumeAtomic(healthySnapshotWorkerId_, std::memory_order_acquire) };
+    convo::publishAtomic(healthySnapshotWorkerId_, std::uint64_t{0}, std::memory_order_release);
+
+    convo::publishAtomic(snapshotPipelineState_, SnapshotPipelineState::Stopping,
+                         std::memory_order_release);    // T1 の開始
+
+    // 設計 §3.9.3 契約 1: 以後の取得は epoch 不一致で拒否される。
+    (void)convo::fetchAddAtomic(healthySnapshotEpoch_, std::uint64_t{1}, std::memory_order_acq_rel);
+
+    if (pipeline != nullptr)
+    {
+        pipeline->slot().stopAccepting();               // 以後 request は false
+        // ★ 是正 #1: 起動ゲートも閉じる。遅延した worker は次のループ先頭で
+        //   ID 不一致を見て自分から降りる（detach の待ちを短くする）。
+        pipeline->publishWriter(convo::isr::WorkerId{});
+    }
+
+    // 設計 §3.9.3 契約 3: 古い valid を残さない。detach の前に 1 回だけ書く。
+    publishInvalidSnapshotOnShutdown();
+
+    // T2: worker 1 本の終了待ち。false は「終了しなかった」であり強制終了ではない。
+    const convo::isr::HealthyWorkerShutdownResult result =
+        convo::isr::HealthySnapshotWorkerSupervisor::instance().stopAndWait(id, kSnapshotStopWaitMs);
+
+    if (pipeline != nullptr)
+        pipeline->detach();                             // T3: in-flight 0 を待つ（上限なし）
+
+    (void)convo::isr::HealthySnapshotWorkerSupervisor::instance().reapCompleted();   // T4
+
+    convo::publishAtomic(snapshotPipelineState_,
+                         result.exitConfirmed ? SnapshotPipelineState::Stopped
+                                              : SnapshotPipelineState::DetachedRunning,
+                         std::memory_order_release);
+    return convo::consumeAtomic(snapshotPipelineState_, std::memory_order_acquire);
+}
+
+convo::RollbackSessionKey AudioEngine::toRollbackSessionKey(
+    const LearnerStateSnapshot& snapshot) noexcept
+{
+    convo::RollbackSessionKey key;
+    key.sessionId = snapshot.sessionId;
+    key.sampleRateHz = snapshot.sampleRateHz;
+    key.bitDepth = snapshot.bitDepth;
+    key.adaptiveCoeffBankIndex = snapshot.adaptiveCoeffBankIndex;
+    return key;
+}
+
+// ★ C09S-7 (2026-12-06): snapshot を Learner へ適用する（設計 §7.3）。
+//   ロック規則（設計 §7.2）: learnerSnapshotMutex_ を保持したまま Learner の
+//   API を呼ばない。保持したままコピーし、解放してから照合・適用を呼ぶ。
+void AudioEngine::applyLearnerRollbackFromSnapshot() noexcept
+{
+    LearnerStateSnapshot local;
+    bool hasSnapshot = false;
+
+    // 1. mutex の下で snapshot 全体をローカルへコピーする。
+    //    ログ頻度制限の状態は step 4 で同じ mutex の下に読む（ここでは持ち出さない）。
+    {
+        std::lock_guard<std::mutex> lock(learnerSnapshotMutex_);
+        local = lastKnownGoodNoiseShaper_;
+        hasSnapshot = local.isValid;
+    }
+
+    // 2. mutex を解放した（スコープ離脱）。
+
+    // 3. 照合と適用は Learner 側の 1 臨界区間で行う。
+    convo::RollbackMatchResult outcome = convo::RollbackMatchResult::InvalidSnapshotSession;
+    if (hasSnapshot && noiseShaperLearner != nullptr)
+    {
+        const auto result = noiseShaperLearner->tryApplyRollbackSnapshot(
+            local.state, toRollbackSessionKey(local));
+        outcome = result.result;
+    }
+
+    if (outcome == convo::RollbackMatchResult::Match)
+        return;
+
+    // 4. 拒否時の制限付きログ（設計 §8）。同一 Recovery 世代 + 同一 reason で 1 回。
+    convo::RollbackSessionKey current {};
+    if (noiseShaperLearner != nullptr)
+        current = noiseShaperLearner->currentRollbackSessionKey();
+
+    const std::uint64_t generation =
+        convo::consumeAtomic(m_restoreGeneration_, std::memory_order_acquire);
+
+    bool shouldLog = false;
+    {
+        std::lock_guard<std::mutex> lock(learnerSnapshotMutex_);
+        if (learnerRollbackLoggedGeneration_ != generation
+            || learnerRollbackLoggedReason_ != outcome)
+        {
+            learnerRollbackLoggedGeneration_ = generation;
+            learnerRollbackLoggedReason_ = outcome;
+            shouldLog = true;
+        }
+    }
+
+    if (! shouldLog)
+        return;
+
+    const char* reasonText = "Mismatch";
+    switch (outcome)
+    {
+        case convo::RollbackMatchResult::InvalidSnapshotSession:
+            reasonText = "InvalidSnapshotSession"; break;
+        case convo::RollbackMatchResult::InvalidCurrentSession:
+            reasonText = "InvalidCurrentSession"; break;
+        case convo::RollbackMatchResult::Mismatch:
+            reasonText = "Mismatch"; break;
+        case convo::RollbackMatchResult::Match:
+            return;
+    }
+
+    diagLog (juce::String("[RECOVERY] Learner rollback rejected: reason=")
+             + reasonText
+             + " snapshotSession=" + juce::String(static_cast<juce::int64>(local.sessionId))
+             + "/" + juce::String(local.sampleRateHz)
+             + "/" + juce::String(local.bitDepth)
+             + "/" + juce::String(local.adaptiveCoeffBankIndex)
+             + " currentSession="
+             + juce::String(static_cast<juce::int64>(current.sessionId))
+             + "/" + juce::String(current.sampleRateHz)
+             + "/" + juce::String(current.bitDepth)
+             + "/" + juce::String(current.adaptiveCoeffBankIndex));
 }

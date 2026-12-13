@@ -1,0 +1,48 @@
+{
+  "runId": "stage1-v6-20261125",
+  "buildMode": "CI",
+  "proofLevel": "full",
+  "scenarioRun": false,
+  "artifactCount": 26,
+  "measured": [
+    "mutation_fault_trace.json",
+    "hb_graph_trace.json",
+    "hb_violation_report.json",
+    "retire_timeline.json",
+    "shutdown_trace.json",
+    "publication_failure_log.json",
+    "publication_progress_log.json",
+    "deferred_health.json",
+    "live_runtime_evidence.json"
+  ],
+  "placeholders": [
+    {
+      "name": "closure_graph.json",
+      "reason": "status_not_measured"
+    },
+    {
+      "name": "retire_latency_report.json",
+      "reason": "status_not_measured"
+    },
+    {
+      "name": "payload_tier_report.json",
+      "reason": "status_not_measured"
+    }
+  ],
+  "provenanceMissing": [
+    "atomic_dotcall_scan.json",
+    "epoch_reclaim_audit.json",
+    "ownership_closure_check.json",
+    "reader_registry_final.json",
+    "reader_registry_post_teardown.json",
+    "recovery_trace.json",
+    "retire_latency_guard_instances.json",
+    "retire_latency_post_teardown.json",
+    "retire_latency_reader_holds.json",
+    "runtime_budget_report.json",
+    "runtime_snapshot.json",
+    "shadow_compare_cadence.json",
+    "world_lifecycle_audit.json",
+    "world_retirement_telemetry.json"
+  ]
+}

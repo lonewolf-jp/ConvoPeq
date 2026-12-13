@@ -421,13 +421,14 @@ void AudioEngine::selectAdaptiveCoeffBankForCurrentSettings() noexcept
 
         if (noiseShaperLearner)
         {
-            const juce::WeakReference<AudioEngine> weakEngine(this);
-            juce::MessageManager::callAsync([weakEngine, newBankIndex]() {
-                if (auto* engine = weakEngine.get())
+            // ★ C-09 (2026-12-04): WeakReference ではなく owner lease。
+            auto lease = ownerLease_;
+            juce::MessageManager::callAsync([lease, newBankIndex]() {
+                lease->withOwner([newBankIndex](AudioEngine& engine)
                 {
-                    if (auto* learner = engine->noiseShaperLearner.get())
+                    if (auto* learner = engine.noiseShaperLearner.get())
                         learner->onCoeffBankChanged(newBankIndex);
-                }
+                });
             });
         }
     }

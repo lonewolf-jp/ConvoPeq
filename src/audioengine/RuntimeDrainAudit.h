@@ -48,6 +48,10 @@ struct RuntimeDrainAudit {
     uint64_t reclaimSuccessCount{0};
     uint64_t overflowCount{0};
     uint64_t overflowRingResident{0};  // ★ Phase2: OverflowRing 滞留数（Drain 完了判定用）
+    // ★ C-C: DSPHandle registry の rollback deferred 残存数（監査のみ）。
+    //   pin が残って rollback を終端できなかった slot の数。UAF を避けて所有権を
+    //   slot に残した結果であり、shutdown 完了条件には含めない（リークとして観測する）。
+    uint64_t deferredRollbackResident{0};
 
     // shutdown 完了を阻害している主要因を特定
     enum class BlockingReason : uint8_t {

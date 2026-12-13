@@ -1,0 +1,479 @@
+Detect changed files	Set up job	﻿2026-12-01T15:39:26.6036988Z Current runner version: '2.338.2'
+Detect changed files	Set up job	2026-12-01T15:39:26.6052795Z ##[group]Runner Image Provisioner
+Detect changed files	Set up job	2026-12-01T15:39:26.6053373Z Hosted Compute Agent
+Detect changed files	Set up job	2026-12-01T15:39:26.6053786Z Version: 20261111.635
+Detect changed files	Set up job	2026-12-01T15:39:26.6054197Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+Detect changed files	Set up job	2026-12-01T15:39:26.6054610Z Build Date: 2026-11-11T01:49:01Z
+Detect changed files	Set up job	2026-12-01T15:39:26.6055042Z Worker ID: {1dfc6e67-6ee6-446e-9c22-5ea24f12719c}
+Detect changed files	Set up job	2026-12-01T15:39:26.6055475Z Region: westus3
+Detect changed files	Set up job	2026-12-01T15:39:26.6055821Z Cloud: Azure
+Detect changed files	Set up job	2026-12-01T15:39:26.6056176Z ##[endgroup]
+Detect changed files	Set up job	2026-12-01T15:39:26.6056924Z ##[group]Operating System
+Detect changed files	Set up job	2026-12-01T15:39:26.6057324Z Ubuntu
+Detect changed files	Set up job	2026-12-01T15:39:26.6057628Z 26.04.1
+Detect changed files	Set up job	2026-12-01T15:39:26.6057915Z LTS
+Detect changed files	Set up job	2026-12-01T15:39:26.6058295Z ##[endgroup]
+Detect changed files	Set up job	2026-12-01T15:39:26.6058626Z ##[group]Runner Image
+Detect changed files	Set up job	2026-12-01T15:39:26.6059064Z Image: ubuntu-26.04
+Detect changed files	Set up job	2026-12-01T15:39:26.6059387Z Version: 20261122.9.1
+Detect changed files	Set up job	2026-12-01T15:39:26.6059948Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261122.9/images/ubuntu/Ubuntu2604-Readme.md
+Detect changed files	Set up job	2026-12-01T15:39:26.6061011Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261122.9
+Detect changed files	Set up job	2026-12-01T15:39:26.6061599Z ##[endgroup]
+Detect changed files	Set up job	2026-12-01T15:39:26.6062211Z ##[group]GITHUB_TOKEN Permissions
+Detect changed files	Set up job	2026-12-01T15:39:26.6063692Z Contents: read
+Detect changed files	Set up job	2026-12-01T15:39:26.6064034Z Metadata: read
+Detect changed files	Set up job	2026-12-01T15:39:26.6064344Z ##[endgroup]
+Detect changed files	Set up job	2026-12-01T15:39:26.6065596Z Secret source: Actions
+Detect changed files	Set up job	2026-12-01T15:39:26.6066119Z Cache mode: write
+Detect changed files	Set up job	2026-12-01T15:39:26.6066828Z Prepare workflow directory
+Detect changed files	Set up job	2026-12-01T15:39:26.6259602Z Prepare all required actions
+Detect changed files	Set up job	2026-12-01T15:39:26.6301047Z Getting action download info
+Detect changed files	Set up job	2026-12-01T15:39:26.9946985Z Download action repository 'actions/checkout@v5' (SHA:fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09)
+Detect changed files	Set up job	2026-12-01T15:39:27.1146890Z Complete job name: Detect changed files
+Detect changed files	Checkout	﻿2026-12-01T15:39:27.1637938Z ##[group]Run actions/checkout@v5
+Detect changed files	Checkout	2026-12-01T15:39:27.1638394Z with:
+Detect changed files	Checkout	2026-12-01T15:39:27.1638656Z   fetch-depth: 2
+Detect changed files	Checkout	2026-12-01T15:39:27.1638938Z   repository: lonewolf-jp/ConvoPeq
+Detect changed files	Checkout	2026-12-01T15:39:27.1641015Z   token: ***
+Detect changed files	Checkout	2026-12-01T15:39:27.1641268Z   ssh-strict: true
+Detect changed files	Checkout	2026-12-01T15:39:27.1641525Z   ssh-user: git
+Detect changed files	Checkout	2026-12-01T15:39:27.1641796Z   persist-credentials: true
+Detect changed files	Checkout	2026-12-01T15:39:27.1642086Z   clean: true
+Detect changed files	Checkout	2026-12-01T15:39:27.1642519Z   sparse-checkout-cone-mode: true
+Detect changed files	Checkout	2026-12-01T15:39:27.1642829Z   fetch-tags: false
+Detect changed files	Checkout	2026-12-01T15:39:27.1643096Z   show-progress: true
+Detect changed files	Checkout	2026-12-01T15:39:27.1643365Z   lfs: false
+Detect changed files	Checkout	2026-12-01T15:39:27.1643619Z   submodules: false
+Detect changed files	Checkout	2026-12-01T15:39:27.1643885Z   set-safe-directory: true
+Detect changed files	Checkout	2026-12-01T15:39:27.1644182Z   allow-unsafe-pr-checkout: false
+Detect changed files	Checkout	2026-12-01T15:39:27.1644562Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:39:27.3759561Z Syncing repository: lonewolf-jp/ConvoPeq
+Detect changed files	Checkout	2026-12-01T15:39:27.3760584Z ##[group]Getting Git version info
+Detect changed files	Checkout	2026-12-01T15:39:27.3760961Z Working directory is '/home/runner/work/ConvoPeq/ConvoPeq'
+Detect changed files	Checkout	2026-12-01T15:39:27.3761829Z [command]/usr/bin/git version
+Detect changed files	Checkout	2026-12-01T15:39:27.3767357Z git version 2.56.1
+Detect changed files	Checkout	2026-12-01T15:39:27.3777736Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:39:27.3785849Z Temporarily overriding HOME='/home/runner/work/_temp/b851f650-6455-4687-b1ca-04d915ba14ca' before making global git config changes
+Detect changed files	Checkout	2026-12-01T15:39:27.3786636Z Adding repository directory to the temporary git global config as a safe directory
+Detect changed files	Checkout	2026-12-01T15:39:27.3788684Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/ConvoPeq/ConvoPeq
+Detect changed files	Checkout	2026-12-01T15:39:27.3839720Z Deleting the contents of '/home/runner/work/ConvoPeq/ConvoPeq'
+Detect changed files	Checkout	2026-12-01T15:39:27.3841672Z ##[group]Initializing the repository
+Detect changed files	Checkout	2026-12-01T15:39:27.3844359Z [command]/usr/bin/git init /home/runner/work/ConvoPeq/ConvoPeq
+Detect changed files	Checkout	2026-12-01T15:39:27.3927914Z hint: Using 'master' as the name for the initial branch. This default branch name
+Detect changed files	Checkout	2026-12-01T15:39:27.3928646Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+Detect changed files	Checkout	2026-12-01T15:39:27.3929319Z hint: to use in all of your new repositories, which will suppress this warning,
+Detect changed files	Checkout	2026-12-01T15:39:27.3929874Z hint: call:
+Detect changed files	Checkout	2026-12-01T15:39:27.3930189Z hint:
+Detect changed files	Checkout	2026-12-01T15:39:27.3930599Z hint: 	git config --global init.defaultBranch <name>
+Detect changed files	Checkout	2026-12-01T15:39:27.3930929Z hint:
+Detect changed files	Checkout	2026-12-01T15:39:27.3931238Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+Detect changed files	Checkout	2026-12-01T15:39:27.3931722Z hint: 'development'. The just-created branch can be renamed via this command:
+Detect changed files	Checkout	2026-12-01T15:39:27.3932108Z hint:
+Detect changed files	Checkout	2026-12-01T15:39:27.3932338Z hint: 	git branch -m <name>
+Detect changed files	Checkout	2026-12-01T15:39:27.3932757Z hint:
+Detect changed files	Checkout	2026-12-01T15:39:27.3933210Z hint: Disable this message with "git config set advice.defaultBranchName false"
+Detect changed files	Checkout	2026-12-01T15:39:27.3940981Z Initialized empty Git repository in /home/runner/work/ConvoPeq/ConvoPeq/.git/
+Detect changed files	Checkout	2026-12-01T15:39:27.3947409Z [command]/usr/bin/git remote add origin https://github.com/lonewolf-jp/ConvoPeq
+Detect changed files	Checkout	2026-12-01T15:39:27.3984907Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:39:27.3985358Z ##[group]Disabling automatic garbage collection
+Detect changed files	Checkout	2026-12-01T15:39:27.3986770Z [command]/usr/bin/git config --local gc.auto 0
+Detect changed files	Checkout	2026-12-01T15:39:27.4009250Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:39:27.4009715Z ##[group]Setting up auth
+Detect changed files	Checkout	2026-12-01T15:39:27.4012787Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+Detect changed files	Checkout	2026-12-01T15:39:27.4035096Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+Detect changed files	Checkout	2026-12-01T15:39:27.4356155Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+Detect changed files	Checkout	2026-12-01T15:39:27.4377581Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+Detect changed files	Checkout	2026-12-01T15:39:27.4573220Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+Detect changed files	Checkout	2026-12-01T15:39:27.4597309Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+Detect changed files	Checkout	2026-12-01T15:39:27.4792011Z [command]/usr/bin/git config --local http.https://github.com/.extraheader AUTHORIZATION: basic ***
+Detect changed files	Checkout	2026-12-01T15:39:27.4820205Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:39:27.4820731Z ##[group]Fetching the repository
+Detect changed files	Checkout	2026-12-01T15:39:27.4827966Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=2 origin +345a6a99c9eed1e410052b1463146924c367fc44:refs/remotes/pull/307/merge
+Detect changed files	Checkout	2026-12-01T15:39:31.5433831Z From https://github.com/lonewolf-jp/ConvoPeq
+Detect changed files	Checkout	2026-12-01T15:39:31.5434927Z  * [new ref]         345a6a99c9eed1e410052b1463146924c367fc44 -> pull/307/merge
+Detect changed files	Checkout	2026-12-01T15:39:31.5437063Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:39:31.5437551Z ##[group]Determining the checkout info
+Detect changed files	Checkout	2026-12-01T15:39:31.5438962Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:39:31.5442733Z [command]/usr/bin/git sparse-checkout disable
+Detect changed files	Checkout	2026-12-01T15:39:31.5485775Z [command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+Detect changed files	Checkout	2026-12-01T15:39:31.5508511Z ##[group]Checking out the ref
+Detect changed files	Checkout	2026-12-01T15:39:31.5510311Z [command]/usr/bin/git checkout --progress --force refs/remotes/pull/307/merge
+Detect changed files	Checkout	2026-12-01T15:39:32.5854182Z Updating files:  90% (6702/7397)
+Detect changed files	Checkout	2026-12-01T15:39:32.5898545Z Updating files:  91% (6732/7397)
+Detect changed files	Checkout	2026-12-01T15:39:32.5958302Z Updating files:  92% (6806/7397)
+Detect changed files	Checkout	2026-12-01T15:39:32.6007862Z Updating files:  93% (6880/7397)
+Detect changed files	Checkout	2026-12-01T15:39:32.6047132Z Updating files:  94% (6954/7397)
+Detect changed files	Checkout	2026-12-01T15:39:32.6112761Z Updating files:  95% (7028/7397)
+Detect changed files	Checkout	2026-12-01T15:39:32.6171376Z Updating files:  96% (7102/7397)
+Detect changed files	Checkout	2026-12-01T15:39:32.6240755Z Updating files:  97% (7176/7397)
+Detect changed files	Checkout	2026-12-01T15:39:32.6266381Z Updating files:  98% (7250/7397)
+Detect changed files	Checkout	2026-12-01T15:39:32.6296789Z Updating files:  99% (7324/7397)
+Detect changed files	Checkout	2026-12-01T15:39:32.6297109Z Updating files: 100% (7397/7397)
+Detect changed files	Checkout	2026-12-01T15:39:32.6297351Z Updating files: 100% (7397/7397), done.
+Detect changed files	Checkout	2026-12-01T15:39:32.6340863Z Note: switching to 'refs/remotes/pull/307/merge'.
+Detect changed files	Checkout	2026-12-01T15:39:32.6341091Z 
+Detect changed files	Checkout	2026-12-01T15:39:32.6341825Z You are in 'detached HEAD' state. You can look around, make experimental
+Detect changed files	Checkout	2026-12-01T15:39:32.6342106Z changes and commit them, and you can discard any commits you make in this
+Detect changed files	Checkout	2026-12-01T15:39:32.6342514Z state without impacting any branches by switching back to a branch.
+Detect changed files	Checkout	2026-12-01T15:39:32.6342728Z 
+Detect changed files	Checkout	2026-12-01T15:39:32.6342836Z If you want to create a new branch to retain commits you create, you may
+Detect changed files	Checkout	2026-12-01T15:39:32.6343270Z do so (now or later) by using -c with the switch command. Example:
+Detect changed files	Checkout	2026-12-01T15:39:32.6343511Z 
+Detect changed files	Checkout	2026-12-01T15:39:32.6343636Z   git switch -c <new-branch-name>
+Detect changed files	Checkout	2026-12-01T15:39:32.6343794Z 
+Detect changed files	Checkout	2026-12-01T15:39:32.6343885Z Or undo this operation with:
+Detect changed files	Checkout	2026-12-01T15:39:32.6344068Z 
+Detect changed files	Checkout	2026-12-01T15:39:32.6344146Z   git switch -
+Detect changed files	Checkout	2026-12-01T15:39:32.6344288Z 
+Detect changed files	Checkout	2026-12-01T15:39:32.6344466Z Turn off this advice by setting config variable advice.detachedHead to false
+Detect changed files	Checkout	2026-12-01T15:39:32.6344740Z 
+Detect changed files	Checkout	2026-12-01T15:39:32.6345034Z HEAD is now at 345a6a9 Merge b1c4cfa7101c520b6afc1f3449652237aadf2639 into 6feb87eff0b92ca259ef079189dc04384c3cf477
+Detect changed files	Checkout	2026-12-01T15:39:32.6410352Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:39:32.6451442Z [command]/usr/bin/git log -1 --format=%H
+Detect changed files	Checkout	2026-12-01T15:39:32.6470277Z 345a6a99c9eed1e410052b1463146924c367fc44
+Detect changed files	Classify the change	﻿2026-12-01T15:39:32.6661063Z ##[group]Run set -euo pipefail
+Detect changed files	Classify the change	2026-12-01T15:39:32.6661308Z ^[[36;1mset -euo pipefail^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6661446Z ^[[36;1m^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6661621Z ^[[36;1mscan() { echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; }^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6661803Z ^[[36;1m^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6661923Z ^[[36;1mevent="pull_request"^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6662077Z ^[[36;1mif [ "$event" = "pull_request" ]; then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6662285Z ^[[36;1m  if ! git fetch --no-tags --depth=1 origin "main"; then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6662724Z ^[[36;1m    scan^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6662838Z ^[[36;1m  fi^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6662961Z ^[[36;1m  range="origin/main..HEAD"^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6663115Z ^[[36;1melif [ "$event" = "push" ]; then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6663278Z ^[[36;1m  before=""^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6663411Z ^[[36;1m  case "$before" in^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6663570Z ^[[36;1m    ''|0000000000000000000000000000000000000000) scan ;;^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6663738Z ^[[36;1m  esac^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6663893Z ^[[36;1m  if ! git cat-file -e "$before^{commit}" 2>/dev/null; then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6664144Z ^[[36;1m    git fetch --no-tags --depth=1 origin "$before" || scan^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6664322Z ^[[36;1m  fi^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6664485Z ^[[36;1m  range="$before..345a6a99c9eed1e410052b1463146924c367fc44"^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6664670Z ^[[36;1melse^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6664793Z ^[[36;1m  # workflow_dispatch は常に検査する。^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6664939Z ^[[36;1m  scan^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6665051Z ^[[36;1mfi^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6665163Z ^[[36;1m^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6665331Z ^[[36;1m# -z は非 ASCII のパスを引用しない。tr で NUL 区切りを 1 行 1 パスに戻す。^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6665605Z ^[[36;1mif ! files=$(git -c core.quotepath=false diff --name-only -z "$range" | tr '\0' '\n'); then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6665866Z ^[[36;1m  scan^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6665982Z ^[[36;1mfi^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6666101Z ^[[36;1mif [ -z "$files" ]; then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6666257Z ^[[36;1m  echo "run=false" >> "$GITHUB_OUTPUT"^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6666616Z ^[[36;1melif printf '%s\n' "$files" | grep -qE '^(src/|\.github/scripts/check-audioengine-lint\.ps1$|\.github/workflows/audioengine-lint\.yml$)'; then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6666957Z ^[[36;1m  echo "run=true" >> "$GITHUB_OUTPUT"^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6667113Z ^[[36;1melse^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6667238Z ^[[36;1m  echo "run=false" >> "$GITHUB_OUTPUT"^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6667390Z ^[[36;1mfi^[[0m
+Detect changed files	Classify the change	2026-12-01T15:39:32.6697636Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+Detect changed files	Classify the change	2026-12-01T15:39:32.6697844Z ##[endgroup]
+Detect changed files	Classify the change	2026-12-01T15:39:33.1312965Z From https://github.com/lonewolf-jp/ConvoPeq
+Detect changed files	Classify the change	2026-12-01T15:39:33.1313222Z  * branch            main       -> FETCH_HEAD
+Detect changed files	Classify the change	2026-12-01T15:39:33.1313394Z  * [new branch]      main       -> origin/main
+Detect changed files	Post Checkout	﻿2026-12-01T15:39:33.1513300Z Post job cleanup.
+Detect changed files	Post Checkout	2026-12-01T15:39:33.2012644Z [command]/usr/bin/git version
+Detect changed files	Post Checkout	2026-12-01T15:39:33.2039716Z git version 2.56.1
+Detect changed files	Post Checkout	2026-12-01T15:39:33.2060511Z Temporarily overriding HOME='/home/runner/work/_temp/9f8c4b72-bc39-42d3-bc99-060521d669bd' before making global git config changes
+Detect changed files	Post Checkout	2026-12-01T15:39:33.2062352Z Adding repository directory to the temporary git global config as a safe directory
+Detect changed files	Post Checkout	2026-12-01T15:39:33.2064125Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/ConvoPeq/ConvoPeq
+Detect changed files	Post Checkout	2026-12-01T15:39:33.2092031Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+Detect changed files	Post Checkout	2026-12-01T15:39:33.2141608Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+Detect changed files	Post Checkout	2026-12-01T15:39:33.2353964Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+Detect changed files	Post Checkout	2026-12-01T15:39:33.2371413Z http.https://github.com/.extraheader
+Detect changed files	Post Checkout	2026-12-01T15:39:33.2377969Z [command]/usr/bin/git config --local --unset-all http.https://github.com/.extraheader
+Detect changed files	Post Checkout	2026-12-01T15:39:33.2402082Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+Detect changed files	Post Checkout	2026-12-01T15:39:33.2601807Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+Detect changed files	Post Checkout	2026-12-01T15:39:33.2624718Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+Detect changed files	Complete job	﻿2026-12-01T15:39:33.2930020Z Evaluate and set job outputs
+Detect changed files	Complete job	2026-12-01T15:39:33.2934718Z Set output 'run'
+Detect changed files	Complete job	2026-12-01T15:39:33.2935972Z Cleaning up orphan processes
+lint-audioengine	Set up job	﻿2026-12-01T15:39:42.9304540Z Current runner version: '2.338.2'
+lint-audioengine	Set up job	2026-12-01T15:39:42.9341604Z ##[group]Runner Image Provisioner
+lint-audioengine	Set up job	2026-12-01T15:39:42.9342269Z Hosted Compute Agent
+lint-audioengine	Set up job	2026-12-01T15:39:42.9342711Z Version: 20261111.635
+lint-audioengine	Set up job	2026-12-01T15:39:42.9343234Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+lint-audioengine	Set up job	2026-12-01T15:39:42.9343868Z Build Date: 2026-11-11T01:49:01Z
+lint-audioengine	Set up job	2026-12-01T15:39:42.9344392Z Worker ID: {c2110e69-22b1-4a48-987a-9462b09e6568}
+lint-audioengine	Set up job	2026-12-01T15:39:42.9344893Z Region: westus3
+lint-audioengine	Set up job	2026-12-01T15:39:42.9345307Z Cloud: Azure
+lint-audioengine	Set up job	2026-12-01T15:39:42.9345728Z ##[endgroup]
+lint-audioengine	Set up job	2026-12-01T15:39:42.9346725Z ##[group]Operating System
+lint-audioengine	Set up job	2026-12-01T15:39:42.9347242Z Microsoft Windows Server 2025
+lint-audioengine	Set up job	2026-12-01T15:39:42.9347678Z 10.0.26100
+lint-audioengine	Set up job	2026-12-01T15:39:42.9348064Z Datacenter
+lint-audioengine	Set up job	2026-12-01T15:39:42.9348445Z ##[endgroup]
+lint-audioengine	Set up job	2026-12-01T15:39:42.9348853Z ##[group]Runner Image
+lint-audioengine	Set up job	2026-12-01T15:39:42.9349297Z Image: windows-2025-vs2026
+lint-audioengine	Set up job	2026-12-01T15:39:42.9349762Z Version: 20261123.321.1
+lint-audioengine	Set up job	2026-12-01T15:39:42.9350659Z Included Software: https://github.com/actions/runner-images/blob/win25-vs2026/20261123.321/images/windows/Windows2025-VS2026-Readme.md
+lint-audioengine	Set up job	2026-12-01T15:39:42.9352242Z Image Release: https://github.com/actions/runner-images/releases/tag/win25-vs2026%2F20261123.321
+lint-audioengine	Set up job	2026-12-01T15:39:42.9353358Z ##[endgroup]
+lint-audioengine	Set up job	2026-12-01T15:39:42.9354201Z ##[group]GITHUB_TOKEN Permissions
+lint-audioengine	Set up job	2026-12-01T15:39:42.9355784Z Contents: read
+lint-audioengine	Set up job	2026-12-01T15:39:42.9356256Z Metadata: read
+lint-audioengine	Set up job	2026-12-01T15:39:42.9356719Z ##[endgroup]
+lint-audioengine	Set up job	2026-12-01T15:39:42.9358447Z Secret source: Actions
+lint-audioengine	Set up job	2026-12-01T15:39:42.9359124Z Cache mode: write
+lint-audioengine	Set up job	2026-12-01T15:39:42.9359715Z Prepare workflow directory
+lint-audioengine	Set up job	2026-12-01T15:39:42.9660987Z Prepare all required actions
+lint-audioengine	Set up job	2026-12-01T15:39:42.9720283Z Getting action download info
+lint-audioengine	Set up job	2026-12-01T15:39:43.3503399Z Download action repository 'actions/checkout@v5' (SHA:fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09)
+lint-audioengine	Set up job	2026-12-01T15:39:43.5656622Z Complete job name: lint-audioengine
+lint-audioengine	Checkout	﻿2026-12-01T15:39:43.6808128Z ##[group]Run actions/checkout@v5
+lint-audioengine	Checkout	2026-12-01T15:39:43.6809088Z with:
+lint-audioengine	Checkout	2026-12-01T15:39:43.6809426Z   repository: lonewolf-jp/ConvoPeq
+lint-audioengine	Checkout	2026-12-01T15:39:43.6814048Z   token: ***
+lint-audioengine	Checkout	2026-12-01T15:39:43.6814379Z   ssh-strict: true
+lint-audioengine	Checkout	2026-12-01T15:39:43.6814691Z   ssh-user: git
+lint-audioengine	Checkout	2026-12-01T15:39:43.6815002Z   persist-credentials: true
+lint-audioengine	Checkout	2026-12-01T15:39:43.6815352Z   clean: true
+lint-audioengine	Checkout	2026-12-01T15:39:43.6815670Z   sparse-checkout-cone-mode: true
+lint-audioengine	Checkout	2026-12-01T15:39:43.6816046Z   fetch-depth: 1
+lint-audioengine	Checkout	2026-12-01T15:39:43.6816351Z   fetch-tags: false
+lint-audioengine	Checkout	2026-12-01T15:39:43.6816658Z   show-progress: true
+lint-audioengine	Checkout	2026-12-01T15:39:43.6816965Z   lfs: false
+lint-audioengine	Checkout	2026-12-01T15:39:43.6817249Z   submodules: false
+lint-audioengine	Checkout	2026-12-01T15:39:43.6817567Z   set-safe-directory: true
+lint-audioengine	Checkout	2026-12-01T15:39:43.6817921Z   allow-unsafe-pr-checkout: false
+lint-audioengine	Checkout	2026-12-01T15:39:43.6818663Z ##[endgroup]
+lint-audioengine	Checkout	2026-12-01T15:39:43.8029407Z Syncing repository: lonewolf-jp/ConvoPeq
+lint-audioengine	Checkout	2026-12-01T15:39:43.8030833Z ##[group]Getting Git version info
+lint-audioengine	Checkout	2026-12-01T15:39:43.8031297Z Working directory is 'D:\a\ConvoPeq\ConvoPeq'
+lint-audioengine	Checkout	2026-12-01T15:39:43.8612153Z [command]"C:\Program Files\Git\bin\git.exe" version
+lint-audioengine	Checkout	2026-12-01T15:39:44.1155099Z git version 2.56.1.windows.1
+lint-audioengine	Checkout	2026-12-01T15:39:44.1197941Z ##[endgroup]
+lint-audioengine	Checkout	2026-12-01T15:39:44.1217693Z Temporarily overriding HOME='D:\a\_temp\b5302b5c-dd35-4b51-a182-d3fef6cb5885' before making global git config changes
+lint-audioengine	Checkout	2026-12-01T15:39:44.1218730Z Adding repository directory to the temporary git global config as a safe directory
+lint-audioengine	Checkout	2026-12-01T15:39:44.1226832Z [command]"C:\Program Files\Git\bin\git.exe" config --global --add safe.directory D:\a\ConvoPeq\ConvoPeq
+lint-audioengine	Checkout	2026-12-01T15:39:44.1769143Z Deleting the contents of 'D:\a\ConvoPeq\ConvoPeq'
+lint-audioengine	Checkout	2026-12-01T15:39:44.1774169Z ##[group]Initializing the repository
+lint-audioengine	Checkout	2026-12-01T15:39:44.1781440Z [command]"C:\Program Files\Git\bin\git.exe" init D:\a\ConvoPeq\ConvoPeq
+lint-audioengine	Checkout	2026-12-01T15:39:44.2690017Z Initialized empty Git repository in D:/a/ConvoPeq/ConvoPeq/.git/
+lint-audioengine	Checkout	2026-12-01T15:39:44.2733804Z [command]"C:\Program Files\Git\bin\git.exe" remote add origin https://github.com/lonewolf-jp/ConvoPeq
+lint-audioengine	Checkout	2026-12-01T15:39:44.3282187Z ##[endgroup]
+lint-audioengine	Checkout	2026-12-01T15:39:44.3282862Z ##[group]Disabling automatic garbage collection
+lint-audioengine	Checkout	2026-12-01T15:39:44.3289503Z [command]"C:\Program Files\Git\bin\git.exe" config --local gc.auto 0
+lint-audioengine	Checkout	2026-12-01T15:39:44.3617992Z ##[endgroup]
+lint-audioengine	Checkout	2026-12-01T15:39:44.3618649Z ##[group]Setting up auth
+lint-audioengine	Checkout	2026-12-01T15:39:44.3628643Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp core\.sshCommand
+lint-audioengine	Checkout	2026-12-01T15:39:44.4230913Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :\""
+lint-audioengine	Checkout	2026-12-01T15:39:52.0407016Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+lint-audioengine	Checkout	2026-12-01T15:39:52.0764689Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :\""
+lint-audioengine	Checkout	2026-12-01T15:39:52.6788155Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp ^includeIf\.gitdir:
+lint-audioengine	Checkout	2026-12-01T15:39:52.7125043Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "git config --local --show-origin --name-only --get-regexp remote.origin.url"
+lint-audioengine	Checkout	2026-12-01T15:39:53.2887005Z [command]"C:\Program Files\Git\bin\git.exe" config --local http.https://github.com/.extraheader "AUTHORIZATION: basic ***"
+lint-audioengine	Checkout	2026-12-01T15:39:53.3204899Z ##[endgroup]
+lint-audioengine	Checkout	2026-12-01T15:39:53.3205439Z ##[group]Fetching the repository
+lint-audioengine	Checkout	2026-12-01T15:39:53.3215741Z [command]"C:\Program Files\Git\bin\git.exe" -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +345a6a99c9eed1e410052b1463146924c367fc44:refs/remotes/pull/307/merge
+lint-audioengine	Checkout	2026-12-01T15:39:58.1597927Z From https://github.com/lonewolf-jp/ConvoPeq
+lint-audioengine	Checkout	2026-12-01T15:39:58.1601377Z  * [new ref]         345a6a99c9eed1e410052b1463146924c367fc44 -> pull/307/merge
+lint-audioengine	Checkout	2026-12-01T15:39:58.1636249Z ##[endgroup]
+lint-audioengine	Checkout	2026-12-01T15:39:58.1639384Z ##[group]Determining the checkout info
+lint-audioengine	Checkout	2026-12-01T15:39:58.1639909Z ##[endgroup]
+lint-audioengine	Checkout	2026-12-01T15:39:58.1647316Z [command]"C:\Program Files\Git\bin\git.exe" sparse-checkout disable
+lint-audioengine	Checkout	2026-12-01T15:39:58.1985629Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset-all extensions.worktreeConfig
+lint-audioengine	Checkout	2026-12-01T15:39:58.2291112Z ##[group]Checking out the ref
+lint-audioengine	Checkout	2026-12-01T15:39:58.2298820Z [command]"C:\Program Files\Git\bin\git.exe" checkout --progress --force refs/remotes/pull/307/merge
+lint-audioengine	Checkout	2026-12-01T15:39:59.2923314Z Updating files:  43% (3211/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.3279131Z Updating files:  44% (3255/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.3749322Z Updating files:  45% (3329/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.3962358Z Updating files:  46% (3403/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.4140329Z Updating files:  47% (3477/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.4340166Z Updating files:  48% (3551/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.4538659Z Updating files:  49% (3625/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.4733557Z Updating files:  50% (3699/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.4980752Z Updating files:  51% (3773/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.5216804Z Updating files:  52% (3847/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.5441904Z Updating files:  53% (3921/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.5620379Z Updating files:  54% (3995/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.5803601Z Updating files:  55% (4069/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.5989820Z Updating files:  56% (4143/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.6200651Z Updating files:  57% (4217/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.6467768Z Updating files:  58% (4291/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.6678073Z Updating files:  59% (4365/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.6978324Z Updating files:  60% (4439/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.7170134Z Updating files:  61% (4513/7397)
+lint-audioengine	Checkout	2026-12-01T15:39:59.7436404Z Updating files:  62% (4587/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.2272308Z Updating files:  63% (4661/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.2452627Z Updating files:  64% (4735/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.2645894Z Updating files:  65% (4809/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.2820440Z Updating files:  66% (4883/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.2842124Z Updating files:  67% (4956/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.2959361Z Updating files:  67% (4966/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.3195806Z Updating files:  68% (5030/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.3393998Z Updating files:  69% (5104/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.3969872Z Updating files:  70% (5178/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.4481429Z Updating files:  71% (5252/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.4664376Z Updating files:  72% (5326/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.4862556Z Updating files:  73% (5400/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.5054638Z Updating files:  74% (5474/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.5247637Z Updating files:  75% (5548/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.5742576Z Updating files:  76% (5622/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.5957514Z Updating files:  77% (5696/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.6178424Z Updating files:  78% (5770/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.6414662Z Updating files:  79% (5844/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.6646195Z Updating files:  80% (5918/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.6843394Z Updating files:  81% (5992/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.7120637Z Updating files:  82% (6066/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.7356138Z Updating files:  83% (6140/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.7571264Z Updating files:  84% (6214/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.7804855Z Updating files:  85% (6288/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.7969133Z Updating files:  86% (6362/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.8163333Z Updating files:  87% (6436/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.8374776Z Updating files:  88% (6510/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:00.8578765Z Updating files:  89% (6584/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:01.0639364Z Updating files:  90% (6658/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:01.0824520Z Updating files:  91% (6732/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:01.1019384Z Updating files:  92% (6806/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:01.1199650Z Updating files:  93% (6880/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:01.1370670Z Updating files:  94% (6954/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:01.1578026Z Updating files:  95% (7028/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:01.1785570Z Updating files:  96% (7102/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:01.2058918Z Updating files:  97% (7176/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:01.2205343Z Updating files:  98% (7250/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:01.2351223Z Updating files:  99% (7324/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:01.2351887Z Updating files: 100% (7397/7397)
+lint-audioengine	Checkout	2026-12-01T15:40:01.2352130Z Updating files: 100% (7397/7397), done.
+lint-audioengine	Checkout	2026-12-01T15:40:01.2494922Z Note: switching to 'refs/remotes/pull/307/merge'.
+lint-audioengine	Checkout	2026-12-01T15:40:01.2495320Z 
+lint-audioengine	Checkout	2026-12-01T15:40:01.2495560Z You are in 'detached HEAD' state. You can look around, make experimental
+lint-audioengine	Checkout	2026-12-01T15:40:01.2496181Z changes and commit them, and you can discard any commits you make in this
+lint-audioengine	Checkout	2026-12-01T15:40:01.2496766Z state without impacting any branches by switching back to a branch.
+lint-audioengine	Checkout	2026-12-01T15:40:01.2497086Z 
+lint-audioengine	Checkout	2026-12-01T15:40:01.2497273Z If you want to create a new branch to retain commits you create, you may
+lint-audioengine	Checkout	2026-12-01T15:40:01.2497763Z do so (now or later) by using -c with the switch command. Example:
+lint-audioengine	Checkout	2026-12-01T15:40:01.2498725Z 
+lint-audioengine	Checkout	2026-12-01T15:40:01.2498961Z   git switch -c <new-branch-name>
+lint-audioengine	Checkout	2026-12-01T15:40:01.2499269Z 
+lint-audioengine	Checkout	2026-12-01T15:40:01.2499359Z Or undo this operation with:
+lint-audioengine	Checkout	2026-12-01T15:40:01.2499528Z 
+lint-audioengine	Checkout	2026-12-01T15:40:01.2499604Z   git switch -
+lint-audioengine	Checkout	2026-12-01T15:40:01.2499730Z 
+lint-audioengine	Checkout	2026-12-01T15:40:01.2499949Z Turn off this advice by setting config variable advice.detachedHead to false
+lint-audioengine	Checkout	2026-12-01T15:40:01.2500261Z 
+lint-audioengine	Checkout	2026-12-01T15:40:01.2500632Z HEAD is now at 345a6a9 Merge b1c4cfa7101c520b6afc1f3449652237aadf2639 into 6feb87eff0b92ca259ef079189dc04384c3cf477
+lint-audioengine	Checkout	2026-12-01T15:40:01.2684681Z ##[endgroup]
+lint-audioengine	Checkout	2026-12-01T15:40:01.3012342Z [command]"C:\Program Files\Git\bin\git.exe" log -1 --format=%H
+lint-audioengine	Checkout	2026-12-01T15:40:01.3273565Z 345a6a99c9eed1e410052b1463146924c367fc44
+lint-audioengine	Verify the lint script is present and parses	﻿2026-12-01T15:40:03.8344896Z ##[group]Run $ErrorActionPreference = 'Stop'
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8345665Z ^[[36;1m$ErrorActionPreference = 'Stop'^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8346164Z ^[[36;1m$script = '.github/scripts/check-audioengine-lint.ps1'^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8346615Z ^[[36;1m^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8347188Z ^[[36;1mif (-not (Test-Path -LiteralPath $script)) {^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8347755Z ^[[36;1m  throw "$script not found - the lint gate cannot run, so this job must fail."^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8348178Z ^[[36;1m}^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8348376Z ^[[36;1m^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8348626Z ^[[36;1m# パースだけを先に検査する。構文エラーを「実行時エラー」と混同しない。^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8349000Z ^[[36;1m$parseErrors = $null^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8349305Z ^[[36;1m$tokens = $null^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8349747Z ^[[36;1m[System.Management.Automation.Language.Parser]::ParseFile(^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8350473Z ^[[36;1m  (Resolve-Path -LiteralPath $script).Path, [ref]$tokens, [ref]$parseErrors) | Out-Null^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8351119Z ^[[36;1mif ($parseErrors -and $parseErrors.Count -gt 0) {^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8351940Z ^[[36;1m  $parseErrors | ForEach-Object { Write-Host "::error::$($_.Message) at line $($_.Extent.StartLineNumber)" }^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8352675Z ^[[36;1m  throw "$script has $($parseErrors.Count) parse error(s)."^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8353036Z ^[[36;1m}^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:03.8353361Z ^[[36;1mWrite-Host "lint script present and parses: $script"^[[0m
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:04.1445423Z shell: C:\Program Files\PowerShell\7\pwsh.EXE -command ". '{0}'"
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:04.1445744Z ##[endgroup]
+lint-audioengine	Verify the lint script is present and parses	2026-12-01T15:40:04.7243619Z lint script present and parses: .github/scripts/check-audioengine-lint.ps1
+lint-audioengine	Verify the target tree is present and non-empty	﻿2026-12-01T15:40:04.8445296Z ##[group]Run $ErrorActionPreference = 'Stop'
+lint-audioengine	Verify the target tree is present and non-empty	2026-12-01T15:40:04.8445929Z ^[[36;1m$ErrorActionPreference = 'Stop'^[[0m
+lint-audioengine	Verify the target tree is present and non-empty	2026-12-01T15:40:04.8446252Z ^[[36;1m$targetDir = 'src/audioengine'^[[0m
+lint-audioengine	Verify the target tree is present and non-empty	2026-12-01T15:40:04.8446636Z ^[[36;1mif (-not (Test-Path -LiteralPath $targetDir)) {^[[0m
+lint-audioengine	Verify the target tree is present and non-empty	2026-12-01T15:40:04.8447076Z ^[[36;1m  throw "Target directory not found: $targetDir"^[[0m
+lint-audioengine	Verify the target tree is present and non-empty	2026-12-01T15:40:04.8447430Z ^[[36;1m}^[[0m
+lint-audioengine	Verify the target tree is present and non-empty	2026-12-01T15:40:04.8447881Z ^[[36;1m$count = @(Get-ChildItem -LiteralPath $targetDir -File -Recurse -Include *.cpp, *.h).Count^[[0m
+lint-audioengine	Verify the target tree is present and non-empty	2026-12-01T15:40:04.8448455Z ^[[36;1mif ($count -lt 50) {^[[0m
+lint-audioengine	Verify the target tree is present and non-empty	2026-12-01T15:40:04.8449066Z ^[[36;1m  throw "Only $count source file(s) under $targetDir - the tree looks incomplete or the checkout is shallow."^[[0m
+lint-audioengine	Verify the target tree is present and non-empty	2026-12-01T15:40:04.8450035Z ^[[36;1m}^[[0m
+lint-audioengine	Verify the target tree is present and non-empty	2026-12-01T15:40:04.8450462Z ^[[36;1mWrite-Host "lint target files: $count under $targetDir"^[[0m
+lint-audioengine	Verify the target tree is present and non-empty	2026-12-01T15:40:04.8543160Z shell: C:\Program Files\PowerShell\7\pwsh.EXE -command ". '{0}'"
+lint-audioengine	Verify the target tree is present and non-empty	2026-12-01T15:40:04.8543623Z ##[endgroup]
+lint-audioengine	Verify the target tree is present and non-empty	2026-12-01T15:40:05.2295791Z lint target files: 146 under src/audioengine
+lint-audioengine	Run AudioEngine lint rules 001-014	﻿2026-12-01T15:40:05.2839141Z ##[group]Run $ErrorActionPreference = 'Stop'
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:05.2839635Z ^[[36;1m$ErrorActionPreference = 'Stop'^[[0m
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:05.2840037Z ^[[36;1m& .github/scripts/check-audioengine-lint.ps1^[[0m
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:05.2840423Z ^[[36;1mif ($LASTEXITCODE -ne 0) {^[[0m
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:05.2840861Z ^[[36;1m  throw "check-audioengine-lint.ps1 exited with $LASTEXITCODE"^[[0m
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:05.2841300Z ^[[36;1m}^[[0m
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:05.2904863Z shell: C:\Program Files\PowerShell\7\pwsh.EXE -command ". '{0}'"
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:05.2905181Z ##[endgroup]
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:16.6597325Z AudioEngine lint violations detected: 1
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:16.6600573Z 
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:16.6668214Z [LINT-AE-001]
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:16.6695119Z   src\audioengine\LintProbeNegative.cpp:4
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:16.6713570Z     (void) getEngineRuntimeState();
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:16.6717295Z 
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:16.7646019Z ^[[31;1mException: ^[[0mD:\a\_temp\35caf3e6-271d-4559-bc9a-f626e8190a9f.ps1:5^[[0m
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:16.7646670Z ^[[31;1m^[[0m^[[36;1mLine |^[[0m
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:16.7647248Z ^[[31;1m^[[0m^[[36;1m^[[36;1m   5 | ^[[0m   ^[[36;1mthrow "check-audioengine-lint.ps1 exited with $LASTEXITCODE"^[[0m
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:16.7647779Z ^[[31;1m^[[0m^[[36;1m^[[36;1m^[[0m^[[36;1m^[[0m^[[36;1m     | ^[[31;1m   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^[[0m
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:16.7648276Z ^[[31;1m^[[0m^[[36;1m^[[36;1m^[[0m^[[36;1m^[[0m^[[36;1m^[[31;1m^[[31;1m^[[36;1m     | ^[[31;1mcheck-audioengine-lint.ps1 exited with 1^[[0m
+lint-audioengine	Run AudioEngine lint rules 001-014	2026-12-01T15:40:16.8164773Z ##[error]Process completed with exit code 1.
+lint-audioengine	Post Checkout	﻿2026-12-01T15:40:16.8378576Z Post job cleanup.
+lint-audioengine	Post Checkout	2026-12-01T15:40:16.9714806Z [command]"C:\Program Files\Git\bin\git.exe" version
+lint-audioengine	Post Checkout	2026-12-01T15:40:17.0005181Z git version 2.56.1.windows.1
+lint-audioengine	Post Checkout	2026-12-01T15:40:17.0067923Z Temporarily overriding HOME='D:\a\_temp\4bcfd3a4-9d4c-499c-a6c4-0def044acdaf' before making global git config changes
+lint-audioengine	Post Checkout	2026-12-01T15:40:17.0068703Z Adding repository directory to the temporary git global config as a safe directory
+lint-audioengine	Post Checkout	2026-12-01T15:40:17.0077123Z [command]"C:\Program Files\Git\bin\git.exe" config --global --add safe.directory D:\a\ConvoPeq\ConvoPeq
+lint-audioengine	Post Checkout	2026-12-01T15:40:17.0420577Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp core\.sshCommand
+lint-audioengine	Post Checkout	2026-12-01T15:40:17.0769416Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :\""
+lint-audioengine	Post Checkout	2026-12-01T15:40:17.5925663Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+lint-audioengine	Post Checkout	2026-12-01T15:40:17.6217169Z http.https://github.com/.extraheader
+lint-audioengine	Post Checkout	2026-12-01T15:40:17.6264994Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset-all http.https://github.com/.extraheader
+lint-audioengine	Post Checkout	2026-12-01T15:40:17.6594795Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :\""
+lint-audioengine	Post Checkout	2026-12-01T15:40:18.1481979Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp ^includeIf\.gitdir:
+lint-audioengine	Post Checkout	2026-12-01T15:40:18.1824063Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "git config --local --show-origin --name-only --get-regexp remote.origin.url"
+lint-audioengine	Complete job	﻿2026-12-01T15:40:18.6854639Z Cleaning up orphan processes
+AudioEngine lint gate	Set up job	﻿2026-12-01T15:40:23.2363268Z Current runner version: '2.338.2'
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2389299Z ##[group]Runner Image Provisioner
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2390447Z Hosted Compute Agent
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2391085Z Version: 20261111.635
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2391736Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2392519Z Build Date: 2026-11-11T01:49:01Z
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2393246Z Worker ID: {94f4021e-5b93-4ed0-a717-99a5249c85c2}
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2393936Z Region: centralus
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2394799Z Cloud: Azure
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2395347Z ##[endgroup]
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2396905Z ##[group]Operating System
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2397615Z Ubuntu
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2398126Z 26.04.1
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2398705Z LTS
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2399219Z ##[endgroup]
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2399796Z ##[group]Runner Image
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2400439Z Image: ubuntu-26.04
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2400999Z Version: 20261122.9.1
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2402129Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261122.9/images/ubuntu/Ubuntu2604-Readme.md
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2403837Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261122.9
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2405231Z ##[endgroup]
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2406425Z ##[group]GITHUB_TOKEN Permissions
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2408859Z Contents: read
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2409524Z Metadata: read
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2410224Z ##[endgroup]
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2412556Z Secret source: Actions
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2413622Z Cache mode: write
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2414875Z Prepare workflow directory
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2753223Z Prepare all required actions
+AudioEngine lint gate	Set up job	2026-12-01T15:40:23.2870760Z Complete job name: AudioEngine lint gate
+AudioEngine lint gate	Decide	﻿2026-12-01T15:40:23.4112355Z ##[group]Run set -euo pipefail
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4113065Z ^[[36;1mset -euo pipefail^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4113594Z ^[[36;1mrun="true"^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4114610Z ^[[36;1mecho "changes.result=success changes.run=${run:-unknown} lint.result=failure"^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4115452Z ^[[36;1m^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4115995Z ^[[36;1mif [ "$run" = "true" ] || [ "success" != "success" ]; then^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4116727Z ^[[36;1m  if [ "failure" != "success" ]; then^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4117511Z ^[[36;1m    echo "::error::the change needed lint but it did not succeed (failure)"^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4118266Z ^[[36;1m    exit 1^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4118729Z ^[[36;1m  fi^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4119180Z ^[[36;1m  echo "linted"^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4119664Z ^[[36;1melse^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4120239Z ^[[36;1m  echo "no lint-relevant change: lint skipped on purpose"^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4120912Z ^[[36;1mfi^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4565451Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4566583Z ##[endgroup]
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4789607Z changes.result=success changes.run=true lint.result=failure
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4820457Z ##[error]the change needed lint but it did not succeed (failure)
+AudioEngine lint gate	Decide	2026-12-01T15:40:23.4841231Z ##[error]Process completed with exit code 1.
+AudioEngine lint gate	Complete job	﻿2026-12-01T15:40:23.4997135Z Cleaning up orphan processes

@@ -1,0 +1,559 @@
+# command: C:\Python315\python.exe <suite>.py
+# cwd: C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3
+# started: 2026-12-02 21:48:13
+# purpose: Phase B preparation - reconfirm the 7 suites at HEAD f70e9033
+
+==============================================================================
+# suite: test_campaign3.py  rc=0  elapsed=9.9 s
+==============================================================================
+==============================================================================
+PASS  baseline --check succeeds                      rc=0
+PASS  baseline --dry-run succeeds                    rc=0
+PASS  missing settings file                          rc=2 (settings file not found)
+PASS  settings not JSON                              rc=2 (not valid JSON)
+PASS  missing campaign_id                            rc=2 (missing required setting)
+PASS  missing exe                                    rc=2 (missing required setting)
+PASS  missing fixtures_dir                           rc=2 (missing required setting)
+PASS  missing out_csv                                rc=2 (missing required setting)
+PASS  missing earliest_start                         rc=2 (missing required setting)
+PASS  missing reference_end                          rc=2 (missing required setting)
+PASS  missing fixtures                               rc=2 (missing required setting)
+PASS  missing timeout_seconds                        rc=2 (missing required setting)
+PASS  missing work_dir                               rc=2 (missing required setting)
+PASS  rounds=0                                       rc=2 (rounds must be)
+PASS  rounds too large                               rc=2 (rounds must be)
+PASS  rounds=true (bool, not int)                    rc=2 (rounds must be an integer)
+PASS  exit_ms=true (bool, not int)                   rc=2 (exit_ms must be an integer)
+PASS  bad earliest_start                             rc=2 (earliest_start must be)
+PASS  unknown setting key                            rc=2 (unknown setting)
+PASS  earliest_start under 48 h after reference end  rc=2 (less than 48 h)
+PASS  reference end after earliest start             rc=2 (less than 48 h)
+PASS  bad reference_end                              rc=2 (reference_end must be)
+PASS  wall clock before the earliest start           rc=2 (48 h separation is not satisfied)
+PASS  dry run also enforces the interval             rc=2 (48 h separation is not satisfied)
+PASS  missing binary                                 rc=2 (measurement binary not found)
+PASS  dry run reports a missing binary as input, not a traceback rc=2 (measurement binary not found)
+PASS  missing fixtures dir                           rc=2 (fixtures directory not found)
+PASS  copied fixtures without corruption succeeds    rc=0
+PASS  tampered fixture hash mismatch                 rc=2 (does not match the campaign definition)
+PASS  fixture file missing                           rc=2 (fixture not found)
+PASS  existing campaign-3 CSV                        rc=2 (already exists)
+PASS  existing CSV not modified                      sentinel
+PASS  work dir cannot be created                     rc=2 (cannot create)
+PASS  --check does not create the output directory   rc=0 out=False work=False app=False
+PASS  --dry-run does not create the output directory rc=0 out=False work=False app=False
+PASS  H-2 --check leaves the existing tree byte-for-byte unchanged rc=0 []
+PASS  H-2 --dry-run leaves the existing tree byte-for-byte unchanged rc=0 []
+PASS  H-2 no output or log directory was created by the read-only modes 
+PASS  H-2 a failing read-only check creates nothing  rc=2 changed=False
+PASS  output parent is a file                        rc=2 (cannot create)
+PASS  no traceback on an unusable output path        rc=2
+PASS  missing reference CSV                          rc=2 (reference CSV not found)
+PASS  no mode given is a usage error                 rc=2
+PASS  two modes at once is a usage error             rc=2
+PASS  _fmt_ms writes zero as 0.0                     0.0
+PASS  _fmt_ms keeps 0.0001 positive                  0.000100
+PASS  _fmt_ms keeps 0.0004 positive                  0.000400
+PASS  _fmt_ms keeps 0.0005 positive                  0.001
+PASS  _fmt_ms keeps 0.001 positive                   0.001
+PASS  _fmt_ms keeps 0.0499 positive                  0.050
+PASS  _fmt_ms keeps 0.05 positive                    0.1
+PASS  _fmt_ms keeps 0.1 positive                     0.1
+PASS  _fmt_ms refuses nan                            refusing to write a non-finite timing (nan)
+PASS  _fmt_ms refuses inf                            refusing to write a non-finite timing (inf)
+PASS  _fmt_ms refuses -0.1                           refusing to write a negative timing (-0.1)
+PASS  _fmt_ms refuses -1e-09                         refusing to write a negative timing (-1e-09)
+PASS  a normal trace parses                          s2_begin=0
+PASS  a missing CPU column is rejected               trace line 1 has 2 columns, expected 3 (tag qpc cpu): 's2_begin 100\n'
+PASS  a non-numeric CPU value is rejected            trace line 1 is not numeric: 's2_begin 100 abc\n'
+PASS  the -1 CPU sentinel parses                     s2_begin=-1
+PASS  a duplicate mark is rejected                   trace line 2 repeats the mark 's2_begin'; a tag may appear only once
+PASS  a missing required mark is reported            ['channel_begin', 'channel_end', 'close_begin', 'close_end', 'file_begin', 'file_end']
+PASS  a missing required fixture is rejected         rc=2 (missing required file)
+PASS  an unknown fixture is rejected                 rc=2 (unknown fixture)
+PASS  QPC ticks per ms is a positive finite number   10000.0
+PASS  publishing refuses to overwrite an existing CSV the output CSV appeared while the campaign was running: C:\VSC_Project
+PASS  a refused publish leaves the temporary rows in place 
+PASS  H-1 a source that cannot be read stops the publish could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-sand
+PASS  H-1 a failed exclusive create leaves nothing behind could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-sand
+PASS  H-1 a write failure stops the publish          could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113 | out=False closed=True
+PASS  H-1 a flush failure stops the publish          could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113 | out=False closed=True
+PASS  H-1 a fsync failure stops the publish          could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113 | out=False closed=True
+PASS  P0 an os.fdopen failure stops the publish      could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\d | out=False fd_closed=True
+PASS  P0 a retry after an os.fdopen failure publishes published
+PASS  H-1 a KeyboardInterrupt during the copy is not hidden KeyboardInterrupt | out=False notes=could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113
+PASS  H-1 a SystemExit during the copy is not hidden SystemExit | out=False notes=could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113
+PASS  H-1 a RuntimeError during the copy is not hidden could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-
+PASS  H-1 the fallback never overwrites an existing CSV the output CSV appeared while the campaign was running: C:\VSC_Project\integ\Con
+PASS  O_BINARY is read with a portable fallback      
+PASS  H-1 the publish error and the kept file name the same path C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-sandbox\h1\message\rows.csv.incomplete
+PASS  H-1 a rerun publishes after an earlier failed publish published
+PASS  R6-10 a stale .tmp that cannot move stops the run a stale .tmp from an earlier run could not be moved aside (cannot move the stale
+PASS  H-2 the read-only location check creates no file raised=none
+PASS  H-2 the --run probe detects a denied directory PermissionError('ACL denies write')
+PASS  R6-10 validate_csv checks its fixture definition CSV fixture definition is not usable - the fixture definition is missing require
+PASS  A-02 wall_s of exactly 0 is refused            
+PASS  A-02 a negative wall_s is refused              
+PASS  A-02 a sub-10 ms wall_s is accepted            
+PASS  A-02 NaN and infinities are refused            
+PASS  A-02 the bound is timeout + 60 s               
+PASS  A-02 the bound follows a changed timeout       
+PASS  A-02 a 4 ms wall time keeps three decimals     0.004
+PASS  A-02 a 5 ms wall time stays positive           0.005
+PASS  A-02 wall formatting refuses NaN and negatives 
+PASS  A-02 a 4 ms produced row passes validate_csv   accepted
+PASS  A-02 validate_csv accepts wall_s inside timeout + 60 70 s under a 120 s timeout
+PASS  A-02 validate_csv rejects wall_s above the bound CSV row 2 has wall_s='70.000', outside (0, 65.0] for a 5s timeout
+PASS  R6-05 every positive wall time stays positive after formatting {0.0001: ('0.0001', 0.0001), 0.0004: ('0.0004', 0.0004), 0.0005: ('0.001', 0.001), 0.001: ('0.001', 0.001), 0.004: ('0.004', 0.004), 1.0: ('1.000', 1.0), 179.999: ('179.999', 179.999), 180.0: ('180.000', 180.0)}
+PASS  R6-05 a 0.1 ms wall time is not rounded to zero ('0.0001', 0.0001) ('0.0004', 0.0004)
+PASS  R6-05 the formatted value is still accepted by the contract {0.0001: ('0.0001', 0.0001), 0.0004: ('0.0004', 0.0004), 0.0005: ('0.001', 0.001), 0.001: ('0.001', 0.001), 0.004: ('0.004', 0.004), 1.0: ('1.000', 1.0), 179.999: ('179.999', 179.999), 180.0: ('180.000', 180.0)}
+PASS  R6-05 an 80-row CSV with sub-0.1 ms values is accepted 80 rows accepted
+PASS  R6-05 a wall time above the bound is rejected  CSV row 2 has wall_s='180.001', outside (0, 180.0] for a 120s timeout
+PASS  R6-05 a zero wall time is rejected             CSV row 2 has wall_s='0.000'; a missing mark is not a timing
+PASS  R6-05 a negative wall time is rejected         CSV row 2 has a negative wall_s ('-0.001')
+PASS  R6-05 a NaN wall time is rejected              CSV row 2 has a non-finite wall_s ('nan')
+PASS  R6-05 a Inf wall time is rejected              CSV row 2 has a non-finite wall_s ('inf')
+PASS  A-05 the header states the multi-writer contract 
+PASS  A-05 reservation and publication are separate  
+PASS  A-05 dump reads each slot only when it is ready 
+PASS  A-05 mark does not allocate, lock or wait      
+PASS  M-4 the header bounds the reservation attempts 
+PASS  M-4 the 256 limit is documented as a failure, not a wrap 
+PASS  A-05 no anchor places a mark in processBlock   
+PASS  A-05 a C++ compiler is available for the stress build C:\Program Files\GNU Octave\Octave-11.3.0\mingw64\bin\g++.EXE
+PASS  M-4 the cost harness compiles                  
+PASS  M-4 a sequential mark is measured, not assumed 608 ns/mark
+PASS  M-4 the contended cost is measured             5568 ns/mark
+PASS  M-4 the marker overhead is negligible in the S2 span 39 marks x 5568 ns = 0.22 ms
+PASS  A-05 the generated header compiles             
+PASS  A-05 8 threads x 20 marks all reach the trace  rc=0 rows=160 unique=160
+PASS  A-05 no slot is assigned to two writers        rows=160 unique=160
+PASS  A-05 300 marks stop at the 256-slot cap        rc=0 rows=256
+PASS  A-05 dump never prints a reserved but unfinished slot staged 0 0 1
+PASS  B-15 no CONVOPEQ_M236_REINIT or PREWARM survives 
+PASS  B-15 the trace file is opened with the wide API 
+PASS  B-15 instrumenting the repository is refused   rc=1 STOP: --tree must be a scratch copy outside the repository; C:\VSC_Pro
+PASS  B-15 instrumenting a repository subdirectory is refused rc=1 STOP: --tree must be a scratch copy outside the repository; C:\VSC_Pro
+PASS  B-15 a failed anchor writes neither source nor header rc=1 The instrumented build is NOT usable. No source or header was written.
+PASS  B-16 sh() does not swallow a non-zero exit     ERROR: C:\Python315\python.exe -c "import sys; sys.exit(7)" failed (rc=7): 
+PASS  B-16 JUDGE_EXPECTATIONS has one definition     ('exe_sha', 'fixtures_sha', 'run_id', 'rows')
+PASS  B-15 instrument.py is part of the environment record C:\VSC_Project\integ\ConvoPeq\doc\work113\20261122-1652_236原因分析\instrument.py
+==============================================================================
+131 case(s), 0 failure(s)
+INCOMPLETE: publish failed
+partial rows kept at C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-sandbox\h1\message\rows.csv.incomplete (1 complete measurement(s))
+INCOMPLETE: publish failed
+partial rows kept at C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-sandbox\h1\rerun\rows.csv.incomplete (1 complete measurement(s))
+
+==============================================================================
+# suite: test_csv_and_judge.py  rc=0  elapsed=2.0 s
+==============================================================================
+==============================================================================
+PASS  well-formed CSV accepted                             rows=80
+PASS  empty CSV rejected                                   CSV is empty: C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_
+PASS  header-only CSV rejected                             CSV has 0 data rows, expected 80
+PASS  too few rows rejected                                CSV has 39 data rows, expected 80
+PASS  missing column rejected                              CSV header does not match the campaign definition:
+  expected round,po
+PASS  row with a dropped field rejected                    CSV row 2 has 26 fields, expected 27
+PASS  wrong header rejected                                CSV header does not match the campaign definition:
+  expected round,po
+PASS  non-numeric S2 rejected                              CSV row 2 has a non-numeric S2 ('abc')
+PASS  non-finite S2 rejected                               CSV row 2 has a non-finite S2 ('inf')
+PASS  negative S2 rejected                                 CSV row 2 has a negative S2 ('-1.0')
+PASS  S4=0 (missing mark) rejected                         CSV row 2 has S4='0'; a missing mark is not a timing
+PASS  S2_init=0 (missing mark) rejected                    CSV row 2 has S2_init='0'; a missing mark is not a timing
+PASS  an empty timing cell rejected                        CSV row 2 has a non-numeric S2_restore ('')
+PASS  a legitimately zero interval is accepted             S2_close/S2_channel
+PASS  duplicate row rejected                               CSV has 81 data rows, expected 80
+PASS  duplicate round/pos rejected                         CSV row 3 repeats round=1 pos=1
+PASS  unknown condition rejected                           CSV row 2 has an unknown condition 'E9'
+PASS  unbalanced conditions rejected                       CSV row 3 is E0 at round=1 pos=2, but the campaign order puts E1 there
+PASS  empty run_id rejected                                CSV row 2 has an empty run_id
+PASS  empty exe_sha rejected                               CSV row 2 has an empty exe_sha
+PASS  empty fixtures_sha rejected                          CSV row 2 has an empty fixtures_sha
+PASS  a non-integer round is rejected                      CSV row 2 has a non-integer round ('1.0')
+PASS  a zero-padded position is rejected                   CSV row 2 has a non-integer pos ('05')
+PASS  a condition outside the campaign order is rejected   CSV row 2 is E1 at round=1 pos=1, but the campaign order puts E0 there
+PASS  a row with the wrong fixture hash is rejected        CSV row 4 (E2) has nsl_sha='ffffffffffffffff', expected 556068237729cb
+PASS  a row with the wrong device hash is rejected         CSV row 2 (E0) has ds_sha='ffffffffffffffff', expected a101915f8ae34a1
+PASS  a row that changes the run id is rejected            CSV row 3 changes run_id from 'another-run' to 'campaign3-test'; prove
+PASS  a quoted field with commas is read as one field      rows=80
+PASS  judge accepts a well-formed CSV                      rc=0
+PASS  the verdict is PASS                                  VERDICT: PASS
+PASS  the median gate is PASS                              gate line missing
+PASS  the per-row fixture gate is PASS                     fixture gate missing
+PASS  judge fails when --expect-exe does not match         rc=1
+PASS  the exe mismatch is named                            
+PASS  judge's gate does not depend on S2_final_rebuild     rc=0
+PASS  validate_csv refuses the renamed header              CSV header does not match the campaign definition:
+  expecte
+PASS  judge fails a CSV without provenance columns         rc=1
+PASS  judge fails a CSV with one empty exe_sha             rc=1
+PASS  judge fails a CSV with two binaries                  rc=1
+PASS  judge fails a CSV with the wrong fixtures_sha        rc=1
+PASS  judge fails a row carrying the wrong fixture         rc=1
+PASS  judge fails a CSV without the ds_sha column          rc=1
+PASS  judge fails a CSV without the ls_sha column          rc=1
+PASS  judge fails a CSV without the nsl_sha column         rc=1
+PASS  judge fails an incomplete fixture definition         rc=1
+PASS  L-1 a row with an unknown cond is rejected           rc=3
+PASS  L-1 a padded condition is rejected as unknown        rc=3 ERROR: C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-csv-sa
+PASS  L-1 an empty condition is rejected                   rc=3
+PASS  L-1 record_environment walks nested evidence directories 
+PASS  judge reports a missing CSV as unusable input        rc=3
+PASS  B-14 a row with an extra field is unusable           rc=3
+PASS  B-14 a row with a missing field is unusable          rc=3
+PASS  B-14 a blank header name is unusable                 rc=3
+PASS  B-14 a repeated header name is unusable              rc=3
+PASS  B-14 a malformed expected fingerprint is unusable    rc=3
+PASS  B-14 a malformed fixtures_sha in the CSV is unusable rc=3
+==============================================================================
+56 case(s), 0 failure(s)
+
+==============================================================================
+# suite: test_verify_provenance.py  rc=0  elapsed=16.7 s
+==============================================================================
+==============================================================================
+PASS  matching provenance accepted                         rc=0 (provenance   : OK)
+PASS  wrong binary rejected                                rc=1 (exe_sha)
+PASS  wrong fixtures rejected                              rc=1 (fixtures_sha)
+PASS  wrong run id rejected                                rc=1 (run_id)
+PASS  empty exe_sha rejected                               rc=1 (exe_sha has an empty value)
+PASS  two binaries rejected                                rc=1 (different values)
+PASS  S2 column missing is an input error                  rc=3 (missing required column)
+PASS  S4 column missing is an input error                  rc=3 (missing required column)
+PASS  S1 column missing is an input error                  rc=3 (missing required column)
+PASS  run_id column missing is an input error              rc=3 (missing required column)
+PASS  empty S2 rejected                                    rc=1 (empty S2)
+PASS  non-numeric S4 rejected                              rc=1 (S4 is not a number)
+PASS  negative S1 rejected                                 rc=1 (not a timing)
+PASS  duplicate slot rejected                              rc=1 (duplicate measurement slot)
+PASS  a repeated measurement rejected                      rc=1 (repeats every timing)
+PASS  short file rejected                                  rc=1 (expected 20)
+PASS  an empty header name is rejected                     rc=3 (blank column name)
+PASS  a duplicate header name is rejected                  rc=3 (repeats a column name)
+PASS  a missing fixture column is an input error           rc=3 (missing required column)
+PASS  R6-09 S2_noise column missing is an input error      rc=3 (missing required column)
+PASS  R6-09 S2_cpu column missing is an input error        rc=3 (missing required column)
+PASS  R6-09 init_cpu column missing is an input error      rc=3 (missing required column)
+PASS  R6-09 nsl column missing is an input error           rc=3 (missing required column)
+PASS  R6-09 a blank header name is rejected                rc=3 (blank column name)
+PASS  R6-09 nsl negative is rejected                       rc=1 (finite and non-negative)
+PASS  R6-09 ls negative is rejected                        rc=1 (finite and non-negative)
+PASS  R6-09 nsl NaN is rejected                            rc=1 (finite and non-negative)
+PASS  R6-09 ls NaN is rejected                             rc=1 (finite and non-negative)
+PASS  R6-09 nsl Inf is rejected                            rc=1 (finite and non-negative)
+PASS  R6-09 ls Inf is rejected                             rc=1 (finite and non-negative)
+PASS  M-1 a non-numeric S2_init is rejected                rc=1 (S2_init is not a number)
+PASS  M-1 a non-numeric S2_noise is rejected               rc=1 (S2_noise is not a number)
+PASS  M-1 a non-numeric S1 is rejected                     rc=1 (S1 is not a number)
+PASS  M-1 a non-numeric wall_s is rejected                 rc=1 (wall_s is not a number)
+PASS  M-1 a empty S2_init is rejected                      rc=1 (S2_init)
+PASS  M-1 a negative S2_init is rejected                   rc=1 (S2_init)
+PASS  M-1 a NaN S2_init is rejected                        rc=1 (S2_init)
+PASS  M-1 a Inf S2_init is rejected                        rc=1 (S2_init)
+PASS  M-1 a empty S2_noise is rejected                     rc=1 (S2_noise)
+PASS  M-1 a negative S2_noise is rejected                  rc=1 (S2_noise)
+PASS  M-1 a NaN S2_noise is rejected                       rc=1 (S2_noise)
+PASS  M-1 a Inf S2_noise is rejected                       rc=1 (S2_noise)
+PASS  M-1 a empty S1 is rejected                           rc=1 (S1)
+PASS  M-1 a negative S1 is rejected                        rc=1 (S1)
+PASS  M-1 a NaN S1 is rejected                             rc=1 (S1)
+PASS  M-1 a Inf S1 is rejected                             rc=1 (S1)
+PASS  M-1 a empty wall_s is rejected                       rc=1 (wall_s)
+PASS  M-1 a negative wall_s is rejected                    rc=1 (wall_s)
+PASS  M-1 a NaN wall_s is rejected                         rc=1 (wall_s)
+PASS  M-1 a Inf wall_s is rejected                         rc=1 (wall_s)
+PASS  M-1 round='abc' is rejected                          rc=1 (round is not a plain positive integer)
+PASS  M-1 round='0' is rejected                            rc=1 (round is not a plain positive integer)
+PASS  M-1 round='021' is rejected                          rc=1 (round is not a plain positive integer)
+PASS  M-1 round='999' is rejected                          rc=1 (round is 999, outside 1..20)
+PASS  M-1 pos='abc' is rejected                            rc=1 (pos is not a plain positive integer)
+PASS  M-1 pos='-5' is rejected                             rc=1 (pos is not a plain positive integer)
+PASS  M-1 pos='5' is rejected                              rc=1 (pos is 5, outside 1..4)
+PASS  M-1 pos='03' is rejected                             rc=1 (pos is not a plain positive integer)
+PASS  M-1 the audit's combined bad row is rejected         rc=1 (round is not a plain)
+PASS  M-1 wall_s a sub-10 ms value is handled as the CSV contract says rc=0
+PASS  M-1 wall_s the exact upper bound is handled as the CSV contract says rc=0
+PASS  M-1 wall_s just above the upper bound is handled as the CSV contract says rc=1 (wall_s)
+PASS  M-1 wall_s zero is handled as the CSV contract says  rc=1 (wall_s)
+PASS  M-1 wall_s a negative value is handled as the CSV contract says rc=1 (wall_s)
+PASS  M-1 CSV and provenance agree on wall_s=0.0001        csv_ok=True csv_rc=0 verify_rc=0
+PASS  M-1 CSV and provenance agree on wall_s=0.004         csv_ok=True csv_rc=0 verify_rc=0
+PASS  M-1 CSV and provenance agree on wall_s=179.999       csv_ok=True csv_rc=0 verify_rc=0
+PASS  M-1 CSV and provenance agree on wall_s=180.0         csv_ok=True csv_rc=0 verify_rc=0
+PASS  M-1 CSV and provenance agree on wall_s=180.001       csv_ok=False csv_rc=1 verify_rc=1
+PASS  M-1 a missing timeout_seconds is rejected            rc=3 ERROR: settings has no 'timeout_seconds'
+PASS  M-1 a zero timeout_seconds is rejected               rc=3 ERROR: settings 'timeout_seconds' must be an integer in 1..3600, got 0
+PASS  M-1 a bool timeout_seconds is rejected               rc=3 ERROR: settings 'timeout_seconds' must be an integer in 1..3600, got T
+PASS  M-1 a string timeout_seconds is rejected             rc=3 ERROR: settings 'timeout_seconds' must be an integer in 1..3600, got '
+PASS  M-1 a too large timeout_seconds is rejected          rc=3 ERROR: settings 'timeout_seconds' must be an integer in 1..3600, got 3
+PASS  M-1 a NaN timeout_seconds is rejected                rc=3 ERROR: settings is not valid JSON: non-finite value NaN
+PASS  M-1 a Infinity timeout_seconds is rejected           rc=3 ERROR: settings is not valid JSON: non-finite value Infinity
+PASS  M-1 settings JSON NaN is rejected                    rc=3 ERROR: settings is not valid JSON: non-finite value NaN
+PASS  M-1 settings JSON Infinity is rejected               rc=3 ERROR: settings is not valid JSON: non-finite value Infinity
+PASS  M-1 settings JSON -Infinity is rejected              rc=3 ERROR: settings is not valid JSON: non-finite value -Infinity
+PASS  a row with the wrong device hash is rejected         rc=1 (ds_sha)
+PASS  settings that are null are an input error            rc=3
+PASS  settings that are array are an input error           rc=3
+PASS  settings that are string are an input error          rc=3
+PASS  a tampered fixture is a contradiction                rc=1
+PASS  equal S2/S4 with other differences is accepted       rc=0 (provenance   : OK)
+PASS  A-01 one required fixture missing                    rc=3 ERROR: settings fixtures are not usable - the fixture definition is mi
+PASS  A-01 every fixture missing                           rc=3 ERROR: settings fixtures are not usable - fixtures must not be empty
+PASS  A-01 fixtures is null                                rc=3 ERROR: settings fixtures are not usable - fixtures must be an object o
+PASS  A-01 fixtures is an array                            rc=3 ERROR: settings fixtures are not usable - fixtures must be an object o
+PASS  A-01 fixtures is a string                            rc=3 ERROR: settings fixtures are not usable - fixtures must be an object o
+PASS  A-01 fixtures_dir is null                            rc=3 ERROR: settings 'fixtures_dir' must be a non-empty string, got None
+PASS  A-01 fixtures_dir is number                          rc=3 ERROR: settings 'fixtures_dir' must be a non-empty string, got 5
+PASS  A-01 fixtures_dir is empty                           rc=3 ERROR: settings 'fixtures_dir' must be a non-empty string, got ''
+PASS  A-01 a fixture hash is a number                      rc=3 ERROR: settings fixtures are not usable - fixture learned_state.xml mu
+PASS  A-01 a fixture hash is too short                     rc=3 ERROR: settings fixtures are not usable - fixture learned_state.xml mu
+PASS  A-01 a fixture hash is not lowercase hex             rc=3 ERROR: settings fixtures are not usable - fixture learned_state.xml mu
+PASS  A-01 a non-UTF-8 settings file is an input error     rc=3
+PASS  A-01 a missing settings file is an input error       rc=3
+PASS  A-01 a fixture that is not a file is an input error  rc=3
+PASS  A-01 a failing fixture hash is an input error        code=3 uncaught=None ERROR: cannot hash the fixture C:\Users\user\AppDa
+PASS  missing CSV is an input error                        rc=3
+PASS  missing settings is an input error                   rc=3
+PASS  invalid settings JSON is an input error              rc=3
+PASS  settings without fixtures is an input error          rc=3
+PASS  an extra field is refused                            rc=3 (fields, header has)
+PASS  a missing field is refused                           rc=3 (fields, header has)
+PASS  settings rejected: fixtures is a list                rc=3
+PASS  settings rejected: a fixture hash is short           rc=3
+PASS  settings rejected: exe is not a string               rc=3
+PASS  settings rejected: rounds is a string                rc=3
+PASS  settings rejected: rounds is a bool                  rc=3
+==============================================================================
+111 case(s), 0 failure(s)
+
+==============================================================================
+# suite: test_process_failures.py  rc=0  elapsed=6.8 s
+==============================================================================
+==============================================================================
+PASS  non-zero exit is reported as a process failure       rc=2
+PASS  non-zero exit leaves no finished CSV                 exists=False
+PASS  non-zero exit keeps a .incomplete file               
+PASS  non-zero exit leaves no .tmp                         
+PASS  timeout is detected                                  rc=2
+PASS  timeout leaves no finished CSV                       
+PASS  timeout keeps a .incomplete file                     
+PASS  timeout leaves no .tmp                               
+PASS  the hung measurement actually ran                    marker=True
+PASS  no measurement runner survives the timeout           pids=[]
+PASS  no child of the hung measurement survives the timeout rc=0 pids=[]
+PASS  missing trace is reported as a trace problem         rc=2
+PASS  missing trace leaves no finished CSV                 
+PASS  a trace without the S2 marks is rejected at that run rc=2
+PASS  a mark-less trace leaves no finished CSV             
+PASS  a corrupt trace is an input error, not a traceback   rc=2
+PASS  a corrupt trace leaves no finished CSV               
+PASS  an unreadable CPU value is reported, not read as zero rc=2
+PASS  an unreadable CPU value leaves no finished CSV       
+PASS  CPU time that goes backwards is reported             rc=2
+PASS  a trace that cannot be removed fails with its slot   rc=2
+PASS  a trace-removal failure leaves no finished CSV       
+PASS  a failure after a good run stops the campaign        rc=2
+PASS  a failure after a good run leaves no finished CSV    
+PASS  partial rows are kept in .incomplete                 1 row(s)
+PASS  the kept row carries a real measurement              S2=0.3
+PASS  a .incomplete file is not the finished CSV name      
+PASS  validate_csv rejects the .incomplete file            CSV has 1 data rows, expected 8
+PASS  a previous .incomplete is preserved                  files=2
+PASS  the earlier .incomplete still holds its data         matched=True
+PASS  no .tmp is left after either failure                 
+==============================================================================
+31 case(s), 0 failure(s)
+
+==============================================================================
+# suite: test_job_object.py  rc=0  elapsed=16.4 s
+==============================================================================
+==============================================================================
+PASS  exit code is returned unchanged                            rc=7
+PASS  a job was created and assigned                             {'jobs_created': 1, 'jobs_assigned': 1, 'job_terminations': 0, 'kill_fallbacks': 0, 'handles_closed': 6, 'children_terminated': 0, 'close_failures': [], 'termination_failures': [], 'wait_failures': [], 'external_job_untouched': 0}
+PASS  all six handles were closed                                closed=6
+PASS  no handle close failed                                     []
+PASS  taskkill was never used                                    0
+PASS  a timeout is raised as TimeoutError                        timed out after 3s
+PASS  the timeout fires near the limit                           3.0s
+PASS  the timeout was handled by the job, not a fallback         {'jobs_created': 1, 'jobs_assigned': 1, 'job_terminations': 1, 'kill_fallbacks': 0, 'handles_closed': 6, 'children_terminated': 1, 'close_failures': [], 'termination_failures': [], 'wait_failures': [], 'external_job_untouched': 0}
+PASS  every handle was closed on the timeout path                closed=6 close_failures=[]
+PASS  the runner pid and creation time were reported             [1796215729542]
+PASS  no descendant of the runner survives                       survivors=[]
+PASS  the runner itself is gone                                  pid=17224
+PASS  a null process listing is an error                         
+PASS  an empty process listing is an error                       
+PASS  a non-JSON process listing is an error                     
+PASS  a failed process listing is an error                       
+PASS  the root is never its own descendant                       
+PASS  M-3 a cycle back to the root terminates and is walked once [{'pid': 2, 'name': 'b', 'created': 120}, {'pid': 3, 'name': 'c', 'created': 130}, {'pid': 4, 'name': 'a', 'created': 110}]
+PASS  M-3 the root is not reported inside its own cycle          [2, 3, 4]
+PASS  M-3 the cycle edges are closed                             
+PASS  M-3 a cycle not through the root terminates via visited    [5, 6, 7]
+PASS  M-3 the non-root cycle edges are closed                    
+PASS  a child created before its claimed parent is not attributed [{'pid': 3, 'name': 'new', 'created': 1100}]
+PASS  M-2 a bool root pid is refused                             root pid must be an integer, got True
+PASS  M-2 a bool root creation time is refused                   root creation time must be an integer, got True
+PASS  M-2 a bool known pid is refused                            known entry must be an integer pid and creation time, got True: 100
+PASS  M-2 a bool known creation time is refused                  known entry must be an integer pid and creation time, got 2: True
+PASS  M-2 a bool pid in the listing is refused                   
+PASS  M-2 a bool creation time in the listing is refused         
+PASS  M-2 a seed reachable twice is expanded once                [2, 3]
+PASS  M-2 a remembered creation time is not overwritten          {1: 100, 3: 120}
+PASS  M-2 a parent missing from the snapshot is still walked     [{'pid': 4, 'name': 'child of a dead parent', 'created': 130}]
+PASS  M-2 an unknown root creation time still walks from the root [{'pid': 2, 'name': 'a', 'created': 110}]
+PASS  the same snapshot twice still misses no live descendant    first=[2, 3] second=[2, 3]
+PASS  two-hop descendants are found in one poll                  [2, 3]
+PASS  an observed grandchild survives its parent's exit          [3]
+PASS  a descendant is dropped only after it exits                []
+PASS  a reused descendant PID is not treated as the same process []
+PASS  a reused root PID is not walked as the root                []
+PASS  polling four times never loses a live descendant           [[2, 3], [2, 3], [2, 3], [2, 3]]
+PASS  an entry that is not an object is an error                 
+PASS  an entry without integer pid/parent is an error            
+PASS  null fields in an entry are an error                       
+PASS  CreateJobObjectW failure is raised                         CreateJobObjectW failed (forced for test)
+PASS  CreateJobObjectW failure starts no child                   []
+PASS  SetInformationJobObject failure is raised                  SetInformationJobObject failed (forced for test)
+PASS  SetInformationJobObject failure starts no child            []
+PASS  an assignment failure is raised                            AssignProcessToJobObject failed (forced for test)
+PASS  the suspended child from a failed assignment is terminated seen=[43272] terminated=1
+PASS  a resume failure is raised                                 ResumeThread failed (forced for test)
+PASS  the child from a failed resume is terminated               seen=[21756] terminated=1
+PASS  an on_spawned failure propagates                           RuntimeError
+PASS  an on_spawned failure terminates the child                 1
+PASS  KeyboardInterrupt during spawn propagates                  KeyboardInterrupt
+PASS  KeyboardInterrupt during spawn still terminates the child  1
+PASS  WAIT_FAILED is raised, not treated as a timeout            JobError: WaitForSingleObject failed (win32 error 1450); the wait outcome is unk
+PASS  WAIT_FAILED is recorded separately                         [{'what': 'measurement wait', 'handle': 620, 'win32_error': 1450, 'forced': True}]
+PASS  the child is gone after WAIT_FAILED                        [53360]
+PASS  a terminate failure during a timeout is reported           TimeoutError: cleanup after the timeout also failed; pid 14672 may still be running: TerminateJobObject 
+PASS  no process survives a failed TerminateJobObject            survivors=[]
+PASS  a failed close of the thread is recorded                   [{'what': 'thread', 'handle': 560, 'win32_error': 0, 'forced': True}]
+PASS  a failed close of the thread is not hidden                 closed=5 rc=None raised=CloseFailure
+PASS  a failed close of the process is recorded                  [{'what': 'process', 'handle': 624, 'win32_error': 0, 'forced': True}]
+PASS  a failed close of the process is not hidden                closed=5 rc=None raised=CloseFailure
+PASS  a failed close of the job is recorded                      [{'what': 'job', 'handle': 592, 'win32_error': 0, 'forced': True}]
+PASS  a failed close of the job is not hidden                    closed=5 rc=None raised=CloseFailure
+PASS  A-03 NULL hProcess is reported without a secondary fault   CreateProcessW succeeded but returned no process handle (pid 25896); a
+PASS  A-03 NULL hProcess leaves no live child and no double close alive=False close_failures=[]
+PASS  A-03 NULL hThread is reported without a secondary fault    CreateProcessW succeeded but returned no thread handle (pid 57444); th
+PASS  A-03 NULL hThread leaves no live child and no double close alive=False close_failures=[]
+PASS  A-03 the recovered handle asks for query and synchronize   [(1052673, False, 25896)]
+PASS  A-03 a failed OpenProcess reports an unconfirmed exit      CreateProcessW returned no process handle for pid 30468 and OpenProcess could not recover one (win32 error 5);
+PASS  A-03 a failed OpenProcess does not terminate an empty job  terminations=0 assigned=0
+PASS  A-03 a failed OpenProcess leaves the child to be cleaned outside alive=True
+PASS  A-03 a failed OpenProcess leaves no handle-close failure   []
+PASS  A-03 a failed TerminateProcess is reported, not assumed    the child (pid 4244) did not exit after TerminateProcess while handling test; TerminateProcess ok=False, win32 error 5, 
+PASS  A-04 a foreign close failure does not fail this call       rc=4 raised=None
+PASS  A-04 a close failure during a timeout reaches the caller   timed out after 2s 1 handle(s) could not be closed: process (handle 520, win32 error 0)
+PASS  R6-04 a close failure inside a caller's except is still raised CloseFailure / outer notes=None
+PASS  R6-04 a JobError keeps the original failure and the close failure ResumeThread failed (forced for test) | notes=1 handle(s) could not be closed: thread (handle 656, win32 error 6)
+PASS  R6-04 only the handle that failed is named                 calls=6 failed=[656]
+PASS  M-5 a completed run with a close failure still returns its code rc=0 raised=None
+PASS  M-5 the close failure is reported once, as a warning       WARNING: the measurement finished (rc=0) but 1 handle(s) could not be closed: process (handle 684, win32 error
+PASS  M-5 the global statistics still record the close failure   
+PASS  M-5 a failed measurement keeps the original JobError as its cause MeasurementError <- JobError
+PASS  R6-07 a timeout keeps the cleanup failure in its message   TimeoutError | measurement timed out after 2s (cond=E0 round=1 pos=1). The job object terminated the process tree; 
+PASS  L-2 a close failure during job construction reaches the sink SetInformationJobObject failed (forced for test) | sink=['job']
+PASS  a failed close is not retried on the same handle           first=False second=False calls=1 state=failed
+PASS  closing a job twice after success is safe                  first=True second=True closed=1->1
+PASS  a failed exit-code read is not counted as terminated       GetExitCodeProcess failed after the child (pid 4242) exited while handling test 
+PASS  WAIT_FAILED during cleanup is an error                     WaitForSingleObject failed while cleanup (pid 4243, win32 error 6); cannot confi
+PASS  a caller-owned job is used                                 rc=5 assigned=1
+PASS  a caller-owned job is not closed by spawn_in_job           closed=5 handle=688
+PASS  the caller can close its own job                           closed=True
+PASS  an external job is not terminated                          AssignProcessToJobObject failed (forced for test) | notes=
+PASS  an unassigned child does not claim descendants remain      AssignProcessToJobObject failed (forced for test) 
+PASS  the root is still killed under an external job             [34388]
+PASS  the external job is left open                              
+PASS  an assigned external job is not terminated on timeout      TimeoutError | notes=cleanup after the timeout also failed; pid 38468 may still be running: the external job wa
+PASS  the root of an assigned external job is still killed       [38468]
+PASS  a suspended child can be created                           ok=1
+PASS  the child is in the job before it runs                     in_job=1
+PASS  the stdio probe ran                                        rc=0 stderr='PROBE_DONE\n'
+PASS  the child cannot write into the parent's stdout            stdout=''
+PASS  the child cannot write into the parent's stderr            stderr='PROBE_DONE\n'
+PASS  the child's stdin is NUL, not the parent's pipe            "b''"
+PASS  the inheritable fd 3 reaches a plain child                 control='OK' leak='C3_FD_LEAK\n'
+PASS  the child does not inherit the unrelated handle            guarded='FAILED:6' leak=''
+==============================================================================
+108 case(s), 0 failure(s)
+
+==============================================================================
+# suite: test_success_path.py  rc=0  elapsed=0.7 s
+==============================================================================
+campaign 3: exe=C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-success-sandbox\realrun\fake_measure.bat
+            out=C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-success-sandbox\realrun\real.csv
+r01 p1 E0 S2=    0.3  init=   0.1 restore=  0.0 final=  0.1  0.07s
+r01 p2 E1 S2=    0.3  init=   0.1 restore=  0.0 final=  0.1  0.072s
+r01 p3 E2 S2=    0.3  init=   0.1 restore=  0.0 final=  0.1  0.07s
+r01 p4 E3 S2=    0.3  init=   0.1 restore=  0.0 final=  0.1  0.077s
+
+CSV validated and finalised: C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-success-sandbox\realrun\real.csv (4 rows)
+==============================================================================
+PASS  80 rows are written                                  80 rows
+PASS  4 conditions x 20 rows                               {'E0': 20, 'E1': 20, 'E2': 20, 'E3': 20}
+PASS  the Latin-square order is preserved                  
+PASS  every numeric column re-reads as a number            []
+PASS  a 0.1 ms span keeps its value                        [0.1]
+PASS  formatting keeps three decimals below 0.05           0.012
+PASS  formatting keeps one decimal at 0.05 and above       0.1 / 16.0
+PASS  a true zero stays a zero                             0.0
+PASS  S2_close is written as 0.0                           
+PASS  S2_channel is written as 0.0                         
+PASS  the CPU spans may be zero                            
+PASS  validate_csv accepts the finished CSV                rows=80
+PASS  the judge produces PASS                              rc=0
+PASS  the verdict is PASS                                  VERDICT: PASS
+PASS  the S2 E2 median gate is PASS                        
+PASS  the cross-campaign median gate is PASS               
+PASS  provenance exe_sha passes                            
+PASS  provenance fixtures_sha passes                       
+PASS  the per-row fixture check passes                     
+PASS  rejects one row short                                CSV has 79 data rows, expected 80
+PASS  rejects S2 of zero                                   CSV row 2 has S2='0.0'; a missing mark is not a timing
+PASS  rejects non-numeric S3                               CSV row 2 has a non-numeric S3 ('abc')
+PASS  rejects empty exe_sha                                CSV row 2 has an empty exe_sha
+PASS  do_run completes on the real code path               rc=0
+PASS  do_run publishes the CSV                             
+PASS  do_run wrote 4 rows for rounds=1                     4 rows
+PASS  do_run rows carry a positive wall time               
+PASS  do_run output passes validate_csv                    rows=4
+==============================================================================
+28 case(s), 0 failure(s)
+
+==============================================================================
+# suite: test_abnormal_exit.py  rc=0  elapsed=5.7 s
+==============================================================================
+==============================================================================
+PASS  judge-only runs on a judgeable CSV                       rc=0
+PASS  judge-only reports VERDICT: PASS                         VERDICT: PASS
+PASS  judge-only printed no traceback                          
+PASS  judge-only stops cleanly when the campaign CSV is missing rc=2
+PASS  judge-only stops cleanly when the measurement binary is missing rc=2
+PASS  judge-only stops cleanly when the reference CSV is missing rc=2
+PASS  judge-only stops when a fixture no longer matches        rc=2
+PASS  a run that stalls on the second measurement stops        rc=2
+PASS  the stall is reported as a timeout                       
+PASS  no finished CSV is produced                              
+PASS  no .tmp is left behind                                   
+PASS  the first measured row is preserved                      1 row(s)
+PASS  the preserved file is not the finished CSV name          
+PASS  a write failure propagates instead of being swallowed    OSError
+PASS  a write failure leaves no .tmp                           
+PASS  a write failure leaves no finished CSV                   
+PASS  the rows written before the failure are preserved        1 row(s)
+PASS  an unexpected exception propagates                       ValueError
+PASS  an unexpected exception leaves no .tmp                   
+PASS  an unexpected exception preserves a .incomplete          
+PASS  a stale .tmp is kept aside                               kept=True
+PASS  a stale .tmp does not block the new CSV                  rc=0
+PASS  no .tmp remains after publishing                         
+==============================================================================
+23 case(s), 0 failure(s)
+
+==============================================================================
+# TOTAL: 488 case(s), 0 failure(s)  (elapsed 58.2 s)

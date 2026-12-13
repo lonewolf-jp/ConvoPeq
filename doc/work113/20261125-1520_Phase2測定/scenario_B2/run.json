@@ -1,0 +1,19 @@
+{
+  "scenario": "B2_publish_harness_one_per_window",
+  "note": "公開駆動（追加測定・20 秒・publish 170ms / driver 5ms / producer 200ms）。producer 周期を publish 周期より長くし、1 publish 窓の entry を 1 件以下に保証した条件。",
+  "command": [
+    "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\publish_harness.exe",
+    "20000",
+    "170",
+    "5",
+    "200",
+    "retire_entries.jsonl"
+  ],
+  "cwd": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\phase2_B2",
+  "start": "2026-11-25T16:13:33",
+  "end": "2026-11-25T16:13:54",
+  "elapsed_s": 21.53,
+  "rc": 0,
+  "stdout": "harness: ms=20000 publishMs=170 driverMs=5 producerMs=200 enqueued=100 publishes=118 driverCalls=3400 freed=100 busy=0 dump=1\n",
+  "stderr": ""
+}

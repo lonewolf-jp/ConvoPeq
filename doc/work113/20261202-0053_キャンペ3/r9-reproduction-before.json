@@ -1,0 +1,52 @@
+{
+ "test_campaign3.py": {
+  "rc": 1,
+  "cases": null,
+  "failures": null,
+  "fails": []
+ },
+ "test_verify_provenance.py": {
+  "rc": 1,
+  "cases": 111,
+  "failures": 12,
+  "fails": [
+   "FAIL  M-1 wall_s just above the upper bound is handled as the CSV contract says rc=0 | csv          : C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r9\\test-verify-sandbox\\m1-wall-just-above-the-upper-bound.csv rows         : 80 campaign_id  : campaign3-20261202 exe_sha      : adff800327e322b7",
+   "FAIL  M-1 CSV and provenance agree on wall_s=180.001       csv_ok=False csv_rc=1 verify_rc=0",
+   "FAIL  M-1 a missing timeout_seconds is rejected            rc=0 ",
+   "FAIL  M-1 a zero timeout_seconds is rejected               rc=0 ",
+   "FAIL  M-1 a bool timeout_seconds is rejected               rc=0 ",
+   "FAIL  M-1 a string timeout_seconds is rejected             rc=0 ",
+   "FAIL  M-1 a too large timeout_seconds is rejected          rc=0 ",
+   "FAIL  M-1 a NaN timeout_seconds is rejected                rc=0 ",
+   "FAIL  M-1 a Infinity timeout_seconds is rejected           rc=0 ",
+   "FAIL  M-1 settings JSON NaN is rejected                    rc=0 ",
+   "FAIL  M-1 settings JSON Infinity is rejected               rc=0 ",
+   "FAIL  M-1 settings JSON -Infinity is rejected              rc=0 "
+  ]
+ },
+ "test_csv_and_judge.py": {
+  "rc": 1,
+  "cases": 56,
+  "failures": 1,
+  "fails": [
+   "FAIL  L-1 a padded condition is rejected as unknown        rc=3 ERROR: C:\\Users\\user\\AppData\\Local\\Temp\\c3-old-r9\\test-csv-sandbox\\l1-padded-con"
+  ]
+ },
+ "test_job_object.py": {
+  "rc": 0,
+  "cases": 108,
+  "failures": 0,
+  "fails": []
+ },
+ "test_campaign3_after_catch": {
+  "note": "Same pre-fix tree, final test file (includes the O_BINARY source check). The raw run aborted at test_campaign3.py:565 with an uncaught OSError before this catch was added.",
+  "rc": 1,
+  "cases": 131,
+  "failures": 3,
+  "fails": [
+   "FAIL  P0 an os.fdopen failure stops the publish      descriptor cannot be wrapped | out=True fd_closed=True",
+   "FAIL  P0 a retry after an os.fdopen failure publishes the output CSV appeared while the campaign was running: C:\\Users\\user\\AppData\\Lo",
+   "FAIL  O_BINARY is read with a portable fallback      "
+  ]
+ }
+}

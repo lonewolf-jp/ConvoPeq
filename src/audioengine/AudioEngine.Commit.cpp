@@ -1817,6 +1817,16 @@ void AudioEngine::enqueuePublicationIntentForRuntimeCommit(DSPCore* newDSP,
     // Phase2: commit 時に DSPHandle を事前登録する
     auto handle = registerDSPHandleForRuntime(newDSP);
 
+    // ★ C09S7-9 段階0 (案A): publish 経路に投入する DSP に capture 世代 ID を付与する。
+    //   登録に失敗した DSP には払い出さない（sessionId == 0 のまま = 未確定）。
+    //   counter は既存の globalCaptureSessionId（初期値 1）を再利用し、+1 して
+    //   最初の採番が 2 になるようにする。0 は払い出さない。欠番は許容し、
+    //   採番済み ID を再利用しない。登録失敗時の制御フローは変更しない。
+    if (! handle.isNull())
+        newDSP->currentCaptureSessionId =
+            convo::fetchAddAtomic(globalCaptureSessionId, std::uint64_t { 1 },
+                                  std::memory_order_relaxed) + 1;
+
     convo::isr::PublicationAdmission::PublishRequest req;
     req.newDSP = handle;
     req.generation = generation;

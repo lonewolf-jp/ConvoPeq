@@ -1,0 +1,13 @@
+{
+  "schema": "phase4_generation_drift_report_v2",
+  "generatedAt": "2026-12-10T09:58:36.6019910+09:00",
+  "audioRoot": "C:\\VSC_Project\\integ\\ConvoPeq\\src\\audioengine",
+  "requiredFiles": {
+    "dspHandleCpp": "C:\\VSC_Project\\integ\\ConvoPeq\\src\\audioengine\\ISRDSPHandle.cpp",
+    "dspTransition": "C:\\VSC_Project\\integ\\ConvoPeq\\src\\audioengine\\DSPTransition.h",
+    "timerCpp": "C:\\VSC_Project\\integ\\ConvoPeq\\src\\audioengine\\AudioEngine.Timer.cpp",
+    "audioHeader": "C:\\VSC_Project\\integ\\ConvoPeq\\src\\audioengine\\AudioEngine.h",
+    "crossfadeRuntime": "C:\\VSC_Project\\integ\\ConvoPeq\\src\\audioengine\\CrossfadeRuntime.h"
+  },
+  "violations": []
+}

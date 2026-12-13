@@ -1,4 +1,5 @@
 #include "RuntimeHealthMonitor.h"
+#include "OverflowRateStateMachine.h"
 #include "RuntimePublicationValidator.h"  // ★ Phase-1.5: ValidationFailureReason 完全型
 #include "audioengine/ISRRetireRouter.h"
 #include "audioengine/RuntimePublicationOrchestrator.h"
@@ -930,7 +931,22 @@ void RuntimeHealthMonitor::checkReaderSlotUsage() noexcept
 void RuntimeHealthMonitor::checkOverflowRate() noexcept
 {
     if (!m_overflowCountRef) return;
-    const uint64_t nowUs = convo::getCurrentTimeUs();
+    const uint64_t nowUs = currentTimeUs();
+
+    // ★ BUG-3 R-9 (2026-12-04): 時計の巻き戻り（nowUs < 前回チェック時刻）を検出したら、
+    //   時刻とカウントの両方の測定基準を現在値へ再設定し、このtickでは状態遷移を
+    //   判定しない。時刻だけを更新すると前回のカウント値が残り、次の区間で
+    //   複数区間分の overflow を二重計上して rate を過大評価する。
+    //   判定をスキップするため、巻き戻りで誤った降格・昇格も起きない。
+    if (nowUs < m_lastOverflowCheckTimeUs)
+    {
+        const uint64_t current = convo::consumeAtomic(*m_overflowCountRef,
+                                                      std::memory_order_acquire);
+        m_lastOverflowCount = current;
+        m_lastOverflowCheckTimeUs = nowUs;
+        return;
+    }
+
     const uint64_t elapsed = nowUs - m_lastOverflowCheckTimeUs;
     if (elapsed < kOverflowRateWindowUs)
         return; // まだ1秒経過していない
@@ -945,70 +961,52 @@ void RuntimeHealthMonitor::checkOverflowRate() noexcept
     m_lastOverflowCount = current;
     m_lastOverflowCheckTimeUs = nowUs;
 
-    // ★ ヒステリシス付き状態遷移
-    MonitorState desiredState;
-    if (ratePerSec >= kOverflowRateCriticalThreshold)
-        desiredState = MonitorState::Error;
-    else if (ratePerSec >= kOverflowRateWarningThreshold)
-        desiredState = MonitorState::Warning;
-    else
-        desiredState = MonitorState::Normal;
+    // ★ BUG-3 (2026-12-04): 状態遷移の判定は純粋関数へ抽出した。
+    //   stableSinceUs の意味は「現在状態より低い desiredState が連続している開始時刻」。
+    //   上昇は即時、下降は 1 段だけ。Error → Normal の直接降格は無い。
+    //   時計巻き戻しは evaluateOverflowRate 内で now に補正される。
+    const auto decision = convo::evaluateOverflowRate(m_prevOverflowRateState,
+                                                      m_overflowRateStableSinceUs,
+                                                      ratePerSec,
+                                                      nowUs);
 
-    if (desiredState != m_prevOverflowRateState)
-    {
-        // 上昇方向（Normal→Warning/Error, Warning→Error）: 即時遷移
-        if (desiredState > m_prevOverflowRateState)
-        {
-            m_overflowRateStableSinceUs = nowUs;
-            emitOnTransition(m_prevOverflowRateState, desiredState,
-                desiredState == MonitorState::Error
-                    ? HealthEvent::Severity::Error : HealthEvent::Severity::Warning,
-                desiredState == MonitorState::Error ? EVENT_OVERFLOW_RATE_CRITICAL : EVENT_OVERFLOW_RATE_WARNING,
-                ratePerSec);
-        }
-        else
-        {
-            // 下降方向: ヒステリシス待機
-            //   Error→Warning: 10秒安定
-            //   Warning→Normal: 30秒安定
-            //   または Error→Normal: 30秒安定（Error→Warning経由）
-            if (m_overflowRateStableSinceUs == 0)
-            {
-                m_overflowRateStableSinceUs = nowUs;
-            }
-            const uint64_t stableDuration = nowUs - m_overflowRateStableSinceUs;
-            const uint64_t requiredStableUs = (m_prevOverflowRateState == MonitorState::Error)
-                ? kOverflowHysteresisCriticalToDegradedUs   // 10秒
-                : kOverflowHysteresisDegradedToHealthyUs;    // 30秒
+    m_overflowRateStableSinceUs = decision.nextStableSinceUs;
 
-            if (stableDuration >= requiredStableUs)
-            {
-                m_overflowRateStableSinceUs = 0;
-                emitOnTransition(m_prevOverflowRateState, desiredState,
-                    HealthEvent::Severity::Info,
-                    EVENT_OVERFLOW_RATE_WARNING,
-                    ratePerSec);
-            }
-        }
-    }
-    else
+    switch (decision.transition)
     {
-        // 状態維持中で安定クロックが進行中の場合、リセット(rate上昇で即時遷移できるように)
-        if (desiredState == MonitorState::Normal && m_overflowRateStableSinceUs != 0)
-        {
-            const uint64_t stableDuration = nowUs - m_overflowRateStableSinceUs;
-            const uint64_t requiredStableUs = (m_prevOverflowRateState == MonitorState::Warning)
-                ? kOverflowHysteresisDegradedToHealthyUs
-                : kOverflowHysteresisCriticalToDegradedUs;
-            if (stableDuration >= requiredStableUs)
-            {
-                m_overflowRateStableSinceUs = 0;
-                emitOnTransition(m_prevOverflowRateState, MonitorState::Normal,
-                    HealthEvent::Severity::Info,
-                    EVENT_OVERFLOW_RATE_WARNING,
-                    ratePerSec);
-            }
-        }
+        case convo::OverflowRateTransition::EnterWarning:
+            emitOnTransition(m_prevOverflowRateState, decision.nextState,
+                             HealthEvent::Severity::Warning,
+                             EVENT_OVERFLOW_RATE_WARNING,
+                             ratePerSec);
+            break;
+
+        case convo::OverflowRateTransition::EnterError:
+            emitOnTransition(m_prevOverflowRateState, decision.nextState,
+                             HealthEvent::Severity::Error,
+                             EVENT_OVERFLOW_RATE_CRITICAL,
+                             ratePerSec);
+            break;
+
+        case convo::OverflowRateTransition::DownToWarning:
+            emitOnTransition(m_prevOverflowRateState, decision.nextState,
+                             HealthEvent::Severity::Info,
+                             EVENT_OVERFLOW_RATE_WARNING,
+                             ratePerSec);
+            break;
+
+        case convo::OverflowRateTransition::DownToNormal:
+            // emitOnTransition は Normal への遷移で callback を抑制する（既存契約）。
+            //   呼び出しは行い、状態更新とログの契約を同じ経路に保つ。
+            emitOnTransition(m_prevOverflowRateState, decision.nextState,
+                             HealthEvent::Severity::Info,
+                             EVENT_OVERFLOW_RATE_WARNING,
+                             ratePerSec);
+            break;
+
+        case convo::OverflowRateTransition::None:
+        default:
+            break;
     }
 }
 

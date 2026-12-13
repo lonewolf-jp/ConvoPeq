@@ -1,0 +1,143 @@
+# command: C:\Python315\python.exe test_campaign3.py
+# cwd: C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3
+# started: 2026-12-02 13:56:56
+# elapsed: 9.0 s
+# exit code: 0
+# ---- output ----
+==============================================================================
+PASS  baseline --check succeeds                      rc=0
+PASS  baseline --dry-run succeeds                    rc=0
+PASS  missing settings file                          rc=2 (settings file not found)
+PASS  settings not JSON                              rc=2 (not valid JSON)
+PASS  missing campaign_id                            rc=2 (missing required setting)
+PASS  missing exe                                    rc=2 (missing required setting)
+PASS  missing fixtures_dir                           rc=2 (missing required setting)
+PASS  missing out_csv                                rc=2 (missing required setting)
+PASS  missing earliest_start                         rc=2 (missing required setting)
+PASS  missing reference_end                          rc=2 (missing required setting)
+PASS  missing fixtures                               rc=2 (missing required setting)
+PASS  missing timeout_seconds                        rc=2 (missing required setting)
+PASS  missing work_dir                               rc=2 (missing required setting)
+PASS  rounds=0                                       rc=2 (rounds must be)
+PASS  rounds too large                               rc=2 (rounds must be)
+PASS  rounds=true (bool, not int)                    rc=2 (rounds must be an integer)
+PASS  exit_ms=true (bool, not int)                   rc=2 (exit_ms must be an integer)
+PASS  bad earliest_start                             rc=2 (earliest_start must be)
+PASS  unknown setting key                            rc=2 (unknown setting)
+PASS  earliest_start under 48 h after reference end  rc=2 (less than 48 h)
+PASS  reference end after earliest start             rc=2 (less than 48 h)
+PASS  bad reference_end                              rc=2 (reference_end must be)
+PASS  wall clock before the earliest start           rc=2 (48 h separation is not satisfied)
+PASS  dry run also enforces the interval             rc=2 (48 h separation is not satisfied)
+PASS  missing binary                                 rc=2 (measurement binary not found)
+PASS  dry run reports a missing binary as input, not a traceback rc=2 (measurement binary not found)
+PASS  missing fixtures dir                           rc=2 (fixtures directory not found)
+PASS  copied fixtures without corruption succeeds    rc=0
+PASS  tampered fixture hash mismatch                 rc=2 (does not match the campaign definition)
+PASS  fixture file missing                           rc=2 (fixture not found)
+PASS  existing campaign-3 CSV                        rc=2 (already exists)
+PASS  existing CSV not modified                      sentinel
+PASS  work dir cannot be created                     rc=2 (cannot create)
+PASS  --check does not create the output directory   rc=0 out=False work=False app=False
+PASS  --dry-run does not create the output directory rc=0 out=False work=False app=False
+PASS  H-2 --check leaves the existing tree byte-for-byte unchanged rc=0 []
+PASS  H-2 --dry-run leaves the existing tree byte-for-byte unchanged rc=0 []
+PASS  H-2 no output or log directory was created by the read-only modes 
+PASS  H-2 a failing read-only check creates nothing  rc=2 changed=False
+PASS  output parent is a file                        rc=2 (cannot create)
+PASS  no traceback on an unusable output path        rc=2
+PASS  missing reference CSV                          rc=2 (reference CSV not found)
+PASS  no mode given is a usage error                 rc=2
+PASS  two modes at once is a usage error             rc=2
+PASS  _fmt_ms writes zero as 0.0                     0.0
+PASS  _fmt_ms keeps 0.0001 positive                  0.000100
+PASS  _fmt_ms keeps 0.0004 positive                  0.000400
+PASS  _fmt_ms keeps 0.0005 positive                  0.001
+PASS  _fmt_ms keeps 0.001 positive                   0.001
+PASS  _fmt_ms keeps 0.0499 positive                  0.050
+PASS  _fmt_ms keeps 0.05 positive                    0.1
+PASS  _fmt_ms keeps 0.1 positive                     0.1
+PASS  _fmt_ms refuses nan                            refusing to write a non-finite timing (nan)
+PASS  _fmt_ms refuses inf                            refusing to write a non-finite timing (inf)
+PASS  _fmt_ms refuses -0.1                           refusing to write a negative timing (-0.1)
+PASS  _fmt_ms refuses -1e-09                         refusing to write a negative timing (-1e-09)
+PASS  a normal trace parses                          s2_begin=0
+PASS  a missing CPU column is rejected               trace line 1 has 2 columns, expected 3 (tag qpc cpu): 's2_begin 100\n'
+PASS  a non-numeric CPU value is rejected            trace line 1 is not numeric: 's2_begin 100 abc\n'
+PASS  the -1 CPU sentinel parses                     s2_begin=-1
+PASS  a duplicate mark is rejected                   trace line 2 repeats the mark 's2_begin'; a tag may appear only once
+PASS  a missing required mark is reported            ['channel_begin', 'channel_end', 'close_begin', 'close_end', 'file_begin', 'file_end']
+PASS  a missing required fixture is rejected         rc=2 (missing required file)
+PASS  an unknown fixture is rejected                 rc=2 (unknown fixture)
+PASS  QPC ticks per ms is a positive finite number   10000.0
+PASS  publishing refuses to overwrite an existing CSV the output CSV appeared while the campaign was running: C:\VSC_Project
+PASS  a refused publish leaves the temporary rows in place 
+PASS  H-1 a source that cannot be read stops the publish could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-sand
+PASS  H-1 a failed exclusive create leaves nothing behind could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-sand
+PASS  H-1 a write failure stops the publish          could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113 | out=False closed=True
+PASS  H-1 a flush failure stops the publish          could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113 | out=False closed=True
+PASS  H-1 a fsync failure stops the publish          could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113 | out=False closed=True
+PASS  H-1 a KeyboardInterrupt during the copy is not hidden KeyboardInterrupt | out=False notes=could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113
+PASS  H-1 a SystemExit during the copy is not hidden SystemExit | out=False notes=could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113
+PASS  H-1 a RuntimeError during the copy is not hidden could not publish the CSV as C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-
+PASS  H-1 the fallback never overwrites an existing CSV the output CSV appeared while the campaign was running: C:\VSC_Project\integ\Con
+PASS  H-1 the publish error and the kept file name the same path C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-sandbox\h1\message\rows.csv.incomplete
+PASS  H-1 a rerun publishes after an earlier failed publish published
+PASS  R6-10 a stale .tmp that cannot move stops the run a stale .tmp from an earlier run could not be moved aside (cannot move the stale
+PASS  H-2 the read-only location check creates no file raised=none
+PASS  H-2 the --run probe detects a denied directory PermissionError('ACL denies write')
+PASS  R6-10 validate_csv checks its fixture definition CSV fixture definition is not usable - the fixture definition is missing require
+PASS  A-02 wall_s of exactly 0 is refused            
+PASS  A-02 a negative wall_s is refused              
+PASS  A-02 a sub-10 ms wall_s is accepted            
+PASS  A-02 NaN and infinities are refused            
+PASS  A-02 the bound is timeout + 60 s               
+PASS  A-02 the bound follows a changed timeout       
+PASS  A-02 a 4 ms wall time keeps three decimals     0.004
+PASS  A-02 a 5 ms wall time stays positive           0.005
+PASS  A-02 wall formatting refuses NaN and negatives 
+PASS  A-02 a 4 ms produced row passes validate_csv   accepted
+PASS  A-02 validate_csv accepts wall_s inside timeout + 60 70 s under a 120 s timeout
+PASS  A-02 validate_csv rejects wall_s above the bound CSV row 2 has wall_s='70.000', outside (0, 65.0] for a 5s timeout
+PASS  R6-05 every positive wall time stays positive after formatting {0.0001: ('0.0001', 0.0001), 0.0004: ('0.0004', 0.0004), 0.0005: ('0.001', 0.001), 0.001: ('0.001', 0.001), 0.004: ('0.004', 0.004), 1.0: ('1.000', 1.0), 179.999: ('179.999', 179.999), 180.0: ('180.000', 180.0)}
+PASS  R6-05 a 0.1 ms wall time is not rounded to zero ('0.0001', 0.0001) ('0.0004', 0.0004)
+PASS  R6-05 the formatted value is still accepted by the contract {0.0001: ('0.0001', 0.0001), 0.0004: ('0.0004', 0.0004), 0.0005: ('0.001', 0.001), 0.001: ('0.001', 0.001), 0.004: ('0.004', 0.004), 1.0: ('1.000', 1.0), 179.999: ('179.999', 179.999), 180.0: ('180.000', 180.0)}
+PASS  R6-05 an 80-row CSV with sub-0.1 ms values is accepted 80 rows accepted
+PASS  R6-05 a wall time above the bound is rejected  CSV row 2 has wall_s='180.001', outside (0, 180.0] for a 120s timeout
+PASS  R6-05 a zero wall time is rejected             CSV row 2 has wall_s='0.000'; a missing mark is not a timing
+PASS  R6-05 a negative wall time is rejected         CSV row 2 has a negative wall_s ('-0.001')
+PASS  R6-05 a NaN wall time is rejected              CSV row 2 has a non-finite wall_s ('nan')
+PASS  R6-05 a Inf wall time is rejected              CSV row 2 has a non-finite wall_s ('inf')
+PASS  A-05 the header states the multi-writer contract 
+PASS  A-05 reservation and publication are separate  
+PASS  A-05 dump reads each slot only when it is ready 
+PASS  A-05 mark does not allocate, lock or wait      
+PASS  M-4 the header bounds the reservation attempts 
+PASS  M-4 the 256 limit is documented as a failure, not a wrap 
+PASS  A-05 no anchor places a mark in processBlock   
+PASS  A-05 a C++ compiler is available for the stress build C:\Program Files\GNU Octave\Octave-11.3.0\mingw64\bin\g++.EXE
+PASS  M-4 the cost harness compiles                  
+PASS  M-4 a sequential mark is measured, not assumed 454 ns/mark
+PASS  M-4 the contended cost is measured             9198 ns/mark
+PASS  M-4 the marker overhead is negligible in the S2 span 39 marks x 9198 ns = 0.36 ms
+PASS  A-05 the generated header compiles             
+PASS  A-05 8 threads x 20 marks all reach the trace  rc=0 rows=160 unique=160
+PASS  A-05 no slot is assigned to two writers        rows=160 unique=160
+PASS  A-05 300 marks stop at the 256-slot cap        rc=0 rows=256
+PASS  A-05 dump never prints a reserved but unfinished slot staged 0 0 1
+PASS  B-15 no CONVOPEQ_M236_REINIT or PREWARM survives 
+PASS  B-15 the trace file is opened with the wide API 
+PASS  B-15 instrumenting the repository is refused   rc=1 STOP: --tree must be a scratch copy outside the repository; C:\VSC_Pro
+PASS  B-15 instrumenting a repository subdirectory is refused rc=1 STOP: --tree must be a scratch copy outside the repository; C:\VSC_Pro
+PASS  B-15 a failed anchor writes neither source nor header rc=1 The instrumented build is NOT usable. No source or header was written.
+PASS  B-16 sh() does not swallow a non-zero exit     ERROR: C:\Python315\python.exe -c "import sys; sys.exit(7)" failed (rc=7): 
+PASS  B-16 JUDGE_EXPECTATIONS has one definition     ('exe_sha', 'fixtures_sha', 'run_id', 'rows')
+PASS  B-15 instrument.py is part of the environment record C:\VSC_Project\integ\ConvoPeq\doc\work113\20261122-1652_236原因分析\instrument.py
+==============================================================================
+128 case(s), 0 failure(s)
+
+[stderr]
+INCOMPLETE: publish failed
+partial rows kept at C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-sandbox\h1\message\rows.csv.incomplete (1 complete measurement(s))
+INCOMPLETE: publish failed
+partial rows kept at C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-sandbox\h1\rerun\rows.csv.incomplete (1 complete measurement(s))

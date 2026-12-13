@@ -1134,7 +1134,8 @@ void AudioEngine::rebuildThreadLoop()
     //   （RebuildThread 単一所有・mutex/atomic 不要）。generation 紐付け: task.generation が
     //   変わるたびに counter/exhausted を rebind（新規明示 request = retry state 再開）。
     //   RetryScheduler には持たせない（scheduler は time/ordering のみ — D101-24 契約）。
-    //   ★ recovery の K=4（Site 1/2）とは別ドメイン — kMaxWarmupConsecutiveRetries=3。
+    //   ★ recovery の obligation-level K=5（Site 1/2）とは別ドメイン — kMaxWarmupConsecutiveRetries=3。
+    //     ★ 段階10 J1=A: obligation-level K は 4→5。Builder-local の spin guard 4 は不変。
     int warmupRetryBoundGeneration = -1;   // sentinel（task.generation は非負 int）
     std::uint32_t warmupRetryCount = 0;    // warmup failure 回数（1..3 = retry #1..#3 / 4 = exhausted）
     bool warmupRetryExhausted = false;     // exhaustion terminal telemetry の one-shot flag
@@ -1407,6 +1408,9 @@ void AudioEngine::rebuildThreadLoop()
                 //   委譲。durable admission は settle(true) 済みで DurablePending に残るため失われない
                 //   （次回 rebuild wake / 新規 Recovery で再処理）。Discard（settle(false)）と成功は
                 //   カウントしない。
+                // ★ 段階10 J1=A の境界を明示する。これは Builder-local の spin guard であり、
+                //   obligation-level kMaxObligationConsecutiveFailures (=5) とは別ドメイン・別カウンタ。
+                //   J1=A に便乗して 5 へ変更してはならない（Owner 指示 §1 の明示禁止）。
                 constexpr int kMaxRecoveryConsecutiveFailures = 4;
                 int recoveryConsecutiveFailures = 0;
                 while (auto recovery = runtimePublicationBridge_.takePendingRecoveryAdmission())
@@ -1607,7 +1611,8 @@ void AudioEngine::rebuildThreadLoop()
                 //   attempt <= max AND disposition != NoRetry — RetryImmediate も無条件 retry ではない。
                 //   ★ schedule() は void: reject（capacity 満杯 / shutdown）時は attempt 消費の
                 //     retry drop として扱う（巻き戻ししない — ND-07 §7 契約）。
-                //   ★ Recovery 系（Site 1/2）の K=4 / spin guard 4 とは別ドメイン（max=3）。
+                //   ★ Recovery 系（Site 1/2）の obligation-level K=5 / Builder-local spin guard 4
+                //     とは別ドメイン（max=3）。段階10 J1=A で obligation-level のみ 5 へ変わった。
                 ++warmupRetryCount;
                 const auto outcome = convo::classifyBuildError(warmupError);
                 const auto decision = convo::warmupRetryDecision(

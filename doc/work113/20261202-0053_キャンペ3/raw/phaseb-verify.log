@@ -1,0 +1,7 @@
+csv          : campaign3.csv
+rows         : 80
+campaign_id  : campaign3-20261202
+exe_sha      : adff800327e322b7
+fixtures_sha : device_settings.xml=a101915f8ae34a1b;learned_state.xml=af93fe777ff9ef59;noise_shaper_learn.xml=556068237729cb42
+per condition: {'E0': 20, 'E1': 20, 'E2': 20, 'E3': 20}
+provenance   : OK

@@ -1,0 +1,259 @@
+Detect changed files	Set up job	﻿2026-12-01T15:37:48.1576829Z Current runner version: '2.338.2'
+Detect changed files	Set up job	2026-12-01T15:37:48.1609624Z ##[group]Runner Image Provisioner
+Detect changed files	Set up job	2026-12-01T15:37:48.1610887Z Hosted Compute Agent
+Detect changed files	Set up job	2026-12-01T15:37:48.1611694Z Version: 20261111.635
+Detect changed files	Set up job	2026-12-01T15:37:48.1612542Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+Detect changed files	Set up job	2026-12-01T15:37:48.1613611Z Build Date: 2026-11-11T01:49:01Z
+Detect changed files	Set up job	2026-12-01T15:37:48.1614596Z Worker ID: {3aa0e1a3-6298-40e6-8601-2f792daac71e}
+Detect changed files	Set up job	2026-12-01T15:37:48.1615566Z Region: centralus
+Detect changed files	Set up job	2026-12-01T15:37:48.1616527Z Cloud: Azure
+Detect changed files	Set up job	2026-12-01T15:37:48.1617267Z ##[endgroup]
+Detect changed files	Set up job	2026-12-01T15:37:48.1619533Z ##[group]Operating System
+Detect changed files	Set up job	2026-12-01T15:37:48.1620499Z Ubuntu
+Detect changed files	Set up job	2026-12-01T15:37:48.1621204Z 26.04.1
+Detect changed files	Set up job	2026-12-01T15:37:48.1622091Z LTS
+Detect changed files	Set up job	2026-12-01T15:37:48.1622825Z ##[endgroup]
+Detect changed files	Set up job	2026-12-01T15:37:48.1623619Z ##[group]Runner Image
+Detect changed files	Set up job	2026-12-01T15:37:48.1624487Z Image: ubuntu-26.04
+Detect changed files	Set up job	2026-12-01T15:37:48.1625254Z Version: 20261122.9.1
+Detect changed files	Set up job	2026-12-01T15:37:48.1626871Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261122.9/images/ubuntu/Ubuntu2604-Readme.md
+Detect changed files	Set up job	2026-12-01T15:37:48.1629563Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261122.9
+Detect changed files	Set up job	2026-12-01T15:37:48.1631010Z ##[endgroup]
+Detect changed files	Set up job	2026-12-01T15:37:48.1632585Z ##[group]GITHUB_TOKEN Permissions
+Detect changed files	Set up job	2026-12-01T15:37:48.1634869Z Contents: read
+Detect changed files	Set up job	2026-12-01T15:37:48.1635701Z Metadata: read
+Detect changed files	Set up job	2026-12-01T15:37:48.1636619Z ##[endgroup]
+Detect changed files	Set up job	2026-12-01T15:37:48.1640002Z Secret source: Actions
+Detect changed files	Set up job	2026-12-01T15:37:48.1641325Z Cache mode: write
+Detect changed files	Set up job	2026-12-01T15:37:48.1642237Z Prepare workflow directory
+Detect changed files	Set up job	2026-12-01T15:37:48.2092031Z Prepare all required actions
+Detect changed files	Set up job	2026-12-01T15:37:48.2188794Z Getting action download info
+Detect changed files	Set up job	2026-12-01T15:37:48.5512257Z Download action repository 'actions/checkout@v5' (SHA:fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09)
+Detect changed files	Set up job	2026-12-01T15:37:48.7841992Z Complete job name: Detect changed files
+Detect changed files	Checkout	﻿2026-12-01T15:37:48.8615346Z ##[group]Run actions/checkout@v5
+Detect changed files	Checkout	2026-12-01T15:37:48.8616174Z with:
+Detect changed files	Checkout	2026-12-01T15:37:48.8616578Z   fetch-depth: 2
+Detect changed files	Checkout	2026-12-01T15:37:48.8617027Z   repository: lonewolf-jp/ConvoPeq
+Detect changed files	Checkout	2026-12-01T15:37:48.8620782Z   token: ***
+Detect changed files	Checkout	2026-12-01T15:37:48.8621206Z   ssh-strict: true
+Detect changed files	Checkout	2026-12-01T15:37:48.8621629Z   ssh-user: git
+Detect changed files	Checkout	2026-12-01T15:37:48.8622060Z   persist-credentials: true
+Detect changed files	Checkout	2026-12-01T15:37:48.8622539Z   clean: true
+Detect changed files	Checkout	2026-12-01T15:37:48.8622966Z   sparse-checkout-cone-mode: true
+Detect changed files	Checkout	2026-12-01T15:37:48.8623464Z   fetch-tags: false
+Detect changed files	Checkout	2026-12-01T15:37:48.8623891Z   show-progress: true
+Detect changed files	Checkout	2026-12-01T15:37:48.8624327Z   lfs: false
+Detect changed files	Checkout	2026-12-01T15:37:48.8624756Z   submodules: false
+Detect changed files	Checkout	2026-12-01T15:37:48.8625331Z   set-safe-directory: true
+Detect changed files	Checkout	2026-12-01T15:37:48.8625814Z   allow-unsafe-pr-checkout: false
+Detect changed files	Checkout	2026-12-01T15:37:48.8626514Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:37:49.1183945Z Syncing repository: lonewolf-jp/ConvoPeq
+Detect changed files	Checkout	2026-12-01T15:37:49.1186772Z ##[group]Getting Git version info
+Detect changed files	Checkout	2026-12-01T15:37:49.1188234Z Working directory is '/home/runner/work/ConvoPeq/ConvoPeq'
+Detect changed files	Checkout	2026-12-01T15:37:49.1190463Z [command]/usr/bin/git version
+Detect changed files	Checkout	2026-12-01T15:37:49.1196495Z git version 2.56.1
+Detect changed files	Checkout	2026-12-01T15:37:49.1219669Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:37:49.1235615Z Temporarily overriding HOME='/home/runner/work/_temp/29b800ad-26ff-4682-b93d-3595f8e0de21' before making global git config changes
+Detect changed files	Checkout	2026-12-01T15:37:49.1238393Z Adding repository directory to the temporary git global config as a safe directory
+Detect changed files	Checkout	2026-12-01T15:37:49.1240992Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/ConvoPeq/ConvoPeq
+Detect changed files	Checkout	2026-12-01T15:37:49.1294010Z Deleting the contents of '/home/runner/work/ConvoPeq/ConvoPeq'
+Detect changed files	Checkout	2026-12-01T15:37:49.1297615Z ##[group]Initializing the repository
+Detect changed files	Checkout	2026-12-01T15:37:49.1301711Z [command]/usr/bin/git init /home/runner/work/ConvoPeq/ConvoPeq
+Detect changed files	Checkout	2026-12-01T15:37:49.1710879Z hint: Using 'master' as the name for the initial branch. This default branch name
+Detect changed files	Checkout	2026-12-01T15:37:49.1713274Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+Detect changed files	Checkout	2026-12-01T15:37:49.1715540Z hint: to use in all of your new repositories, which will suppress this warning,
+Detect changed files	Checkout	2026-12-01T15:37:49.1718421Z hint: call:
+Detect changed files	Checkout	2026-12-01T15:37:49.1719440Z hint:
+Detect changed files	Checkout	2026-12-01T15:37:49.1720629Z hint: 	git config --global init.defaultBranch <name>
+Detect changed files	Checkout	2026-12-01T15:37:49.1722156Z hint:
+Detect changed files	Checkout	2026-12-01T15:37:49.1723530Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+Detect changed files	Checkout	2026-12-01T15:37:49.1725699Z hint: 'development'. The just-created branch can be renamed via this command:
+Detect changed files	Checkout	2026-12-01T15:37:49.1727739Z hint:
+Detect changed files	Checkout	2026-12-01T15:37:49.1728912Z hint: 	git branch -m <name>
+Detect changed files	Checkout	2026-12-01T15:37:49.1730060Z hint:
+Detect changed files	Checkout	2026-12-01T15:37:49.1731496Z hint: Disable this message with "git config set advice.defaultBranchName false"
+Detect changed files	Checkout	2026-12-01T15:37:49.1733908Z Initialized empty Git repository in /home/runner/work/ConvoPeq/ConvoPeq/.git/
+Detect changed files	Checkout	2026-12-01T15:37:49.1737624Z [command]/usr/bin/git remote add origin https://github.com/lonewolf-jp/ConvoPeq
+Detect changed files	Checkout	2026-12-01T15:37:49.2189912Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:37:49.2192680Z ##[group]Disabling automatic garbage collection
+Detect changed files	Checkout	2026-12-01T15:37:49.2195310Z [command]/usr/bin/git config --local gc.auto 0
+Detect changed files	Checkout	2026-12-01T15:37:49.2679178Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:37:49.2680698Z ##[group]Setting up auth
+Detect changed files	Checkout	2026-12-01T15:37:49.2685236Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+Detect changed files	Checkout	2026-12-01T15:37:49.2720357Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+Detect changed files	Checkout	2026-12-01T15:37:49.3090952Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+Detect changed files	Checkout	2026-12-01T15:37:49.3122250Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+Detect changed files	Checkout	2026-12-01T15:37:49.3386956Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+Detect changed files	Checkout	2026-12-01T15:37:49.3423951Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+Detect changed files	Checkout	2026-12-01T15:37:49.3679403Z [command]/usr/bin/git config --local http.https://github.com/.extraheader AUTHORIZATION: basic ***
+Detect changed files	Checkout	2026-12-01T15:37:49.3769633Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:37:49.3779039Z ##[group]Fetching the repository
+Detect changed files	Checkout	2026-12-01T15:37:49.3781888Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=2 origin +806e3e99328ac4df3fc3c6b68bcce922bcd19b9c:refs/remotes/pull/306/merge
+Detect changed files	Checkout	2026-12-01T15:37:53.6852840Z From https://github.com/lonewolf-jp/ConvoPeq
+Detect changed files	Checkout	2026-12-01T15:37:53.6854646Z  * [new ref]         806e3e99328ac4df3fc3c6b68bcce922bcd19b9c -> pull/306/merge
+Detect changed files	Checkout	2026-12-01T15:37:53.6857491Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:37:53.6858613Z ##[group]Determining the checkout info
+Detect changed files	Checkout	2026-12-01T15:37:53.6860824Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:37:53.6866797Z [command]/usr/bin/git sparse-checkout disable
+Detect changed files	Checkout	2026-12-01T15:37:53.6914333Z [command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+Detect changed files	Checkout	2026-12-01T15:37:53.6945354Z ##[group]Checking out the ref
+Detect changed files	Checkout	2026-12-01T15:37:53.6948649Z [command]/usr/bin/git checkout --progress --force refs/remotes/pull/306/merge
+Detect changed files	Checkout	2026-12-01T15:37:54.7090087Z Updating files:  71% (5286/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.7148625Z Updating files:  72% (5326/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.7218237Z Updating files:  73% (5400/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.7277047Z Updating files:  74% (5474/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.7336956Z Updating files:  75% (5547/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.7426615Z Updating files:  76% (5621/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.7524864Z Updating files:  77% (5695/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.7603225Z Updating files:  78% (5769/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.7670147Z Updating files:  79% (5843/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.7740994Z Updating files:  80% (5917/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.7812263Z Updating files:  81% (5991/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.7936023Z Updating files:  82% (6065/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.8013359Z Updating files:  83% (6139/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.8080107Z Updating files:  84% (6213/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.8169648Z Updating files:  85% (6287/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.8212944Z Updating files:  86% (6361/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.8287511Z Updating files:  87% (6435/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.8377004Z Updating files:  88% (6509/7396)
+Detect changed files	Checkout	2026-12-01T15:37:54.8443273Z Updating files:  89% (6583/7396)
+Detect changed files	Checkout	2026-12-01T15:37:55.0646101Z Updating files:  90% (6657/7396)
+Detect changed files	Checkout	2026-12-01T15:37:55.0702535Z Updating files:  91% (6731/7396)
+Detect changed files	Checkout	2026-12-01T15:37:55.0779277Z Updating files:  92% (6805/7396)
+Detect changed files	Checkout	2026-12-01T15:37:55.0844702Z Updating files:  93% (6879/7396)
+Detect changed files	Checkout	2026-12-01T15:37:55.0897371Z Updating files:  94% (6953/7396)
+Detect changed files	Checkout	2026-12-01T15:37:55.0982461Z Updating files:  95% (7027/7396)
+Detect changed files	Checkout	2026-12-01T15:37:55.1060204Z Updating files:  96% (7101/7396)
+Detect changed files	Checkout	2026-12-01T15:37:55.1153936Z Updating files:  97% (7175/7396)
+Detect changed files	Checkout	2026-12-01T15:37:55.1187415Z Updating files:  98% (7249/7396)
+Detect changed files	Checkout	2026-12-01T15:37:55.1226790Z Updating files:  99% (7323/7396)
+Detect changed files	Checkout	2026-12-01T15:37:55.1227078Z Updating files: 100% (7396/7396)
+Detect changed files	Checkout	2026-12-01T15:37:55.1227338Z Updating files: 100% (7396/7396), done.
+Detect changed files	Checkout	2026-12-01T15:37:55.1307409Z Note: switching to 'refs/remotes/pull/306/merge'.
+Detect changed files	Checkout	2026-12-01T15:37:55.1307774Z 
+Detect changed files	Checkout	2026-12-01T15:37:55.1308214Z You are in 'detached HEAD' state. You can look around, make experimental
+Detect changed files	Checkout	2026-12-01T15:37:55.1308648Z changes and commit them, and you can discard any commits you make in this
+Detect changed files	Checkout	2026-12-01T15:37:55.1309057Z state without impacting any branches by switching back to a branch.
+Detect changed files	Checkout	2026-12-01T15:37:55.1309302Z 
+Detect changed files	Checkout	2026-12-01T15:37:55.1309473Z If you want to create a new branch to retain commits you create, you may
+Detect changed files	Checkout	2026-12-01T15:37:55.1309869Z do so (now or later) by using -c with the switch command. Example:
+Detect changed files	Checkout	2026-12-01T15:37:55.1310088Z 
+Detect changed files	Checkout	2026-12-01T15:37:55.1310198Z   git switch -c <new-branch-name>
+Detect changed files	Checkout	2026-12-01T15:37:55.1310353Z 
+Detect changed files	Checkout	2026-12-01T15:37:55.1310459Z Or undo this operation with:
+Detect changed files	Checkout	2026-12-01T15:37:55.1310601Z 
+Detect changed files	Checkout	2026-12-01T15:37:55.1310885Z   git switch -
+Detect changed files	Checkout	2026-12-01T15:37:55.1311004Z 
+Detect changed files	Checkout	2026-12-01T15:37:55.1311211Z Turn off this advice by setting config variable advice.detachedHead to false
+Detect changed files	Checkout	2026-12-01T15:37:55.1311525Z 
+Detect changed files	Checkout	2026-12-01T15:37:55.1311861Z HEAD is now at 806e3e9 Merge 79a0a007161c84c399f4b7b98a162eb7794d6288 into 6feb87eff0b92ca259ef079189dc04384c3cf477
+Detect changed files	Checkout	2026-12-01T15:37:55.1387877Z ##[endgroup]
+Detect changed files	Checkout	2026-12-01T15:37:55.1445975Z [command]/usr/bin/git log -1 --format=%H
+Detect changed files	Checkout	2026-12-01T15:37:55.1469460Z 806e3e99328ac4df3fc3c6b68bcce922bcd19b9c
+Detect changed files	Classify the change	﻿2026-12-01T15:37:55.1746005Z ##[group]Run set -euo pipefail
+Detect changed files	Classify the change	2026-12-01T15:37:55.1746421Z ^[[36;1mset -euo pipefail^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1746658Z ^[[36;1m^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1746927Z ^[[36;1mscan() { echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; }^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1747248Z ^[[36;1m^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1747442Z ^[[36;1mevent="pull_request"^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1747706Z ^[[36;1mif [ "$event" = "pull_request" ]; then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1748324Z ^[[36;1m  if ! git fetch --no-tags --depth=1 origin "main"; then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1748638Z ^[[36;1m    scan^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1748846Z ^[[36;1m  fi^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1749082Z ^[[36;1m  range="origin/main..HEAD"^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1749340Z ^[[36;1melif [ "$event" = "push" ]; then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1749588Z ^[[36;1m  before=""^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1749798Z ^[[36;1m  case "$before" in^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1750075Z ^[[36;1m    ''|0000000000000000000000000000000000000000) scan ;;^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1750378Z ^[[36;1m  esac^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1750638Z ^[[36;1m  if ! git cat-file -e "$before^{commit}" 2>/dev/null; then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1751055Z ^[[36;1m    git fetch --no-tags --depth=1 origin "$before" || scan^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1751351Z ^[[36;1m  fi^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1751614Z ^[[36;1m  range="$before..806e3e99328ac4df3fc3c6b68bcce922bcd19b9c"^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1751922Z ^[[36;1melse^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1752125Z ^[[36;1m  # workflow_dispatch は常に検査する。^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1752373Z ^[[36;1m  scan^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1752562Z ^[[36;1mfi^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1752752Z ^[[36;1m^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1753014Z ^[[36;1m# -z は非 ASCII のパスを引用しない。tr で NUL 区切りを 1 行 1 パスに戻す。^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1753677Z ^[[36;1mif ! files=$(git -c core.quotepath=false diff --name-only -z "$range" | tr '\0' '\n'); then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1754080Z ^[[36;1m  scan^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1754275Z ^[[36;1mfi^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1754469Z ^[[36;1mif [ -z "$files" ]; then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1754731Z ^[[36;1m  echo "run=false" >> "$GITHUB_OUTPUT"^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1755317Z ^[[36;1melif printf '%s\n' "$files" | grep -qE '^(src/|\.github/scripts/check-audioengine-lint\.ps1$|\.github/workflows/audioengine-lint\.yml$)'; then^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1755873Z ^[[36;1m  echo "run=true" >> "$GITHUB_OUTPUT"^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1756132Z ^[[36;1melse^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1756339Z ^[[36;1m  echo "run=false" >> "$GITHUB_OUTPUT"^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1756594Z ^[[36;1mfi^[[0m
+Detect changed files	Classify the change	2026-12-01T15:37:55.1794598Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+Detect changed files	Classify the change	2026-12-01T15:37:55.1794928Z ##[endgroup]
+Detect changed files	Classify the change	2026-12-01T15:37:55.4992922Z From https://github.com/lonewolf-jp/ConvoPeq
+Detect changed files	Classify the change	2026-12-01T15:37:55.4993503Z  * branch            main       -> FETCH_HEAD
+Detect changed files	Classify the change	2026-12-01T15:37:55.4993816Z  * [new branch]      main       -> origin/main
+Detect changed files	Post Checkout	﻿2026-12-01T15:37:55.5290121Z Post job cleanup.
+Detect changed files	Post Checkout	2026-12-01T15:37:55.6035425Z [command]/usr/bin/git version
+Detect changed files	Post Checkout	2026-12-01T15:37:55.6071201Z git version 2.56.1
+Detect changed files	Post Checkout	2026-12-01T15:37:55.6101233Z Temporarily overriding HOME='/home/runner/work/_temp/649e96da-75ec-447a-a5c2-2ab34f4fe92a' before making global git config changes
+Detect changed files	Post Checkout	2026-12-01T15:37:55.6102053Z Adding repository directory to the temporary git global config as a safe directory
+Detect changed files	Post Checkout	2026-12-01T15:37:55.6105705Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/ConvoPeq/ConvoPeq
+Detect changed files	Post Checkout	2026-12-01T15:37:55.6219067Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+Detect changed files	Post Checkout	2026-12-01T15:37:55.6250024Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+Detect changed files	Post Checkout	2026-12-01T15:37:55.6519227Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+Detect changed files	Post Checkout	2026-12-01T15:37:55.6542812Z http.https://github.com/.extraheader
+Detect changed files	Post Checkout	2026-12-01T15:37:55.6554266Z [command]/usr/bin/git config --local --unset-all http.https://github.com/.extraheader
+Detect changed files	Post Checkout	2026-12-01T15:37:55.6590389Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+Detect changed files	Post Checkout	2026-12-01T15:37:55.6873634Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+Detect changed files	Post Checkout	2026-12-01T15:37:55.6908325Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+Detect changed files	Complete job	﻿2026-12-01T15:37:55.7323562Z Evaluate and set job outputs
+Detect changed files	Complete job	2026-12-01T15:37:55.7329407Z Set output 'run'
+Detect changed files	Complete job	2026-12-01T15:37:55.7331050Z Cleaning up orphan processes
+AudioEngine lint gate	Set up job	﻿2026-12-01T15:38:01.7133621Z Current runner version: '2.338.2'
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7151461Z ##[group]Runner Image Provisioner
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7152368Z Hosted Compute Agent
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7152736Z Version: 20261111.635
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7153119Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7153598Z Build Date: 2026-11-11T01:49:01Z
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7154040Z Worker ID: {1a9b1f05-738b-4f83-981c-3181069d036e}
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7154452Z Region: centralus
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7154833Z Cloud: Azure
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7155169Z ##[endgroup]
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7156016Z ##[group]Operating System
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7156436Z Ubuntu
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7156771Z 26.04.1
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7157131Z LTS
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7157451Z ##[endgroup]
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7157806Z ##[group]Runner Image
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7158226Z Image: ubuntu-26.04
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7158569Z Version: 20261122.9.1
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7159203Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261122.9/images/ubuntu/Ubuntu2604-Readme.md
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7160224Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261122.9
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7160835Z ##[endgroup]
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7161526Z ##[group]GITHUB_TOKEN Permissions
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7163276Z Contents: read
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7163638Z Metadata: read
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7164070Z ##[endgroup]
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7165566Z Secret source: Actions
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7166196Z Cache mode: write
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7166719Z Prepare workflow directory
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7390860Z Prepare all required actions
+AudioEngine lint gate	Set up job	2026-12-01T15:38:01.7474712Z Complete job name: AudioEngine lint gate
+AudioEngine lint gate	Decide	﻿2026-12-01T15:38:01.8271879Z ##[group]Run set -euo pipefail
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8272604Z ^[[36;1mset -euo pipefail^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8272918Z ^[[36;1mrun="false"^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8273471Z ^[[36;1mecho "changes.result=success changes.run=${run:-unknown} lint.result=skipped"^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8273948Z ^[[36;1m^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8274257Z ^[[36;1mif [ "$run" = "true" ] || [ "success" != "success" ]; then^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8274675Z ^[[36;1m  if [ "skipped" != "success" ]; then^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8275116Z ^[[36;1m    echo "::error::the change needed lint but it did not succeed (skipped)"^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8275549Z ^[[36;1m    exit 1^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8275805Z ^[[36;1m  fi^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8276056Z ^[[36;1m  echo "linted"^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8276334Z ^[[36;1melse^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8276667Z ^[[36;1m  echo "no lint-relevant change: lint skipped on purpose"^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8277050Z ^[[36;1mfi^[[0m
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8595038Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8595634Z ##[endgroup]
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8736643Z changes.result=success changes.run=false lint.result=skipped
+AudioEngine lint gate	Decide	2026-12-01T15:38:01.8737946Z no lint-relevant change: lint skipped on purpose
+AudioEngine lint gate	Complete job	﻿2026-12-01T15:38:01.8849921Z Cleaning up orphan processes

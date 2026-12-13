@@ -29,8 +29,8 @@ JUCE/
 .continue/
 .github/tmp/
 
-# Large data / generated
-doc/BIGDATA/
+# Documentation tree (design notes, work logs, vendor manuals, generated docs)
+doc/
 
 # Graphify output (don't re-index the output itself)
 graphify-out/

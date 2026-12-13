@@ -1,0 +1,16 @@
+[PASS] F1-measured-run exit=0 allMeasured=True copy=True consistency=0
+[PASS] F2-scenario-declared scenarioRun=True scenarioId=scenario-declared consistency=0
+[PASS] F3-generatedAtNs-not-invented exit=0 keptMissing=True measured=False reason=runtime_metadata_missing
+[PASS] F4-synthesized-placeholder exit=0 provenance=synthesized status=not_measured measured=False
+[PASS] F5-missing-without-synthesis exit=1
+[PASS] F6-foreign-run-id exit=1 runId=run-other (must not be reassigned)
+[PASS] F7-empty-manifest-runid exit=1
+[PASS] F8-manifest-runid-mismatch exit=1
+[PASS] F9-seed-generation-mode exit=1
+[PASS] F10-scenario-unmeasured finalize=0 consistency=1
+[PASS] F11-no-pass-verdict shutdown.verified=False latency.withinThreshold=False hb.status=not_measured
+[PASS] F12-unattributed-not-measured measured=False reason=provenance_unattributed
+[PASS] F13-not-measured-status measured=False reason=status_not_measured
+ALL CASES PASSED
+
+--- stderr ---

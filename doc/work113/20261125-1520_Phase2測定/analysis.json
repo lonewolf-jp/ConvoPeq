@@ -111,6 +111,11 @@
         "p95": 39710400,
         "max": 39710400
       }
+    },
+    "t0Source": {
+      "published": 68,
+      "rtRequest": 0,
+      "requestOnly": 65
     }
   },
   "B_app": {
@@ -343,6 +348,141 @@
         "p50": 0,
         "p95": 0,
         "max": 0
+      }
+    },
+    "publishWindowEnqueue": {
+      "windows": 121,
+      "maxEnqueuesPerWindow": 2,
+      "distribution": {
+        "0": 4,
+        "1": 91,
+        "2": 26
+      }
+    }
+  },
+  "B2": {
+    "run": {
+      "scenario": "B2_publish_harness_one_per_window",
+      "note": "公開駆動（追加測定・20 秒・publish 170ms / driver 5ms / producer 200ms）。producer 周期を publish 周期より長くし、1 publish 窓の entry を 1 件以下に保証した条件。",
+      "command": [
+        "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\publish_harness.exe",
+        "20000",
+        "170",
+        "5",
+        "200",
+        "retire_entries.jsonl"
+      ],
+      "cwd": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\phase2_B2",
+      "start": "2026-11-25T16:13:33",
+      "end": "2026-11-25T16:13:54",
+      "elapsed_s": 21.53,
+      "rc": 0,
+      "stdout": "harness: ms=20000 publishMs=170 driverMs=5 producerMs=200 enqueued=100 publishes=118 driverCalls=3400 freed=100 busy=0 dump=1\n",
+      "stderr": ""
+    },
+    "entries": 100,
+    "jsonlEntries": 100,
+    "publishes": 122,
+    "samples": 3404,
+    "ticks": 0,
+    "claimBusy": 0,
+    "claimBusyReclaim": 0,
+    "claimBusyPeek": 0,
+    "safeWithoutPublish": 0,
+    "safeAtDestroyOnly": 0,
+    "lagCount": 98,
+    "lag": {
+      "p50": 3111200,
+      "p95": 6192200,
+      "max": 7142100
+    },
+    "drops": {
+      "entries": 0,
+      "ticks": 0,
+      "publishes": 0,
+      "samples": 0
+    },
+    "tickSplitAvailable": false,
+    "sampleRingCapacity": 262144,
+    "t0Source": {
+      "published": 100,
+      "rtRequest": 0,
+      "requestOnly": 0
+    },
+    "scanThread": {
+      "0": 100
+    },
+    "entriesWithPublishWait": 98,
+    "entriesWithReaderWait": 0,
+    "publishDomains": {
+      "EQ": 122
+    },
+    "publishSource": {
+      "0": 122
+    },
+    "headIdAtPublishUnknown": true,
+    "EQ": {
+      "count": 100,
+      "queueCount": 100,
+      "over50": 74,
+      "over100": 45,
+      "queueLatency": {
+        "p50": 94046000,
+        "p95": 165156700,
+        "p99": 174665800,
+        "max": 174728600
+      },
+      "ebrWait": {
+        "p50": 87218900,
+        "p95": 159508000,
+        "p99": 168382200,
+        "max": 171492000
+      },
+      "publishWait": {
+        "p50": 87218900,
+        "p95": 159508000,
+        "max": 171492000
+      },
+      "readerWait": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0
+      }
+    },
+    "ISR": {
+      "count": 0,
+      "queueCount": 0,
+      "over50": 0,
+      "over100": 0,
+      "queueLatency": {
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0
+      },
+      "ebrWait": {
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0
+      },
+      "publishWait": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0
+      },
+      "readerWait": {
+        "p50": 0,
+        "p95": 0,
+        "max": 0
+      }
+    },
+    "publishWindowEnqueue": {
+      "windows": 121,
+      "maxEnqueuesPerWindow": 1,
+      "distribution": {
+        "0": 21,
+        "1": 100
       }
     }
   }

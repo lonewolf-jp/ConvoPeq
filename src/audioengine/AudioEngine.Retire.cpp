@@ -42,7 +42,9 @@ void AudioEngine::tryReclaimResources() noexcept
     const bool deferredEmpty = (deferredDestroyResidentAtomic() == 0);
     // F-2 (2026-10-25): deferred quarantine-slot destruction must also reach the tick.
     const bool quarantineEmpty = (dspHandleRuntime_.deferredQuarantineDestroyCount() == 0);
-    if (routerEmpty && deferredEmpty && quarantineEmpty)
+    // ★ P0-7 残存課題 (C-C): deferred rollback destruction must also reach the tick.
+    const bool rollbackEmpty = (dspHandleRuntime_.deferredRollbackCount() == 0);
+    if (routerEmpty && deferredEmpty && quarantineEmpty && rollbackEmpty)
         return;
 
     convo::fetchAddAtomic(rtAuxMutable_.runtimeReclaimCount, static_cast<std::uint64_t>(1), std::memory_order_acq_rel);
@@ -53,6 +55,8 @@ void AudioEngine::tryReclaimResources() noexcept
     (void)retryDeferredDestroys();
     // F-2: pin が外れた quarantine slot を破棄する（所有者はスロット）。
     (void)dspHandleRuntime_.retryDeferredQuarantineDestroy();
+    // ★ P0-7 残存課題 (C-C): pin 残留で延期された rollback も同じ tick で再試行する。
+    (void)dspHandleRuntime_.retryDeferredRollbackDestroy();
 }
 
 void AudioEngine::drainDeferredRetireQueues(bool allowDuringShutdown) noexcept
@@ -73,6 +77,7 @@ void AudioEngine::drainDeferredRetireQueues(bool allowDuringShutdown) noexcept
         && m_retireRouter->residentCountAtomic() == 0
         && deferredDestroyResidentAtomic() == 0
         && dspHandleRuntime_.deferredQuarantineDestroyCount() == 0
+        && dspHandleRuntime_.deferredRollbackCount() == 0
         && pendingReclaimHandleCount() == 0)
         return;
 
@@ -91,6 +96,11 @@ void AudioEngine::drainDeferredRetireQueues(bool allowDuringShutdown) noexcept
     (void)retryDeferredDestroys();
     // F-2 (2026-10-25): pin が外れた quarantine slot を破棄する（所有者はスロット）。
     (void)dspHandleRuntime_.retryDeferredQuarantineDestroy();
+    // ★ C-C: pin 残留で延期された rollback も再試行する。
+    //   世代一致・state==Constructing・pin==0 の 3 条件を retry 側が検査するため、
+    //   通常運用中でも安全に呼べる（shutdown では producer join 後）。
+    if (allowDuringShutdown)
+        (void)dspHandleRuntime_.retryDeferredRollbackDestroy();
 
     // ★ work88 (Phase 3): 保留中 reclaim の再試行。
     //   requestReclaim が RT Reader の古い epoch 参照により遅延した handle を、

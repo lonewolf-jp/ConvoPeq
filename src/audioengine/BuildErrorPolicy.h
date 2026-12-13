@@ -90,10 +90,12 @@ static_assert(sizeof(kBuildErrorNames) / sizeof(const char*)
 //
 //   ★ ドメイン分離（ND-07 §3 — 絶対遵守）:
 //     kMaxWarmupConsecutiveRetries = 3 は Site 3 専用。
-//     Recovery 系（Site 1/2）は obligation-level K=4
-//     （kMaxObligationConsecutiveFailures、ISRRuntimePublicationCoordinator.h:401）と
+//     Recovery 系（Site 1/2）は obligation-level K=5
+//     （kMaxObligationConsecutiveFailures、ISRRuntimePublicationCoordinator.h）と
 //     Builder-local spin guard 4（AudioEngine.RebuildDispatch.cpp）で管理され、**別ドメイン**。
-//     意図的に別値（3 vs 4）にすることで grep/telemetry 読解時の混同を検出可能にする。
+//     意図的に別値（3 / 5 / 4）にすることで grep/telemetry 読解時の混同を検出可能にする。
+//     ★ 段階10 J1=A: obligation-level K は 4 から 5 へ変わった。Builder-local の 4 は
+//       変わらない（別カウンタ・別責務）。
 inline constexpr std::uint32_t kMaxWarmupConsecutiveRetries = 3;
 
 // ★ dash2 H.11.27.6（第十八者 #7）: backoff 値は tuning parameter（invariant にしない）。

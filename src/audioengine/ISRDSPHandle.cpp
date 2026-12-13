@@ -87,6 +87,12 @@ DSPHandle DSPHandleRuntime::create(void* dspInstance)
     // ★ F1' (2026-10-25): 受付を開いた状態（closed=0, count=0）で公開する。
     //   Constructing の時点で破棄が来ても closePinsForDestroy が閉じられる。
     convo::publishAtomic(reg.pinState, uint64_t{0}, std::memory_order_release);
+    // ★ C-C: 再利用する slot に旧世代の deferred marker が残っていたら破棄する。
+    //   この slot は Reclaimed を経て free list に入っているため、旧世代の
+    //   rollback 責務は既に消滅している（残すと新世代の mark を CAS が拒否する）。
+    //   freeListMutex_ 保持中で、新世代の handle はまだ誰も持たない = 競合しない。
+    convo::publishAtomic(deferredRollbackGeneration_[slot], std::uint64_t{0},
+                         std::memory_order_release);
     return DSPHandle{ slot, gen };
 }
 
@@ -114,6 +120,22 @@ DSPHandlePin DSPHandleRuntime::tryPin(DSPHandle handle) noexcept
                                          std::memory_order_acquire))
             break;
         // observed は失敗時に最新値へ更新される
+    }
+
+    // ★ P0-7 残存課題 (C-A): generation 確認と pinState CAS は別操作である。
+    //   generation 確認後に slot が再利用され、旧 handle の CAS が新世代の
+    //   pinState に成功する interleaving があり得る。
+    //     T1: gen==G を確認
+    //     T2: reclaim が slot を Reclaimed にし free list へ返す
+    //     T3: create が同じ slot を gen=G+1 で割り当てる
+    //     T4: T1 の CAS が新世代の pinState に成功（古い handle が新 DSP を pin）
+    //   CAS 成功後に generation を再確認し、変わっていれば pin を返して失敗する。
+    //   reclaim 側は「pin 受付を閉じる → pin 数 0 を待つ」ので、この再確認で
+    //   「旧世代の pin が新世代のカウンタを増やしたまま残る」経路を閉じる。
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+    {
+        releasePinSlot(handle.slot);
+        return {};   // CAS と再確認の間に世代が変わった
     }
 
     void* instance = convo::consumeAtomic(reg.instance, std::memory_order_acquire);
@@ -327,6 +349,11 @@ void DSPHandleRuntime::reclaim(DSPHandle handle)
     if (pinnedCount(handle.slot) != 0)
         return;   // 所有権はスロットに残す（destroy 経路が pin 消滅後に処理する）
 
+    // ★ P0-6 (C-B): DestroyPending は「他の終端処理が所有している」状態であり、
+    //   この関数は触ってはいけない。触ると同じ slot を 2 回 free list へ push する。
+    if (convo::consumeAtomic(reg.state, std::memory_order_acquire) == DSPState::DestroyPending)
+        return;
+
     // ★ F2' (2026-10-25): 状態を先に無効化し、その後に instance を消す。
     //   逆順（instance=nullptr → state=Reclaimed）だと、resolve() が state を読んだ直後に
     //   古い state（Active/Retired）を見たまま instance を読む窓が広がる。state を先に
@@ -334,9 +361,10 @@ void DSPHandleRuntime::reclaim(DSPHandle handle)
     convo::publishAtomic(reg.state, DSPState::DestroyPending, std::memory_order_release);
     convo::publishAtomic(reg.instance, nullptr, std::memory_order_release);
     convo::publishAtomic(reg.state, DSPState::Reclaimed, std::memory_order_release);
+    // ★ C-C-3: この世代を終端したので deferred marker も世代一致で解除する。
+    clearRollbackDeferred(handle.slot, handle.generation);
     // ★ FUTURE-5 (work88): Reclaimed 済み slot をフリーリストへ戻す（O(1) 再利用）
-    if (handle.slot != 0 && freeSize_ < MAX_DSP_SLOTS)
-        freeSlots_[freeSize_++] = handle.slot;
+    pushFreeSlotLocked(handle.slot);
 }
 
 // ★ F2' (2026-10-25): DSPCore のメモリ解放より前に呼ばれる。
@@ -388,15 +416,18 @@ bool DSPHandleRuntime::invalidateForDestroy(void* dspInstance, int timeoutMs) no
             auto& reg = registry_[targets[k].slot];
             if (convo::consumeAtomic(reg.instance, std::memory_order_acquire) != dspInstance)
                 continue;
-            if (convo::consumeAtomic(reg.state, std::memory_order_acquire) == DSPState::Reclaimed)
+            // ★ P0-6 (C-B): Reclaimed と DestroyPending は「他者が終端済み / 終端中」。
+            //   DestroyPending を除外しないと、destroyQuarantineSlot と 2 重に push する。
+            const auto state = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+            if (state == DSPState::Reclaimed || state == DSPState::DestroyPending)
                 continue;
 
             convo::publishAtomic(reg.state, DSPState::DestroyPending, std::memory_order_release);
             convo::publishAtomic(reg.instance, nullptr, std::memory_order_release);
             convo::publishAtomic(reg.state, DSPState::Reclaimed, std::memory_order_release);
+            clearRollbackDeferred(targets[k].slot, targets[k].generation);
 
-            if (targets[k].slot != 0 && freeSize_ < MAX_DSP_SLOTS)
-                freeSlots_[freeSize_++] = targets[k].slot;
+            pushFreeSlotLocked(targets[k].slot);
         }
     }
     return true;
@@ -425,15 +456,17 @@ bool DSPHandleRuntime::invalidateForDestroyBySlot(uint32_t slot, uint64_t genera
     auto& reg = registry_[slot];
     if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != generation)
         return true;
-    if (convo::consumeAtomic(reg.state, std::memory_order_acquire) == DSPState::Reclaimed)
+    // ★ P0-6 (C-B): DestroyPending は他者が終端中。Reclaimed と同じく何もしない。
+    const auto state = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+    if (state == DSPState::Reclaimed || state == DSPState::DestroyPending)
         return true;
 
     convo::publishAtomic(reg.state, DSPState::DestroyPending, std::memory_order_release);
     convo::publishAtomic(reg.instance, nullptr, std::memory_order_release);
     convo::publishAtomic(reg.state, DSPState::Reclaimed, std::memory_order_release);
+    clearRollbackDeferred(slot, generation);
 
-    if (slot != 0 && freeSize_ < MAX_DSP_SLOTS)
-        freeSlots_[freeSize_++] = slot;
+    pushFreeSlotLocked(slot);
     return true;
 }
 
@@ -475,18 +508,73 @@ bool DSPHandleRuntime::rollbackRegistration(DSPHandle handle) noexcept
 {
     if (handle.isNull() || handle.slot >= MAX_DSP_SLOTS) return false;
     auto& reg = registry_[handle.slot];
-    DSPState expected = DSPState::Constructing;
-    // state のみ CAS（instance は不変）。create() が上書きするため不要。
-    const bool ok = convo::compareExchangeAtomic(reg.state, expected, DSPState::Reclaimed,
-                                                 std::memory_order_acq_rel,
-                                                 std::memory_order_acquire);
-    // ★ FUTURE-5 (work88): ロールバック成功（Reclaimed 化）時は slot をフリーリストへ戻す
-    if (ok) {
-        convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
-        if (handle.slot != 0 && freeSize_ < MAX_DSP_SLOTS)
-            freeSlots_[freeSize_++] = handle.slot;
+
+    // ★ P0-7 残存課題 (C-C): rollback を他の終端処理と同じ所有権契約に統一する。
+    //   旧実装は Constructing→Reclaimed の CAS 後に free list へ push していただけで、
+    //   (a) generation 一致、(b) pin 受付の閉鎖、(c) 既存 pin の drain、
+    //   (d) instance の null 化、(e) slot 再利用との排他 が無かった。
+    //   そのため rollback 中に tryPin が成立し、解放後も pin が残る／
+    //   世代の違う pin がカウンタを共有する経路があった。
+
+    // 1) generation 一致確認（stale handle の rollback は何もしない）。
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+        return false;
+
+    // 2) 受付を閉じる（以後の tryPin は必ず失敗する）。
+    (void) closePinsForDestroy(handle.slot, handle.generation);
+
+    // 3) 既存 pin の drain。RT で待たない — rollback は NonRT だが、
+    //    RT スレッドが pin を保持したままなら即時終端せず deferred に回す。
+    //    ここでは短いタイムアウトで観測し、残っていれば所有権をスロットに残す。
+    if (pinnedCount(handle.slot) != 0)
+    {
+        // 受付は閉じたまま。slot は Constructing のまま保持し、deferred マークを付ける。
+        //   retryDeferredRollbackDestroy が pin 消滅後に終端する。
+        //   ★ C-C: marker には **この世代** を記録する。retry は世代一致時だけ作用する。
+        //
+        // ★ C-C-6: pin 確認と mark の間は freeListMutex_ を保持していない。その間に
+        //   pin が解放され、別経路が slot を終端して同じ slot が G+1 で再利用されると、
+        //   ここで書く G の marker は「既に終端済みの世代」の residue になる。
+        //   retry 側の世代比較（C-C-2）が G+1 への誤作用を防ぎ、C-C-6 の解除が residue を
+        //   掃除する。テスト用観測点はその interleaving を決定論的に作るために置く。
+        if (rollbackDeferredMarkObserver_ != nullptr)
+            rollbackDeferredMarkObserver_(handle.slot, handle.generation,
+                                          rollbackDeferredMarkObserverContext_);
+        markRollbackDeferred(handle.slot, handle.generation);
+        return false;
     }
-    return ok;
+
+    // 4) mutex 取得 → 5) generation/state の再確認 → 6) instance null →
+    //    7) Reclaimed → 8) free list push。
+    {
+        convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
+
+        if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+            return false;   // mutex 待ちの間に slot が再利用された
+
+        // Constructing のままであること（他者が Active/Retired へ進めていたら rollback しない）。
+        if (convo::consumeAtomic(reg.state, std::memory_order_acquire) != DSPState::Constructing)
+            return false;
+
+        // pin が残っていないことを mutex 内で再確認する（閉鎖後なので増えないが、
+        // close 前に成立した pin が drain 後に解放された可能性を観測する）。
+        if (pinnedCount(handle.slot) != 0)
+        {
+            // ★ C-C-6: ここは freeListMutex_ 保持中である。slot の再利用（create）は
+            //   同じ mutex を必要とするため、この mark と再利用は競合しない
+            //   （観測点を置かないのはそのため。置いても deadlock の危険だけが増す）。
+            markRollbackDeferred(handle.slot, handle.generation);
+            return false;
+        }
+
+        convo::publishAtomic(reg.instance, nullptr, std::memory_order_release);
+        convo::publishAtomic(reg.state, DSPState::Reclaimed, std::memory_order_release);
+        pushFreeSlotLocked(handle.slot);
+    }
+
+    // 終端できたので deferred マークを外す（同じ世代のときだけ）。
+    clearRollbackDeferred(handle.slot, handle.generation);
+    return true;
 }
 
 // ★ A-1.3: Slot 直接 quarantine — generation 一致を要求しない
@@ -581,16 +669,32 @@ bool DSPHandleRuntime::destroyQuarantineSlot(
     }
     assert(expected == DSPState::Quarantined);   // CAS 成功時の不変条件
 
-    // Phase 2: clear instance
-    convo::publishAtomic(registry_[slot].instance, nullptr, std::memory_order_release);
-    convo::publishAtomic(registry_[slot].state, DSPState::Reclaimed,
-                         std::memory_order_release);
-    // work88: return the reclaimed quarantine slot to the free list (prevents slot leaks).
-    //   Double push cannot happen: state==Quarantined was verified above and reclaim()
-    //   carries the same state guard.
-    convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
-    if (slot != 0 && freeSize_ < MAX_DSP_SLOTS)
-        freeSlots_[freeSize_++] = slot;
+    // ★ P0-6 (C-B): Phase 2（instance=null → Reclaimed → free list push）を
+    //   freeListMutex の保護下で一体化する。旧実装は instance/state を mutex の外で
+    //   書いていたため、DestroyPending の間に invalidateForDestroy の step 3 が割り込み、
+    //   両方が free list へ push する競合が成立した。
+    //   DestroyPending を「終端処理中の所有権」として扱い、遷移と push を同じ
+    //   臨界区間で行うことで、push は「Reclaimed へ遷移させた唯一の所有者」だけになる。
+    {
+        convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
+        // 状態がまだ自分が置いた DestroyPending のままであることを確認する。
+        // （他者が先に終端していれば Reclaimed になっている。）
+        if (convo::consumeAtomic(registry_[slot].state, std::memory_order_acquire)
+            != DSPState::DestroyPending)
+        {
+            clearQuarantineDeferred(slot);
+            return false;
+        }
+        convo::publishAtomic(registry_[slot].instance, nullptr, std::memory_order_release);
+        convo::publishAtomic(registry_[slot].state, DSPState::Reclaimed,
+                             std::memory_order_release);
+        // ★ C-C-3: この slot を終端したので、rollback deferred marker も
+        //   **現在の世代と一致するときだけ** 解除する。mutex 保持中は
+        //   create できないため generation は安定している。
+        clearRollbackDeferred(
+            slot, convo::consumeAtomic(registry_[slot].generation, std::memory_order_acquire));
+        pushFreeSlotLocked(slot);
+    }
 
     // ★ A3-a: 回収できたので deferred マークを外す。
     clearQuarantineDeferred(slot);
@@ -655,6 +759,139 @@ void DSPHandleRuntime::markQuarantineDeferred(std::uint32_t slot) noexcept
                          std::memory_order_acq_rel);
 }
 
+// ★ P0-7 残存課題 (C-C) / generation 競合是正:
+//   marker は slot ごとに「deferred 対象 generation」を 1 ワードで保持する。
+//
+//   mark:  0（未設定）からの CAS だけを成功させる。同じ slot に既に別世代の
+//          deferred がある場合は上書きしない（古い世代の終端責務を消さない）。
+//   clear: 期待 generation と一致するときだけ 0 に戻す CAS。古い retry が
+//          新世代の marker を消すことは構造的に起きない。
+//   is/generation: acquire load。marker と generation の対応は単一ワード読みで
+//          原子的に観測できる（別 atomic の generation を読み直す必要がない）。
+void DSPHandleRuntime::markRollbackDeferred(std::uint32_t slot, std::uint64_t generation) noexcept
+{
+    if (slot >= MAX_DSP_SLOTS || generation == 0)
+        return;
+    uint64_t expected = 0;
+    (void)convo::compareExchangeAtomic(deferredRollbackGeneration_[slot],
+                                       expected, generation,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire);
+}
+
+void DSPHandleRuntime::clearRollbackDeferred(std::uint32_t slot, std::uint64_t generation) noexcept
+{
+    if (slot >= MAX_DSP_SLOTS || generation == 0)
+        return;
+    uint64_t expected = generation;
+    (void)convo::compareExchangeAtomic(deferredRollbackGeneration_[slot],
+                                       expected, std::uint64_t{0},
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire);
+}
+
+bool DSPHandleRuntime::isRollbackDeferred(std::uint32_t slot) const noexcept
+{
+    if (slot >= MAX_DSP_SLOTS)
+        return false;
+    return convo::consumeAtomic(deferredRollbackGeneration_[slot],
+                                std::memory_order_acquire) != 0;
+}
+
+std::uint64_t DSPHandleRuntime::deferredRollbackGenerationOf(std::uint32_t slot) const noexcept
+{
+    if (slot >= MAX_DSP_SLOTS)
+        return 0;
+    return convo::consumeAtomic(deferredRollbackGeneration_[slot],
+                                std::memory_order_acquire);
+}
+
+std::size_t DSPHandleRuntime::retryDeferredRollbackDestroy() noexcept
+{
+    std::size_t destroyed = 0;
+    for (uint32_t slot = 1; slot < MAX_DSP_SLOTS; ++slot)
+    {
+        // ★ C-C-1/C-C-4: marker の世代を 1 回だけ取得し、以後 registry から
+        //   generation を読み直さない。retry の対象は常にこの値の世代である。
+        //   （旧実装は marker 確認後に registry を読んだため、その間に slot が
+        //     再利用されると新世代を rollback し得た。）
+        const uint64_t deferredGeneration =
+            convo::consumeAtomic(deferredRollbackGeneration_[slot],
+                                 std::memory_order_acquire);
+        if (deferredGeneration == 0)
+            continue;
+
+        // ★ テスト用観測点（NonRT・既定 nullptr）。marker 取得直後、registry を
+        //   読む前に 1 回だけ通知する。ここで別スレッドが slot を再利用しても、
+        //   以降の判定は deferredGeneration だけで行う。
+        if (deferredRollbackRetryObserver_ != nullptr)
+            deferredRollbackRetryObserver_(slot, deferredGeneration,
+                                           deferredRollbackRetryObserverContext_);
+
+        // ★ C-C-2: 現在の slot が別世代なら、この retry は新しい世代へ **作用しない**。
+        const uint64_t currentGeneration =
+            convo::consumeAtomic(registry_[slot].generation, std::memory_order_acquire);
+        if (currentGeneration != deferredGeneration)
+        {
+            // ★ C-C-6 (2026-12-04): 作用しない場合でも、**自分の世代** の marker は
+            //   解除する。rollbackRegistration が pin 残留を確認してから mark する
+            //   直前でプリエンプトされ、その間に slot が終端・再利用されると、古い
+            //   世代の marker が residue として残り得る（世代比較は G+1 への誤作用を
+            //   防ぐが、marker 自体は消さないため）。
+            //   clearRollbackDeferred は世代一致 CAS なので、marker が既に G+1 へ
+            //   置き換わっていれば解除に失敗し、新世代の marker は保護される。
+            clearRollbackDeferred(slot, deferredGeneration);
+            continue;
+        }
+
+        const auto state = convo::consumeAtomic(registry_[slot].state,
+                                                std::memory_order_acquire);
+        if (state != DSPState::Constructing)
+        {
+            // 他者が Active へ進めた / 既に終端済み。rollback 責務は消滅する。
+            //   ★ C-C-3: 解除は世代一致時のみ（clearRollbackDeferred が CAS で保証）。
+            clearRollbackDeferred(slot, deferredGeneration);
+            continue;
+        }
+
+        if (pinnedCount(slot) != 0)
+            continue;   // ★ C-C-5: pin 残留のまま保持
+
+        // ★ C-C-1: 取得済みの世代だけで rollback する（registry を読み直さない）。
+        //   rollbackRegistration は入口で generation 一致・state==Constructing を
+        //   再確認するため、この間に他者が進めていれば false を返すだけで何も壊さない。
+        if (rollbackRegistration(DSPHandle{ slot, deferredGeneration }))
+            ++destroyed;
+    }
+    return destroyed;
+}
+
+std::uint32_t DSPHandleRuntime::deferredRollbackCount() const noexcept
+{
+    std::uint32_t count = 0;
+    for (std::uint32_t slot = 0; slot < MAX_DSP_SLOTS; ++slot)
+    {
+        if (convo::consumeAtomic(deferredRollbackGeneration_[slot],
+                                 std::memory_order_acquire) != 0)
+            ++count;
+    }
+    return count;
+}
+
+void DSPHandleRuntime::setDeferredRollbackRetryObserverForTest (
+    DeferredRollbackRetryObserver observer, void* context) noexcept
+{
+    deferredRollbackRetryObserver_ = observer;
+    deferredRollbackRetryObserverContext_ = context;
+}
+
+void DSPHandleRuntime::setRollbackDeferredMarkObserverForTest (
+    RollbackDeferredMarkObserver observer, void* context) noexcept
+{
+    rollbackDeferredMarkObserver_ = observer;
+    rollbackDeferredMarkObserverContext_ = context;
+}
+
 void DSPHandleRuntime::clearQuarantineDeferred(std::uint32_t slot) noexcept
 {
     if (slot >= MAX_DSP_SLOTS)
@@ -689,6 +926,38 @@ std::uint32_t DSPHandleRuntime::deferredCount() const noexcept
     }
     return count;
 }
+
+#if defined(CONVOPEQ_UNIT_TESTS)
+// ★ F2 決定論化 (2026-12-07): Free List の直接観測。
+//   読み取り専用。push/pop の順序・内容には一切影響しない。
+//   freeListMutex_ を保持して観測するのは、create/reclaim と同時に走査して
+//   途中状態（freeSize_ だけ進んで要素が未初期化）を読まないため。
+bool DSPHandleRuntime::hasFreeSlotForTest(std::uint32_t slot) const noexcept
+{
+    return freeSlotMultiplicityForTest(slot) != 0;
+}
+
+std::size_t DSPHandleRuntime::freeSlotCountForTest() const noexcept
+{
+    convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
+    return static_cast<std::size_t>(freeSize_);
+}
+
+std::size_t DSPHandleRuntime::freeSlotMultiplicityForTest(std::uint32_t slot) const noexcept
+{
+    if (slot == 0 || slot >= MAX_DSP_SLOTS)
+        return 0;
+
+    convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
+    std::size_t occurrences = 0;
+    for (std::uint32_t i = 0; i < freeSize_; ++i)
+    {
+        if (freeSlots_[i] == slot)
+            ++occurrences;
+    }
+    return occurrences;
+}
+#endif
 
 DSPHandle DSPHandleRuntime::getActiveRuntimeDSPHandle() const noexcept
 {

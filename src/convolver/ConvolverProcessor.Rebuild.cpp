@@ -23,21 +23,25 @@ void ConvolverProcessor::postCoalescedChangeNotification()
     if (convo::exchangeAtomic(changeNotificationPending, true, std::memory_order_acq_rel)) // acq_rel: acquire で先行状態観測; release で pending=true 公開
         return;
 
-    auto weakThis = juce::WeakReference<ConvolverProcessor>(this);
-    const auto dispatchNotification = [weakThis]()
+    // ★ C-09 (2026-12-04): WeakReference ではなく owner lease。
+    //   callback は owner の shared state を値で保持し、withOwner() の中でだけ owner を触る。
+    auto lease = ownerLease_;
+    const auto dispatchNotification = [lease]()
     {
-        if (auto* self = weakThis.get())
+        lease->withOwner([](ConvolverProcessor& self)
         {
-            convo::publishAtomic(self->changeNotificationPending, false, std::memory_order_release); // release: pending=false 公開; 次回 exchangeAtomic acquire と HB
-            self->sendChangeMessage();
-        }
+            convo::publishAtomic(self.changeNotificationPending, false, std::memory_order_release); // release: pending=false 公開; 次回 exchangeAtomic acquire と HB
+            self.sendChangeMessage();
+        });
     };
 
     const bool queued = juce::MessageManager::callAsync(dispatchNotification);
     if (!queued)
     {
-        if (auto* self = weakThis.get())
-            convo::publishAtomic(self->changeNotificationPending, false, std::memory_order_release); // release: pending=false 公開（callAsync失敗時）
+        lease->withOwner([](ConvolverProcessor& self)
+        {
+            convo::publishAtomic(self.changeNotificationPending, false, std::memory_order_release); // release: pending=false 公開（callAsync失敗時）
+        });
     }
 }
 

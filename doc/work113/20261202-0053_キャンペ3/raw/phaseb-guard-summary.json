@@ -1,0 +1,17 @@
+{
+ "started": "2026-12-02 22:52:33",
+ "finished": "2026-12-02 22:56:40",
+ "pid": 60176,
+ "mutex": "Local\\ConvoPeq.PhaseB.Campaign3.Run",
+ "campaign_dir": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3",
+ "command": "C:\\Python315\\python.exe campaign3.py --settings settings.json --run",
+ "child_pid": 28136,
+ "child_rc": 0,
+ "elapsed_seconds": 246.3,
+ "exe_samples": 199,
+ "max_exe_count": 1,
+ "cmdline_checks": 67,
+ "violations": [],
+ "other_runs": [],
+ "output_log": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\raw\\phaseb-guard-stdout.log"
+}

@@ -1,0 +1,75 @@
+{
+ "recorded_at": "2026-12-02 (post-correction)",
+ "head": "32afcf84310a655c16706fbbd8878d9714eab60a",
+ "branch": "impl/p0-20261129",
+ "upstream": "27f838cfc530ec3af212949ca8141193dd77e69d",
+ "ahead": "55",
+ "behind": "0",
+ "purpose": "R8 report correction: rc claim, ahead time-point, B-14..B-17 scope, M-4 scope, risk classification",
+ "corrections_applied": [
+  "wall_s=180.001 expected rc: 3 -> 1",
+  "ahead 26 labelled as 6444e5b4 time point; 983e01c5 = 28",
+  "JSON strictness: scope limited to verify_provenance.py",
+  "M-4: measured scope stated as header-only",
+  "B-14..B-17: search record, separate B-numbering noted",
+  "residual risks classified into A/B/C/D",
+  "Phase A approved by owner: B-14..B-17 = the 13 enumerated items"
+ ],
+ "implementation_changed": false,
+ "files": {
+  "r8-reaudit-response.md": {
+   "size": 39503,
+   "sha256": "2380f317b4a357dd2c7576071e218798889e65021022e25531c16536aaec94c1"
+  },
+  "environment.json": {
+   "size": 12255,
+   "sha256": "72dd4ee24018735d78f2a8fad578c9db70e2e48f6c9954c89e89d8a48974cc54"
+  },
+  "campaign3.py": {
+   "size": 59905,
+   "sha256": "c270f065838b6435a04680315573bf74a5684d27bb9d632fd60107944095b8e5"
+  },
+  "verify_provenance.py": {
+   "size": 17653,
+   "sha256": "893f130ce1714e96c5778bc4da5835d6fc34d8a0eef4b2deb47fea5e3dcdc6b0"
+  },
+  "judge_campaign3.py": {
+   "size": 18167,
+   "sha256": "ec179ce366f9523564823239d261fe91f5f13ee665d2a36df43b7e50e308b8b3"
+  },
+  "win_job.py": {
+   "size": 50752,
+   "sha256": "250874e60f9e0bcd620ecd8b8516497ff92ddf4d333f26adeed8d42ea1de9df9"
+  },
+  "instrument_c3.py": {
+   "size": 16359,
+   "sha256": "eabeb2e6aba34b4ed0c893e338b4e8e054bc2eb7d385ac3bec48c88521cc924e"
+  },
+  "r8-test-run-20261202.txt": {
+   "size": 1767,
+   "sha256": "15be10ad699c73fcc29a1d3cc32de669a905fce534b4110523ac8ea38515b062"
+  }
+ },
+ "previous_snapshot": {
+  "path": "phase-a-state-after-r9.json",
+  "report_sha256_at_that_time": "89a77b3e56b3b298489746e68d3745bd2697e00b93f950db0e48168a67598569",
+  "note": "that snapshot is left unchanged; it records the state at 6444e5b4 time"
+ },
+ "report_sha256": "2380f317b4a357dd2c7576071e218798889e65021022e25531c16536aaec94c1",
+ "verification": {
+  "suites": 7,
+  "cases": 488,
+  "failures": 0,
+  "elapsed_seconds": 81.3,
+  "test_logs_verified": 18,
+  "test_logs_mismatch": 0,
+  "test_logs_missing": 0,
+  "runs": 2,
+  "seconds": [
+   81.3,
+   62.7
+  ]
+ },
+ "environment_sha256": "72dd4ee24018735d78f2a8fad578c9db70e2e48f6c9954c89e89d8a48974cc54",
+ "phase_a": "approved 2026-12-02 by owner (13 enumerated items = full set)"
+}

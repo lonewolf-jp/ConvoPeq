@@ -1,0 +1,45 @@
+# command: C:\Python315\python.exe test_success_path.py
+# cwd: C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3
+# started: 2026-12-02 14:36:49
+# elapsed: 0.7 s
+# exit code: 0
+# ---- output ----
+campaign 3: exe=C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-success-sandbox\realrun\fake_measure.bat
+            out=C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-success-sandbox\realrun\real.csv
+r01 p1 E0 S2=    0.3  init=   0.1 restore=  0.0 final=  0.1  0.073s
+r01 p2 E1 S2=    0.3  init=   0.1 restore=  0.0 final=  0.1  0.073s
+r01 p3 E2 S2=    0.3  init=   0.1 restore=  0.0 final=  0.1  0.075s
+r01 p4 E3 S2=    0.3  init=   0.1 restore=  0.0 final=  0.1  0.071s
+
+CSV validated and finalised: C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3\test-success-sandbox\realrun\real.csv (4 rows)
+==============================================================================
+PASS  80 rows are written                                  80 rows
+PASS  4 conditions x 20 rows                               {'E0': 20, 'E1': 20, 'E2': 20, 'E3': 20}
+PASS  the Latin-square order is preserved                  
+PASS  every numeric column re-reads as a number            []
+PASS  a 0.1 ms span keeps its value                        [0.1]
+PASS  formatting keeps three decimals below 0.05           0.012
+PASS  formatting keeps one decimal at 0.05 and above       0.1 / 16.0
+PASS  a true zero stays a zero                             0.0
+PASS  S2_close is written as 0.0                           
+PASS  S2_channel is written as 0.0                         
+PASS  the CPU spans may be zero                            
+PASS  validate_csv accepts the finished CSV                rows=80
+PASS  the judge produces PASS                              rc=0
+PASS  the verdict is PASS                                  VERDICT: PASS
+PASS  the S2 E2 median gate is PASS                        
+PASS  the cross-campaign median gate is PASS               
+PASS  provenance exe_sha passes                            
+PASS  provenance fixtures_sha passes                       
+PASS  the per-row fixture check passes                     
+PASS  rejects one row short                                CSV has 79 data rows, expected 80
+PASS  rejects S2 of zero                                   CSV row 2 has S2='0.0'; a missing mark is not a timing
+PASS  rejects non-numeric S3                               CSV row 2 has a non-numeric S3 ('abc')
+PASS  rejects empty exe_sha                                CSV row 2 has an empty exe_sha
+PASS  do_run completes on the real code path               rc=0
+PASS  do_run publishes the CSV                             
+PASS  do_run wrote 4 rows for rounds=1                     4 rows
+PASS  do_run rows carry a positive wall time               
+PASS  do_run output passes validate_csv                    rows=4
+==============================================================================
+28 case(s), 0 failure(s)

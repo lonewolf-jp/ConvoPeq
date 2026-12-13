@@ -132,6 +132,12 @@ void AudioEngine::initialize()
     timerPeriodMs_ = 100;
     startCoordinatorLoop();  // ★ FUTURE-9: Dedicated Coordinator Worker starts ISR cadence
 
+    // ★ C09S-7 段階10 (設計 §3.7): Healthy Snapshot worker を起動する。
+    //   startCoordinatorLoop() の後で起動する理由は、worker が publishHealthySnapshot を
+    //   呼ぶ時点で CoordinatorLoop が既に動いている必要があるためである。
+    //   起動に失敗しても engine の初期化は続ける（Running を公開しないだけ）。
+    startHealthySnapshotPipeline();
+
     // ★ [work64] ThreadAffinityManager 初期化（動的計算）
     {
         ThreadAffinityMasks affinityMasks{};

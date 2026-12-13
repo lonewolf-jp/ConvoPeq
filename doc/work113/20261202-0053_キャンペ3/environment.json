@@ -1,0 +1,326 @@
+{
+ "recorded_at": "2026-12-02 14:37:01",
+ "campaign_id": "campaign3-20261202",
+ "os": {
+  "platform": "Windows-11-10.0.26300-SP0",
+  "version": "10.0.26300",
+  "machine": "AMD64",
+  "processor": "Intel64 Family 6 Model 167 Stepping 1, GenuineIntel",
+  "cpu_count": 16
+ },
+ "python": {
+  "version": "3.15.2 (tags/v3.15.2:5e58eaa, Oct 25 2026, 17:27:03) [MSC v.1951 64 bit (AMD64)]",
+  "executable": "C:\\Python315\\python.exe"
+ },
+ "binary": {
+  "path": "C:\\Users\\user\\AppData\\Local\\Temp\\c3-build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+  "size": 48205824,
+  "sha256": "adff800327e322b712ba54f7bfea6de073467d3e4a436bbee0211a6292c4f3f0"
+ },
+ "fixtures": {
+  "device_settings.xml": {
+   "path": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\m24run\\fixtures\\device_settings.xml",
+   "size": 11712,
+   "sha256": "a101915f8ae34a1b793e7d1bdee3ba4ae1d980717cb8c4ddc6947011aa2ed90e",
+   "sha16_expected": "a101915f8ae34a1b"
+  },
+  "learned_state.xml": {
+   "path": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\m24run\\fixtures\\learned_state.xml",
+   "size": 850,
+   "sha256": "af93fe777ff9ef599a16239c3e1184536286a9efb683e0bbb5bd71b2e54a782a",
+   "sha16_expected": "af93fe777ff9ef59"
+  },
+  "noise_shaper_learn.xml": {
+   "path": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\m24run\\fixtures\\noise_shaper_learn.xml",
+   "size": 278394,
+   "sha256": "556068237729cb42b660e34cfab7aa47623b47ce09cf981e2b51b6d71bc38ff2",
+   "sha16_expected": "556068237729cb42"
+  }
+ },
+ "git": {
+  "repo": "C:\\VSC_Project\\integ\\ConvoPeq",
+  "commit": "6444e5b49bb365fe02ffda434a421eb751fa7d55",
+  "branch": "impl/p0-20261129",
+  "worktree_dirty": true,
+  "campaign_files_dirty": [
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/phase-a-state-before-r9.json\"",
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/r9-reproduction-before.json\""
+  ],
+  "generated_artifacts": [
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test-abnormal-sandbox/\"",
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test-csv-sandbox/\"",
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test-logs/\"",
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test-process-sandbox/\"",
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test-sandbox/\"",
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test-success-sandbox/\"",
+   "?? \"doc/work113/20261202-0053_\\343\\202\\255\\343\\203\\243\\343\\203\\263\\343\\203\\2323/test-verify-sandbox/\""
+  ],
+  "test_logs_committed": false
+ },
+ "judging": {
+  "script": "judge_campaign3.py",
+  "fallback_allowed": false,
+  "reference_csv": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261122-1944_236ゲート改定\\campaign236_c2.csv",
+  "expectations_passed": [
+   "exe_sha",
+   "fixtures_sha",
+   "run_id",
+   "rows"
+  ]
+ },
+ "instrumentation": {
+  "script": "instrument_c3.py",
+  "anchor_source": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261122-1652_236原因分析\\instrument.py",
+  "anchor_source_sha256": "5aa2f8846a9740ef824cbca6b28754fda5849c8c99586a2d149fb18fc4b99b03",
+  "anchor_source_bytes": 18723,
+  "generated_header": "src/M236Trace.h",
+  "writer_model": "per-slot compare_exchange reservation and a release ready flag; safe for concurrent Non-RT writers",
+  "rt_marks": "none (D-02)"
+ },
+ "scripts": {
+  "campaign3.py": {
+   "sha256": "c270f065838b6435a04680315573bf74a5684d27bb9d632fd60107944095b8e5",
+   "bytes": 59905
+  },
+  "win_job.py": {
+   "sha256": "250874e60f9e0bcd620ecd8b8516497ff92ddf4d333f26adeed8d42ea1de9df9",
+   "bytes": 50752
+  },
+  "judge_campaign3.py": {
+   "sha256": "ec179ce366f9523564823239d261fe91f5f13ee665d2a36df43b7e50e308b8b3",
+   "bytes": 18167
+  },
+  "verify_provenance.py": {
+   "sha256": "893f130ce1714e96c5778bc4da5835d6fc34d8a0eef4b2deb47fea5e3dcdc6b0",
+   "bytes": 17653
+  },
+  "instrument_c3.py": {
+   "sha256": "eabeb2e6aba34b4ed0c893e338b4e8e054bc2eb7d385ac3bec48c88521cc924e",
+   "bytes": 16359
+  },
+  "build_instrumented.bat": {
+   "sha256": "ca209cd282ebffbb9c6ca3809383c795beadc9dc7c0d703100533d3d0025ea44",
+   "bytes": 955
+  },
+  "settings.json": {
+   "sha256": "02078ff6c59594af8be1792fd312df0e1501383169ef8747ca26f6e95f5c56e6",
+   "bytes": 1062
+  },
+  "record_environment.py": {
+   "sha256": "18b5861391a6e347b57540c9929a03e53d7e5adf28d591c9b7a46d4f4f0f2629",
+   "bytes": 9225
+  }
+ },
+ "tests": {
+  "test_campaign3.py": {
+   "sha256": "0a5995c6a51f4cf6641cfd21cf77e1c7192353b3770e40db3dd4a3857f4cf2b1",
+   "bytes": 59620
+  },
+  "test_csv_and_judge.py": {
+   "sha256": "b2f95f8c609296c7f6cf0f9f62099895229e2a6e2bf687c0190883437d09468c",
+   "bytes": 19655
+  },
+  "test_verify_provenance.py": {
+   "sha256": "bb6f2d7920472c66de17de741016c6a98732d0649e77ce14a88303ba0b6b4771",
+   "bytes": 23813
+  },
+  "test_process_failures.py": {
+   "sha256": "928f5b6f9cd5069d85f0c800ff15e31c0ebc56eb47335511d6f6370a4970213b",
+   "bytes": 15997
+  },
+  "test_job_object.py": {
+   "sha256": "64f47a049c4a14ea8e0f6748f98b94ea1db3e0fa1c82fc117a09c89866f7f699",
+   "bytes": 53165
+  },
+  "test_success_path.py": {
+   "sha256": "c5aa347b4b202e20135ece23ec56454688e1f10f5f6a4e0a0b37968f92064f7c",
+   "bytes": 15399
+  },
+  "test_abnormal_exit.py": {
+   "sha256": "663fd57e304cdb682146d12b9401d1028cb589bb9b66594b7eafe865215d8b39",
+   "bytes": 13208
+  }
+ },
+ "test_logs": {
+  "summary.json": {
+   "sha256": "d42d7a2f6f1d205328f3865e9d328f130c3c94751d3707b7f5356cfc8f63e905",
+   "bytes": 2675
+  },
+  "test_abnormal_exit.log": {
+   "sha256": "f5f41eee52ec5a946409fd2f141bf475a31fd83de867f9463e7a4cd4e7ac4a8a",
+   "bytes": 1964
+  },
+  "test_campaign3.log": {
+   "sha256": "70d43de723aa6fa0809046ca7bace06692199e040efea00ccc37676ac2da5982",
+   "bytes": 12470
+  },
+  "test_csv_and_judge.log": {
+   "sha256": "fde0c166447011c500d232d85747a5a6b10cddae2da761d9864de57f7403b5ef",
+   "bytes": 5283
+  },
+  "test_job_object.log": {
+   "sha256": "6226ffbcaba068747229b3ee405321cdd613cd472e1be3ed4aa3df5c3018135e",
+   "bytes": 11313
+  },
+  "test_process_failures.log": {
+   "sha256": "1741c02e09719a583b3493d0f550907fdc6e85a306233d858cae09051263937e",
+   "bytes": 2406
+  },
+  "test_success_path.log": {
+   "sha256": "036db2106b09f28886e2322a8de50bd1960a6204fc6da86e40732940ea9286ad",
+   "bytes": 3020
+  },
+  "test_verify_provenance.log": {
+   "sha256": "dfb6b33159d9074e15077f22938ed94401d773aea4f5ef4f2615e1b56b64bf4b",
+   "bytes": 10481
+  },
+  "round-r7-72561b80/summary.json": {
+   "sha256": "e8a009b6b95996916df2b9ce1c55090b88ff04622102fddfcf3c4c98b7768dfd",
+   "bytes": 2678
+  },
+  "round-r7-72561b80/test_abnormal_exit.log": {
+   "sha256": "a328d0d288dde4e8ff46210d58dd03d51590c4862b171c412c580b2b8d1bb8a6",
+   "bytes": 1964
+  },
+  "round-r7-72561b80/test_campaign3.log": {
+   "sha256": "05ef0ffdf3fdecb94d44125be24a91a8c37f35999a78328988ca6a476f35093f",
+   "bytes": 12221
+  },
+  "round-r7-72561b80/test_csv_and_judge.log": {
+   "sha256": "ca9710bd366dade2f6d1428a845babf8d228be3c1c885381da87d1c67f3999af",
+   "bytes": 5066
+  },
+  "round-r7-72561b80/test_job_object.log": {
+   "sha256": "2d09342df21485248642550616a25fe144ecda5ca4d5f64275d37119cb11dda5",
+   "bytes": 11311
+  },
+  "round-r7-72561b80/test_process_failures.log": {
+   "sha256": "3dd7153c074fbcd3c21e65c05bed7ba2a298e233eba82e291940b1154ce63e6c",
+   "bytes": 2406
+  },
+  "round-r7-72561b80/test_success_path.log": {
+   "sha256": "57ac53117db6031a89c932c2c8cce1544a14b81ac21e92e25f02c0563aaf330b",
+   "bytes": 3018
+  },
+  "round-r7-72561b80/test_verify_provenance.log": {
+   "sha256": "7b6b5ef1f1d921db5b11cb153dc5695b5355b088cbd949d158a2df46395097f3",
+   "bytes": 8351
+  },
+  "smoke/e2-cli.log": {
+   "sha256": "f2ff17514bc33580e48077b7c50c96d1128bde43aaa86ba6b5f4f06930d2e1e0",
+   "bytes": 7121
+  },
+  "smoke/e2-trace.txt": {
+   "sha256": "2af8deb8473b83bef72eec32b76879f4479f14b8a8f974fbf3f8156de02a009f",
+   "bytes": 1504
+  }
+ },
+ "environment_variables": {
+  "CONVOPEQ_APPDATA_DIR": "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\appdata",
+  "CONVOPEQ_M236_TRACE": "<per-run trace file>"
+ },
+ "measurement": {
+  "rounds": 20,
+  "measurements": 80,
+  "exit_ms": 1000,
+  "timeout_seconds": 120,
+  "conditions": [
+   "E0",
+   "E1",
+   "E2",
+   "E3"
+  ]
+ },
+ "command": [
+  "C:\\Users\\user\\AppData\\Local\\Temp\\c3-build\\ConvoPeq_artefacts\\Release\\ConvoPeq.exe",
+  "--cli-run",
+  "--cli-exit-ms",
+  "1000",
+  "--cli-log-file",
+  "C:\\VSC_Project\\integ\\ConvoPeq\\doc\\work113\\20261202-0053_キャンペ3\\raw\\campaign3_cli.log"
+ ],
+ "self_hashing": "environment.json is excluded from scripts{}; its own sha256 is recorded in phase-a-report.md",
+ "corrections": {
+  "recorded_at": "2026-12-02",
+  "round": "R8 report correction (post-R9)",
+  "implementation_changed": false,
+  "tests_changed": false,
+  "items": [
+   {
+    "what": "wall_s=180.001 expected exit code",
+    "was": 3,
+    "now": 1,
+    "evidence": "verify_provenance.py L416 SystemExit(0 if not problems else 1); test-logs/test_verify_provenance.log records verify_rc=1"
+   },
+   {
+    "what": "ahead count",
+    "was": "26 stated without time point",
+    "now": "26 at 6444e5b4; 28 at 983e01c5; 55 at 32afcf84",
+    "evidence": "git rev-list --left-right --count gh/impl/p0-20261129...<commit>"
+   },
+   {
+    "what": "JSON strictness scope",
+    "was": "read as applying to all JSON input",
+    "now": "verify_provenance.py only; campaign3.load_settings() uses plain json.load and rejects NaN via type checks",
+    "evidence": "campaign3.py L183; measured with injected NaN/Infinity"
+   },
+   {
+    "what": "M-4 measurement scope",
+    "was": "numbers could read as product-wide concurrency",
+    "now": "M236Trace.h header-only microbenchmark; 39 marks x 7005 ns = 0.27 ms",
+    "evidence": "test-logs/test_campaign3.log; test-logs/smoke/e2-trace.txt (39 marks, 570.853 ms S2 span)"
+   },
+   {
+    "what": "B-14..B-17 original text",
+    "was": "not obtained",
+    "now": "searched repo, history, issue #252 comments, temp files, session index; absent. Separate B-numbering schemes documented.",
+    "evidence": "git grep; gh issue view 252 --comments; %TEMP% glob; ctx_search"
+   },
+   {
+    "what": "residual risks",
+    "was": "flat table of 6",
+    "now": "classified A (blocking) / B (owner acceptance) / C (before Phase B) / D (follow-up)",
+    "evidence": "r8-reaudit-response.md section 9.7"
+   },
+   {
+    "what": "Phase A status",
+    "was": "not approved (classification A: B-14..B-17 original text missing)",
+    "now": "approved by the owner on 2026-12-02; the 13 enumerated B-14..B-17 items are treated as the full set",
+    "evidence": "owner statement recorded in r8-reaudit-response.md section 9.4 and 9.2b; the original text was not found and the search record stays",
+    "note": "the approval rests on the owner's determination, not on a recovered document"
+   }
+  ],
+  "verification_this_round": {
+   "suites": 7,
+   "cases": 488,
+   "failures": 0,
+   "elapsed_seconds": 81.3,
+   "test_logs_checked": 18,
+   "test_logs_mismatch": 0,
+   "test_logs_missing": 0,
+   "hardlink_fallback": "exclusive but non-atomic; 0-byte destination visible during copy (measured)",
+   "s2_span_ms": 570.853,
+   "marks_in_s2": 39,
+   "runs": 2,
+   "run1_seconds": 81.3,
+   "run2_seconds": 62.7,
+   "rerun_log": {
+    "path": "r8-test-run-20261202.txt",
+    "bytes": 1767,
+    "sha256": "15be10ad699c73fcc29a1d3cc32de669a905fce534b4110523ac8ea38515b062"
+   }
+  },
+  "artifacts": {
+   "report": "r8-reaudit-response.md",
+   "report_sha256": "2380f317b4a357dd2c7576071e218798889e65021022e25531c16536aaec94c1",
+   "state_snapshot": "phase-a-state-after-correction.json",
+   "rerun_log": {
+    "path": "r8-test-run-20261202.txt",
+    "bytes": 1767,
+    "sha256": "15be10ad699c73fcc29a1d3cc32de669a905fce534b4110523ac8ea38515b062"
+   }
+  },
+  "note_ignore": "*.log is in .gitignore line 38, which is why the suite logs were never committed; this rerun log uses .txt so it can be tracked"
+ },
+ "phase_a_status": "approved (2026-12-02, owner)"
+}

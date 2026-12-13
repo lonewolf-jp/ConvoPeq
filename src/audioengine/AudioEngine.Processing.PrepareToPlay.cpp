@@ -17,7 +17,9 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
 {
     ASSERT_NON_RT_THREAD();
     // P0-A0: LifecycleIsolationRuntime integration
-    auto lifecycleToken = lifecycleRuntime_.enterPrepare(samplesPerBlockExpected, static_cast<int>(sampleRate));
+    // ★ C-13 3.1: 引数は (sampleRate, blockSize) の順。旧コードは逆順で渡しており、
+    //   duplicate-prepare collapse の SR/BS 一致判定が常に外れていた。
+    auto lifecycleToken = lifecycleRuntime_.enterPrepare(static_cast<int>(sampleRate), samplesPerBlockExpected);
 
     // ★ D169-2-4 (RC-D169-2-1/3/5): duplicate-prepare collapse = no-op。
     //   enterPrepare() が expectedPhase == Prepared の token を返すのは collapse 経路のみ
@@ -30,7 +32,7 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
     //   leavePrepare に到達しない（RC-D169-2-3・leavePrepare の phase==Preparing 前提は無変更）。
     //   D169-2-1: 本分岐が無いと同一 SR/BS の device restart（JUCE 冪等 re-prepare）で
     //   leavePrepare の前提違反 → std::abort() に至る。
-    if (lifecycleToken.expectedPhase == convo::isr::LifecyclePhase::Prepared)
+    if (lifecycleToken.collapsed)
     {
         diagLog("[DIAG] prepareToPlay: duplicate-prepare collapsed (same SR/BS, already Prepared)");
         return;
@@ -73,6 +75,9 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
             || previousState == EngineLifecycleState::Preparing)
         {
             diagLog("[DIAG] prepareToPlay: blocked by lifecycle state=" + juce::String(static_cast<int>(previousState)));
+            // ★ C-13 3.3 A: リソース未変更の早期 return。LifecyclePhase を開始前へ戻し、
+            //   EngineLifecycleState と一致させる（Preparing 残留で次回 prepare が abort しない）。
+            (void) lifecycleRuntime_.abortPrepare(lifecycleToken, true);
             return;
         }
 
@@ -160,6 +165,11 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
     //   World 由来ポインタ（currentForPublish / fadingForPublish）をこのスコープの外へ持ち出さない。
     //   後続の判定は、同じ World から得た値のコピー（hadCurrentRuntime）だけを使う。
     bool hadCurrentRuntime = false;
+    // ★ WORK113 (D167 freeze): idle mirror の basis は World 由来 pointer の解決より前に取る。
+    //   pointer 解決 → basis 取得の順だと、その間に commit が成立した場合「古い pointer +
+    //   新しい basis」の world が作られ、executor の basis ガードを通過してしまう。
+    //   basis を先に取れば、その間の commit は basis 不一致として棄却される（安全側）。
+    const auto idleBasisSequence = getLastCommittedPublicationSequence();
     {
         const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message,
                                                       mtPrepareTagId_ };
@@ -182,10 +192,14 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
                                                                          policy,
                                                                          fadeTimeSec,
                                                                          transitionActive);
+                // ★ WORK113 (D167 freeze): pointer 解決前の basis を明示的に焼き込む。
+                worldOwner->publication.previousSequenceId = idleBasisSequence;
                 // ★ B4: idle publish (#2) — oldHandle は null 固定（old DSP retire 意図なし）
                 const auto pubResult1 = commitRuntimePublication(std::move(worldOwner),
                                          RegistrationContext::needsRegistration(currentForPublish),
-                                         convo::isr::DSPHandle::null());
+                                         convo::isr::DSPHandle::null(),
+                                         0,
+                                         /*idleMirror=*/true);
                 juce::ignoreUnused(pubResult1);
             }
         }
@@ -234,6 +248,9 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
         // malloc失敗時は安全フェイル
         if (!latencyBufOldL || !latencyBufOldR || !latencyBufNewL || !latencyBufNewR) {
             rollbackPrepareFailure();
+            // ★ C-13 3.3 B: buffer を解放済み。EngineLifecycleState は Unprepared。
+            //   LifecyclePhase も資源状態に整合させる（Prepared へは戻さない）。
+            (void) lifecycleRuntime_.abortPrepare(lifecycleToken, false);
             return;
         }
     }
@@ -294,6 +311,8 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
         catch (...)
         {
             rollbackPrepareFailure();
+            // ★ C-13 3.3 B: rollback 後は資源が無い。LifecyclePhase を資源状態へ整合させる。
+            (void) lifecycleRuntime_.abortPrepare(lifecycleToken, false);
             return;
         }
 
@@ -315,6 +334,9 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
                                                                      0.0,
                                                                      false);
             // ★ B4: idle publish (#3) — oldHandle は null 固定
+            //   ★ WORK113 (D167 freeze): 本 publish は新規 placeholder の所有権を運ぶため
+            //   idleMirror ガードの対象外（commit 拒否時は CallerDestroy の履行が別途必要）。
+            //   対象は既存 current の再掲のみ（#2/#6）。
             const auto pubResult2 = commitRuntimePublication(std::move(worldOwner),
                                      RegistrationContext::needsRegistration(placeholderRaw),
                                      convo::isr::DSPHandle::null());

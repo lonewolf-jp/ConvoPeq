@@ -507,15 +507,48 @@ void AudioEngine::setNoiseShaperType(NoiseShaperType type)
         }
         else
         {
+            // ★ PR #310 P1 (2026-12-11): 旧 learner を破棄する前に Healthy Snapshot
+            //   pipeline を停止し、in-flight callback の完了を待つ。
+            //   Worker の publishHealthySnapshot() は noiseShaperLearner の生ポインタを
+            //   pipeline->withOwner() の内側で使う。detach() は inFlight_ == 0 まで
+            //   待つため、shutdown の戻り後は旧 learner を参照する callback は無い。
+            //   停止・差し替え・再起動は Message Thread 上で直列化される
+            //   （releaseResources() / ~AudioEngine も同じスレッド）。
+            const auto pipelineStateBefore =
+                convo::consumeAtomic(snapshotPipelineState_, std::memory_order_acquire);
+
             if (noiseShaperLearner)
             {
                 juce::Logger::writeToLog("[AudioEngine] setNoiseShaperType(Adaptive): calling learner->stopLearning()");
                 noiseShaperLearner->stopLearning();
             }
 
+            const SnapshotPipelineState pipelineShutdownState =
+                shutdownHealthySnapshotPipeline();
+
             noiseShaperLearner = std::make_unique<NoiseShaperLearner>(*this, audioCaptureQueue);
             noiseShaperLearner->setLearningMode(convo::consumeAtomic(pendingLearningMode, std::memory_order_acquire));
             resetLearningControlState();
+
+            // ★ 再起動条件: 「元々 Running だった」「停止が完了した（Stopped または
+            //   DetachedRunning）」「Engine が停止処理中でない」の 3 つ。
+            //   - NotStarted / Stopped を差し替え契機で Running にしない。
+            //   - DetachedRunning は「slot 閉鎖・pipeline 非公開・detach 完了・
+            //     worker の exit 未確認」である。detach が戻っているため旧 learner を
+            //     参照する callback は無く、古い worker は detach 済み pipeline の
+            //     withOwner() が false になるため engine に触れない。状態機械も
+            //     startHealthySnapshotPipeline() で Running/Stopping 以外からの起動を
+            //     許している（prepareToPlay と同じ経路）。したがって再起動してよい。
+            const bool shutdownCompleted =
+                pipelineShutdownState == SnapshotPipelineState::Stopped
+                || pipelineShutdownState == SnapshotPipelineState::DetachedRunning;
+
+            if (pipelineStateBefore == SnapshotPipelineState::Running
+                && shutdownCompleted
+                && ! isShutdownInProgress())
+            {
+                startHealthySnapshotPipeline();
+            }
         }
 
         juce::String typeName = "Psychoacoustic";

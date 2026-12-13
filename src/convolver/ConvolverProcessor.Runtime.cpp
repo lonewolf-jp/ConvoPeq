@@ -109,6 +109,12 @@ void ConvolverProcessor::refreshLatency()
         ~GlobalGuard() { cp.exitGlobalReader(3); }
     } guard(*this);
 
+    // ★ P0-7 残存課題: enqueue 失敗でレーンに残った snapshot を再試行する。
+    //   IR 未確定の早期 return でも実行したいので、その判定より前に置く。
+    //   updateLatencyCache は内容一致で早期 return するため、そこだけに置くと
+    //   内容が変わらない間ずっと再試行されない。
+    flushRetainedLatencySnapshots();
+
     // IR未確定中（位相最適化/再構築中）は中間レイテンシ反映を完全停止する。
     if (!convo::consumeAtomic(irFinalized, std::memory_order_acquire)) // acquire: LoadPipeline 側 irFinalized publishAtomic release と HB
         return;

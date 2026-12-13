@@ -105,6 +105,7 @@
         {
             "pathRegex": "^\\.github/isr-ai-governance-policy\\.json$",
             "lineRegex": "forbiddenExecutionSemantics|urgent|critical|alwaysRun|highPriority|realtimeCritical|lowPriorityReplaceable",
+            "tokenRegex": "^(urgent|critical|alwaysRun|highPriority|realtimeCritical|lowPriorityReplaceable)$",
             "owner": "audio-runtime",
             "issue": "BRIDGE-ISR-AI-GOV-001",
             "rationale": "Policy definition literals for forbidden semantics must not self-trigger CI-ADMISSION-002",
@@ -113,6 +114,7 @@
         {
             "pathRegex": "^src/audioengine/AudioEngine\\.Threading\\.cpp$",
             "lineRegex": "\\bcritical\\b",
+            "tokenRegex": "^critical$",
             "owner": "audio-runtime",
             "issue": "BRIDGE-ISR-AI-GOV-001",
             "rationale": "Retire pressure local severity variable name; not an execution semantic authority token",
@@ -121,6 +123,7 @@
         {
             "pathRegex": "^src/audioengine/AudioEngine\\.Retire\\.cpp$",
             "lineRegex": "\\bcritical\\b",
+            "tokenRegex": "^critical$",
             "owner": "audio-runtime",
             "issue": "BRIDGE-ISR-AI-GOV-001",
             "rationale": "Retire pressure local severity variable name; not an execution semantic authority token",
@@ -129,9 +132,73 @@
         {
             "pathRegex": "^src/tests/(PriorityIntegrationTests|RetireGraceSemanticsTests)\\.cpp$",
             "lineRegex": "\\bcritical\\b",
+            "tokenRegex": "^critical$",
             "owner": "audio-runtime",
             "issue": "BRIDGE-ISR-AI-GOV-001",
             "rationale": "Test-local variable name / diagnostic string; not an execution semantic authority token",
+            "expiry": "2027-12-31"
+        },
+        {
+            "pathRegex": "^src/NoiseShaperLearner\\.h$",
+            "lineRegex": "\\bcritical\\s+(section|code)\\b",
+            "tokenRegex": "^critical$",
+            "owner": "audio-runtime",
+            "issue": "BRIDGE-ISR-AI-GOV-001",
+            "rationale": "C++ critical section / test diagnostic text; not an execution-semantic authority token",
+            "expiry": "2027-12-31"
+        },
+        {
+            "pathRegex": "^src/core/LatencyDisplayNotifier\\.h$",
+            "lineRegex": "\\bcritical\\s+(section|code)\\b",
+            "tokenRegex": "^critical$",
+            "owner": "audio-runtime",
+            "issue": "BRIDGE-ISR-AI-GOV-001",
+            "rationale": "C++ critical section / test diagnostic text; not an execution-semantic authority token",
+            "expiry": "2027-12-31"
+        },
+        {
+            "pathRegex": "^src/tests/C09S7ProducerContractTests\\.cpp$",
+            "lineRegex": "\\bcritical\\s+(section|code)\\b",
+            "tokenRegex": "^critical$",
+            "owner": "audio-runtime",
+            "issue": "BRIDGE-ISR-AI-GOV-001",
+            "rationale": "C++ critical section / test diagnostic text; not an execution-semantic authority token",
+            "expiry": "2027-12-31"
+        },
+        {
+            "pathRegex": "^src/tests/C09S7StructuralTests\\.cpp$",
+            "lineRegex": "\\bcritical\\s+(section|code)\\b",
+            "tokenRegex": "^critical$",
+            "owner": "audio-runtime",
+            "issue": "BRIDGE-ISR-AI-GOV-001",
+            "rationale": "C++ critical section / test diagnostic text; not an execution-semantic authority token",
+            "expiry": "2027-12-31"
+        },
+        {
+            "pathRegex": "^src/tests/DrainContractTests\\.cpp$",
+            "lineRegex": "\\bcritical\\s+(section|code)\\b",
+            "tokenRegex": "^critical$",
+            "owner": "audio-runtime",
+            "issue": "BRIDGE-ISR-AI-GOV-001",
+            "rationale": "C++ critical section / test diagnostic text; not an execution-semantic authority token",
+            "expiry": "2027-12-31"
+        },
+        {
+            "pathRegex": "^src/tests/OverflowRateIntegrationTests\\.cpp$",
+            "lineRegex": "\\bcritical\\s+(section|code)\\b",
+            "tokenRegex": "^critical$",
+            "owner": "audio-runtime",
+            "issue": "BRIDGE-ISR-AI-GOV-001",
+            "rationale": "C++ critical section / test diagnostic text; not an execution-semantic authority token",
+            "expiry": "2027-12-31"
+        },
+        {
+            "pathRegex": "^src/tests/AudioEngineHarness/C09S7RollbackTests\\.cpp$",
+            "lineRegex": "\\bcritical\\s+(section|code)\\b",
+            "tokenRegex": "^critical$",
+            "owner": "audio-runtime",
+            "issue": "BRIDGE-ISR-AI-GOV-001",
+            "rationale": "C++ critical section / test diagnostic text; not an execution-semantic authority token",
             "expiry": "2027-12-31"
         }
     ],

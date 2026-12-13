@@ -1,0 +1,40 @@
+# command: C:\Python315\python.exe test_process_failures.py
+# cwd: C:\VSC_Project\integ\ConvoPeq\doc\work113\20261202-0053_キャンペ3
+# started: 2026-12-02 13:57:21
+# elapsed: 6.7 s
+# exit code: 0
+# ---- output ----
+==============================================================================
+PASS  non-zero exit is reported as a process failure       rc=2
+PASS  non-zero exit leaves no finished CSV                 exists=False
+PASS  non-zero exit keeps a .incomplete file               
+PASS  non-zero exit leaves no .tmp                         
+PASS  timeout is detected                                  rc=2
+PASS  timeout leaves no finished CSV                       
+PASS  timeout keeps a .incomplete file                     
+PASS  timeout leaves no .tmp                               
+PASS  the hung measurement actually ran                    marker=True
+PASS  no measurement runner survives the timeout           pids=[]
+PASS  no child of the hung measurement survives the timeout rc=0 pids=[]
+PASS  missing trace is reported as a trace problem         rc=2
+PASS  missing trace leaves no finished CSV                 
+PASS  a trace without the S2 marks is rejected at that run rc=2
+PASS  a mark-less trace leaves no finished CSV             
+PASS  a corrupt trace is an input error, not a traceback   rc=2
+PASS  a corrupt trace leaves no finished CSV               
+PASS  an unreadable CPU value is reported, not read as zero rc=2
+PASS  an unreadable CPU value leaves no finished CSV       
+PASS  CPU time that goes backwards is reported             rc=2
+PASS  a trace that cannot be removed fails with its slot   rc=2
+PASS  a trace-removal failure leaves no finished CSV       
+PASS  a failure after a good run stops the campaign        rc=2
+PASS  a failure after a good run leaves no finished CSV    
+PASS  partial rows are kept in .incomplete                 1 row(s)
+PASS  the kept row carries a real measurement              S2=0.3
+PASS  a .incomplete file is not the finished CSV name      
+PASS  validate_csv rejects the .incomplete file            CSV has 1 data rows, expected 8
+PASS  a previous .incomplete is preserved                  files=2
+PASS  the earlier .incomplete still holds its data         matched=True
+PASS  no .tmp is left after either failure                 
+==============================================================================
+31 case(s), 0 failure(s)

@@ -25,7 +25,7 @@ ConvolverProcessor::LoaderThread::LoaderThread(ConvolverProcessor& p, const juce
                                  float mixedF1, float mixedF2,
                                  const ConvolverProcessor::BuildSnapshot& buildSnapshotIn,
                                  uint64_t requestGen)
-    : Thread("IRLoader"), owner(p), weakOwner(&p), file(f), sampleRate(sr), blockSize(bs), phaseMode(phase),
+    : Thread("IRLoader"), owner(p), ownerLease(p.ownerLease()), file(f), sampleRate(sr), blockSize(bs), phaseMode(phase),
     mixedTransitionStartHz(mixedF1), mixedTransitionEndHz(mixedF2),
     buildSnapshot(buildSnapshotIn), isRebuild(false), requestGenerationId(requestGen)
 {}
@@ -34,7 +34,7 @@ ConvolverProcessor::LoaderThread::LoaderThread(ConvolverProcessor& p, const juce
                                  float mixedF1, float mixedF2, double scale,
                                  const ConvolverProcessor::BuildSnapshot& buildSnapshotIn,
                                  uint64_t requestGen)
-    : Thread("IRRebuilder"), owner(p), weakOwner(&p), sourceIR(src), sourceSampleRate(srcSR), sampleRate(sr), blockSize(bs), phaseMode(phase),
+    : Thread("IRRebuilder"), owner(p), ownerLease(p.ownerLease()), sourceIR(src), sourceSampleRate(srcSR), sampleRate(sr), blockSize(bs), phaseMode(phase),
     mixedTransitionStartHz(mixedF1), mixedTransitionEndHz(mixedF2),
     buildSnapshot(buildSnapshotIn), isRebuild(true), scaleFactor(scale), requestGenerationId(requestGen)
 {}
@@ -69,44 +69,44 @@ void ConvolverProcessor::LoaderThread::run()
 
     struct FlagResetter {
         ConvolverProcessor& p;
-        juce::WeakReference<ConvolverProcessor> weakP;
+        ConvolverProcessor::OwnerLeasePtr lease;
         const juce::Thread& t;
         const std::uint64_t requestGeneration;
         bool success = false;
         ~FlagResetter() {
             if (!success) {  // ← 修正: threadShouldExit 条件を削除
-                auto wp = weakP;
+                auto lp = lease;
                 const auto gen = requestGeneration;
-                const bool queued = juce::MessageManager::callAsync([wp, gen] {
-                    if (auto* o = wp.get()) {
+                const bool queued = juce::MessageManager::callAsync([lp, gen] {
+                    lp->withOwner([gen](ConvolverProcessor& o) {
                         // ★ C-04: a superseded loader must not clear the flags of the load
                         //   that replaced it. The old thread is intentionally not joined
                         //   (non-blocking load start), so its failure path can run after a
                         //   newer request has already set isLoading/isRebuilding again.
-                        if (!o->isConvolverGenerationCurrent(gen))
+                        if (!o.isConvolverGenerationCurrent(gen))
                             return;
-                        convo::publishAtomic(o->isLoading, false, std::memory_order_release); // release: timer/UI の isLoading acquire と HB
-                        convo::publishAtomic(o->isRebuilding, false, std::memory_order_release); // release: timer/load 経路 acquire と HB
-                    }
+                        convo::publishAtomic(o.isLoading, false, std::memory_order_release); // release: timer/UI の isLoading acquire と HB
+                        convo::publishAtomic(o.isRebuilding, false, std::memory_order_release); // release: timer/load 経路 acquire と HB
+                    });
                 });
 
                 if (!queued)
                 {
-                    if (auto* o = wp.get())
+                    lp->withOwner([gen](ConvolverProcessor& o)
                     {
                         // callAsync 失敗 = MessageManager が利用できない状態（未初期化/終了中/Shutdown中）。
                         // atomic 状態のみ整合性を維持する（次回ロード時のフラグ競合防止）。
                         // UI コンポーネント状態は更新されない可能性があるが、これは仕様であり、
                         // Shutdown 完了後の再初期化で UI 状態はリセットされる。
-                        if (!o->isConvolverGenerationCurrent(gen))
+                        if (!o.isConvolverGenerationCurrent(gen))
                             return;
-                        convo::publishAtomic(o->isLoading, false, std::memory_order_release);
-                        convo::publishAtomic(o->isRebuilding, false, std::memory_order_release);
-                    }
+                        convo::publishAtomic(o.isLoading, false, std::memory_order_release);
+                        convo::publishAtomic(o.isRebuilding, false, std::memory_order_release);
+                    });
                 }
             }
         }
-    } resetter { owner, weakOwner, *this, requestGenerationId };
+    } resetter { owner, ownerLease, *this, requestGenerationId };
 
     LoadResult result = performLoad(this);
 
@@ -116,19 +116,19 @@ void ConvolverProcessor::LoaderThread::run()
 
     if (!result.success && result.errorMessage.isNotEmpty() && !threadShouldExit())
     {
-        auto wp = weakOwner;
+        auto lp = ownerLease;
         const juce::String error = result.errorMessage;
         const std::uint64_t errorGen = requestGenerationId;
-        const bool queued = juce::MessageManager::callAsync([wp, error, errorGen]()
+        const bool queued = juce::MessageManager::callAsync([lp, error, errorGen]()
         {
-            if (auto* o = wp.get())
+            lp->withOwner([&error, errorGen](ConvolverProcessor& o)
             {
                 // ★ review: same generation rule as the flag reset. A superseded loader
                 //   must not replace the newer load's status with its own error.
-                if (!o->isConvolverGenerationCurrent(errorGen))
+                if (!o.isConvolverGenerationCurrent(errorGen))
                     return;
-                o->handleLoadError(error);
-            }
+                o.handleLoadError(error);
+            });
         });
 
         if (!queued)
@@ -285,11 +285,11 @@ bool ConvolverProcessor::LoaderThread::queueFinalizeOnMessageThread(LoadResult& 
     auto irLRaw = irL.release();
     auto irRRaw = irR.release();
 
-    // ★ H-02: ラムダ内で unique_ptr / ScopedAlignedPtr にラップしているため、
-    // weakOwner.get() が nullptr を返してもリソースは解放される。
+    // ★ C-09 (2026-12-04): ラムダ内で unique_ptr / ScopedAlignedPtr にラップしているため、
+    // withOwner() が owner を実行しなくても（detach 済みでも）リソースは解放される。
     // 唯一の未解放経路は JUCE シャットダウン時の MessageManager キュー破棄だが、
     // これは正常シャットダウンで許容範囲の動作である。
-    const bool queued = juce::MessageManager::callAsync([weakOwner = this->weakOwner,
+    const bool queued = juce::MessageManager::callAsync([leaseCopy = ownerLease,
                                      irLRaw,
                                      irRRaw,
                                      loadedIRRaw,
@@ -310,14 +310,14 @@ bool ConvolverProcessor::LoaderThread::queueFinalizeOnMessageThread(LoadResult& 
         std::unique_ptr<juce::AudioBuffer<double>> loadedIRHolder(loadedIRRaw);
         std::unique_ptr<juce::AudioBuffer<double>> displayIRHolder(displayIRRaw);
 
-        if (auto* ownerPtr = weakOwner.get())
+        leaseCopy->withOwner([&](ConvolverProcessor& ownerPtr)
         {
-            ownerPtr->finalizeNUCEngineOnMessageThread(std::move(irLHolder),
-                                                       std::move(irRHolder),
-                                                       length, sr, peak, known, callQ, isReb, file,
-                                                       buildSnapshot, reqGen,
-                                                       scale, std::move(loadedIRHolder), std::move(displayIRHolder));
-        }
+            ownerPtr.finalizeNUCEngineOnMessageThread(std::move(irLHolder),
+                                                      std::move(irRHolder),
+                                                      length, sr, peak, known, callQ, isReb, file,
+                                                      buildSnapshot, reqGen,
+                                                      scale, std::move(loadedIRHolder), std::move(displayIRHolder));
+        });
     });
 
     if (!queued)
@@ -332,10 +332,12 @@ bool ConvolverProcessor::LoaderThread::queueFinalizeOnMessageThread(LoadResult& 
 
         owner.retireStereoConvolver(std::exchange(result.newConv, nullptr), 0);
 
-        juce::MessageManager::callAsync([weakOwner = this->weakOwner, errorMsg = result.errorMessage]()
+        juce::MessageManager::callAsync([leaseCopy = ownerLease, errorMsg = result.errorMessage]()
         {
-            if (auto* ownerPtr = weakOwner.get())
-                ownerPtr->handleLoadError(errorMsg);
+            leaseCopy->withOwner([&errorMsg](ConvolverProcessor& ownerPtr)
+            {
+                ownerPtr.handleLoadError(errorMsg);
+            });
         });
 
         return false;

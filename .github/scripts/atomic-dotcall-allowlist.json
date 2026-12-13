@@ -1,0 +1,97 @@
+{
+  "schema": 1,
+  "description": "Reviewed NOLINT allowances for check-src-atomic-dotcall.ps1. Each entry permits exactly `count` NOLINT(<rule>) occurrences in the file. Removing a NOLINT is safe; adding one beyond the count fails the scan. Expired entries fail the scan.",
+  "entries": [
+    {
+      "file": "src/SafeStateSwapper.h",
+      "rule": "forbidden-seq-cst",
+      "count": 2,
+      "reason": "H-03: paired enterReader / getMinReaderEpoch fences; SB/Dekker exclusion requires seq_cst.",
+      "expires": "2027-06-30"
+    },
+    {
+      "file": "src/audioengine/AtomicAccess.h",
+      "rule": "atomic-dot-call",
+      "count": 2,
+      "reason": "std::atomic_ref has no free-function helper form; order is passed through unchanged.",
+      "expires": "2027-06-30"
+    },
+    {
+      "file": "src/audioengine/AudioEngine.CtorDtor.cpp",
+      "rule": "atomic-dot-call",
+      "count": 1,
+      "reason": "Process-local engine instance counter; relaxed ordering is intentional.",
+      "expires": "2027-06-30"
+    },
+    {
+      "file": "src/audioengine/ISRRetireRouter.cpp",
+      "rule": "atomic-dot-call",
+      "count": 1,
+      "reason": "Terminal reclaim store; the helper set cannot express this argument list.",
+      "expires": "2027-06-30"
+    },
+    {
+      "file": "src/audioengine/ISRRuntimePublicationCoordinator.cpp",
+      "rule": "atomic-dot-call",
+      "count": 26,
+      "reason": "T3c 16-byte full-word CAS on RecoveryLifecycleWord; helpers cannot express a full-word compare.",
+      "expires": "2027-06-30"
+    },
+    {
+      "file": "src/audioengine/ISRRuntimePublicationCoordinator.h",
+      "rule": "atomic-dot-call",
+      "count": 7,
+      "reason": "T3c 16-byte full-word CAS on RecoveryLifecycleWord; helpers cannot express a full-word compare.",
+      "expires": "2027-06-30"
+    },
+    {
+      "file": "src/audioengine/RetirePerEntryRecorder.h",
+      "rule": "atomic-dot-call",
+      "count": 11,
+      "reason": "Per-entry recorder atomics (TLS handle); the helper coverage gap is documented in the design.",
+      "expires": "2027-06-30"
+    },
+    {
+      "file": "src/audioengine/RetirePerEntryRecorder.h",
+      "rule": "forbidden-seq-cst",
+      "count": 11,
+      "reason": "Portable reader-safety fence (N1); seq_cst is required by the reader protocol.",
+      "expires": "2027-06-30"
+    },
+    {
+      "file": "src/audioengine/RuntimePublicationOrchestrator.h",
+      "rule": "atomic-dot-call",
+      "count": 3,
+      "reason": "Relaxed counters and timestamps; ordering is not required.",
+      "expires": "2027-06-30"
+    },
+    {
+      "file": "src/core/EpochDomain.h",
+      "rule": "forbidden-seq-cst",
+      "count": 2,
+      "reason": "H-03: paired enterReader CAS fence; SB/Dekker exclusion requires seq_cst.",
+      "expires": "2027-06-30"
+    },
+    {
+      "file": "src/core/LatencyDisplayNotifier.h",
+      "rule": "forbidden-seq-cst",
+      "count": 14,
+      "reason": "C-09: single total order S for the latency display publication and lost-sample counter.",
+      "expires": "2027-06-30"
+    },
+    {
+      "file": "src/core/RetainedRetireLane.h",
+      "rule": "atomic-dot-call",
+      "count": 1,
+      "reason": "atomic_flag test_and_set spinlock on the non-RT deferred-delete lane.",
+      "expires": "2027-06-30"
+    },
+    {
+      "file": "src/core/RetainedRetireLane.h",
+      "rule": "forbidden-symbol",
+      "count": 1,
+      "reason": "atomic_flag used as a non-RT spinlock; std guarantees it is lock-free.",
+      "expires": "2027-06-30"
+    }
+  ]
+}

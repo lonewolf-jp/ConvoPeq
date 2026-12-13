@@ -1156,6 +1156,13 @@ bool RuntimeIntentCoordinator::resolveRecoveryObligation(std::uint64_t obligatio
 //          pending >= K   → saturated      (inert — adjudication terminals at K anyway)
 //          CAS {O, Live, p+1, a, d} }
 //   Touches NOTHING outside the lifecycle word (no payload/delivery/state/liveCount).
+//
+// ★ 段階10 J1=A: K = kMaxObligationConsecutiveFailures = 5。
+//   この saturation 上限と T2 の終端判定は同じ K を共有する（片方だけ 4 に戻すと
+//   「初回 1 + retry 最大 4 = 最大 5 attempt」が成立しない）。
+//   pending は K を超えて増加しない（5 に達した後の 6 件目は saturated で捨てる）。
+//   Builder-local の kMaxRecoveryConsecutiveFailures=4 (AudioEngine.RebuildDispatch.cpp)
+//   は別ドメインのカウンタであり、この K とは無関係である。
 void RuntimeIntentCoordinator::postRecoveryFailureSignal(std::uint64_t obligationId) noexcept
 {
     if (obligationId == 0) {
@@ -1167,7 +1174,18 @@ void RuntimeIntentCoordinator::postRecoveryFailureSignal(std::uint64_t obligatio
         RecoveryLifecycleWord w = life.load(std::memory_order_acquire); // NOLINT(atomic-dot-call): T3c 16B full-word CAS (D152-R2) — helper 置換不可の設計固定プロトコル
         if (w.obligationId != obligationId)
             continue;
+        // ★ 段階10 (設計 §2.8.3 項目 4): CAS 再試行を有界にする。
+        //   数え方は総試行回数（成功 1 回 + 失敗 n 回）。上限に達したら signal を捨てて計数する。
+        //   ★ 捨てる方向は安全側である（budget の進行が 1 遅れる = retry が 1 回増える）。
+        const std::uint32_t casBudget =
+            convo::consumeAtomic(recoverySignalCasBudgetForTest_, std::memory_order_acquire);
+        std::uint32_t attempts = 0;
         for (;;) {
+            if (attempts >= casBudget) {
+                convo::fetchAddAtomic(recoveryFailureSignalCasExhaustedCount_, std::uint64_t{1}, std::memory_order_release);
+                return;
+            }
+            ++attempts;
             if (w.state != static_cast<std::uint8_t>(ObligationState::Live)) {
                 convo::fetchAddAtomic(recoveryFailureSignalDroppedTerminalCount_, std::uint64_t{1}, std::memory_order_release);
                 return;
@@ -1200,6 +1218,13 @@ void RuntimeIntentCoordinator::postRecoveryFailureSignal(std::uint64_t obligatio
 //     else    → ONE CAS: pending=0 ∧ adjudicated=a2 ∧ delivery=None (drain+apply+P-B repair unified).
 //   state != Live → break (terminalization zeroed pending; counted in T3).
 //   id change (reuse) → break — old O's signals NEVER reach N (D149 #6 closed without affinity).
+//
+// ★ 段階10 J1=A: 終端条件は adjudicated + pending >= K = 5。
+//   4 回目（a2 == 4）では終端せず、adjudicated を 4 にして Live を維持する。
+//   5 回目（a2 == 5）で初めて ResolvedFailed になる。この非対称（4 で終端しない／
+//   5 で終端する）を境界テストで独立に固定する（ISRSemanticValidationTests: K-boundary）。
+//   terminal 化は単一終端 Authority（resolveRecoveryObligation）を通り、telemetry は
+//   CAS の勝者だけが加算する（winner-only）。この 2 点は K の値に依存しない不変条件である。
 void RuntimeIntentCoordinator::adjudicateRecoveryFailureSignals() noexcept
 {
     for (std::size_t i = 0; i < recoveryAdmissions_.kCapacity; ++i) {
