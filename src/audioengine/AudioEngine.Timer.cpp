@@ -1032,6 +1032,12 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
     // ★ Phase 5 Gate 2B: Guard B（MT:TimerFade）を共通化したもの。
     //   identity → activeHandle → Pin → Build → Registry 登録 → Enqueue の順序を守る。
     //   Receipt の同期待ちは行わない。Pin は registry が commit まで保持する。
+    // ★ Timer residual UAF (Issue #313): basis は Reader の World 取得より前に取る。
+    //   buildLegacyWorld() は build 時点の last committed を basis にするため、
+    //   identity 検査後〜build の間に rebuild が commit すると「古い current + 新しい basis」
+    //   の World が staleIdleBasis を通過し得る。ここで先に basis を固定し、build 後に
+    //   previousSequenceId を上書きする。idleMirror=true で Executor の二重ガードを有効にする。
+    const auto idleBasisSequence = getLastCommittedPublicationSequence();
     const convo::RuntimeReaderContext fadeCtx{ messageThreadRcuReader, channel, tagId };
     const auto fadeHandle = makeRuntimeReadHandle(fadeCtx);
     const auto* latestWorld = getRuntimeWorldFromReadHandle(fadeHandle);
@@ -1077,6 +1083,9 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
         return 0;
     }
 
+    // ★ Timer residual UAF (Issue #313): build 時の basis ではなく、Reader 取得前の basis を固定する。
+    //   build 後に commit が成立していれば、Executor の staleIdleBasis がこの World を棄却する。
+    worldOwner->publication.previousSequenceId = idleBasisSequence;
     const auto seq = worldOwner->publication.sequenceId;
 
     if (! pendingPublishPins_.tryInsert(seq, pin))
@@ -1091,7 +1100,9 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
     auto result = enqueueRuntimePublicationFireAndForget(
         std::move(worldOwner),
         RegistrationContext::alreadyRegistered(activeHandle),
-        convo::isr::DSPHandle::null());
+        convo::isr::DSPHandle::null(),
+        0,
+        true);
 
     if (! PublishStageResultTraits::isCommitted(result.stage)
         || result.ownership != OwnershipDisposition::Transferred)
@@ -1699,6 +1710,10 @@ void AudioEngine::timerCallback()
         //   identity → activeHandle → Pin → Build → Registry 登録 → Enqueue の順序を守る。
         //   Receipt の同期待ちは行わない。Pin は registry が commit まで保持する。
         {
+            // ★ Timer residual UAF (Issue #313): basis は Reader の World 取得より前に取る。
+            //   buildLegacyWorld() の build 時 basis と current DSP が別 commit 時点に
+            //   属するのを防ぐ。build 後に previousSequenceId をこの値で上書きする。
+            const auto idleBasisSequence = getLastCommittedPublicationSequence();
             const convo::RuntimeReaderContext fadeCtx{ messageThreadRcuReader,
                                                        convo::ObserveChannel::Message,
                                                        mtTimerFadeTagId_ };
@@ -1744,6 +1759,8 @@ void AudioEngine::timerCallback()
                     }
                     else
                     {
+                        // ★ Timer residual UAF (Issue #313): Reader 取得前の basis を固定する。
+                        worldOwner->publication.previousSequenceId = idleBasisSequence;
                         const auto seq = worldOwner->publication.sequenceId;
 
                         if (! pendingPublishPins_.tryInsert(seq, pin))
@@ -1758,7 +1775,9 @@ void AudioEngine::timerCallback()
                             auto result = enqueueRuntimePublicationFireAndForget(
                                 std::move(worldOwner),
                                 RegistrationContext::alreadyRegistered(activeHandle),
-                                convo::isr::DSPHandle::null());
+                                convo::isr::DSPHandle::null(),
+                                0,
+                                true);
 
                             if (! PublishStageResultTraits::isCommitted(result.stage)
                                 || result.ownership != OwnershipDisposition::Transferred)
