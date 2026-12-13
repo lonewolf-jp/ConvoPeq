@@ -860,6 +860,23 @@ convo::isr::PublicationSequenceId AudioEngine::publishIdleWorldForDeferredNonRt(
     return seq;
 }
 
+// ★ Issue #314 follow-up: idle publish attempt の終端。Receipt の watermark が seq に
+//   到達した後（Pin 解放と同じ drain 経路）にだけ呼ばれる。enqueue 済みの sequence を
+//   Receipt 前に消さないため、二重 enqueue や Pin の二重管理にはならない。
+void AudioEngine::noteIdlePublishAttemptCompleted(convo::isr::PublicationSequenceId seq) noexcept
+{
+    jassert(juce::MessageManager::existsAndIsCurrentThread());
+
+    if (dspCrossfadeIdlePublishBaseline_.active
+        && dspCrossfadeIdlePublishBaseline_.idlePublishSequence == seq)
+    {
+        dspCrossfadeIdlePublishBaseline_.idlePublishSequence = 0;
+        idlePublishForDeferredAtWorldSequence_ = 0;
+        convo::fetchAddAtomic(idlePublishAttemptCompletedCount_, std::uint64_t{1},
+                              std::memory_order_acq_rel);
+    }
+}
+
 void AudioEngine::maybeWakeDeferredAfterIdleWorldNonRt() noexcept
 {
     if (! dspCrossfadeIdlePublishBaseline_.active)
@@ -1066,6 +1083,12 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
         return 0;
     }
 
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+    // ★ Issue #314: 検証ビルド専用。pin 取得後・build 直前に競合 commit を注入する。
+    if (auto* hook = convo::consumeAtomic(idlePublishBeforeBuildHook, std::memory_order_acquire))
+        hook(convo::consumeAtomic(idlePublishBeforeBuildHookCtx, std::memory_order_acquire), 1);
+#endif
+
     auto worldBuilder = convo::RuntimeBuilder(*this);
     // ★ P0-A (F1): idle World の dspProjection は active DSP を正本とする。
     //   currentBuildSnapshot_ は「最新の build 要求」であり commit 済み DSP の状態ではない。
@@ -1122,7 +1145,10 @@ void AudioEngine::driveDspCrossfadeTickForTestNonRt() noexcept
     pendingPublishPins_.drainCompletedNonRt(
         [this](convo::isr::PublicationSequenceId seq) noexcept
         {
-            return waitForPublishReceipt(seq, 0);
+            const bool completed = waitForPublishReceipt(seq, 0);
+            if (completed)
+                noteIdlePublishAttemptCompleted(seq);
+            return completed;
         });
     pollDspCrossfadeCompletionNonRt(view);
 }
@@ -1156,7 +1182,10 @@ void AudioEngine::timerCallback()
     pendingPublishPins_.drainCompletedNonRt(
         [this](convo::isr::PublicationSequenceId seq) noexcept
         {
-            return waitForPublishReceipt(seq, 0);
+            const bool completed = waitForPublishReceipt(seq, 0);
+            if (completed)
+                noteIdlePublishAttemptCompleted(seq);
+            return completed;
         });
 
     // ★ Phase 5 Gate 3: DSP クロスフェードの完了は CrossfadeRuntime の AudioThread ack のみ。

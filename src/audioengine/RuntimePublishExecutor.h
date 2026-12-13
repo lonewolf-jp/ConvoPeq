@@ -78,6 +78,16 @@ struct PublishExecutor {
             && (newWorld->publication.previousSequenceId
                     != ctx.engine.getLastCommittedPublicationSequence()
                 || idleCurrentMismatch);
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+        // ★ Issue #314: Reject 理由を test から識別する。production の分岐は変更しない。
+        if (hasOwner && p.decision.idleMirror)
+        {
+            if (idleCurrentMismatch)
+                ctx.engine.noteIdleCurrentMismatchRejectForTest();
+            else if (staleIdleBasis)
+                ctx.engine.noteStaleIdleBasisRejectForTest();
+        }
+#endif
         if (hasOwner)
         {
             if (!staleIdleBasis)
