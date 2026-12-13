@@ -23,6 +23,7 @@
 
 #include "audioengine/CrossfadeRuntime.h"
 #include "audioengine/AudioEngine.h"
+#include "audioengine/RuntimeBuilder.h"
 #include "AudioEngineHarness.h"
 #include "DeferredPublicationTestAccess.h"
 
@@ -1798,6 +1799,240 @@ bool checkP12ReevaluationLimit()
     return true;
 }
 
+// ★ Timer residual UAF (Issue #313): Executor 側の stale idle World 棄却と Pin 解放を
+//   実際の publish facade で固定する。Timer の basis 先行取得は P13 source contract が、
+//   このテストは「古い current + 古い basis の idle World が commit されないこと」を確認する。
+bool checkP13StaleIdleWorldRejected()
+{
+    AudioEngineHarness h;
+    if (! h.start(48000.0, 512))
+        return false;
+
+    AudioEngine& e = h.engine();
+    if (! irfixrWaitUntil(20.0, [&] {
+            const auto* w = e.observePublishedWorld();
+            return w != nullptr && w->engine.current != nullptr
+                && w->publication.sequenceId >= 2;
+        }))
+    {
+        std::fprintf(stderr, "P13: startup world did not settle\n");
+        h.stop();
+        return false;
+    }
+
+    const auto* initial = e.observePublishedWorld();
+    auto* staleCurrent = static_cast<AudioEngine::DSPCore*>(initial->engine.current);
+    const auto staleBasis = initial->publication.sequenceId;
+
+    auto handle = DeferredPublicationTestAccess::handleRuntime(e).create(staleCurrent);
+    auto pin = DeferredPublicationTestAccess::handleRuntime(e).tryPin(handle);
+    if (handle.isNull() || ! pin)
+    {
+        std::fprintf(stderr, "P13: could not pin the initial current DSP\n");
+        h.stop();
+        return false;
+    }
+
+    // (1) 古い current を pin したまま、新しい World が commit される。
+    convo::RuntimeBuilder builder(e);
+    auto newer = builder.buildRuntimePublishWorld(nullptr, nullptr,
+                                                  convo::TransitionPolicy::SmoothOnly, 0.0, false);
+    if (! newer)
+    {
+        std::fprintf(stderr, "P13: newer world build failed\n");
+        h.stop();
+        return false;
+    }
+    const auto newerResult = e.commitRuntimePublication(
+        std::move(newer), AudioEngine::RegistrationContext::none(),
+        convo::isr::DSPHandle::null());
+    if (newerResult.stage != convo::PublishStageResult::Success)
+    {
+        std::fprintf(stderr, "P13: newer commit not accepted (stage=%d)\n",
+                     static_cast<int>(newerResult.stage));
+        h.stop();
+        return false;
+    }
+    const auto newerSeq = e.getLastCommittedPublicationSequence();
+    if (newerSeq <= staleBasis)
+    {
+        std::fprintf(stderr, "P13: newer commit did not advance the sequence (%llu <= %llu)\n",
+                     static_cast<unsigned long long>(newerSeq),
+                     static_cast<unsigned long long>(staleBasis));
+        h.stop();
+        return false;
+    }
+
+    // (2) 古い current + 古い basis の idle World を enqueue する（idleMirror=true）。
+    auto stale = builder.buildRuntimePublishWorld(staleCurrent, nullptr,
+                                                  convo::TransitionPolicy::SmoothOnly, 0.0, false);
+    if (! stale)
+    {
+        std::fprintf(stderr, "P13: stale world build failed\n");
+        h.stop();
+        return false;
+    }
+    stale->publication.previousSequenceId = staleBasis;
+    const auto staleSeq = stale->publication.sequenceId;
+
+    if (! DeferredPublicationTestAccess::tryInsertPendingPublishPin(e, staleSeq, pin))
+    {
+        std::fprintf(stderr, "P13: pin registry insert failed\n");
+        h.stop();
+        return false;
+    }
+
+    const auto beforeSeq = e.getLastCommittedPublicationSequence();
+    const auto result = e.commitRuntimePublication(
+        std::move(stale), AudioEngine::RegistrationContext::alreadyRegistered(handle),
+        convo::isr::DSPHandle::null(), 0, true);
+
+    if (result.stage != convo::PublishStageResult::Success)
+    {
+        // 早期 rejection も安全側。production の enqueue 失敗経路と同じく Pin を外す。
+        DeferredPublicationTestAccess::removePendingPublishPin(e, staleSeq);
+    }
+
+    // (3) Executor の receipt で Pin が解放される。receipt は timer tick で drain される。
+    if (! irfixrDriveTicksUntil(e, 5.0, [&] { return e.pendingPublishPinCountForTest() == 0; }))
+    {
+        std::fprintf(stderr, "P13: pending publish pin was not released (count=%zu)\n",
+                     e.pendingPublishPinCountForTest());
+        h.stop();
+        return false;
+    }
+
+    const auto afterSeq = e.getLastCommittedPublicationSequence();
+    if (afterSeq != beforeSeq)
+    {
+        std::fprintf(stderr, "P13: stale idle world advanced the committed sequence (%llu -> %llu)\n",
+                     static_cast<unsigned long long>(beforeSeq),
+                     static_cast<unsigned long long>(afterSeq));
+        h.stop();
+        return false;
+    }
+
+    const auto* still = e.observePublishedWorld();
+    if (still == nullptr || still->engine.current != nullptr)
+    {
+        std::fprintf(stderr, "P13: stale idle world replaced the newer published world\n");
+        h.stop();
+        return false;
+    }
+
+    // (4) 後続 publish が正常に進む。
+    auto next = builder.buildRuntimePublishWorld(nullptr, nullptr,
+                                                 convo::TransitionPolicy::SmoothOnly, 0.0, false);
+    if (! next)
+    {
+        std::fprintf(stderr, "P13: subsequent world build failed\n");
+        h.stop();
+        return false;
+    }
+    const auto nextResult = e.commitRuntimePublication(
+        std::move(next), AudioEngine::RegistrationContext::none(),
+        convo::isr::DSPHandle::null());
+    if (nextResult.stage != convo::PublishStageResult::Success
+        || e.getLastCommittedPublicationSequence() <= afterSeq)
+    {
+        std::fprintf(stderr, "P13: subsequent publish did not recover\n");
+        h.stop();
+        return false;
+    }
+
+    std::printf("  [PASS] P13: stale idle world rejected, pin released, next publish recovered\n");
+    h.stop();
+    return true;
+}
+
+// ★ Timer residual UAF (Issue #313): 両経路の basis 管理順序を固定する。
+//   basis は Reader の World 取得より前、previousSequenceId の上書きは build 後・seq 取得前、
+//   enqueue は idleMirror=true（第5引数）で呼ぶ。動的競合テストは Executor 側で別途行う。
+bool checkTimerIdleBasisOrdering()
+{
+    std::string src;
+    if (! readProductionSource("src/audioengine/AudioEngine.Timer.cpp", src))
+        return false;
+
+    const auto compact = [](std::string s)
+    {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s)
+        {
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+                out.push_back(c);
+        }
+        return out;
+    };
+
+    const auto checkBlock = [&](const char* label,
+                                const std::string& block) -> bool
+    {
+        const auto basisPos = block.find("const auto idleBasisSequence = getLastCommittedPublicationSequence();");
+        const auto readerPos = block.find("const convo::RuntimeReaderContext fadeCtx");
+        const auto buildPos = block.find("buildRuntimePublishWorld(");
+        const auto assignPos = block.find("worldOwner->publication.previousSequenceId = idleBasisSequence;");
+        const auto seqPos = block.find("const auto seq = worldOwner->publication.sequenceId;");
+        const auto enqueuePos = block.find("enqueueRuntimePublicationFireAndForget(");
+
+        if (basisPos == std::string::npos || readerPos == std::string::npos
+            || buildPos == std::string::npos || assignPos == std::string::npos
+            || seqPos == std::string::npos || enqueuePos == std::string::npos)
+        {
+            std::fprintf(stderr, "P13: %s basis/reader/build/assign/enqueue marker missing\n", label);
+            return false;
+        }
+        if (! (basisPos < readerPos))
+        {
+            std::fprintf(stderr, "P13: %s basis must be captured before the reader world\n", label);
+            return false;
+        }
+        if (! (buildPos < assignPos && assignPos < seqPos))
+        {
+            std::fprintf(stderr, "P13: %s previousSequenceId must be set after build and before seq\n", label);
+            return false;
+        }
+
+        const auto callEnd = block.find(");", enqueuePos);
+        if (callEnd == std::string::npos)
+        {
+            std::fprintf(stderr, "P13: %s enqueue call end missing\n", label);
+            return false;
+        }
+        const auto call = compact(block.substr(enqueuePos, callEnd + 2 - enqueuePos));
+        if (call.find("DSPHandle::null(),0,true)") == std::string::npos)
+        {
+            std::fprintf(stderr, "P13: %s enqueue must pass idleMirror=true as the fifth argument\n", label);
+            return false;
+        }
+        return true;
+    };
+
+    const auto helperPos = src.find("AudioEngine::tryPublishIdleWorldFireAndForget(");
+    const auto helperEnd = src.find("void AudioEngine::driveDspCrossfadeTickForTestNonRt()", helperPos);
+    if (helperPos == std::string::npos || helperEnd == std::string::npos || helperEnd <= helperPos)
+    {
+        std::fprintf(stderr, "P13: Timer helper block missing\n");
+        return false;
+    }
+    if (! checkBlock("helper", src.substr(helperPos, helperEnd - helperPos)))
+        return false;
+
+    const auto inlinePos = src.find("// Phase4: フェード完了時の RuntimeGraph を idle 状態へ同期する。");
+    const auto inlineEnd = src.find("// Guard B 解放", inlinePos);
+    if (inlinePos == std::string::npos || inlineEnd == std::string::npos || inlineEnd <= inlinePos)
+    {
+        std::fprintf(stderr, "P13: Timer inline block missing\n");
+        return false;
+    }
+    if (! checkBlock("inline", src.substr(inlinePos, inlineEnd - inlinePos)))
+        return false;
+
+    std::printf("  [PASS] P13: Timer idle publish basis ordering (helper + inline)\n");
+    return true;
+}
+
 } // namespace
 
 int runPhase5IRFixRTests()
@@ -1807,6 +2042,16 @@ int runPhase5IRFixRTests()
     if (! checkP7SourceContracts())
     {
         std::fprintf(stderr, "FAIL: P7 source contracts\n");
+        ok = false;
+    }
+    if (! checkTimerIdleBasisOrdering())
+    {
+        std::fprintf(stderr, "FAIL: P13 Timer idle publish basis ordering\n");
+        ok = false;
+    }
+    if (! checkP13StaleIdleWorldRejected())
+    {
+        std::fprintf(stderr, "FAIL: P13 stale idle world rejection\n");
         ok = false;
     }
     if (! checkP5IdlePublishAndTimerRetire())
@@ -1856,7 +2101,7 @@ int runPhase5IRFixRTests()
     }
 
     if (ok)
-        std::printf("Phase5IRFixRTests: PASS (P5/P6/P7/P8/P9/P10/P11/P12/P0)\n");
+        std::printf("Phase5IRFixRTests: PASS (P5/P6/P7/P8/P9/P10/P11/P12/P13/P0)\n");
     return ok ? 0 : 1;
 }
 
@@ -1885,8 +2130,18 @@ int runPhase5Gate3CrossfadeTests()
         std::fprintf(stderr, "FAIL: P4 structural contracts\n");
         ok = false;
     }
+    if (! checkTimerIdleBasisOrdering())
+    {
+        std::fprintf(stderr, "FAIL: P13 Timer idle publish basis ordering\n");
+        ok = false;
+    }
+    if (! checkP13StaleIdleWorldRejected())
+    {
+        std::fprintf(stderr, "FAIL: P13 stale idle world rejection\n");
+        ok = false;
+    }
 
     if (ok)
-        std::printf("Phase5Gate3CrossfadeTests: PASS (P1/P2/P3/P4)\n");
+        std::printf("Phase5Gate3CrossfadeTests: PASS (P1/P2/P3/P4/P13)\n");
     return ok ? 0 : 1;
 }
