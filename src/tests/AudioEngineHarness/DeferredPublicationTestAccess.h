@@ -189,22 +189,6 @@ public:
         return e.dspHandleRuntime_;
     }
 
-    // ★ Timer residual UAF (Issue #313): pending publish pin registry の test-only 操作。
-    //   Timer 経路と同じ registry を使い、stale idle World の Pin が receipt で解放される
-    //   ことを動的に検証する。production の可視性・ロジックは変更しない。
-    static bool tryInsertPendingPublishPin(AudioEngine& e,
-                                           convo::isr::PublicationSequenceId seq,
-                                           convo::isr::DSPHandlePin& pin) noexcept
-    {
-        return e.pendingPublishPins_.tryInsert(seq, pin);
-    }
-
-    static void removePendingPublishPin(AudioEngine& e,
-                                        convo::isr::PublicationSequenceId seq) noexcept
-    {
-        e.pendingPublishPins_.remove(seq);
-    }
-
     // ===== HD-1 (V-11 handle lifetime): production destroy path, no handle retire =====
     //   Production frees a DSPCore only after retiring its handle (DSPLifetimeManager) or
     //   after proving shutdown quiescence. This hook runs the same destroy function without

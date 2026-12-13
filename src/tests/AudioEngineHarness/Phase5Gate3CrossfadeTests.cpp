@@ -1873,34 +1873,32 @@ bool checkP13StaleIdleWorldRejected()
         return false;
     }
     stale->publication.previousSequenceId = staleBasis;
-    const auto staleSeq = stale->publication.sequenceId;
-
-    if (! DeferredPublicationTestAccess::tryInsertPendingPublishPin(e, staleSeq, pin))
-    {
-        std::fprintf(stderr, "P13: pin registry insert failed\n");
-        h.stop();
-        return false;
-    }
 
     const auto beforeSeq = e.getLastCommittedPublicationSequence();
     const auto result = e.commitRuntimePublication(
         std::move(stale), AudioEngine::RegistrationContext::alreadyRegistered(handle),
         convo::isr::DSPHandle::null(), 0, true);
 
+    // Executor に到達したことを確認する。Pin registry の解放はこのテストでは主張しない
+    // （local pin は DSP 寿命の保持だけに使う）。Receipt 駆動の Pin 解放は
+    // checkP13DeferredRetryAfterReject（test hooks build）が実 Timer 経路で確認する。
     if (result.stage != convo::PublishStageResult::Success)
     {
-        // 早期 rejection も安全側。production の enqueue 失敗経路と同じく Pin を外す。
-        DeferredPublicationTestAccess::removePendingPublishPin(e, staleSeq);
-    }
-
-    // (3) Executor の receipt で Pin が解放される。receipt は timer tick で drain される。
-    if (! irfixrDriveTicksUntil(e, 5.0, [&] { return e.pendingPublishPinCountForTest() == 0; }))
-    {
-        std::fprintf(stderr, "P13: pending publish pin was not released (count=%zu)\n",
-                     e.pendingPublishPinCountForTest());
+        std::fprintf(stderr, "P13: stale world enqueue was not accepted (stage=%d)\n",
+                     static_cast<int>(result.stage));
         h.stop();
         return false;
     }
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+    if (! irfixrDriveTicksUntil(e, 5.0, [&] {
+            return e.idleCurrentMismatchRejectCountForTest() >= 1;
+        }))
+    {
+        std::fprintf(stderr, "P13: current-mismatch reject was not observed\n");
+        h.stop();
+        return false;
+    }
+#endif
 
     const auto afterSeq = e.getLastCommittedPublicationSequence();
     if (afterSeq != beforeSeq)
@@ -1940,9 +1938,241 @@ bool checkP13StaleIdleWorldRejected()
         return false;
     }
 
-    std::printf("  [PASS] P13: stale idle world rejected, pin released, next publish recovered\n");
+    std::printf("  [PASS] P13: stale idle world rejected (current mismatch), next publish recovered\n");
     h.stop();
     return true;
+}
+
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+struct TimerIdleRetryRaceState
+{
+    std::atomic<bool> hookEntered{false};
+    std::atomic<bool> commitDone{false};
+    std::atomic<int> hookCalls{0};
+    std::atomic<bool> helperOk{false};
+};
+
+void timerIdleRetryRaceHook(void* ctx, int path)
+{
+    auto* state = static_cast<TimerIdleRetryRaceState*>(ctx);
+    if (path != 1)
+        return;
+    if (state->hookCalls.fetch_add(1, std::memory_order_acq_rel) != 0)
+        return;
+
+    state->hookEntered.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (! state->commitDone.load(std::memory_order_acquire)
+           && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::yield();
+    }
+}
+#endif
+
+// ★ Issue #314 follow-up: idle publish が非同期 Reject された後、Deferred retry が
+//   停止しないことを実際の Timer 経路・PublishExecutor・Receipt・Pin registry で確認する。
+//   helper path の pin 取得後・build 直前に、fading を保持したまま current を再 publish し、
+//   staleIdleBasis 単独（current mismatch なし）の Reject を作る。修正前は
+//   baseline.idlePublishSequence が非ゼロのまま残り、Deferred が停止する。
+bool checkP13DeferredRetryAfterReject()
+{
+#if !CONVOPEQ_ENABLE_TEST_HOOKS
+    std::printf("  [SKIP] P13: deferred retry after reject (test hooks off)\n");
+    return true;
+#else
+    AudioEngineHarness h;
+    if (! h.start(48000.0, 512))
+        return false;
+
+    AudioEngine& e = h.engine();
+    convo::isr::PublicationSequenceId fadingSeq = 0;
+    std::uint64_t fadingUuid = 0;
+    if (! irfixrLoadIRAndStartCrossfade(h, e, fadingSeq, fadingUuid))
+    {
+        std::fprintf(stderr, "P13 retry: crossfade setup failed\n");
+        h.stop();
+        return false;
+    }
+
+    if (! irfixrDriveTicksUntil(e, 30.0, [&] {
+            return e.dspCrossfadeTelemetry().dspCrossfadeCompleted >= 1;
+        }))
+    {
+        std::fprintf(stderr, "P13 retry: DSP crossfade did not complete\n");
+        h.stop();
+        return false;
+    }
+
+    // Deferred request を作る（P5 と同じ前提）。
+    DeferredPublicationTestAccess::setFadingRuntimePresent(e, true);
+    e.requestRebuild(convo::RebuildKind::Structural);
+    const bool deferred = irfixrWaitUntil(30.0, [&] {
+        return DeferredPublicationTestAccess::orchestrator(e).hasDeferredRequest();
+    });
+    DeferredPublicationTestAccess::setFadingRuntimePresent(e, false);
+    if (! deferred)
+    {
+        std::fprintf(stderr, "P13 retry: deferred request was not created\n");
+        h.stop();
+        return false;
+    }
+
+    const auto* worldBefore = e.observePublishedWorld();
+    if (worldBefore == nullptr || worldBefore->engine.current == nullptr
+        || worldBefore->engine.fading == nullptr)
+    {
+        std::fprintf(stderr, "P13 retry: expected current/fading world\n");
+        h.stop();
+        return false;
+    }
+
+    auto* current = static_cast<AudioEngine::DSPCore*>(worldBefore->engine.current);
+    auto* fading = static_cast<AudioEngine::DSPCore*>(worldBefore->engine.fading);
+    const auto staleBasis = e.getLastCommittedPublicationSequence();
+    const auto currentHandle = DeferredPublicationTestAccess::handleRuntime(e).create(current);
+    if (currentHandle.isNull())
+    {
+        std::fprintf(stderr, "P13 retry: current handle missing\n");
+        h.stop();
+        return false;
+    }
+
+    TimerIdleRetryRaceState state;
+    e.setIdlePublishBeforeBuildHookForTest(&timerIdleRetryRaceHook, &state);
+
+    std::thread helper([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (! state.hookEntered.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (! state.hookEntered.load(std::memory_order_acquire))
+        {
+            state.commitDone.store(true, std::memory_order_release);
+            return;
+        }
+
+        // fading を保持したまま current を再 publish し、sequence だけを進める。
+        // idleMirror=true で既存の二重ガードを通す（current は一致する）。
+        convo::RuntimeBuilder builder(e);
+        auto newer = builder.buildRuntimePublishWorld(
+            current, fading, convo::TransitionPolicy::SmoothOnly, 0.0, true);
+        bool ok = false;
+        if (newer != nullptr)
+        {
+            const auto result = e.commitRuntimePublication(
+                std::move(newer),
+                AudioEngine::RegistrationContext::alreadyRegistered(currentHandle),
+                convo::isr::DSPHandle::null(),
+                0,
+                true);
+            ok = result.stage == convo::PublishStageResult::Success
+                && e.getLastCommittedPublicationSequence() > staleBasis;
+        }
+        state.helperOk.store(ok, std::memory_order_release);
+        state.commitDone.store(true, std::memory_order_release);
+    });
+
+    // Phase 1: 最初の idle publish が staleIdleBasis 単独で Reject され、Receipt で
+    //   Pin が解放され、attempt の終端が記録されるまで駆動する。
+    const bool rejected = irfixrDriveTicksUntil(e, 30.0, [&] {
+        return state.hookCalls.load(std::memory_order_acquire) >= 1
+            && e.staleIdleBasisRejectCountForTest() >= 1
+            && e.pendingPublishPinCountForTest() == 0
+            && e.idlePublishAttemptCompletedCountForTest() >= 1;
+    });
+
+    e.setIdlePublishBeforeBuildHookForTest(nullptr, nullptr);
+    if (helper.joinable())
+        helper.join();
+
+    // Phase 2: 注入 commit により最初の Deferred request は stale discard される。
+    //   その後の新しい rebuild 要求（次のイベント）で idle publish を再試行でき、
+    //   fading が解消されることを確認する。baseline reset が無いとここで停止する。
+    bool recovered = false;
+    if (rejected && state.helperOk.load(std::memory_order_acquire))
+    {
+        DeferredPublicationTestAccess::setFadingRuntimePresent(e, true);
+        e.requestRebuild(convo::RebuildKind::Structural);
+        const bool deferredAgain = irfixrWaitUntil(30.0, [&] {
+            return DeferredPublicationTestAccess::orchestrator(e).hasDeferredRequest();
+        });
+        DeferredPublicationTestAccess::setFadingRuntimePresent(e, false);
+        if (deferredAgain)
+        {
+            recovered = irfixrDriveTicksUntil(e, 30.0, [&] {
+                const auto* world = e.observePublishedWorld();
+                return world != nullptr
+                    && world->topology.fadingRuntimeUuid == 0
+                    && ! DeferredPublicationTestAccess::orchestrator(e).hasDeferredRequest();
+            });
+        }
+    }
+
+    // Phase 3: 再試行で fading が World から消えた後、保留 retire が Timer 経路で完了する。
+    bool retired = false;
+    if (recovered)
+    {
+        retired = irfixrDriveTicksUntil(e, 10.0, [&] {
+            return e.pendingDspRetireCountForTest() == 0
+                && e.pendingDspRetireCountersForTest().retiredByTimer >= 1;
+        });
+    }
+
+    const auto pinCounters = e.pendingPublishPinCountersForTest();
+    const auto* finalWorld = e.observePublishedWorld();
+    const bool ok = rejected
+        && recovered
+        && retired
+        && state.helperOk.load(std::memory_order_acquire)
+        && finalWorld != nullptr
+        && finalWorld->topology.fadingRuntimeUuid == 0
+        && e.staleIdleBasisRejectCountForTest() >= 1
+        && e.idleCurrentMismatchRejectCountForTest() == 0
+        && e.pendingPublishPinCountForTest() == 0
+        && pinCounters.releasedByReceipt >= 1
+        && pinCounters.removedByEnqueueFailure == 0
+        && e.idlePublishAttemptCompletedCountForTest() >= 1
+        && e.dspCrossfadeTelemetry().idlePublishOnCompletion >= 2;
+
+    if (! ok)
+    {
+        p0Diag("P13 retry", e);
+        std::fprintf(stderr, "P13 retry: staleRequest=%d\n",
+                     DeferredPublicationTestAccess::orchestrator(e).isDeferredRequestStale() ? 1 : 0);
+        std::fprintf(stderr,
+                     "P13 retry: rejected=%d recovered=%d retired=%d helper=%d fading=%llu "
+                     "basisReject=%llu currentReject=%llu "
+                     "pins=%zu receipt=%llu enqueueFail=%llu completed=%llu idlePublish=%llu "
+                     "pendingRetire=%zu\n",
+                     rejected ? 1 : 0,
+                     recovered ? 1 : 0,
+                     retired ? 1 : 0,
+                     state.helperOk.load(std::memory_order_acquire) ? 1 : 0,
+                     static_cast<unsigned long long>(
+                         finalWorld != nullptr ? finalWorld->topology.fadingRuntimeUuid : 0),
+                     static_cast<unsigned long long>(e.staleIdleBasisRejectCountForTest()),
+                     static_cast<unsigned long long>(e.idleCurrentMismatchRejectCountForTest()),
+                     e.pendingPublishPinCountForTest(),
+                     static_cast<unsigned long long>(pinCounters.releasedByReceipt),
+                     static_cast<unsigned long long>(pinCounters.removedByEnqueueFailure),
+                     static_cast<unsigned long long>(e.idlePublishAttemptCompletedCountForTest()),
+                     static_cast<unsigned long long>(
+                         e.dspCrossfadeTelemetry().idlePublishOnCompletion),
+                     e.pendingDspRetireCountForTest());
+        h.stop();
+        return false;
+    }
+
+    std::printf("  [PASS] P13: deferred retry recovered after staleIdleBasis reject "
+                "(receipt pins=%llu, basisReject=%llu)\n",
+                static_cast<unsigned long long>(pinCounters.releasedByReceipt),
+                static_cast<unsigned long long>(e.staleIdleBasisRejectCountForTest()));
+    h.stop();
+    return true;
+#endif
 }
 
 // ★ Timer residual UAF (Issue #313): 両経路の basis 管理順序を固定する。
@@ -2138,6 +2368,11 @@ int runPhase5Gate3CrossfadeTests()
     if (! checkP13StaleIdleWorldRejected())
     {
         std::fprintf(stderr, "FAIL: P13 stale idle world rejection\n");
+        ok = false;
+    }
+    if (! checkP13DeferredRetryAfterReject())
+    {
+        std::fprintf(stderr, "FAIL: P13 deferred retry after reject\n");
         ok = false;
     }
 
