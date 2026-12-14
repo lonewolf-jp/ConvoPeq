@@ -1373,6 +1373,31 @@ public:
     bool debugRunEqDisabledBandKeyProbe() { return eqCacheManager.debugRunDisabledBandKeyProbe(); }
     // テスト専用: 40 段の衝突連鎖でも探索が成功することを検証する。
     bool debugRunEqCacheProbeDepthProbe() { return eqCacheManager.debugRunProbeDepthProbe(); }
+    // ★ Issue #314: idle publish の build 直前 hook（1 = helper path）。
+    //   null を渡すと解除する。Message Thread からのみ設定・解除する。
+    void setIdlePublishBeforeBuildHookForTest(void (*fn)(void*, int), void* ctx) noexcept
+    {
+        convo::publishAtomic(idlePublishBeforeBuildHookCtx, ctx, std::memory_order_release);
+        convo::publishAtomic(idlePublishBeforeBuildHook, fn, std::memory_order_release);
+    }
+    void noteStaleIdleBasisRejectForTest() noexcept
+    {
+        convo::fetchAddAtomic(staleIdleBasisRejectCount_, std::uint64_t{1},
+                              std::memory_order_acq_rel);
+    }
+    void noteIdleCurrentMismatchRejectForTest() noexcept
+    {
+        convo::fetchAddAtomic(idleCurrentMismatchRejectCount_, std::uint64_t{1},
+                              std::memory_order_acq_rel);
+    }
+    [[nodiscard]] std::uint64_t staleIdleBasisRejectCountForTest() const noexcept
+    {
+        return convo::consumeAtomic(staleIdleBasisRejectCount_, std::memory_order_acquire);
+    }
+    [[nodiscard]] std::uint64_t idleCurrentMismatchRejectCountForTest() const noexcept
+    {
+        return convo::consumeAtomic(idleCurrentMismatchRejectCount_, std::memory_order_acquire);
+    }
 #endif
     EQEditProcessor& getEQProcessor() { return uiEqEditor; }
     ThreadAffinityManager& getAffinityManager() noexcept { return affinityManager; }
@@ -3864,6 +3889,13 @@ public:
     using AudioBlockTestHookFn = void (*)(void*);
     std::atomic<AudioBlockTestHookFn> audioBlockTestHook { nullptr };
     std::atomic<void*> audioBlockTestHookCtx { nullptr };
+    // ★ Issue #314: idle publish の build 直前に呼ばれる test-only hook。
+    //   path = 1: helper（publishIdleWorldForDeferredNonRt）。
+    using IdlePublishBeforeBuildHookFn = void (*)(void*, int);
+    std::atomic<IdlePublishBeforeBuildHookFn> idlePublishBeforeBuildHook { nullptr };
+    std::atomic<void*> idlePublishBeforeBuildHookCtx { nullptr };
+    std::atomic<std::uint64_t> staleIdleBasisRejectCount_ { 0 };
+    std::atomic<std::uint64_t> idleCurrentMismatchRejectCount_ { 0 };
 #endif
     [[nodiscard]] convo::IReaderEpochProvider& getRetireRouter() noexcept
     {
@@ -5327,6 +5359,9 @@ private:
     //   STG-6-D1 の「失敗ロードは publish しない」契約を破るため）。戻り値は sequence（0 = 未実施）。
     [[nodiscard]] convo::isr::PublicationSequenceId publishIdleWorldForDeferredNonRt(
         const TimerWorldView& view) noexcept;
+    // ★ Issue #314 follow-up: idle publish attempt の終端（Receipt 観測後）に baseline を
+    //   解放し、Reject 後に同じ World へ再試行できるようにする。Message Thread 専用。
+    void noteIdlePublishAttemptCompleted(convo::isr::PublicationSequenceId seq) noexcept;
     // ★ Phase 5 IRFix-R: Timer 1 tick 分をテストから駆動する（Harness には message loop が無く
     //   JUCE Timer が発火しないため。呼出し内容は timerCallback の該当区間と同一）。
     void driveDspCrossfadeTickForTestNonRt() noexcept;
@@ -7400,6 +7435,7 @@ public:
         // ★ Phase 5 IRFix-R: 観測専用カウンタ（Crossfade 完了判定・退役判定・Admission 判定には使わない）。
         std::atomic<std::uint64_t> dspCrossfadeCompletedCount_ { 0 };
         std::atomic<std::uint64_t> idlePublishOnCompletionCount_ { 0 };
+        std::atomic<std::uint64_t> idlePublishAttemptCompletedCount_ { 0 };
         std::atomic<std::uint64_t> idlePublishObservedOnCompletionCount_ { 0 };
         std::atomic<std::uint64_t> dspCrossfadeRegisterDeferredCount_ { 0 };
         std::atomic<std::uint64_t> deferredWakeAfterIdlePublishCount_ { 0 };
@@ -7477,6 +7513,10 @@ public:
         [[nodiscard]] std::uint64_t idlePublishEnqueueFailureCountForTest() const noexcept
         {
             return convo::consumeAtomic(idlePublishEnqueueFailureCount_, std::memory_order_acquire);
+        }
+        [[nodiscard]] std::uint64_t idlePublishAttemptCompletedCountForTest() const noexcept
+        {
+            return convo::consumeAtomic(idlePublishAttemptCompletedCount_, std::memory_order_acquire);
         }
         [[nodiscard]] std::uint64_t crossfadeAbortRequestCountForTest() const noexcept
         {
