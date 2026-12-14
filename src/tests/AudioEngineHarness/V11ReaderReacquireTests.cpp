@@ -25,6 +25,8 @@
 #include <thread>
 #include <vector>
 
+#include <algorithm>
+
 #include "core/EpochDomain.h"
 #include "core/RCUReader.h"
 #include "audioengine/RetireQuarantineStore.h"
@@ -36,6 +38,10 @@ constexpr uint64_t kV11FreedMagic = 0xDEADDEADULL;
 
 int   g_v11DeleterCalls = 0;
 void* g_v11LastDeleted  = nullptr;
+
+// ★ Issue #318: v11_14 の計測専用。quarantine drain が実際に payload deleter を
+//   呼んだ回数。物理 delete（V11Ledger::freeAll）とは別の観測量である。
+std::atomic<long long> g_v11PayloadFrees{0};
 
 void v11TestDeleter(void* p) noexcept
 {
@@ -208,7 +214,10 @@ struct V11Payload
 void v11PayloadDeleter(void* p) noexcept
 {
     if (p != nullptr)
+    {
         static_cast<V11Payload*>(p)->magic.store(kV11FreedMagic, std::memory_order_release);
+        g_v11PayloadFrees.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 // 有限時間の待機。固定 sleep ではなく条件成立を待ち、上限で false を返す。
@@ -910,6 +919,7 @@ bool checkV11TimeoutCleanup()
 // v11_14: 従来の反復ストレステスト。決定的 wave とは目的が異なるため、
 //   同じ 50,000 回・同じ合格条件（unprotected detections > 0、
 //   protected detections == 0、protected enterFail == 0、reclaims > 0）を維持する。
+//   Issue #318 では、unprotected の初回観測が bounded wait 内に成立したことも必須条件とする。
 //   magic は atomic 化し、payload は ledger で最後に物理解放する。
 //------------------------------------------------------------------------------
 struct V11StressResult
@@ -922,6 +932,24 @@ struct V11StressResult
     std::size_t allocations = 0;
     std::size_t freed = 0;
     std::size_t quarantineResident = 0;
+
+    // ★ Issue #318: timing と進行状況の計測。合格条件には使わない。
+    //   us は run 開始（t0）からの経過。readsBefore/After は writer 完了フラグで分けた
+    //   read 回数、freedByDeleter は drain が deleter を呼んだ回数である。
+    long long readsBeforeWriterDone = 0;
+    long long readsAfterWriterDone = 0;
+    long long freedByDeleter = 0;
+    long long readerReadyWaitUs = 0;
+    long long startWaitUs = 0;
+    long long readerStartUs = -1;
+    long long readerEndUs = -1;
+    long long writerStartUs = -1;
+    long long writerEndUs = -1;
+    // ★ Issue #318: 最終 drainAllUnsafe の直前の quarantine resident（残留の有無）。
+    std::size_t quarantineResidentBeforeFinalDrain = 0;
+    // ★ Issue #318: 保護なし経路の初回観測（bounded wait）。-1 = 未実施。
+    long long armWaitUs = -1;
+    int armFreedObserved = 0;
 };
 
 V11StressResult v11RunStress(bool registeredBeforeClose, long long iterations)
@@ -940,11 +968,35 @@ V11StressResult v11RunStress(bool registeredBeforeClose, long long iterations)
     std::atomic<long long> enterFail{0};
     std::atomic<long long> reclaims{0};
 
+    // ★ Issue #318: 計測用。writerDone だけが reader の分岐に影響する（read の分類のみ）。
+    std::atomic<bool> writerDone{false};
+    std::atomic<long long> readsBeforeWriterDone{0};
+    std::atomic<long long> readsAfterWriterDone{0};
+    std::atomic<long long> startWaitUs{-1};
+    std::atomic<long long> readerStartUs{-1};
+    std::atomic<long long> readerEndUs{-1};
+    std::atomic<long long> writerStartUs{-1};
+    std::atomic<long long> writerEndUs{-1};
+    // ★ Issue #318: 保護なし経路の初回観測（bounded wait）の実測。-1 = 未実施。
+    std::atomic<long long> armWaitUs{-1};
+    std::atomic<int> armFreedObserved{0};
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto usSince = [&t0]() -> long long
+    {
+        return static_cast<long long>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+    };
+
+    g_v11PayloadFrees.store(0, std::memory_order_relaxed);
+
     if (!registeredBeforeClose)
         domain.closeReaderRegistration();
 
     std::thread reader([&]
     {
+        const auto threadBegin = std::chrono::steady_clock::now();
         convo::RCUReader rcu(domain);
 
         if (registeredBeforeClose)
@@ -958,9 +1010,21 @@ V11StressResult v11RunStress(bool registeredBeforeClose, long long iterations)
         if (!v11WaitFor(start))
         {
             handshakeTimeout.store(true, std::memory_order_release);
+            startWaitUs.store(static_cast<long long>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - threadBegin).count()),
+                std::memory_order_relaxed);
+            readerEndUs.store(usSince(), std::memory_order_relaxed);
             return;
         }
 
+        startWaitUs.store(static_cast<long long>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - threadBegin).count()),
+            std::memory_order_relaxed);
+        readerStartUs.store(usSince(), std::memory_order_relaxed);
+
+        bool armedFirstObservation = false;
         for (long long i = 0; i < iterations; ++i)
         {
             convo::RCUReaderGuard g(rcu);
@@ -971,23 +1035,57 @@ V11StressResult v11RunStress(bool registeredBeforeClose, long long iterations)
             if (p != nullptr)
             {
                 reads.fetch_add(1, std::memory_order_relaxed);
+                if (writerDone.load(std::memory_order_acquire))
+                    readsAfterWriterDone.fetch_add(1, std::memory_order_relaxed);
+                else
+                    readsBeforeWriterDone.fetch_add(1, std::memory_order_relaxed);
                 const uint64_t m1 = p->magic.load(std::memory_order_acquire);
+                // ★ Issue #318: 保護なし経路の検出を確定的にする。この reader が
+                //   保持している payload が実際に retire/drain（deleter 実行）される
+                //   まで bounded wait し、その後の m2 で FREED marker を観測する。
+                //   50,000 回の反復数と合格条件は変えない。yield だけでは
+                //   SwitchToThread が別コアの writer に譲らないため、m1→m2 の窓が
+                //   実質 1〜2 サイクルしかなく、検出率が 1e-4 程度に留まっていた。
+                if (!armedFirstObservation && !registeredBeforeClose)
+                {
+                    const auto armBegin = std::chrono::steady_clock::now();
+                    const auto armDeadline = armBegin + std::chrono::milliseconds(1000);
+                    while (p->magic.load(std::memory_order_acquire) == kV11ValidMagic
+                           && std::chrono::steady_clock::now() < armDeadline)
+                    {
+                        std::this_thread::yield();
+                    }
+                    const bool freed = p->magic.load(std::memory_order_acquire) != kV11ValidMagic;
+                    armFreedObserved.store(freed ? 1 : 0, std::memory_order_relaxed);
+                    armWaitUs.store(static_cast<long long>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - armBegin).count()),
+                        std::memory_order_relaxed);
+                    armedFirstObservation = true;
+                }
                 std::this_thread::yield();     // widen the read window
                 const uint64_t m2 = p->magic.load(std::memory_order_acquire);
                 if (m1 != kV11ValidMagic || m2 != kV11ValidMagic)
                     detections.fetch_add(1, std::memory_order_relaxed);
             }
         }
+
+        readerEndUs.store(usSince(), std::memory_order_relaxed);
     });
 
+    const auto readyWaitBegin = std::chrono::steady_clock::now();
     if (!v11WaitFor(readerReady))
         handshakeTimeout.store(true, std::memory_order_release);
+    const long long readerReadyWaitUs = static_cast<long long>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - readyWaitBegin).count());
 
     if (registeredBeforeClose)
         domain.closeReaderRegistration();
 
     world.store(ledger.make(), std::memory_order_release);
     start.store(true, std::memory_order_release);
+    writerStartUs.store(usSince(), std::memory_order_relaxed);
 
     for (long long i = 0; i < iterations; ++i)
     {
@@ -1012,8 +1110,12 @@ V11StressResult v11RunStress(bool registeredBeforeClose, long long iterations)
                                std::memory_order_relaxed);
     }
 
+    writerEndUs.store(usSince(), std::memory_order_relaxed);
+    writerDone.store(true, std::memory_order_release);
+
     reader.join();
 
+    const std::size_t residentBeforeFinalDrain = store.residentCount();
     store.drainAllUnsafe(convo::RetireDomainId::Unknown);
 
     V11StressResult r;
@@ -1024,6 +1126,18 @@ V11StressResult v11RunStress(bool registeredBeforeClose, long long iterations)
     r.handshakeTimeout = handshakeTimeout.load();
     r.quarantineResident = store.residentCount();
     r.allocations = ledger.allocations();
+    r.readsBeforeWriterDone = readsBeforeWriterDone.load();
+    r.readsAfterWriterDone = readsAfterWriterDone.load();
+    r.freedByDeleter = g_v11PayloadFrees.load();
+    r.readerReadyWaitUs = readerReadyWaitUs;
+    r.startWaitUs = startWaitUs.load();
+    r.readerStartUs = readerStartUs.load();
+    r.readerEndUs = readerEndUs.load();
+    r.writerStartUs = writerStartUs.load();
+    r.writerEndUs = writerEndUs.load();
+    r.quarantineResidentBeforeFinalDrain = residentBeforeFinalDrain;
+    r.armWaitUs = armWaitUs.load();
+    r.armFreedObserved = armFreedObserved.load();
     if (r.quarantineResident == 0)
     {
         r.freed = ledger.freeAll();
@@ -1037,20 +1151,59 @@ V11StressResult v11RunStress(bool registeredBeforeClose, long long iterations)
     return r;
 }
 
+// ★ Issue #318: v11_14 の計測結果。合格条件の判定とは独立に出力する。
+//   us は run 開始からの経過、span は各スレッドのループ区間、overlap は両区間の重なり。
+void v11PrintStressMetrics(const char* label, const V11StressResult& r)
+{
+    const long long readerSpan = (r.readerStartUs >= 0 && r.readerEndUs >= 0)
+                                     ? r.readerEndUs - r.readerStartUs : -1;
+    const long long writerSpan = (r.writerStartUs >= 0 && r.writerEndUs >= 0)
+                                     ? r.writerEndUs - r.writerStartUs : -1;
+    const long long overlap = (readerSpan >= 0 && writerSpan >= 0)
+                                  ? std::min(r.readerEndUs, r.writerEndUs)
+                                        - std::max(r.readerStartUs, r.writerStartUs)
+                                  : -1;
+    const int writerFinishedFirst = (r.writerEndUs >= 0 && r.readerEndUs >= 0
+                                     && r.writerEndUs < r.readerEndUs) ? 1 : 0;
+
+    std::printf("  [V11_METRIC] %s reads=%lld det=%lld enterFail=%lld reclaims=%lld"
+                " freedByDeleter=%lld qResident=%zu qBeforeFinalDrain=%zu alloc=%zu freed=%zu\n",
+                label, r.reads, r.detections, r.enterFail, r.reclaims,
+                r.freedByDeleter, r.quarantineResident,
+                r.quarantineResidentBeforeFinalDrain, r.allocations, r.freed);
+    std::printf("  [V11_METRIC] %s reader[start=%lld end=%lld span=%lld]"
+                " writer[start=%lld end=%lld span=%lld] overlap=%lld"
+                " readsBeforeWriterDone=%lld readsAfterWriterDone=%lld"
+                " readyWaitUs=%lld startWaitUs=%lld writerFinishedFirst=%d"
+                " armWaitUs=%lld armFreedObserved=%d\n",
+                label, r.readerStartUs, r.readerEndUs, readerSpan,
+                r.writerStartUs, r.writerEndUs, writerSpan, overlap,
+                r.readsBeforeWriterDone, r.readsAfterWriterDone,
+                r.readerReadyWaitUs, r.startWaitUs, writerFinishedFirst,
+                r.armWaitUs, r.armFreedObserved);
+}
+
 bool checkV11StressConcurrency()
 {
     constexpr long long kIters = 50000;   // 従来の反復数から変更しない
 
     const V11StressResult unprotected = v11RunStress(false, kIters);
-    if (unprotected.detections <= 0)
+    v11PrintStressMetrics("unprotected", unprotected);
+    if (unprotected.detections <= 0 || unprotected.armFreedObserved != 1)
     {
-        std::printf("  v11_14: detector did not fire on the unprotected path"
-                    " (reads=%lld timeout=%d)\n",
-                    unprotected.reads, unprotected.handshakeTimeout ? 1 : 0);
+        std::printf("  v11_14: unprotected first observation failed"
+                    " (detections=%lld armFreedObserved=%d armWaitUs=%lld"
+                    " reads=%lld timeout=%d)\n",
+                    unprotected.detections,
+                    unprotected.armFreedObserved,
+                    unprotected.armWaitUs,
+                    unprotected.reads,
+                    unprotected.handshakeTimeout ? 1 : 0);
         return false;
     }
 
     const V11StressResult protectedRun = v11RunStress(true, kIters);
+    v11PrintStressMetrics("protected", protectedRun);
     if (protectedRun.detections != 0 || protectedRun.enterFail != 0
         || protectedRun.reclaims <= 0 || protectedRun.handshakeTimeout)
     {
