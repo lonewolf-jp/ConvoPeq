@@ -1373,7 +1373,9 @@ public:
     bool debugRunEqDisabledBandKeyProbe() { return eqCacheManager.debugRunDisabledBandKeyProbe(); }
     // テスト専用: 40 段の衝突連鎖でも探索が成功することを検証する。
     bool debugRunEqCacheProbeDepthProbe() { return eqCacheManager.debugRunProbeDepthProbe(); }
-    // ★ Issue #314: idle publish の build 直前 hook（1 = helper path）。
+    // ★ Issue #314 / #317: idle publish の build 直前 hook。path 引数は呼び出し経路を表す:
+    //     1 = helper 経路（tryPublishIdleWorldFireAndForget）
+    //     2 = GlobalSnapshot fade 完了の inline 経路（timerCallback の tryCompleteFade ブロック）
     //   null を渡すと解除する。Message Thread からのみ設定・解除する。
     void setIdlePublishBeforeBuildHookForTest(void (*fn)(void*, int), void* ctx) noexcept
     {
@@ -4803,6 +4805,12 @@ private:
 
     // テスト専用 Friend Test Access（本番 API は増やさない。Authority 境界を汚染しない）
     friend class DeferredPublicationTestAccess;
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+    // ★ Issue #317-A: GlobalSnapshot fade を実 startFade 経路で開始し、Timer の
+    //   inline idle publish 経路を E2E で駆動するためのテスト専用アクセス
+    //   （本体は Phase5Gate3CrossfadeTests.cpp。検証ビルドのみ）。
+    friend class P17InlineTestAccess;
+#endif
     // ★ WORK113: terminal shutdown の fail-closed 経路（reader admission 保留中）を実 dtor で
     //   検証するためのテスト専用アクセス。本体は
     //   src/tests/AudioEngineHarness/V11EngineRetireProtectionTests.cpp に定義する。

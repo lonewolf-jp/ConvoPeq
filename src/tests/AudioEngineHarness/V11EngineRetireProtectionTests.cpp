@@ -27,6 +27,8 @@
 #include "DeferredPublicationTestAccess.h"
 #include "audioengine/ISRRetireRouter.h"
 #include "core/DrainTestObservation.h"   // ★ WORK113 DQ-V2 v2: テスト専用の破棄観測
+#include "audioengine/RuntimeBuilder.h"      // ★ Issue #317-B: null-current World の構築
+#include "audioengine/DSPLifetimeManager.h"  // ★ Issue #317-B: 生産 retire 経路
 
 #include <atomic>
 #include <chrono>
@@ -3569,6 +3571,14 @@ public:
         engine.m_coordinator.switchImmediate (snapshot);
     }
 
+    // ★ Issue #317-B: GlobalSnapshot fade を生産の createSnapshotFromCurrentState() で開始する。
+    //   snapshot 内容を変えるため inputHeadroomGain だけを直接更新する。
+    static void startSnapshotFade (AudioEngine& engine, std::uint64_t generation) noexcept
+    {
+        convo::publishAtomic (engine.inputHeadroomGain, 0.25, std::memory_order_release);
+        engine.createSnapshotFromCurrentState (generation);
+    }
+
     static convo::SnapshotCoordinator::FinalizeRetireCounts
         finalizeCounts (AudioEngine& engine) noexcept
     {
@@ -4516,17 +4526,24 @@ struct DeferredObservation
     std::uint32_t deferred { 0 };
     std::uint32_t destroyed { 0 };
     bool released { false };
+    bool freeCompleted { false };
+    std::uint64_t freeCompletedId { 0 };
+    std::uint64_t observationFailures { 0 };
 };
 
 DeferredObservation readDeferredObservation() noexcept
 {
+    // ★ Issue #317: 個別フィールドを直接読まず、一括スナップショットを使う。
+    const auto s = convo::testobs::snapshot();
     DeferredObservation o;
-    auto& l = convo::testobs::log();
-    o.id = convo::consumeAtomic (l.targetId, std::memory_order_acquire);
-    o.attempts = convo::consumeAtomic (l.attempts, std::memory_order_acquire);
-    o.deferred = convo::consumeAtomic (l.deferredAttempts, std::memory_order_acquire);
-    o.destroyed = convo::consumeAtomic (l.destroyedAttempts, std::memory_order_acquire);
-    o.released = convo::consumeAtomic (l.released, std::memory_order_acquire);
+    o.id = s.targetId;
+    o.attempts = s.attempts;
+    o.deferred = s.deferredAttempts;
+    o.destroyed = s.destroyedAttempts;
+    o.released = s.released;
+    o.freeCompleted = s.freeCompleted;
+    o.freeCompletedId = s.freeCompletedId;
+    o.observationFailures = s.observationFailures;
     return o;
 }
 
@@ -5641,6 +5658,660 @@ bool checkReaderExitShutdownRace()
     return ok;
 }
 
+//==============================================================================
+// ★ Issue #317-B (2026-12-15): RCU/EpochDomain による最初の reclaim 阻止と、
+//   Handle Pin（PendingPublishPinRegistry）による deferred destroy 後の破棄阻止を
+//   独立の Stage として検証する。物理 free 完了は aligned_free 復帰後の
+//   freeCompleted（testobs）で観測する。
+//==============================================================================
+namespace p17b
+{
+struct Stage1Result
+{
+    bool ok = false;
+    bool commitOk = false;
+    bool refsNone = false;
+    bool ebrHeld = false;
+    bool deferredDeltaZero = true;
+    bool destroyedDeltaZero = true;
+    bool freeCompletedFalse = true;
+    std::uint64_t retireEpoch = 0;
+    std::uint64_t minReaderEpoch = 0;
+    std::uint64_t currentEpoch = 0;
+    std::uint32_t activeReaders = 0;
+    std::uint32_t activeDepthReaders = 0;
+    std::uint32_t attempts = 0;
+    std::uint32_t deferred = 0;
+    std::uint32_t destroyed = 0;
+    bool released = false;
+    bool freeCompleted = false;
+};
+
+bool worldRefsNone(AudioEngine& e, AudioEngine::DSPCore* c) noexcept
+{
+    const auto* w = e.observePublishedWorld();
+    if (w == nullptr)
+        return false;
+    return w->engine.current != c
+        && w->engine.fading != c
+        && w->engine.transition.current != c
+        && w->engine.transition.next != c;
+}
+
+bool commitNullCurrentWorld(AudioEngine& e) noexcept
+{
+    convo::RuntimeBuilder builder(e);
+    auto w = builder.buildRuntimePublishWorld(
+        nullptr, nullptr, convo::TransitionPolicy::HardReset, 0.0, false);
+    if (w == nullptr)
+        return false;
+    const auto r = e.commitRuntimePublication(
+        std::move(w), AudioEngine::RegistrationContext::none(),
+        convo::isr::DSPHandle::null(), 0, false);
+    const auto* pub = e.observePublishedWorld();
+    return r.stage == convo::PublishStageResult::Success
+        && pub != nullptr && pub->engine.current == nullptr;
+}
+
+bool waitSettled(AudioEngine& e) noexcept
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    bool ready = false;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
+        const auto* w = e.observePublishedWorld();
+        if (w != nullptr && w->engine.current != nullptr && ! e.isFading()
+            && e.getLastCreatedEqHashForDebug() != 0)
+        {
+            ready = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (! ready)
+        return false;
+
+    // 初期 structural rebuild の完了を待つ（current / active handle の連続安定 + pending retire 0）。
+    auto* stableCurrent = e.observePublishedWorld()->engine.current;
+    auto stableHandle = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+    int stableTicks = 0;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const auto* w = e.observePublishedWorld();
+        const auto h = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+        const bool same = w != nullptr && w->engine.current != nullptr
+            && w->engine.current == stableCurrent && h == stableHandle
+            && ! e.isFading() && e.pendingDspRetireCountForTest() == 0
+            && e.getLastCreatedEqHashForDebug() != 0;
+        if (same)
+        {
+            if (++stableTicks >= 30) return true;
+        }
+        else
+        {
+            stableTicks = 0;
+            stableCurrent = (w != nullptr) ? w->engine.current : nullptr;
+            stableHandle = h;
+        }
+    }
+    return false;
+}
+
+// Stage 2 の EBR ポーリング上限（固定。結果に合わせて変更しない）。
+constexpr double kStage2PollLimitSec = 5.0;
+
+// Pin 残留による Deferred 記録は、destroy 経路の pin drain 待ち（50 ms）の後に確定する。
+// 背景の CoordinatorLoop が先に retire を取得して待機中の場合があるため、
+// 記録が観測できるまで固定上限で待つ（結果に合わせて上限を変えない）。
+constexpr double kP17BDeferredObservationLimitSec = 3.0;
+
+bool waitDeferredObserved(AudioEngine& e, std::uint32_t minDeferred) noexcept
+{
+    const auto deadline = std::chrono::steady_clock::now()
+                        + std::chrono::seconds(static_cast<int>(kP17BDeferredObservationLimitSec));
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        const auto s = convo::testobs::snapshot();
+        if (s.deferredAttempts >= minDeferred
+            && s.destroyedAttempts == 0
+            && ! s.freeCompleted
+            && DeferredPublicationTestAccess::deferredResidentAtomic(e) > 0)
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto s = convo::testobs::snapshot();
+    return s.deferredAttempts >= minDeferred
+        && s.destroyedAttempts == 0
+        && ! s.freeCompleted
+        && DeferredPublicationTestAccess::deferredResidentAtomic(e) > 0;
+}
+
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+struct HookState
+{
+    std::atomic<int> path2 { 0 };
+    std::atomic<bool> entered { false };
+    std::atomic<bool> release { false };
+};
+
+void hook(void* ctx, int path)
+{
+    auto* s = static_cast<HookState*>(ctx);
+    if (path != 2)
+        return;
+    s->path2.fetch_add(1, std::memory_order_acq_rel);
+    s->entered.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (! s->release.load(std::memory_order_acquire)
+           && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+}
+#endif
+} // namespace p17b
+
+bool checkP17BReaderAndPinReclaimStages()
+{
+#if !CONVOPEQ_ENABLE_TEST_HOOKS
+    std::printf("[SKIP] P17-B reclaim stages (test hooks off)\n");
+    return true;
+#else
+    using namespace p17b;
+    AudioEngineHarness h;
+    if (! h.start(48000.0, 512))
+        return false;
+    AudioEngine& e = h.engine();
+    if (! waitSettled(e))
+    {
+        std::fprintf(stderr, "P17-B: precondition failed: no settled current world\n");
+        h.stop();
+        return false;
+    }
+
+    // ---- Stage 0: Reader 先行入場 ----
+    const auto* w0 = e.observePublishedWorld();
+    auto* const C = static_cast<AudioEngine::DSPCore*>(w0->engine.current);
+    const auto handleC = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+    if (C == nullptr || handleC.isNull())
+    {
+        std::fprintf(stderr, "P17-B: precondition failed: C/handle missing\n");
+        h.stop();
+        return false;
+    }
+    e.setEQFadeSamples(2048);
+    const std::uint64_t snapshotGeneration = w0->generation;
+
+    const std::uint64_t targetId = convo::testobs::setTarget(C);
+    if (targetId == 0)
+    {
+        std::fprintf(stderr, "P17-B: setTarget failed\n");
+        h.stop();
+        return false;
+    }
+
+    convo::RCUReader reader(e.getRetireRouter());
+    auto guard = std::make_unique<convo::RCUReaderGuard>(reader);
+    if (! guard->rootEnterSucceeded())
+    {
+        std::fprintf(stderr, "P17-B: invalid run: reader enter failed\n");
+        convo::testobs::clearTarget();
+        h.stop();
+        return false;
+    }
+    {
+        const auto* wUnder = e.observePublishedWorld();
+        if (wUnder == nullptr || wUnder->engine.current != C)
+        {
+            std::fprintf(stderr, "P17-B: precondition failed: reader did not observe C\n");
+            convo::testobs::clearTarget();
+            h.stop();
+            return false;
+        }
+    }
+    const std::uint64_t readerEpoch = e.getRetireRouter().currentEpoch();
+    e.advanceRetireEpoch();
+    const std::uint64_t epochAfterAdvance = e.getRetireRouter().currentEpoch();
+
+    // ★ Stage3 の Reject は Stage2 の待機中（inline enqueue の非同期処理）に成立し得る。
+    //   基準値は hook に入る前、このテストが Publication を発行する前に取る。
+    const auto mism0 = e.idleCurrentMismatchRejectCountForTest();
+    const auto stale0 = e.staleIdleBasisRejectCountForTest();
+    const auto pin0 = e.pendingPublishPinCountersForTest();
+
+    HookState st;
+    e.setIdlePublishBeforeBuildHookForTest(&p17b::hook, &st);
+
+    Stage1Result s1;
+    std::thread helper([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (! st.entered.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (! st.entered.load(std::memory_order_acquire))
+        {
+            st.release.store(true, std::memory_order_release);
+            return;
+        }
+
+        // ---- Stage 1: hook 停止中（fadeHandle の RCUReaderGuard が生存）----
+        s1.commitOk = commitNullCurrentWorld(e);
+        s1.refsNone = worldRefsNone(e, C);
+
+        DSPLifetimeManager lifetime(e);
+        lifetime.retire(C);
+        s1.retireEpoch = e.getRetireRouter().currentEpoch();
+        s1.currentEpoch = s1.retireEpoch;
+        s1.minReaderEpoch = e.getRetireRouter().getMinReaderEpoch();
+        s1.activeReaders = e.getRetireRouter().activeReaderCount();
+        s1.activeDepthReaders = e.getRetireRouter().activeDepthReaderCount();
+        s1.ebrHeld = (s1.retireEpoch >= s1.minReaderEpoch);
+
+        const auto before = convo::testobs::snapshot();
+        DeferredPublicationTestAccess::drainDeferredRetireQueuesForTest(e);
+        const auto after = convo::testobs::snapshot();
+
+        s1.deferred = after.deferredAttempts;
+        s1.destroyed = after.destroyedAttempts;
+        s1.released = after.released;
+        s1.freeCompleted = after.freeCompleted;
+        s1.deferredDeltaZero = (after.deferredAttempts == before.deferredAttempts);
+        s1.destroyedDeltaZero = (after.destroyedAttempts == before.destroyedAttempts);
+        s1.freeCompletedFalse = ! after.freeCompleted;
+        s1.attempts = after.attempts;
+
+        s1.ok = s1.commitOk && s1.refsNone && s1.ebrHeld
+            && s1.deferredDeltaZero && s1.destroyedDeltaZero && s1.freeCompletedFalse;
+        st.release.store(true, std::memory_order_release);
+    });
+
+    // GlobalSnapshot fade を開始する（Audio Thread が advanceFade し、Timer の
+    // tryCompleteFade が inline 経路へ入る）。
+    ShutdownHoldTestAccess::startSnapshotFade(e, snapshotGeneration);
+    if (! e.isFading())
+    {
+        std::fprintf(stderr, "P17-B: precondition failed: GlobalSnapshot fade did not start\n");
+        st.release.store(true, std::memory_order_release);
+        if (helper.joinable())
+            helper.join();
+        e.setIdlePublishBeforeBuildHookForTest(nullptr, nullptr);
+        convo::testobs::clearTarget();
+        h.stop();
+        return false;
+    }
+
+    // hook は fade 完了 tick の inline ブロック内で呼ばれ、helper の Stage 1 完了まで待つ。
+    bool hookFired = false;
+    const auto driveStart = std::chrono::steady_clock::now();
+    for (int i = 0; i < 400; ++i)
+    {
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
+        if (st.path2.load(std::memory_order_acquire) >= 1)
+        {
+            hookFired = true;
+            break;
+        }
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - driveStart).count() > 20.0)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (helper.joinable())
+        helper.join();
+    e.setIdlePublishBeforeBuildHookForTest(nullptr, nullptr);
+
+    if (! hookFired || st.path2.load() < 1)
+    {
+        std::fprintf(stderr, "P17-B: invalid run: inline hook path=2 not reached (path2=%d)\n",
+                     st.path2.load());
+        convo::testobs::clearTarget();
+        h.stop();
+        return false;
+    }
+    if (! s1.ok)
+    {
+        std::fprintf(stderr,
+                     "P17-B: Stage1 FAIL commit=%d refsNone=%d ebrHeld=%d retireEpoch=%llu "
+                     "minReader=%llu readers=%u depth=%u deferred=%u destroyed=%u released=%d freeCompleted=%d\n",
+                     s1.commitOk ? 1 : 0, s1.refsNone ? 1 : 0, s1.ebrHeld ? 1 : 0,
+                     (unsigned long long) s1.retireEpoch, (unsigned long long) s1.minReaderEpoch,
+                     (unsigned) s1.activeReaders, (unsigned) s1.activeDepthReaders,
+                     (unsigned) s1.deferred, (unsigned) s1.destroyed,
+                     s1.released ? 1 : 0, s1.freeCompleted ? 1 : 0);
+        convo::testobs::clearTarget();
+        h.stop();
+        return false;
+    }
+
+    // ---- Stage 2: tick 完了（fadeHandle 解放）後にテスト Reader Guard も解放 ----
+    guard.reset();
+
+    const auto pollStart = std::chrono::steady_clock::now();
+    int polls = 0;
+    std::uint64_t min2 = 0;
+    std::uint64_t cur2 = 0;
+    bool grace = false;
+    while (std::chrono::duration<double>(std::chrono::steady_clock::now() - pollStart).count()
+               < kStage2PollLimitSec)
+    {
+        e.advanceRetireEpoch();
+        cur2 = e.getRetireRouter().currentEpoch();
+        min2 = e.getRetireRouter().getMinReaderEpoch();
+        ++polls;
+        if (s1.retireEpoch < min2)
+        {
+            grace = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const double pollElapsed =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - pollStart).count();
+
+    const std::size_t pinCountStage2 = e.pendingPublishPinCountForTest();
+    if (! grace || pinCountStage2 < 1)
+    {
+        std::fprintf(stderr,
+                     "P17-B: Stage2 precondition failed grace=%d retireEpoch=%llu currentEpoch=%llu "
+                     "minReader=%llu readers=%u depth=%u pins=%zu polls=%d elapsed=%.3fs\n",
+                     grace ? 1 : 0, (unsigned long long) s1.retireEpoch,
+                     (unsigned long long) cur2, (unsigned long long) min2,
+                     (unsigned) e.getRetireRouter().activeReaderCount(),
+                     (unsigned) e.getRetireRouter().activeDepthReaderCount(),
+                     pinCountStage2, polls, pollElapsed);
+        convo::testobs::clearTarget();
+        h.stop();
+        return false;
+    }
+
+    const std::uint32_t residentBefore = DeferredPublicationTestAccess::deferredResidentAtomic(e);
+    DeferredPublicationTestAccess::drainDeferredRetireQueuesForTest(e);
+    const bool deferredObserved = waitDeferredObserved(e, 1);
+    const auto snap2 = convo::testobs::snapshot();
+    const std::uint32_t residentAfter = DeferredPublicationTestAccess::deferredResidentAtomic(e);
+    const std::size_t pinCountAfterDrain = e.pendingPublishPinCountForTest();
+
+    const bool stage2Ok = deferredObserved
+        && snap2.deferredAttempts >= 1
+        && snap2.destroyedAttempts == 0
+        && ! snap2.freeCompleted
+        && residentAfter > 0
+        && pinCountAfterDrain >= 1;
+
+    // ---- Stage 3: idleMirror Reject → Receipt → Pin 解放 → 最終 free ----
+    bool rejected = false;
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (e.idleCurrentMismatchRejectCountForTest() > mism0)
+            {
+                rejected = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+    const auto mism1 = e.idleCurrentMismatchRejectCountForTest();
+    const auto stale1 = e.staleIdleBasisRejectCountForTest();
+
+    bool releaseOk = false;
+    bool freeBeforeRelease = false;
+    int ticks3 = 0;
+    for (int i = 0; i < 500; ++i)
+    {
+        const auto cur = convo::testobs::snapshot();
+        if (cur.freeCompleted && e.pendingPublishPinCountForTest() > 0)
+            freeBeforeRelease = true;
+        const auto p = e.pendingPublishPinCountersForTest();
+        if (p.releasedByReceipt > pin0.releasedByReceipt
+            && e.pendingPublishPinCountForTest() == 0)
+        {
+            releaseOk = true;
+            break;
+        }
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
+        ++ticks3;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto pin1 = e.pendingPublishPinCountersForTest();
+
+    bool autoFreedBeforeManual = false;
+    std::size_t firstManualRet = 0;
+    bool manualInvoked = false;
+    int retries = 0;
+    for (int i = 0; i < 1000; ++i)
+    {
+        auto cur = convo::testobs::snapshot();
+        if (cur.freeCompleted)
+            break;
+        const std::size_t r = DeferredPublicationTestAccess::retryDeferredDestroys(e);
+        if (! manualInvoked)
+        {
+            manualInvoked = true;
+            firstManualRet = r;
+            autoFreedBeforeManual = false;
+        }
+        ++retries;
+        cur = convo::testobs::snapshot();
+        if (cur.freeCompleted)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto fin = convo::testobs::snapshot();
+    if (! manualInvoked)
+        autoFreedBeforeManual = true;
+    const bool refsStillNone = worldRefsNone(e, C);
+
+    const bool stage3Ok = rejected && releaseOk && ! freeBeforeRelease
+        && (pin1.releasedByReceipt - pin0.releasedByReceipt) >= 1
+        && (pin1.removedByEnqueueFailure - pin0.removedByEnqueueFailure) == 0
+        && e.pendingPublishPinCountForTest() == 0
+        && fin.destroyedAttempts == 1
+        && fin.released
+        && fin.freeCompleted
+        && fin.freeCompletedId == targetId
+        && fin.observationFailures == 0
+        && refsStillNone;
+
+    const bool ok = stage2Ok && stage3Ok;
+
+    std::printf("[%s] P17-B reclaim stages: readerEpoch=%llu afterAdvance=%llu retireEpoch=%llu "
+                "stage1MinReader=%llu stage1Readers=%u/%u | polls=%d pollElapsed=%.3fs "
+                "stage2MinReader=%llu stage2Current=%llu pinsStage2=%zu | "
+                "deferred=%u resident=%u->%u destroyed=%u released=%d freeCompleted=%d "
+                "freeCompletedId=%llu targetId=%llu | reject mismatchDelta=%llu staleDelta=%llu "
+                "releaseDelta=%llu removedByEnqueueDelta=%llu ticks3=%d retries=%d firstManualRet=%zu "
+                "autoFreedBeforeManual=%d freeBeforeRelease=%d observationFailures=%llu\n",
+                ok ? "PASS" : "FAIL",
+                (unsigned long long) readerEpoch, (unsigned long long) epochAfterAdvance,
+                (unsigned long long) s1.retireEpoch, (unsigned long long) s1.minReaderEpoch,
+                (unsigned) s1.activeReaders, (unsigned) s1.activeDepthReaders,
+                polls, pollElapsed, (unsigned long long) min2, (unsigned long long) cur2,
+                pinCountStage2,
+                (unsigned) snap2.deferredAttempts, (unsigned) residentBefore, (unsigned) residentAfter,
+                (unsigned) fin.destroyedAttempts, fin.released ? 1 : 0, fin.freeCompleted ? 1 : 0,
+                (unsigned long long) fin.freeCompletedId, (unsigned long long) targetId,
+                (unsigned long long) (mism1 - mism0), (unsigned long long) (stale1 - stale0),
+                (unsigned long long) (pin1.releasedByReceipt - pin0.releasedByReceipt),
+                (unsigned long long) (pin1.removedByEnqueueFailure - pin0.removedByEnqueueFailure),
+                ticks3, retries, firstManualRet, autoFreedBeforeManual ? 1 : 0,
+                freeBeforeRelease ? 1 : 0, (unsigned long long) fin.observationFailures);
+
+    if (! stage2Ok)
+    {
+        std::fprintf(stderr,
+                     "P17-B: Stage2 FAIL deferredObserved=%d deferred=%u destroyed=%u "
+                     "released=%d freeCompleted=%d resident=%u->%u pins=%zu\n",
+                     deferredObserved ? 1 : 0,
+                     (unsigned) snap2.deferredAttempts, (unsigned) snap2.destroyedAttempts,
+                     snap2.released ? 1 : 0, snap2.freeCompleted ? 1 : 0,
+                     (unsigned) residentBefore, (unsigned) residentAfter, pinCountAfterDrain);
+    }
+    convo::testobs::clearTarget();
+    h.stop();
+    return ok;
+#endif
+}
+
+bool checkP17BNoPinDirectFree()
+{
+#if !CONVOPEQ_ENABLE_TEST_HOOKS
+    std::printf("[SKIP] P17-B negative 1 (test hooks off)\n");
+    return true;
+#else
+    using namespace p17b;
+    AudioEngineHarness h;
+    if (! h.start(48000.0, 512))
+        return false;
+    AudioEngine& e = h.engine();
+    if (! waitSettled(e))
+    {
+        h.stop();
+        return false;
+    }
+    const auto* w0 = e.observePublishedWorld();
+    auto* const C = static_cast<AudioEngine::DSPCore*>(w0->engine.current);
+    const std::uint64_t targetId = convo::testobs::setTarget(C);
+    if (C == nullptr || targetId == 0)
+    {
+        h.stop();
+        return false;
+    }
+
+    bool ok = commitNullCurrentWorld(e) && worldRefsNone(e, C);
+    DSPLifetimeManager lifetime(e);
+    lifetime.retire(C);
+    const std::uint64_t retireEpoch = e.getRetireRouter().currentEpoch();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool grace = false;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        e.advanceRetireEpoch();
+        if (retireEpoch < e.getRetireRouter().getMinReaderEpoch())
+        {
+            grace = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ok = ok && grace;
+
+    for (int i = 0; i < 200; ++i)
+    {
+        DeferredPublicationTestAccess::drainDeferredRetireQueuesForTest(e);
+        const auto s = convo::testobs::snapshot();
+        if (s.freeCompleted)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto fin = convo::testobs::snapshot();
+    ok = ok && fin.attempts >= 1 && fin.deferredAttempts == 0
+        && fin.destroyedAttempts >= 1 && fin.released && fin.freeCompleted
+        && fin.freeCompletedId == targetId && fin.observationFailures == 0;
+    std::printf("[%s] P17-B negative1 (no pin): attempts=%u deferred=%u destroyed=%u "
+                "released=%d freeCompleted=%d freeCompletedId=%llu targetId=%llu\n",
+                ok ? "PASS" : "FAIL", (unsigned) fin.attempts, (unsigned) fin.deferredAttempts,
+                (unsigned) fin.destroyedAttempts, fin.released ? 1 : 0,
+                fin.freeCompleted ? 1 : 0, (unsigned long long) fin.freeCompletedId,
+                (unsigned long long) targetId);
+    convo::testobs::clearTarget();
+    h.stop();
+    return ok;
+#endif
+}
+
+bool checkP17BPinHeldRetryNoFree()
+{
+#if !CONVOPEQ_ENABLE_TEST_HOOKS
+    std::printf("[SKIP] P17-B negative 2 (test hooks off)\n");
+    return true;
+#else
+    using namespace p17b;
+    AudioEngineHarness h;
+    if (! h.start(48000.0, 512))
+        return false;
+    AudioEngine& e = h.engine();
+    if (! waitSettled(e))
+    {
+        h.stop();
+        return false;
+    }
+    const auto* w0 = e.observePublishedWorld();
+    auto* const C = static_cast<AudioEngine::DSPCore*>(w0->engine.current);
+    const auto handleC = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+    const std::uint64_t targetId = convo::testobs::setTarget(C);
+    if (C == nullptr || handleC.isNull() || targetId == 0)
+    {
+        std::fprintf(stderr, "P17-B negative2: precondition failed C=%p handleNull=%d targetId=%llu\n",
+                     static_cast<void*>(C), handleC.isNull() ? 1 : 0,
+                     (unsigned long long) targetId);
+        h.stop();
+        return false;
+    }
+    auto pin = e.tryPinDSPHandle(handleC);
+    const bool pinOk = static_cast<bool>(pin) && pin.get() == C;
+    bool ok = pinOk;
+
+    const bool commitOk = commitNullCurrentWorld(e) && worldRefsNone(e, C);
+    ok = ok && commitOk;
+    DSPLifetimeManager lifetime(e);
+    lifetime.retire(C);
+    const std::uint64_t retireEpoch = e.getRetireRouter().currentEpoch();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool grace = false;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        e.advanceRetireEpoch();
+        if (retireEpoch < e.getRetireRouter().getMinReaderEpoch())
+        {
+            grace = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ok = ok && grace;
+
+    const std::size_t pendingRetireBeforeDrain =
+        DeferredPublicationTestAccess::pendingRetireCountForTest(e);
+    DeferredPublicationTestAccess::drainDeferredRetireQueuesForTest(e);
+    const bool deferredObserved = waitDeferredObserved(e, 1);
+    const std::size_t retryResult = DeferredPublicationTestAccess::retryDeferredDestroys(e);
+    const auto after = convo::testobs::snapshot();
+
+    ok = ok && deferredObserved
+        && after.deferredAttempts >= 1
+        && retryResult == 0
+        && after.destroyedAttempts == 0
+        && ! after.released
+        && ! after.freeCompleted
+        && after.observationFailures == 0;
+    std::printf("[%s] P17-B negative2 (pin held): pinOk=%d commitOk=%d grace=%d "
+                "deferredObserved=%d pendingRetire=%zu attempts=%u deferred=%u retryResult=%zu "
+                "destroyed=%u released=%d freeCompleted=%d\n",
+                ok ? "PASS" : "FAIL", pinOk ? 1 : 0, commitOk ? 1 : 0, grace ? 1 : 0,
+                deferredObserved ? 1 : 0, pendingRetireBeforeDrain, (unsigned) after.attempts,
+                (unsigned) after.deferredAttempts, retryResult,
+                (unsigned) after.destroyedAttempts, after.released ? 1 : 0,
+                after.freeCompleted ? 1 : 0);
+
+    // 後始末: pin を解放し、破棄が完了することを確認してから終了する。
+    pin = convo::isr::DSPHandlePin{};
+    for (int i = 0; i < 200; ++i)
+    {
+        (void) DeferredPublicationTestAccess::retryDeferredDestroys(e);
+        if (convo::testobs::snapshot().freeCompleted)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    convo::testobs::clearTarget();
+    h.stop();
+    return ok;
+#endif
+}
+
 int runV11EngineRetireProtectionTests()
 {
     // U3: V11 のアロケーション計測はこの実行の間だけ有効化する（既定 OFF）。
@@ -5830,6 +6501,21 @@ int runV11EngineRetireProtectionTests()
     if (!checkDeferredCoreNotRetried())
     {
         std::fprintf(stderr, "FAIL: checkDeferredCoreNotRetried (DQ-V2)\n");
+        hdOk = false;
+    }
+    if (!checkP17BReaderAndPinReclaimStages())
+    {
+        std::fprintf(stderr, "FAIL: checkP17BReaderAndPinReclaimStages (Issue #317-B)\n");
+        hdOk = false;
+    }
+    if (!checkP17BNoPinDirectFree())
+    {
+        std::fprintf(stderr, "FAIL: checkP17BNoPinDirectFree (Issue #317-B negative 1)\n");
+        hdOk = false;
+    }
+    if (!checkP17BPinHeldRetryNoFree())
+    {
+        std::fprintf(stderr, "FAIL: checkP17BPinHeldRetryNoFree (Issue #317-B negative 2)\n");
         hdOk = false;
     }
     if (!checkProofUnavailableKeepsOwnership())
