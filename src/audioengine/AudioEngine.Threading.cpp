@@ -73,10 +73,16 @@ DestroyOutcome AudioEngine::destroyDSPCoreNodeRetryable(void* p) noexcept
 #if defined(CONVOPEQ_ENABLE_DRAIN_TEST_FACTORY)
     // ★ WORK113 DQ-V2 v2: 破棄完了と解放経路の到達を、まだ有効なポインタで記録する。
     //   解放後の値は識別に使わない。
+    // ★ Issue #317 (2026-12-15): noteReleaseImminent は一致した対象の ID を返す
+    //   （不一致は 0）。aligned_free の後は、この ID だけで完了を記録する
+    //   （解放後のポインタ・DSPCore は参照しない）。
     convo::testobs::noteDestroyed (core);
-    convo::testobs::noteReleaseImminent (core);
+    const std::uint64_t releasedTargetId = convo::testobs::noteReleaseImminent (core);
 #endif
     convo::aligned_free(core);
+#if defined(CONVOPEQ_ENABLE_DRAIN_TEST_FACTORY)
+    convo::testobs::noteFreeCompleted (releasedTargetId);
+#endif
     return DestroyOutcome::Destroyed;
 }
 

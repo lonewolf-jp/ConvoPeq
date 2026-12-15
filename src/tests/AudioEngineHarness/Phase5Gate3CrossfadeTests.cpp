@@ -2175,6 +2175,360 @@ bool checkP13DeferredRetryAfterReject()
 #endif
 }
 
+//==============================================================================
+// ★ Issue #317-A (2026-12-15): 真の GlobalSnapshot fade inline 経路（tryCompleteFade ブロック）
+//   pin 成功後・World build 直前の hook（path=2）で commit を注入し、staleIdleBasis /
+//   idleCurrentMismatch の Reject と Receipt による Pin 解放を確認する。
+//   helper 経路（tryPublishIdleWorldFireAndForget）の hook は path=1 のまま。
+//==============================================================================
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+class P17InlineTestAccess
+{
+public:
+    // ★ Issue #317-A: GlobalSnapshot fade を生産の createSnapshotFromCurrentState()
+    //   （= m_coordinator.startFade）で開始する。snapshot 内容を変えるため inputHeadroomGain
+    //   だけを直接更新する（rebuild intent は発行しない）。
+    static void startGlobalSnapshotFade(AudioEngine& e, std::uint64_t generation,
+                                        double gain) noexcept
+    {
+        convo::publishAtomic(e.inputHeadroomGain, gain, std::memory_order_release);
+        e.createSnapshotFromCurrentState(generation);
+    }
+};
+
+struct P17InlineHookState
+{
+    AudioEngine* engine { nullptr };
+    std::atomic<int> path1 { 0 };
+    std::atomic<int> path2 { 0 };
+    std::atomic<void*> current { nullptr };
+    std::atomic<std::uint32_t> handleSlot { 0 };
+    std::atomic<std::uint64_t> handleGeneration { 0 };
+    std::atomic<bool> entered { false };
+    std::atomic<bool> injectDone { false };
+    std::atomic<bool> injectOk { false };
+};
+
+void p17InlineHook(void* ctx, int path)
+{
+    auto* s = static_cast<P17InlineHookState*>(ctx);
+    if (path == 1) { s->path1.fetch_add(1, std::memory_order_acq_rel); return; }
+    if (path != 2) return;
+    if (s->path2.fetch_add(1, std::memory_order_acq_rel) != 0) return;
+    if (s->engine != nullptr)
+    {
+        const auto* w = s->engine->observePublishedWorld();
+        if (w != nullptr)
+            s->current.store(w->engine.current, std::memory_order_release);
+        const auto h = s->engine->dspHandleRuntime().getActiveRuntimeDSPHandle();
+        s->handleSlot.store(h.slot, std::memory_order_release);
+        s->handleGeneration.store(h.generation, std::memory_order_release);
+    }
+    s->entered.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (! s->injectDone.load(std::memory_order_acquire)
+           && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+}
+#endif
+
+bool checkP17InlineGlobalSnapshotFade(bool inject)
+{
+#if !CONVOPEQ_ENABLE_TEST_HOOKS
+    std::printf("  [SKIP] P17 inline GlobalSnapshot fade (%s): test hooks off\n",
+                inject ? "positive" : "negative");
+    return true;
+#else
+    const char* const label = inject ? "positive" : "negative";
+    AudioEngineHarness h;
+    if (! h.start(48000.0, 512))
+        return false;
+    AudioEngine& e = h.engine();
+
+    auto waitUntil = [&](double sec, const std::function<bool()>& pred) {
+        const auto deadline = std::chrono::steady_clock::now()
+                            + std::chrono::duration<double>(sec);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            DeferredPublicationTestAccess::driveFullTimerTick(e);
+            if (pred()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return pred();
+    };
+
+    if (! waitUntil(20.0, [&] {
+            const auto* w = e.observePublishedWorld();
+            return w != nullptr && w->engine.current != nullptr && ! e.isFading()
+                && e.getLastCreatedEqHashForDebug() != 0;
+        }))
+    {
+        std::fprintf(stderr, "P17 %s: precondition failed: no settled current world/snapshot\n", label);
+        h.stop();
+        return false;
+    }
+
+    // 初期 structural rebuild の完了を待つ: current / active handle が同一のまま
+    // 数十 tick 連続し、pending retire が 0 であることを安定条件にする。
+    {
+        auto* stableCurrent = e.observePublishedWorld()->engine.current;
+        auto stableHandle = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+        int stableTicks = 0;
+        bool stable = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            DeferredPublicationTestAccess::driveFullTimerTick(e);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            const auto* w = e.observePublishedWorld();
+            const auto h = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+            const bool same = w != nullptr && w->engine.current != nullptr
+                && w->engine.current == stableCurrent && h == stableHandle
+                && ! e.isFading() && e.pendingDspRetireCountForTest() == 0
+                && e.getLastCreatedEqHashForDebug() != 0;
+            if (same)
+            {
+                if (++stableTicks >= 30) { stable = true; break; }
+            }
+            else
+            {
+                stableTicks = 0;
+                stableCurrent = (w != nullptr) ? w->engine.current : nullptr;
+                stableHandle = h;
+            }
+        }
+        if (! stable)
+        {
+            std::fprintf(stderr, "P17 %s: invalid run: world did not stabilize\n", label);
+            h.stop();
+            return false;
+        }
+    }
+
+    const auto* w0 = e.observePublishedWorld();
+    auto* const current = static_cast<AudioEngine::DSPCore*>(w0->engine.current);
+    const std::uint64_t snapshotGeneration = w0->generation;
+    const bool irNotLoaded = ! w0->dspProjection.irLoaded;
+    const auto activeHandle = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+    const auto resolved = e.dspHandleRuntime().resolve(activeHandle);
+    const bool handleOk = ! activeHandle.isNull()
+        && resolved.valid && ! resolved.isStale
+        && static_cast<const void*>(resolved.instance) == static_cast<const void*>(current);
+    const std::size_t pendingRetire0 = e.pendingDspRetireCountForTest();
+    if (! irNotLoaded || ! handleOk || pendingRetire0 != 0)
+    {
+        std::fprintf(stderr,
+                     "P17 %s: precondition failed: irNotLoaded=%d handleOk=%d pendingRetire=%zu\n",
+                     label, irNotLoaded ? 1 : 0, handleOk ? 1 : 0, pendingRetire0);
+        h.stop();
+        return false;
+    }
+
+    // fadeSamples >= blockSize (512)。GlobalSnapshot fade をこの値で開始させる。
+    constexpr int kFadeSamples = 2048;
+    e.setEQFadeSamples(kFadeSamples);
+
+    const auto seqBefore = e.getLastCommittedPublicationSequence();
+    const auto stale0 = e.staleIdleBasisRejectCountForTest();
+    const auto mism0 = e.idleCurrentMismatchRejectCountForTest();
+    const auto pin0 = e.pendingPublishPinCountersForTest();
+    const std::size_t pending0 = e.pendingPublishPinCountForTest();
+    (void) pending0;
+
+    P17InlineHookState st;
+    st.engine = &e;
+    e.setIdlePublishBeforeBuildHookForTest(&p17InlineHook, &st);
+
+    // GlobalSnapshot fade を開始する（Audio Thread が advanceFade し、Timer の
+    // tryCompleteFade が true を返して inline 経路へ入る）。
+    P17InlineTestAccess::startGlobalSnapshotFade(e, snapshotGeneration, 0.25);
+    if (! e.isFading())
+    {
+        std::fprintf(stderr, "P17 %s: precondition failed: GlobalSnapshot fade did not start\n", label);
+        e.setIdlePublishBeforeBuildHookForTest(nullptr, nullptr);
+        h.stop();
+        return false;
+    }
+
+    std::thread injector([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (! st.entered.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (! st.entered.load(std::memory_order_acquire))
+        {
+            st.injectDone.store(true, std::memory_order_release);
+            return;
+        }
+        if (inject)
+        {
+            // ★ ASan 対策: 競合 rebuild で旧 current が退役済みになり得るため、
+            //   hook 時点で pin された current と active handle を使う。
+            auto* hookCurrent = static_cast<AudioEngine::DSPCore*>(
+                st.current.load(std::memory_order_acquire));
+            const convo::isr::DSPHandle hookHandle {
+                st.handleSlot.load(std::memory_order_acquire),
+                st.handleGeneration.load(std::memory_order_acquire) };
+            bool ok = false;
+            if (hookCurrent != nullptr && ! hookHandle.isNull())
+            {
+                convo::RuntimeBuilder builder(e);
+                auto newer = builder.buildRuntimePublishWorld(
+                    hookCurrent, nullptr, convo::TransitionPolicy::SmoothOnly, 0.0, false);
+                if (newer != nullptr)
+                {
+                    const auto r = e.commitRuntimePublication(
+                        std::move(newer),
+                        AudioEngine::RegistrationContext::alreadyRegistered(hookHandle),
+                        convo::isr::DSPHandle::null(), 0, true);
+                    ok = r.stage == convo::PublishStageResult::Success
+                        && e.getLastCommittedPublicationSequence() > seqBefore;
+                }
+            }
+            st.injectOk.store(ok, std::memory_order_release);
+        }
+        st.injectDone.store(true, std::memory_order_release);
+    });
+
+    bool sawFading = false;
+    bool hookFired = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 400; ++i)
+    {
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
+        if (e.isFading()) sawFading = true;
+        if (st.path2.load(std::memory_order_acquire) >= 1
+            && st.injectDone.load(std::memory_order_acquire))
+        {
+            hookFired = true;
+            break;
+        }
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 20.0)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    e.setIdlePublishBeforeBuildHookForTest(nullptr, nullptr);
+    if (injector.joinable())
+        injector.join();
+
+    if (! hookFired)
+    {
+        std::fprintf(stderr,
+                     "P17 %s: invalid run: inline hook path=2 not reached (path1=%d path2=%d sawFading=%d)\n",
+                     label, st.path1.load(), st.path2.load(), sawFading ? 1 : 0);
+        h.stop();
+        return false;
+    }
+
+    bool released = false;
+    for (int i = 0; i < 2000; ++i)
+    {
+        const auto p = e.pendingPublishPinCountersForTest();
+        if (p.releasedByReceipt > pin0.releasedByReceipt
+            && e.pendingPublishPinCountForTest() == 0)
+        {
+            released = true;
+            break;
+        }
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    const auto pin1 = e.pendingPublishPinCountersForTest();
+    const auto stale1 = e.staleIdleBasisRejectCountForTest();
+    const auto mism1 = e.idleCurrentMismatchRejectCountForTest();
+    const auto seqAfter = e.getLastCommittedPublicationSequence();
+    const int path1 = st.path1.load();
+    const int path2 = st.path2.load();
+    const bool injectOk = inject ? st.injectOk.load() : true;
+
+    // ★ Issue #317-A: Positive は Reject + Receipt Pin 解放後に 2 回目の GlobalSnapshot
+    //   fade を実行し、注入 commit 1 回分とは別に、後続 idle publish が公開 World の
+    //   publication.sequenceId をさらに前進させることを確認する。
+    bool recoveryOk = true;
+    std::uint64_t recoverySeq = seqAfter;
+    auto stale2 = stale1;
+    auto mism2 = mism1;
+    int recoveryTicks = 0;
+    if (inject)
+    {
+        recoveryOk = false;
+        const auto* wBeforeRecovery = e.observePublishedWorld();
+        if (wBeforeRecovery != nullptr && wBeforeRecovery->engine.current != nullptr)
+        {
+            const std::uint64_t recoveryGeneration = wBeforeRecovery->generation;
+            const auto worldSeqBeforeRecovery = wBeforeRecovery->publication.sequenceId;
+            e.setEQFadeSamples(kFadeSamples);
+            P17InlineTestAccess::startGlobalSnapshotFade(e, recoveryGeneration, 0.125);
+            if (e.isFading())
+            {
+                const auto recoveryDeadline = std::chrono::steady_clock::now()
+                                            + std::chrono::seconds(20);
+                while (std::chrono::steady_clock::now() < recoveryDeadline)
+                {
+                    DeferredPublicationTestAccess::driveFullTimerTick(e);
+                    ++recoveryTicks;
+                    const auto* w = e.observePublishedWorld();
+                    const auto curSeq = (w != nullptr)
+                        ? w->publication.sequenceId : 0;
+                    if (curSeq > worldSeqBeforeRecovery
+                        && e.pendingPublishPinCountForTest() == 0)
+                    {
+                        recoverySeq = curSeq;
+                        recoveryOk = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            }
+        }
+        stale2 = e.staleIdleBasisRejectCountForTest();
+        mism2 = e.idleCurrentMismatchRejectCountForTest();
+        recoveryOk = recoveryOk && recoverySeq > seqAfter
+            && e.pendingPublishPinCountForTest() == 0
+            && stale2 == stale1
+            && mism2 == mism1;
+    }
+
+    const bool commonOk = path2 >= 1 && path1 == 0 && injectOk && released
+        && (pin1.releasedByReceipt - pin0.releasedByReceipt) >= 1
+        && (pin1.removedByEnqueueFailure - pin0.removedByEnqueueFailure) == 0
+        && e.pendingPublishPinCountForTest() == 0
+        && seqAfter > seqBefore;
+    const bool ok = inject
+        ? (commonOk && (stale1 - stale0) >= 1 && (mism1 - mism0) == 0 && recoveryOk)
+        : (commonOk && (stale1 - stale0) == 0 && (mism1 - mism0) == 0);
+
+    std::printf("  [%s] P17 inline GlobalSnapshot fade %s: path1=%d path2=%d sawFading=%d "
+                "commitDelta=%llu staleDelta=%llu mismatchDelta=%llu releasedByReceipt=%llu "
+                "removedByEnqueue=%llu pins=%zu recoverySeqDelta=%llu recoveryTicks=%d "
+                "recoveryStaleDelta=%llu recoveryMismatchDelta=%llu\n",
+                ok ? "PASS" : "FAIL", label, path1, path2, sawFading ? 1 : 0,
+                static_cast<unsigned long long>(seqAfter - seqBefore),
+                static_cast<unsigned long long>(stale1 - stale0),
+                static_cast<unsigned long long>(mism1 - mism0),
+                static_cast<unsigned long long>(pin1.releasedByReceipt - pin0.releasedByReceipt),
+                static_cast<unsigned long long>(pin1.removedByEnqueueFailure - pin0.removedByEnqueueFailure),
+                e.pendingPublishPinCountForTest(),
+                static_cast<unsigned long long>(recoverySeq - seqAfter), recoveryTicks,
+                static_cast<unsigned long long>(stale2 - stale1),
+                static_cast<unsigned long long>(mism2 - mism1));
+    if (inject && ! recoveryOk)
+    {
+        std::fprintf(stderr,
+                     "P17 positive: recovery after reject failed (seqAfter=%llu recoverySeq=%llu "
+                     "pins=%zu staleDelta=%llu mismatchDelta=%llu)\n",
+                     static_cast<unsigned long long>(seqAfter),
+                     static_cast<unsigned long long>(recoverySeq),
+                     e.pendingPublishPinCountForTest(),
+                     static_cast<unsigned long long>(stale2 - stale1),
+                     static_cast<unsigned long long>(mism2 - mism1));
+    }
+    h.stop();
+    return ok;
+#endif
+}
+
 // ★ Timer residual UAF (Issue #313): 両経路の basis 管理順序を固定する。
 //   basis は Reader の World 取得より前、previousSequenceId の上書きは build 後・seq 取得前、
 //   enqueue は idleMirror=true（第5引数）で呼ぶ。動的競合テストは Executor 側で別途行う。
@@ -2373,6 +2727,16 @@ int runPhase5Gate3CrossfadeTests()
     if (! checkP13DeferredRetryAfterReject())
     {
         std::fprintf(stderr, "FAIL: P13 deferred retry after reject\n");
+        ok = false;
+    }
+    if (! checkP17InlineGlobalSnapshotFade(true))
+    {
+        std::fprintf(stderr, "FAIL: P17 inline GlobalSnapshot fade positive\n");
+        ok = false;
+    }
+    if (! checkP17InlineGlobalSnapshotFade(false))
+    {
+        std::fprintf(stderr, "FAIL: P17 inline GlobalSnapshot fade negative\n");
         ok = false;
     }
 

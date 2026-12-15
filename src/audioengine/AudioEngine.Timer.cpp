@@ -1773,6 +1773,16 @@ void AudioEngine::timerCallback()
                 }
                 else
                 {
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+                    // ★ Issue #317-A (2026-12-15): 検証ビルド専用。GlobalSnapshot fade 完了の
+                    //   inline 経路（timerCallback の tryCompleteFade ブロック）で、pin 取得成功後・
+                    //   World build 直前に競合 commit を注入する。path=2 はこの inline 経路を表す
+                    //   （helper 経路 tryPublishIdleWorldFireAndForget の hook は path=1 のまま）。
+                    if (auto* hook = convo::consumeAtomic(idlePublishBeforeBuildHook,
+                                                          std::memory_order_acquire))
+                        hook(convo::consumeAtomic(idlePublishBeforeBuildHookCtx,
+                                                  std::memory_order_acquire), 2);
+#endif
                     auto worldBuilder = convo::RuntimeBuilder(*this);
                     // ★ P0-A (F1): 自然完了の idle World も active DSP を正本とする
                     //   （currentBuildSnapshot_ は最新の build 要求であり commit 済み DSP ではない）。
