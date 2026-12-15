@@ -2092,6 +2092,7 @@ bool checkP13DeferredRetryAfterReject()
     //   その後の新しい rebuild 要求（次のイベント）で idle publish を再試行でき、
     //   fading が解消されることを確認する。baseline reset が無いとここで停止する。
     bool recovered = false;
+    convo::isr::PublicationSequenceId phase3TargetPublicationSeq = 0;
     if (rejected && state.helperOk.load(std::memory_order_acquire))
     {
         DeferredPublicationTestAccess::setFadingRuntimePresent(e, true);
@@ -2104,25 +2105,36 @@ bool checkP13DeferredRetryAfterReject()
         {
             recovered = irfixrDriveTicksUntil(e, 30.0, [&] {
                 const auto* world = e.observePublishedWorld();
-                return world != nullptr
+                const bool done = world != nullptr
                     && world->topology.fadingRuntimeUuid == 0
                     && ! DeferredPublicationTestAccess::orchestrator(e).hasDeferredRequest();
+                if (done)
+                    phase3TargetPublicationSeq = world->publication.sequenceId;
+                return done;
             });
         }
     }
 
-    // Phase 3: 再試行で fading が World から消えた後、保留 retire が Timer 経路で完了する。
+    // Phase 3: 再試行で fading が World から消えた後、保留 retire が Timer 経路で完了し、
+    //   Phase 3 対象 publication の Receipt が完了し、pending publish pin が 0 になるまで
+    //   有界タイムアウトで駆動する。タイムアウトは retired=false として FAIL。
     bool retired = false;
     if (recovered)
     {
         retired = irfixrDriveTicksUntil(e, 10.0, [&] {
             return e.pendingDspRetireCountForTest() == 0
-                && e.pendingDspRetireCountersForTest().retiredByTimer >= 1;
+                && e.pendingDspRetireCountersForTest().retiredByTimer >= 1
+                && DeferredPublicationTestAccess::publishReceiptCompletedForTest(
+                       e, phase3TargetPublicationSeq)
+                && e.pendingPublishPinCountForTest() == 0;
         });
     }
 
     const auto pinCounters = e.pendingPublishPinCountersForTest();
     const auto* finalWorld = e.observePublishedWorld();
+    const bool targetReceiptCompleted =
+        DeferredPublicationTestAccess::publishReceiptCompletedForTest(
+            e, phase3TargetPublicationSeq);
     const bool ok = rejected
         && recovered
         && retired
@@ -2135,7 +2147,9 @@ bool checkP13DeferredRetryAfterReject()
         && pinCounters.releasedByReceipt >= 1
         && pinCounters.removedByEnqueueFailure == 0
         && e.idlePublishAttemptCompletedCountForTest() >= 1
-        && e.dspCrossfadeTelemetry().idlePublishOnCompletion >= 2;
+        && e.dspCrossfadeTelemetry().idlePublishOnCompletion >= 2
+        && phase3TargetPublicationSeq != 0
+        && targetReceiptCompleted;
 
     if (! ok)
     {

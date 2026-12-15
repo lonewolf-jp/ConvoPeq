@@ -109,6 +109,17 @@ public:
         return e.runtimeOrchestrator_->observePublishedWorldSequenceNonRt();
     }
 
+    // ★ Issue #321 PR2: 対象 publication の Receipt 完了を sequence 単位で直接確認する
+    //   （観測のみ・状態変更なし）。AudioEngine::waitForPublishReceipt(seq, 0) は
+    //   PublishReceiptWaiter::waitFor(seq, 0) を呼び、modular な watermark
+    //   isCompleted(seq, lastCompleted_) で当該 sequence の完了を判定する。
+    //   DeferredPublicationTestAccess は AudioEngine の friend なので既存 API をそのまま使う。
+    [[nodiscard]] static bool publishReceiptCompletedForTest(
+        AudioEngine& e, convo::isr::PublicationSequenceId seq) noexcept
+    {
+        return seq != 0 && e.waitForPublishReceipt(seq, 0);
+    }
+
     [[nodiscard]] static convo::isr::PublicationSequenceId effectiveDeferredSequence(AudioEngine& e) noexcept
     {
         return e.runtimeOrchestrator_->effectiveDeferredSequenceNonRt();
