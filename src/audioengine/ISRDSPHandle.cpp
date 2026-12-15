@@ -691,10 +691,10 @@ bool DSPHandleRuntime::quarantineSlot(uint32_t slot, uint64_t expectedGeneration
 bool DSPHandleRuntime::rollbackRegistration(DSPHandle handle) noexcept
 {
     if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS) return false;
-    // ★ Issue #321: rollback は Constructing 専用で quarantine truth/lane を持たない。
-    //   transaction mutex を observer の停止中に保持すると、既存 C-C テストが
-    //   決定論的に作る interleaving（observer 停止中の invalidate）を妨げるため、
-    //   ここでは generation/state CAS と freeListMutex で保護する。
+    // ★ Issue #321: rollback の最終遷移は 3 系統 quarantine / 他終端経路と直列化する。
+    //   関数全体を transaction mutex で包むと、既存 C-C テストが決定論的に作る
+    //   interleaving（observer 停止中の invalidate）を妨げるため、observer と pin drain
+    //   は transaction 外に置き、最終遷移の直前だけ transaction mutex を取得する。
     auto& reg = registry_[handle.slot];
 
     // ★ P0-7 残存課題 (C-C): rollback を他の終端処理と同じ所有権契約に統一する。
@@ -732,15 +732,22 @@ bool DSPHandleRuntime::rollbackRegistration(DSPHandle handle) noexcept
         return false;
     }
 
-    // 4) mutex 取得 → 5) generation/state の再確認 → 6) instance null →
-    //    7) Reclaimed → 8) free list push。
+    // 4) transaction mutex 取得 → 5) freeListMutex_ 取得 →
+    //    6) generation/state/pin の再確認 → 7) instance null → 8) Reclaimed →
+    //    9) free list push。
+    //   ★ Issue #321: lock order は transaction -> freeListMutex_。
+    //   最終遷移を transaction の内側に置くことで、3 系統 quarantine や
+    //   invalidate/reclaim が「state==Constructing を確認した後・更新前」に
+    //   割り込み、runtime=Reclaimed と truth/lane=Quarantined が併存するのを防ぐ。
     {
+        std::lock_guard<std::recursive_mutex> transaction(
+            convo::isr::dspQuarantineTransactionMutex());
         convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
 
         if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
             return false;   // mutex 待ちの間に slot が再利用された
 
-        // Constructing のままであること（他者が Active/Retired へ進めていたら rollback しない）。
+        // Constructing のままであること（他者が Active/Retired/Quarantined へ進めていたら rollback しない）。
         if (convo::consumeAtomic(reg.state, std::memory_order_acquire) != DSPState::Constructing)
             return false;
 
@@ -754,6 +761,11 @@ bool DSPHandleRuntime::rollbackRegistration(DSPHandle handle) noexcept
             markRollbackDeferred(handle.slot, handle.generation);
             return false;
         }
+
+        // ★ Issue #321: 最終遷移直前の観測点（両 mutex 保持中。製品経路は nullptr）。
+        if (rollbackFinalMutationObserver_ != nullptr)
+            rollbackFinalMutationObserver_(handle.slot, handle.generation,
+                                           rollbackFinalMutationObserverContext_);
 
         convo::publishAtomic(reg.instance, nullptr, std::memory_order_release);
         convo::publishAtomic(reg.state, DSPState::Reclaimed, std::memory_order_release);
@@ -1099,6 +1111,13 @@ void DSPHandleRuntime::setRollbackDeferredMarkObserverForTest (
 {
     rollbackDeferredMarkObserver_ = observer;
     rollbackDeferredMarkObserverContext_ = context;
+}
+
+void DSPHandleRuntime::setRollbackFinalMutationObserverForTest (
+    RollbackFinalMutationObserver observer, void* context) noexcept
+{
+    rollbackFinalMutationObserver_ = observer;
+    rollbackFinalMutationObserverContext_ = context;
 }
 
 void DSPHandleRuntime::setQuarantineDestroyPendingObserverForTest (

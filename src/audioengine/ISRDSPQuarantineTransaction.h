@@ -11,9 +11,9 @@ namespace convo::isr {
 // を 1 トランザクションとして更新する。
 //
 // 検証から状態遷移までの間に別スレッドが割り込み、3 系統が食い違うことを防ぐため、
-// 変更系 API（quarantine / cleanup / reclaim / slot 再利用）はこの mutex を
-// 最外側で保持する。すべて NonRT 専用の冷経路であり、RT 経路（resolve / tryPin）は
-// この mutex を取得しない。
+// 変更系 API（quarantine / cleanup / reclaim / rollback final mutation / slot 再利用）は
+// この mutex を最外側で保持する。すべて NonRT 専用の冷経路であり、RT 経路
+// （resolve / tryPin）はこの mutex を取得しない。
 //
 // 既存の lock 順序は transactionMutex -> freeListMutex / auditMutex /
 // crossfadeRecordsMutex。逆順取得を作らないこと。再入（AudioEngine から

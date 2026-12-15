@@ -52,15 +52,52 @@
 //     lifecycle と counter の 1:1）には DSPHandleRuntime の state 遷移だけが関与する。
 //     使うのは AudioEngine::quarantineSlot の Step 3 と同一の状態遷移である。
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
+#include <thread>
 
 #include "AudioEngineHarness.h"
 #include "DeferredPublicationTestAccess.h"
 #include "audioengine/ISRDSPQuarantine.h"
+#include "audioengine/ISRDSPQuarantineTransaction.h"
 #include "audioengine/ISRRetire.h"
 
 namespace {
+
+// ★ Issue #321: engine 経路の rollback 最終遷移 vs 3 系統 quarantine 用の観測点。
+//   hook は transaction mutex + freeListMutex_ 保持中に呼ばれるため、
+//   atomic 操作と待機だけを行う。
+struct Issue321RollbackGate
+{
+    std::atomic<bool> entered{false};
+    std::atomic<bool> proceed{false};
+};
+
+void issue321RollbackFinalObserver(std::uint32_t, std::uint64_t, void* raw)
+{
+    auto* gate = static_cast<Issue321RollbackGate*>(raw);
+    if (gate == nullptr)
+        return;
+    gate->entered.store(true, std::memory_order_release);
+    while (!gate->proceed.load(std::memory_order_acquire))
+        std::this_thread::yield();
+}
+
+bool issue321WaitFlag(const std::atomic<bool>& flag, int timeoutMs)
+{
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(timeoutMs);
+    while (!flag.load(std::memory_order_acquire))
+    {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
 
 // ---- 観測ヘルパ -------------------------------------------------------
 
@@ -708,6 +745,95 @@ static bool checkIssue321EngineQuarantineAndWorldRetire()
                      rt.freeSlotMultiplicityForTest(handle.slot),
                      rt.freeSlotCountForTest());
         return false;
+    }
+
+    // ★ Issue #321: engine quarantine と rollback 最終遷移の直列化。
+    //   rollback が final mutation observer で停止中、engine quarantine は transaction
+    //   mutex で待機し、rollback 完了後に Reclaimed を見て拒否される。
+    //   truth store / lane / runtime の 3 系統が混在しないことを固定する。
+    {
+        alignas(64) static int dummyCore2 = 0;
+        const auto rollbackHandle = rt.create(&dummyCore2);
+        if (rollbackHandle.isNull())
+        {
+            std::fprintf(stderr, "[Issue #321] rollback fixture create failed\n");
+            return false;
+        }
+        const auto freeBeforeRollback = rt.freeSlotCountForTest();
+        const auto laneBeforeRollback = lane.laneOf(rollbackHandle.slot);
+        const auto laneCountBeforeRollback = lane.getQuarantineResidentCount();
+
+        Issue321RollbackGate gate;
+        rt.setRollbackFinalMutationObserverForTest(&issue321RollbackFinalObserver, &gate);
+        std::atomic<bool> rollbackOk{false};
+        std::thread rollbackThread([&]
+        {
+            rollbackOk.store(
+                DeferredPublicationTestAccess::rollbackRegistrationForTest(e, rollbackHandle),
+                std::memory_order_release);
+        });
+        const bool entered = issue321WaitFlag(gate.entered, 5000);
+        bool txHeld = false;
+        if (entered)
+        {
+            std::unique_lock<std::recursive_mutex> probe(
+                convo::isr::dspQuarantineTransactionMutex(), std::try_to_lock);
+            txHeld = !probe.owns_lock();
+        }
+        std::thread quarantineThread;
+        std::atomic<bool> quarantineDone{false};
+        std::atomic<bool> quarantineApplied{false};
+        bool quarantineCompletedWhileHeld = false;
+        if (entered)
+        {
+            quarantineThread = std::thread([&]
+            {
+                quarantineApplied.store(
+                    DeferredPublicationTestAccess::engineQuarantineSlot(
+                        e, rollbackHandle.slot, rollbackHandle.generation,
+                        convo::isr::QuarantineReason::RetireDeferralTimeout),
+                    std::memory_order_release);
+                quarantineDone.store(true, std::memory_order_release);
+            });
+            quarantineCompletedWhileHeld = issue321WaitFlag(quarantineDone, 100);
+        }
+        gate.proceed.store(true, std::memory_order_release);
+        rollbackThread.join();
+        if (quarantineThread.joinable())
+            quarantineThread.join();
+        rt.setRollbackFinalMutationObserverForTest(nullptr, nullptr);
+
+        const auto rollbackEntry = mgr.getEntry(rollbackHandle.slot);
+        if (!entered || !txHeld
+            || quarantineCompletedWhileHeld
+            || !rollbackOk.load(std::memory_order_acquire)
+            || quarantineApplied.load(std::memory_order_acquire)
+            || rt.slotStateOf(rollbackHandle) != convo::isr::DSPState::Reclaimed
+            || mgr.isActive(rollbackHandle.slot)
+            || rollbackEntry.has_value()
+            || lane.laneOf(rollbackHandle.slot) == convo::isr::RetireLane::Quarantine
+            || lane.laneOf(rollbackHandle.slot) != laneBeforeRollback
+            || lane.getQuarantineResidentCount() != laneCountBeforeRollback
+            || rt.freeSlotMultiplicityForTest(rollbackHandle.slot) != 1
+            || rt.freeSlotCountForTest() != freeBeforeRollback + 1)
+        {
+            std::fprintf(stderr,
+                         "[Issue #321] engine rollback/quarantine not serialized "
+                         "(entered=%d txHeld=%d qWhileHeld=%d rb=%d q=%d state=%d "
+                         "mgr=%d lane=%d mult=%zu free=%zu/%zu)\n",
+                         entered ? 1 : 0,
+                         txHeld ? 1 : 0,
+                         quarantineCompletedWhileHeld ? 1 : 0,
+                         rollbackOk.load(std::memory_order_acquire) ? 1 : 0,
+                         quarantineApplied.load(std::memory_order_acquire) ? 1 : 0,
+                         static_cast<int>(rt.slotStateOf(rollbackHandle)),
+                         mgr.isActive(rollbackHandle.slot) ? 1 : 0,
+                         static_cast<int>(lane.laneOf(rollbackHandle.slot)),
+                         rt.freeSlotMultiplicityForTest(rollbackHandle.slot),
+                         rt.freeSlotCountForTest(),
+                         freeBeforeRollback + 1);
+            return false;
+        }
     }
 
     std::printf("STG9ReclaimAccountingTests: Issue #321 PASS (engine quarantine/world retire)\n");

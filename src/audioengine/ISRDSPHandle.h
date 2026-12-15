@@ -307,6 +307,9 @@ public:
 
     // ★ work70: 登録のロールバック（Constructing → Reclaimed）
     //   Only Constructing may be rolled back. Future intermediate states require redesign.
+    //   ★ Issue #321: 最終遷移（instance null → Reclaimed → free list push）は
+    //   dspQuarantineTransactionMutex() -> freeListMutex_ の順で保護する。
+    //   observer / pin drain は transaction の外に置き、既存 C-C interleaving を維持する。
     [[nodiscard]] bool rollbackRegistration(DSPHandle handle) noexcept;
 
     // ★ work88 (Phase 3): handle が Retired 状態か確認（保留 reclaim の再試行ガード用）。
@@ -432,6 +435,19 @@ public:
     void setRollbackDeferredMarkObserverForTest (RollbackDeferredMarkObserver observer,
                                                  void* context) noexcept;
 
+    // ★ Issue #321 テスト用観測点（NonRT 専用）。rollbackRegistration の最終遷移で、
+    //   generation / state / pin の再確認後、instance null → Reclaimed → free list push
+    //   の直前に 1 回だけ呼ばれる。製品経路では nullptr。
+    //   呼出し時は dspQuarantineTransactionMutex() と freeListMutex_ を保持している。
+    //   hook 内から registry 操作やロック取得を行わないこと（deadlock 防止）。
+    //   目的: rollback の最終変更が transaction に参加していることと、3 系統
+    //   quarantine との直列化を決定論的に検証する。
+    using RollbackFinalMutationObserver = void (*) (std::uint32_t slot,
+                                                    std::uint64_t generation,
+                                                    void* context);
+    void setRollbackFinalMutationObserverForTest (RollbackFinalMutationObserver observer,
+                                                  void* context) noexcept;
+
     // ★ Issue #321 テスト用観測点（NonRT）。destroyQuarantineSlot が
     //   Quarantined -> DestroyPending の CAS に成功した直後、Reclaimed へ進む前に
     //   1 回だけ呼ばれる。DestroyPending 中の拒否が 3 系統を変えないことを固定する。
@@ -535,6 +551,8 @@ private:
     void* deferredRollbackRetryObserverContext_ = nullptr;
     RollbackDeferredMarkObserver rollbackDeferredMarkObserver_ = nullptr;
     void* rollbackDeferredMarkObserverContext_ = nullptr;
+    RollbackFinalMutationObserver rollbackFinalMutationObserver_ = nullptr;
+    void* rollbackFinalMutationObserverContext_ = nullptr;
     QuarantineDestroyPendingObserver quarantineDestroyPendingObserver_ = nullptr;
     void* quarantineDestroyPendingObserverContext_ = nullptr;
     // ★ ADR-005 / (A6): compile-time invariants for the ISR DSPHandle runtime.

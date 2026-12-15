@@ -8,11 +8,14 @@
 
 #include "audioengine/ISRDSPHandle.h"
 #include "audioengine/ISRDSPQuarantine.h"
+#include "audioengine/ISRDSPQuarantineTransaction.h"
 #include "audioengine/ISRRuntimePublicationCoordinator.h"
 #include "audioengine/ISRRetire.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <thread>
 
 using convo::isr::DSPHandleRuntime;
@@ -33,6 +36,375 @@ void expectTrue(bool condition, const char* what)
     {
         std::printf("[A2A3A] FAIL %s\n", what);
         ++g_failures;
+    }
+}
+
+bool waitForFlag(const std::atomic<bool>& flag, int timeoutMs)
+{
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(timeoutMs);
+    while (!flag.load(std::memory_order_acquire))
+    {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+// ★ Issue #321: rollback 最終遷移の決定論的観測点。
+//   hook は transaction mutex + freeListMutex_ 保持中に呼ばれるため、
+//   hook 内では atomic フラグ操作と待機だけを行う（runtime API を呼ばない）。
+struct RollbackFinalGate
+{
+    std::atomic<bool> entered{false};
+    std::atomic<bool> proceed{false};
+    std::atomic<int> calls{0};
+    std::atomic<std::uint32_t> slot{0};
+    std::atomic<std::uint64_t> generation{0};
+};
+
+void rollbackFinalMutationObserver(std::uint32_t slot, std::uint64_t generation,
+                                   void* raw)
+{
+    auto* gate = static_cast<RollbackFinalGate*>(raw);
+    if (gate == nullptr)
+        return;
+    gate->calls.fetch_add(1, std::memory_order_acq_rel);
+    gate->slot.store(slot, std::memory_order_release);
+    gate->generation.store(generation, std::memory_order_release);
+    gate->entered.store(true, std::memory_order_release);
+    while (!gate->proceed.load(std::memory_order_acquire))
+        std::this_thread::yield();
+}
+
+// ★ Issue #321: rollback 最終遷移の transaction 参加と 3 系統 quarantine の
+//   直列化を A〜D の順序で決定論的に検証する（sleep による時間調整はしない）。
+void runIssue321RollbackQuarantineTransactionChecks()
+{
+    using convo::isr::DSPQuarantineManager;
+    using convo::isr::LifetimeState;
+    using convo::isr::QuarantineReason;
+    using convo::isr::QuarantineService;
+    using convo::isr::RetireLane;
+
+    // --- A: rollback 最終遷移 vs 3 系統 quarantine（rollback が先に確定） ---------
+    {
+        DSPHandleRuntime rt;
+        DSPQuarantineManager mgr;
+        LifetimeState lane;
+        QuarantineService service;
+        alignas(64) static int payloadA {};
+        const auto h = rt.create(&payloadA);
+        expectTrue(!h.isNull(), "I321-RB-A: create handle");
+        const auto freeBeforeRollback = rt.freeSlotCountForTest();
+
+        RollbackFinalGate gate;
+        rt.setRollbackFinalMutationObserverForTest(&rollbackFinalMutationObserver, &gate);
+
+        std::atomic<bool> rollbackOk{false};
+        std::thread rollbackThread([&rt, h, &rollbackOk]
+        {
+            const bool ok = rt.rollbackRegistration(h);
+            rollbackOk.store(ok, std::memory_order_release);
+        });
+
+        const bool entered = waitForFlag(gate.entered, 5000);
+        bool txHeldByRollback = false;
+        if (entered)
+        {
+            std::unique_lock<std::recursive_mutex> probe(
+                convo::isr::dspQuarantineTransactionMutex(), std::try_to_lock);
+            txHeldByRollback = !probe.owns_lock();
+        }
+        expectTrue(entered
+                       && gate.slot.load(std::memory_order_acquire) == h.slot
+                       && gate.generation.load(std::memory_order_acquire) == h.generation,
+                   "I321-RB-A: rollback reached final mutation observer");
+        expectTrue(txHeldByRollback,
+                   "I321-RB-A: rollback final mutation holds transaction mutex");
+
+        std::thread quarantineThread;
+        std::atomic<bool> quarantineDone{false};
+        std::atomic<bool> quarantineApplied{false};
+        bool quarantineCompletedWhileHeld = false;
+        if (entered)
+        {
+            quarantineThread = std::thread([&]
+            {
+                const auto r = service.executeQuarantine(
+                    rt, mgr,
+                    { h, QuarantineReason::PublishViolation, 30 },
+                    &lane);
+                quarantineApplied.store(r.stateChanged || r.auditLogged,
+                                        std::memory_order_release);
+                quarantineDone.store(true, std::memory_order_release);
+            });
+            quarantineCompletedWhileHeld = waitForFlag(quarantineDone, 100);
+        }
+        expectTrue(entered && !quarantineCompletedWhileHeld,
+                   "I321-RB-A: quarantine blocks while rollback final mutation is paused");
+
+        gate.proceed.store(true, std::memory_order_release);
+        rollbackThread.join();
+        if (quarantineThread.joinable())
+            quarantineThread.join();
+        rt.setRollbackFinalMutationObserverForTest(nullptr, nullptr);
+
+        expectTrue(rollbackOk.load(std::memory_order_acquire)
+                       && !quarantineApplied.load(std::memory_order_acquire),
+                   "I321-RB-A: rollback wins and concurrent quarantine is rejected");
+        const auto entry = mgr.getEntry(h.slot);
+        expectTrue(rt.slotStateOf(h) == DSPState::Reclaimed
+                       && !mgr.isActive(h.slot)
+                       && !entry.has_value()
+                       && lane.laneOf(h.slot) != RetireLane::Quarantine
+                       && lane.getQuarantineResidentCount() == 0
+                       && rt.freeSlotMultiplicityForTest(h.slot) == 1
+                       && rt.freeSlotCountForTest() == freeBeforeRollback + 1,
+                   "I321-RB-A: rollback leaves truth/runtime/lane consistent");
+    }
+
+    // --- B: quarantine が先に確定 → rollback / deferred retry は上書きしない ------
+    {
+        DSPHandleRuntime rt;
+        DSPQuarantineManager mgr;
+        LifetimeState lane;
+        QuarantineService service;
+
+        alignas(64) static int payloadB1 {};
+        const auto h1 = rt.create(&payloadB1);
+        const auto q1 = service.executeQuarantine(
+            rt, mgr, { h1, QuarantineReason::PublishViolation, 31 }, &lane);
+        expectTrue(q1.stateChanged && q1.auditLogged
+                       && rt.slotStateOf(h1) == DSPState::Quarantined
+                       && mgr.isActive(h1.slot)
+                       && lane.laneOf(h1.slot) == RetireLane::Quarantine,
+                   "I321-RB-B: quarantine commits all three systems");
+        const auto laneCountB1 = lane.getQuarantineResidentCount();
+        const auto freeCountB1 = rt.freeSlotCountForTest();
+        const auto entryB1 = mgr.getEntry(h1.slot);
+        expectTrue(!rt.rollbackRegistration(h1),
+                   "I321-RB-B: rollback after quarantine rejected");
+        expectTrue(rt.retryDeferredRollbackDestroy() == 0,
+                   "I321-RB-B: deferred rollback retry after quarantine is no-op");
+        const auto entryB1After = mgr.getEntry(h1.slot);
+        expectTrue(rt.slotStateOf(h1) == DSPState::Quarantined
+                       && mgr.isActive(h1.slot)
+                       && entryB1.has_value() && entryB1After.has_value()
+                       && entryB1After->generation == h1.generation
+                       && lane.laneOf(h1.slot) == RetireLane::Quarantine
+                       && lane.getQuarantineResidentCount() == laneCountB1
+                       && rt.freeSlotCountForTest() == freeCountB1
+                       && rt.freeSlotMultiplicityForTest(h1.slot) == 0,
+                   "I321-RB-B: rejected rollback leaves all three systems unchanged");
+        {
+            std::lock_guard<std::recursive_mutex> transaction(
+                convo::isr::dspQuarantineTransactionMutex());
+            const bool destroyed = rt.destroyQuarantineSlot(h1.slot, h1.generation);
+            const bool reclaimed = mgr.reclaimSlot(h1.slot, h1.generation);
+            if (destroyed)
+                lane.reclaim(h1.slot);
+            expectTrue(destroyed && reclaimed
+                           && rt.slotStateOf(h1) == DSPState::Reclaimed
+                           && !mgr.isActive(h1.slot)
+                           && lane.laneOf(h1.slot) != RetireLane::Quarantine
+                           && rt.freeSlotMultiplicityForTest(h1.slot) == 1,
+                       "I321-RB-B: 3-system cleanup releases runtime/truth/lane");
+        }
+
+        // B2: deferred marker が残った状態で quarantine が確定し、retry が負ける。
+        alignas(64) static int payloadB2 {};
+        const auto h2 = rt.create(&payloadB2);
+        auto pin = rt.tryPin(h2);
+        expectTrue(static_cast<bool>(pin), "I321-RB-B2: pin acquired");
+        expectTrue(!rt.rollbackRegistration(h2),
+                   "I321-RB-B2: pinned rollback deferred");
+        expectTrue(rt.deferredRollbackGenerationOf(h2.slot) == h2.generation,
+                   "I321-RB-B2: deferred marker records generation");
+        pin = decltype(pin) {};
+        const auto q2 = service.executeQuarantine(
+            rt, mgr, { h2, QuarantineReason::PublishViolation, 32 }, &lane);
+        expectTrue(q2.stateChanged && q2.auditLogged
+                       && rt.slotStateOf(h2) == DSPState::Quarantined
+                       && mgr.isActive(h2.slot)
+                       && lane.laneOf(h2.slot) == RetireLane::Quarantine,
+                   "I321-RB-B2: quarantine commits while rollback marker pending");
+        const auto retried = rt.retryDeferredRollbackDestroy();
+        const auto entryB2 = mgr.getEntry(h2.slot);
+        expectTrue(retried == 0
+                       && rt.deferredRollbackGenerationOf(h2.slot) == 0
+                       && rt.deferredRollbackCount() == 0
+                       && rt.slotStateOf(h2) == DSPState::Quarantined
+                       && mgr.isActive(h2.slot)
+                       && entryB2.has_value() && entryB2->generation == h2.generation
+                       && lane.laneOf(h2.slot) == RetireLane::Quarantine
+                       && rt.freeSlotMultiplicityForTest(h2.slot) == 0,
+                   "I321-RB-B2: deferred retry clears marker without overriding quarantine");
+        {
+            std::lock_guard<std::recursive_mutex> transaction(
+                convo::isr::dspQuarantineTransactionMutex());
+            const bool destroyed = rt.destroyQuarantineSlot(h2.slot, h2.generation);
+            const bool reclaimed = mgr.reclaimSlot(h2.slot, h2.generation);
+            if (destroyed)
+                lane.reclaim(h2.slot);
+            expectTrue(destroyed && reclaimed
+                           && rt.slotStateOf(h2) == DSPState::Reclaimed
+                           && !mgr.isActive(h2.slot)
+                           && lane.laneOf(h2.slot) != RetireLane::Quarantine
+                           && rt.freeSlotMultiplicityForTest(h2.slot) == 1,
+                       "I321-RB-B2: cleanup after deferred quarantine releases all three systems");
+        }
+    }
+
+    // --- C: deferred rollback retry の最終遷移 vs 3 系統 quarantine ---------------
+    {
+        DSPHandleRuntime rt;
+        DSPQuarantineManager mgr;
+        LifetimeState lane;
+        QuarantineService service;
+        alignas(64) static int payloadC {};
+        const auto h = rt.create(&payloadC);
+        auto pin = rt.tryPin(h);
+        expectTrue(static_cast<bool>(pin), "I321-RB-C: pin acquired");
+        expectTrue(!rt.rollbackRegistration(h),
+                   "I321-RB-C: rollback deferred while pinned");
+        expectTrue(rt.deferredRollbackGenerationOf(h.slot) == h.generation,
+                   "I321-RB-C: deferred marker recorded");
+        pin = decltype(pin) {};
+        const auto freeBeforeRetry = rt.freeSlotCountForTest();
+
+        RollbackFinalGate gate;
+        rt.setRollbackFinalMutationObserverForTest(&rollbackFinalMutationObserver, &gate);
+        std::atomic<std::size_t> retriedResult{0};
+        std::thread retryThread([&rt, &retriedResult]
+        {
+            retriedResult.store(rt.retryDeferredRollbackDestroy(),
+                                std::memory_order_release);
+        });
+        const bool entered = waitForFlag(gate.entered, 5000);
+        bool txHeldByRetry = false;
+        if (entered)
+        {
+            std::unique_lock<std::recursive_mutex> probe(
+                convo::isr::dspQuarantineTransactionMutex(), std::try_to_lock);
+            txHeldByRetry = !probe.owns_lock();
+        }
+        expectTrue(entered
+                       && gate.slot.load(std::memory_order_acquire) == h.slot
+                       && gate.generation.load(std::memory_order_acquire) == h.generation,
+                   "I321-RB-C: deferred retry reached final mutation observer");
+        expectTrue(txHeldByRetry,
+                   "I321-RB-C: deferred retry final mutation holds transaction mutex");
+
+        std::thread quarantineThread;
+        std::atomic<bool> quarantineDone{false};
+        std::atomic<bool> quarantineApplied{false};
+        bool quarantineCompletedWhileHeld = false;
+        if (entered)
+        {
+            quarantineThread = std::thread([&]
+            {
+                const auto r = service.executeQuarantine(
+                    rt, mgr,
+                    { h, QuarantineReason::RetireDeferralTimeout, 33 },
+                    &lane);
+                quarantineApplied.store(r.stateChanged || r.auditLogged,
+                                        std::memory_order_release);
+                quarantineDone.store(true, std::memory_order_release);
+            });
+            quarantineCompletedWhileHeld = waitForFlag(quarantineDone, 100);
+        }
+        expectTrue(entered && !quarantineCompletedWhileHeld,
+                   "I321-RB-C: quarantine blocks while deferred retry final mutation is paused");
+
+        gate.proceed.store(true, std::memory_order_release);
+        retryThread.join();
+        if (quarantineThread.joinable())
+            quarantineThread.join();
+        rt.setRollbackFinalMutationObserverForTest(nullptr, nullptr);
+
+        expectTrue(retriedResult.load(std::memory_order_acquire) == 1
+                       && !quarantineApplied.load(std::memory_order_acquire)
+                       && rt.deferredRollbackCount() == 0
+                       && rt.slotStateOf(h) == DSPState::Reclaimed
+                       && !mgr.isActive(h.slot)
+                       && lane.laneOf(h.slot) != RetireLane::Quarantine
+                       && lane.getQuarantineResidentCount() == 0
+                       && rt.freeSlotMultiplicityForTest(h.slot) == 1
+                       && rt.freeSlotCountForTest() == freeBeforeRetry + 1,
+                   "I321-RB-C: deferred retry wins with consistent truth/runtime/lane");
+    }
+
+    // --- D: rollback 最終遷移 vs invalidateForDestroyBySlot（二重 push 防止） ----
+    {
+        DSPHandleRuntime rt;
+        alignas(64) static int payloadD {};
+        const auto h = rt.create(&payloadD);
+        const auto freeAfterCreate = rt.freeSlotCountForTest();
+
+        RollbackFinalGate gate;
+        rt.setRollbackFinalMutationObserverForTest(&rollbackFinalMutationObserver, &gate);
+        std::atomic<bool> rollbackOk{false};
+        std::thread rollbackThread([&rt, h, &rollbackOk]
+        {
+            rollbackOk.store(rt.rollbackRegistration(h), std::memory_order_release);
+        });
+        const bool entered = waitForFlag(gate.entered, 5000);
+        bool txHeldByRollback = false;
+        if (entered)
+        {
+            std::unique_lock<std::recursive_mutex> probe(
+                convo::isr::dspQuarantineTransactionMutex(), std::try_to_lock);
+            txHeldByRollback = !probe.owns_lock();
+        }
+        expectTrue(entered && txHeldByRollback,
+                   "I321-RB-D: rollback final mutation holds transaction mutex");
+
+        std::thread invalidateThread;
+        std::atomic<bool> invalidateDone{false};
+        std::atomic<bool> invalidateResult{false};
+        bool invalidateCompletedWhileHeld = false;
+        if (entered)
+        {
+            invalidateThread = std::thread([&rt, h, &invalidateDone, &invalidateResult]
+            {
+                invalidateResult.store(
+                    rt.invalidateForDestroyBySlot(h.slot, h.generation, 200),
+                    std::memory_order_release);
+                invalidateDone.store(true, std::memory_order_release);
+            });
+            invalidateCompletedWhileHeld = waitForFlag(invalidateDone, 100);
+        }
+        expectTrue(entered && !invalidateCompletedWhileHeld,
+                   "I321-RB-D: invalidate cannot interleave rollback final mutation");
+
+        gate.proceed.store(true, std::memory_order_release);
+        rollbackThread.join();
+        if (invalidateThread.joinable())
+            invalidateThread.join();
+        rt.setRollbackFinalMutationObserverForTest(nullptr, nullptr);
+
+        expectTrue(rollbackOk.load(std::memory_order_acquire)
+                       && invalidateResult.load(std::memory_order_acquire),
+                   "I321-RB-D: rollback wins and invalidate observes Reclaimed");
+        expectTrue(rt.slotStateOf(h) == DSPState::Reclaimed
+                       && rt.freeSlotMultiplicityForTest(h.slot) == 1
+                       && rt.freeSlotCountForTest() == freeAfterCreate + 1,
+                   "I321-RB-D: exactly one free-list push (no double free)");
+
+        // 逆順: invalidate が先に確定した場合、rollback は何も push しない。
+        alignas(64) static int payloadD2 {};
+        const auto h2 = rt.create(&payloadD2);
+        const auto freeBeforeD2 = rt.freeSlotCountForTest();
+        expectTrue(rt.invalidateForDestroyBySlot(h2.slot, h2.generation, 200),
+                   "I321-RB-D2: invalidate first succeeds");
+        expectTrue(!rt.rollbackRegistration(h2),
+                   "I321-RB-D2: rollback after invalidate rejected");
+        expectTrue(rt.slotStateOf(h2) == DSPState::Reclaimed
+                       && rt.freeSlotMultiplicityForTest(h2.slot) == 1
+                       && rt.freeSlotCountForTest() == freeBeforeD2 + 1,
+                   "I321-RB-D2: invalidate-first leaves exactly one free-list entry");
     }
 }
 
@@ -331,6 +703,7 @@ void runIssue321QuarantineOwnershipChecks()
 int runA2A3aQuarantineTests()
 {
     runIssue321QuarantineOwnershipChecks();
+    runIssue321RollbackQuarantineTransactionChecks();
 
     DSPHandleRuntime rt;
 
