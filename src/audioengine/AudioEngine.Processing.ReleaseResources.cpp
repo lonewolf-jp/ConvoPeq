@@ -6,6 +6,7 @@
 #include "NoiseShaperLearner.h"
 #include "RuntimePublicationOrchestrator.h"  // ★ work37: clearDeferredForShutdown 完全型必要
 #include "ISRRetireOverflowRing.h"           // ★ Phase2: RetireOverflowEntry 完全型
+#include "ISRDSPQuarantineTransaction.h"     // ★ Issue #321: 3系統 quarantine transaction lock
 
 namespace {
 
@@ -496,7 +497,7 @@ void AudioEngine::releaseResources()
         // F-2 (2026-10-25): last chance to finish quarantine-slot destruction that was
         // deferred while a pin was held. Owner: the slot (still Quarantined).
         {
-            const auto retried = dspHandleRuntime_.retryDeferredQuarantineDestroy();
+            const auto retried = retryDeferredQuarantineCleanupNonRt();
             if (retried > 0)
                 diagLog("[F1_C_QUARANTINE_SHUTDOWN] retried="
                         + juce::String(static_cast<int>(retried))
@@ -534,23 +535,34 @@ void AudioEngine::releaseResources()
                     + " -- performing shutdown cleanup");
 
             for (uint32_t slot = 0; slot < convo::isr::DSPHandleRuntime::MAX_DSP_SLOTS; ++slot) {
-                // 系統②: フラグ確認＋解放（非アクティブなら false → スキップ）
-                if (dspQuarantineManager_.destroyForShutdown(slot)) {
-                    // 系統①: DSPHandleRegistry の Quarantined→Reclaimed 遷移
-                    //   destroyForShutdown が quarantine フラグ確認を済ませているため安全
-                    if (!dspHandleRuntime_.destroyQuarantineSlot(slot, 0))
+                std::lock_guard<std::recursive_mutex> transaction(
+                    convo::isr::dspQuarantineTransactionMutex());
+                if (!dspQuarantineManager_.isActive(slot))
+                    continue;
+                const auto entry = dspQuarantineManager_.getEntry(slot);
+                if (!entry.has_value() || entry->generation == 0)
+                    continue;
+                const std::uint64_t expectedGeneration = entry->generation;
+
+                // ★ Issue #321: truth store を先に消さず、実 generation で runtime を終端する。
+                //   失敗時（pin 残留等）は 3 系統のいずれも解放せず保持する。
+                if (!dspHandleRuntime_.destroyQuarantineSlot(slot, expectedGeneration))
+                {
+                    if (!dspHandleRuntime_.isReclaimed({ slot, expectedGeneration }))
                     {
                         // F-2: a pin is still held at shutdown. Do NOT recycle the slot
-                        // and do NOT free: keep the world lane Quarantined and record the
+                        // and do NOT free: keep truth/runtime/lane intact and record the
                         // residue (leaked, not UAF) instead of forcing the release.
                         diagLog("[F1_C_QUARANTINE_SHUTDOWN] slot="
                                 + juce::String(static_cast<int>(slot))
                                 + " pinned: slot not recycled (leaked, not UAF)");
                         continue;
                     }
-                    // 系統③: レーン解放 + quarantineResidentCount--
-                    worldAuthority_.lifetime().reclaim(slot);
                 }
+                // 系統③: レーン解放 + quarantineResidentCount--
+                worldAuthority_.lifetime().reclaim(slot);
+                // 系統②: truth store 解放（同じ generation のときだけ）
+                (void)dspQuarantineManager_.reclaimSlot(slot, expectedGeneration);
             }
 
             // バッチ compaction（ループ内個別 compaction より効率的）

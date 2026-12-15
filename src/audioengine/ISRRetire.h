@@ -31,11 +31,16 @@ class RetireOverflowRing;
  */
 struct RetireIntent
 {
+    // ★ Issue #321: world retire では 256 レーン配列の world lane index。
+    //   hasDspHandle == true のときだけ DSPHandleRuntime の slot として扱う。
     uint32_t dspSlot;
     uint64_t generation;  // ★ B-1: 64bit化
     uint64_t retireEpoch;
     // ★ Phase 5: 優先度フィールド（デフォルト Normal）
     RetirePriority priority{RetirePriority::Normal};
+    // ★ Issue #321: DSP handle lifetime を所有する intent か。
+    //   world 由来の intent は false（world lane のみを進め、DSP handle を隔離しない）。
+    bool hasDspHandle{false};
 };
 
 /**

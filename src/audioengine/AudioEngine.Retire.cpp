@@ -53,8 +53,8 @@ void AudioEngine::tryReclaimResources() noexcept
     // ★ F1'-b: pin 残留で延期された破棄を再試行する。
     //   pin が解放されていれば、ここで初めて物理破棄が完了する。
     (void)retryDeferredDestroys();
-    // F-2: pin が外れた quarantine slot を破棄する（所有者はスロット）。
-    (void)dspHandleRuntime_.retryDeferredQuarantineDestroy();
+    // F-2 / Issue #321: pin が外れた quarantine slot を 3 系統一括で破棄する。
+    (void)retryDeferredQuarantineCleanupNonRt();
     // ★ P0-7 残存課題 (C-C): pin 残留で延期された rollback も同じ tick で再試行する。
     (void)dspHandleRuntime_.retryDeferredRollbackDestroy();
 }
@@ -94,8 +94,8 @@ void AudioEngine::drainDeferredRetireQueues(bool allowDuringShutdown) noexcept
     // ★ F1'-b (2026-10-25): pin 残留で延期された破棄を再試行する。
     //   drain の後に置くことで、retire 済み → pin 解放済み の順序が保証される。
     (void)retryDeferredDestroys();
-    // F-2 (2026-10-25): pin が外れた quarantine slot を破棄する（所有者はスロット）。
-    (void)dspHandleRuntime_.retryDeferredQuarantineDestroy();
+    // F-2 / Issue #321: pin が外れた quarantine slot を 3 系統一括で破棄する。
+    (void)retryDeferredQuarantineCleanupNonRt();
     // ★ C-C: pin 残留で延期された rollback も再試行する。
     //   世代一致・state==Constructing・pin==0 の 3 条件を retry 側が検査するため、
     //   通常運用中でも安全に呼べる（shutdown では producer join 後）。

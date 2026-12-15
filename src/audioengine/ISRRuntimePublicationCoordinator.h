@@ -37,11 +37,14 @@ namespace convo::isr {
 // ★ P0-4C: 前方宣言（完全定義は ISRDSPQuarantine.h）
 enum class QuarantineReason : int;
 class DSPQuarantineManager;
+class LifetimeState;
 
 // ★ P0-5: QuarantineService — State変更 + Audit を単一トランザクションとして実行
 //   QSVC-1: State変更 + Audit を単一トランザクション。
 //   QSVC-3: State + Audit の整合性を保証。
-//   QSVC-5: 失敗時は State + Audit + Receipt の3状態をロールバック。
+//   QSVC-5 / Issue #321: 所有権・generation 検証に失敗した操作は
+//     truth store / handle runtime / lane projection を一切変更しない
+//     （部分的更新をロールバックに依存させない）。
 class QuarantineService {
 public:
     struct QuarantineRequest {
@@ -53,13 +56,16 @@ public:
      struct QuarantineResult {
          bool stateChanged{false};
          bool auditLogged{false};
-         // ★ FUTURE-3/QSVC-5: rolledBack 削除。Audit 失敗→State 不変（Publish後は Immutable）。Rollback 禁止。
+         // ★ FUTURE-3/QSVC-5 / Issue #321: 拒否時は全系統不変。rolledBack は持たない。
      };
 
+    // ★ Issue #321: laneProjection を渡した場合は lane も同一トランザクションで更新する。
+    //   拒否時は truth store / handle runtime / lane のいずれも変更しない。
     QuarantineResult executeQuarantine(
         DSPHandleRuntime& handleRuntime,
         DSPQuarantineManager& quarantineManager,
-        const QuarantineRequest& request) noexcept;
+        const QuarantineRequest& request,
+        LifetimeState* laneProjection = nullptr) noexcept;
 };
 
 enum class PublishAuthority : uint8_t { Granted = 1 };

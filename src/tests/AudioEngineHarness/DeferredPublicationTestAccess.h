@@ -189,6 +189,36 @@ public:
         return e.dspHandleRuntime_;
     }
 
+    // ★ Issue #321: 3系統 (truth store / DSPHandleRuntime / lane) 回帰テスト用観測点。
+    static convo::isr::DSPQuarantineManager& quarantineManager(AudioEngine& e) noexcept
+    {
+        return e.dspQuarantineManager_;
+    }
+
+    static convo::isr::LifetimeState& retirementLifetime(AudioEngine& e) noexcept
+    {
+        return e.worldAuthority_.lifetime();
+    }
+
+    static bool engineQuarantineSlot(AudioEngine& e, std::uint32_t slot,
+                                     std::uint64_t generation,
+                                     convo::isr::QuarantineReason reason) noexcept
+    {
+        return e.quarantineSlot(slot, generation, reason);
+    }
+
+    // onRuntimeRetiredNonRt の監査カウンタを単体テストで釣り合わせる（test-only）。
+    static void noteWorldPublishedForTest(AudioEngine& e, std::uint64_t worldId) noexcept
+    {
+        e.worldLifecycleAudit_.onWorldPublished(worldId, 0, {});
+    }
+
+    static void onRuntimeRetired(AudioEngine& e,
+                                 const RuntimePublishWorld* world) noexcept
+    {
+        e.onRuntimeRetiredNonRt(world);
+    }
+
     // ===== HD-1 (V-11 handle lifetime): production destroy path, no handle retire =====
     //   Production frees a DSPCore only after retiring its handle (DSPLifetimeManager) or
     //   after proving shutdown quiescence. This hook runs the same destroy function without
@@ -278,9 +308,10 @@ public:
     {
         return e.dspHandleRuntime_.isQuarantineDeferred(slot);
     }
-    static void quarantineSlotForTest(AudioEngine& e, std::uint32_t slot) noexcept
+    static bool quarantineSlotForTest(AudioEngine& e, std::uint32_t slot,
+                                      std::uint64_t generation) noexcept
     {
-        e.dspHandleRuntime_.quarantineSlot(slot);
+        return e.dspHandleRuntime_.quarantineSlot(slot, generation);
     }
     static std::size_t retryDeferredQuarantineForTest(AudioEngine& e) noexcept
     {

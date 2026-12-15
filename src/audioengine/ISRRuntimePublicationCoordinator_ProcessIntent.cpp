@@ -126,7 +126,8 @@ void QuarantineIntentHandler::handle(const Intent& intent, IntentHandlerContext&
     const auto qResult = ctx.quarantine.executeQuarantine(
         ctx.engine.dspHandleRuntime(),
         ctx.engine.dspQuarantineManager(),
-        request);
+        request,
+        &ctx.engine.worldAuthority().lifetime());
 
     // ★ work88 (六次レビュー — Recovery 発行経路の配線漏れ修正):
     //   quarantine 実行後に Recovery Intent を発行する（Recovery = quarantined 除外した

@@ -7,12 +7,17 @@
 #include <JuceHeader.h>
 
 #include "audioengine/ISRDSPHandle.h"
+#include "audioengine/ISRDSPQuarantine.h"
+#include "audioengine/ISRRuntimePublicationCoordinator.h"
+#include "audioengine/ISRRetire.h"
 
 #include <atomic>
 #include <cstdio>
 #include <thread>
 
 using convo::isr::DSPHandleRuntime;
+using convo::isr::DSPQuarantineOutcome;
+using convo::isr::DSPState;
 
 namespace {
 
@@ -31,10 +36,302 @@ void expectTrue(bool condition, const char* what)
     }
 }
 
+// ★ Issue #321: generation/state 検証と 3 系統 (truth/runtime/lane) の不変更契約。
+void runIssue321QuarantineOwnershipChecks()
+{
+    // --- runtime: 未割当/free slot、generation 不一致、終端状態、再入 -----------
+    {
+        DSPHandleRuntime rt;
+        const std::uint32_t freeSlot = 2;
+        const auto freeBefore = rt.freeSlotCountForTest();
+        const bool wasFree = rt.hasFreeSlotForTest(freeSlot)
+            && rt.freeSlotMultiplicityForTest(freeSlot) == 1;
+
+        expectTrue(rt.tryQuarantine({ freeSlot, 0 }) == DSPQuarantineOutcome::Rejected,
+                   "I321: free slot generation 0 quarantine rejected");
+        expectTrue(rt.tryQuarantine({ freeSlot, 2 }) == DSPQuarantineOutcome::Rejected,
+                   "I321: unallocated slot nonzero generation quarantine rejected");
+        expectTrue(!rt.quarantineSlot(freeSlot, 0),
+                   "I321: quarantineSlot(free,0) rejected");
+        expectTrue(!rt.quarantineSlot(freeSlot, 2),
+                   "I321: quarantineSlot(free,2) rejected");
+        expectTrue(wasFree && rt.hasFreeSlotForTest(freeSlot)
+                       && rt.freeSlotMultiplicityForTest(freeSlot) == 1
+                       && rt.freeSlotCountForTest() == freeBefore,
+                   "I321: rejected free-slot quarantine leaves free list unchanged");
+
+        alignas(64) static int payload321A {};
+        const auto h = rt.create(&payload321A);
+        expectTrue(!h.isNull(), "I321: create handle for mismatch test");
+        const auto freeAfterCreate = rt.freeSlotCountForTest();
+        expectTrue(rt.tryQuarantine({ h.slot, h.generation + 7 })
+                       == DSPQuarantineOutcome::Rejected,
+                   "I321: generation mismatch quarantine rejected");
+        expectTrue(rt.slotStateOf(h) == DSPState::Constructing
+                       && rt.freeSlotCountForTest() == freeAfterCreate,
+                   "I321: generation mismatch leaves runtime state/free list unchanged");
+
+        // Active / Retired は正当な generation なら許可。
+        alignas(64) static int payload321Active {};
+        const auto activeHandle = rt.create(&payload321Active);
+        rt.activate(activeHandle);
+        expectTrue(rt.slotStateOf(activeHandle) == DSPState::Active,
+                   "I321: handle reaches Active");
+        expectTrue(rt.tryQuarantine(activeHandle) == DSPQuarantineOutcome::Applied,
+                   "I321: Active handle quarantine applied");
+        expectTrue(rt.slotStateOf(activeHandle) == DSPState::Quarantined,
+                   "I321: Active handle becomes Quarantined");
+
+        // 以下は active pointer に紐づかない別ハンドルで再入/破棄を検証する。
+        expectTrue(rt.tryQuarantine(h) == DSPQuarantineOutcome::Applied,
+                   "I321: Constructing handle quarantine applied");
+        expectTrue(rt.slotStateOf(h) == DSPState::Quarantined,
+                   "I321: Constructing handle becomes Quarantined");
+
+        // Quarantined 再入は冪等 no-op（状態・free list 不変）。
+        const auto freeAtQuarantine = rt.freeSlotCountForTest();
+        expectTrue(rt.tryQuarantine(h) == DSPQuarantineOutcome::AlreadyQuarantined,
+                   "I321: Quarantined reentry is idempotent no-op");
+        expectTrue(!rt.quarantineSlot(h.slot, h.generation),
+                   "I321: quarantineSlot on Quarantined returns false (no transition)");
+        expectTrue(rt.slotStateOf(h) == DSPState::Quarantined
+                       && rt.freeSlotCountForTest() == freeAtQuarantine,
+                   "I321: Quarantined reentry changes nothing");
+
+        // destroy は generation 0 / 不一致を拒否し、state/free list を変えない。
+        expectTrue(!rt.destroyQuarantineSlot(h.slot, 0),
+                   "I321: destroyQuarantineSlot generation 0 rejected");
+        expectTrue(!rt.destroyQuarantineSlot(h.slot, h.generation + 5),
+                   "I321: destroyQuarantineSlot generation mismatch rejected");
+        expectTrue(rt.slotStateOf(h) == DSPState::Quarantined
+                       && rt.freeSlotCountForTest() == freeAtQuarantine
+                       && !rt.hasFreeSlotForTest(h.slot),
+                   "I321: rejected destroy leaves runtime state/free list unchanged");
+        expectTrue(rt.destroyQuarantineSlot(h.slot, h.generation),
+                   "I321: destroyQuarantineSlot with real generation succeeds");
+        expectTrue(rt.slotStateOf(h) == DSPState::Reclaimed
+                       && rt.freeSlotMultiplicityForTest(h.slot) == 1,
+                   "I321: destroy returns slot exactly once to free list");
+        expectTrue(rt.tryQuarantine(h) == DSPQuarantineOutcome::Rejected,
+                   "I321: Reclaimed slot quarantine rejected");
+
+        alignas(64) static int payload321B {};
+        const auto retired = rt.create(&payload321B);
+        rt.retire(retired);
+        expectTrue(rt.slotStateOf(retired) == DSPState::Retired,
+                   "I321: handle reaches Retired");
+        expectTrue(rt.tryQuarantine(retired) == DSPQuarantineOutcome::Applied,
+                   "I321: Retired handle quarantine applied");
+
+        // deferred marker は実 generation を保持し、retry が同じ世代だけを終端する。
+        alignas(64) static int payload321C {};
+        const auto pinnedHandle = rt.create(&payload321C);
+        expectTrue(rt.tryQuarantine(pinnedHandle) == DSPQuarantineOutcome::Applied,
+                   "I321: pinned handle quarantine applied");
+        {
+            auto pin = rt.tryPin(pinnedHandle);
+            expectTrue(static_cast<bool>(pin), "I321: pin acquired");
+            expectTrue(!rt.destroyQuarantineSlot(pinnedHandle.slot, pinnedHandle.generation),
+                       "I321: pinned destroy deferred");
+            expectTrue(rt.deferredQuarantineGenerationOf(pinnedHandle.slot)
+                           == pinnedHandle.generation,
+                       "I321: deferred marker stores real generation");
+        }
+        expectTrue(rt.retryDeferredQuarantineDestroy() == 1
+                       && !rt.isQuarantineDeferred(pinnedHandle.slot)
+                       && rt.deferredQuarantineGenerationOf(pinnedHandle.slot) == 0
+                       && rt.freeSlotMultiplicityForTest(pinnedHandle.slot) == 1,
+                   "I321: deferred retry destroys same generation exactly once");
+    }
+
+    // --- 3 系統 (truth store / DSPHandleRuntime / lane projection) --------------
+    {
+        DSPHandleRuntime rt;
+        convo::isr::DSPQuarantineManager mgr;
+        convo::isr::LifetimeState lane;
+        convo::isr::QuarantineService service;
+
+        const std::uint32_t freeSlot = 2;
+        const auto freeBefore = rt.freeSlotCountForTest();
+        const auto laneBefore = lane.laneOf(freeSlot);
+        const auto rejectedFree = service.executeQuarantine(
+            rt, mgr,
+            { { freeSlot, 2 }, convo::isr::QuarantineReason::RetireDeferralTimeout, 0 },
+            &lane);
+        expectTrue(!rejectedFree.stateChanged && !rejectedFree.auditLogged,
+                   "I321-3: free slot quarantine rejected by service");
+        expectTrue(!mgr.isActive(freeSlot) && mgr.residentCount() == 0
+                       && lane.laneOf(freeSlot) == laneBefore
+                       && lane.getQuarantineResidentCount() == 0
+                       && rt.freeSlotCountForTest() == freeBefore
+                       && rt.freeSlotMultiplicityForTest(freeSlot) == 1,
+                   "I321-3: rejected free slot leaves truth/runtime/lane unchanged");
+
+        alignas(64) static int payload321D {};
+        const auto active = rt.create(&payload321D);
+        rt.activate(active);
+        const auto laneActiveBefore = lane.laneOf(active.slot);
+        const auto rejectedMismatch = service.executeQuarantine(
+            rt, mgr,
+            { { active.slot, active.generation + 9 },
+              convo::isr::QuarantineReason::GenerationMismatch, 0 },
+            &lane);
+        expectTrue(!rejectedMismatch.stateChanged && !rejectedMismatch.auditLogged
+                       && rt.slotStateOf(active) == DSPState::Active
+                       && !mgr.isActive(active.slot)
+                       && lane.laneOf(active.slot) == laneActiveBefore
+                       && lane.getQuarantineResidentCount() == 0,
+                   "I321-3: generation mismatch leaves truth/runtime/lane unchanged");
+
+        const auto applied = service.executeQuarantine(
+            rt, mgr,
+            { active, convo::isr::QuarantineReason::PublishViolation, 7 },
+            &lane);
+        const auto entry = mgr.getEntry(active.slot);
+        expectTrue(applied.stateChanged && applied.auditLogged
+                       && rt.slotStateOf(active) == DSPState::Quarantined
+                       && mgr.isActive(active.slot)
+                       && entry.has_value() && entry->generation == active.generation
+                       && lane.laneOf(active.slot) == convo::isr::RetireLane::Quarantine
+                       && lane.getQuarantineResidentCount() == 1,
+                   "I321-3: valid Active quarantine updates all three systems");
+
+        const auto countBeforeReentry = lane.getQuarantineResidentCount();
+        const auto reentry = service.executeQuarantine(
+            rt, mgr,
+            { active, convo::isr::QuarantineReason::PublishViolation, 8 },
+            &lane);
+        expectTrue(!reentry.stateChanged && !reentry.auditLogged
+                       && rt.slotStateOf(active) == DSPState::Quarantined
+                       && mgr.isActive(active.slot)
+                       && mgr.getEntry(active.slot).has_value()
+                       && mgr.getEntry(active.slot)->generation == active.generation
+                       && lane.laneOf(active.slot) == convo::isr::RetireLane::Quarantine
+                       && lane.getQuarantineResidentCount() == countBeforeReentry,
+                   "I321-3: Quarantined reentry is idempotent and changes no store");
+
+        // cleanup も実 generation 必須。誤 generation は truth/runtime/lane を変えない。
+        alignas(64) static int payload321Cleanup {};
+        const auto cleanup = rt.create(&payload321Cleanup);
+        const auto appliedCleanup = service.executeQuarantine(
+            rt, mgr,
+            { cleanup, convo::isr::QuarantineReason::PublishViolation, 8 },
+            &lane);
+        expectTrue(appliedCleanup.stateChanged && appliedCleanup.auditLogged,
+                   "I321-3: cleanup fixture quarantined via service");
+        const auto freeBeforeCleanup = rt.freeSlotCountForTest();
+        expectTrue(rt.destroyQuarantineSlot(cleanup.slot, cleanup.generation),
+                   "I321-3: cleanup destroys runtime with real generation");
+        expectTrue(!mgr.reclaimSlot(cleanup.slot, cleanup.generation + 1),
+                   "I321-3: manager rejects mismatched generation cleanup");
+        expectTrue(mgr.isActive(cleanup.slot)
+                       && lane.laneOf(cleanup.slot) == convo::isr::RetireLane::Quarantine
+                       && rt.freeSlotCountForTest() == freeBeforeCleanup + 1
+                       && rt.freeSlotMultiplicityForTest(cleanup.slot) == 1,
+                   "I321-3: mismatched truth cleanup leaves truth/runtime/lane unchanged");
+        expectTrue(mgr.reclaimSlot(cleanup.slot, cleanup.generation),
+                   "I321-3: manager reclaims matching generation");
+        lane.reclaim(cleanup.slot);
+        expectTrue(!mgr.isActive(cleanup.slot)
+                       && lane.laneOf(cleanup.slot) == convo::isr::RetireLane::Reclaim,
+                   "I321-3: matching cleanup releases truth and lane");
+
+        // DestroyPending 中の quarantine 拒否は 3 系統を変更しない（決定論的観測点）。
+        alignas(64) static int payload321Pending {};
+        const auto pendingDestroy = rt.create(&payload321Pending);
+        const auto appliedPending = service.executeQuarantine(
+            rt, mgr,
+            { pendingDestroy, convo::isr::QuarantineReason::RetireDeferralTimeout, 9 },
+            &lane);
+        expectTrue(appliedPending.stateChanged && appliedPending.auditLogged,
+                   "I321-3: DestroyPending fixture quarantined");
+
+        struct PendingObserverContext
+        {
+            DSPHandleRuntime* rt = nullptr;
+            convo::isr::DSPQuarantineManager* mgr = nullptr;
+            convo::isr::LifetimeState* lane = nullptr;
+            convo::isr::QuarantineService* service = nullptr;
+            convo::isr::DSPHandle handle {};
+            bool sawDestroyPending = false;
+            bool tryQuarantineRejected = false;
+            bool serviceRejectedUnchanged = false;
+        };
+        static PendingObserverContext pendingCtx;
+        pendingCtx = PendingObserverContext{ &rt, &mgr, &lane, &service, pendingDestroy };
+        rt.setQuarantineDestroyPendingObserverForTest(
+            [](std::uint32_t, std::uint64_t, void* raw) noexcept
+            {
+                auto* c = static_cast<PendingObserverContext*>(raw);
+                c->sawDestroyPending =
+                    c->rt->slotStateOf(c->handle) == DSPState::DestroyPending;
+                c->tryQuarantineRejected =
+                    c->rt->tryQuarantine(c->handle) == DSPQuarantineOutcome::Rejected;
+                const auto r = c->service->executeQuarantine(
+                    *c->rt, *c->mgr,
+                    { c->handle, convo::isr::QuarantineReason::RetireDeferralTimeout, 10 },
+                    c->lane);
+                const auto entry = c->mgr->getEntry(c->handle.slot);
+                c->serviceRejectedUnchanged =
+                    !r.stateChanged && !r.auditLogged
+                    && c->mgr->isActive(c->handle.slot)
+                    && entry.has_value()
+                    && entry->generation == c->handle.generation
+                    && c->lane->laneOf(c->handle.slot)
+                        == convo::isr::RetireLane::Quarantine;
+            },
+            &pendingCtx);
+
+        const bool pendingDestroyed =
+            rt.destroyQuarantineSlot(pendingDestroy.slot, pendingDestroy.generation);
+        rt.setQuarantineDestroyPendingObserverForTest(nullptr, nullptr);
+        expectTrue(pendingDestroyed
+                       && pendingCtx.sawDestroyPending
+                       && pendingCtx.tryQuarantineRejected
+                       && pendingCtx.serviceRejectedUnchanged,
+                   "I321-3: DestroyPending rejects quarantine with no system changes");
+        (void)mgr.reclaimSlot(pendingDestroy.slot, pendingDestroy.generation);
+        lane.reclaim(pendingDestroy.slot);
+
+        // Retired は coercion 許可、Reclaimed は拒否。
+        alignas(64) static int payload321E {};
+        const auto retired = rt.create(&payload321E);
+        rt.retire(retired);
+        const auto appliedRetired = service.executeQuarantine(
+            rt, mgr,
+            { retired, convo::isr::QuarantineReason::RetireDeferralTimeout, 9 },
+            &lane);
+        expectTrue(appliedRetired.stateChanged && appliedRetired.auditLogged
+                       && rt.slotStateOf(retired) == DSPState::Quarantined
+                       && mgr.isActive(retired.slot)
+                       && lane.laneOf(retired.slot) == convo::isr::RetireLane::Quarantine,
+                   "I321-3: valid Retired quarantine updates all three systems");
+
+        alignas(64) static int payload321F {};
+        const auto reclaimed = rt.create(&payload321F);
+        expectTrue(rt.rollbackRegistration(reclaimed),
+                   "I321-3: rollback creates Reclaimed handle");
+        const auto laneReclaimedBefore = lane.laneOf(reclaimed.slot);
+        const auto laneCountBeforeReclaimed = lane.getQuarantineResidentCount();
+        const auto rejectedReclaimed = service.executeQuarantine(
+            rt, mgr,
+            { reclaimed, convo::isr::QuarantineReason::RetireDeferralTimeout, 10 },
+            &lane);
+        expectTrue(!rejectedReclaimed.stateChanged && !rejectedReclaimed.auditLogged
+                       && rt.slotStateOf(reclaimed) == DSPState::Reclaimed
+                       && mgr.getEntry(reclaimed.slot).has_value() == false
+                       && lane.laneOf(reclaimed.slot) == laneReclaimedBefore
+                       && lane.getQuarantineResidentCount() == laneCountBeforeReclaimed,
+                   "I321-3: Reclaimed handle rejected with no system changes");
+    }
+}
+
 } // namespace
 
 int runA2A3aQuarantineTests()
 {
+    runIssue321QuarantineOwnershipChecks();
+
     DSPHandleRuntime rt;
 
     alignas(64) static int payloadA {};
@@ -52,7 +349,7 @@ int runA2A3aQuarantineTests()
         const bool pinned = static_cast<bool>(pin);
         expectTrue(pinned, "a pin can be taken");
 
-        const bool destroyedWhilePinned = rt.destroyQuarantineSlot(handleA.slot, 0);
+        const bool destroyedWhilePinned = rt.destroyQuarantineSlot(handleA.slot, handleA.generation);
         expectTrue(!destroyedWhilePinned, "destroy with a live pin returns false (deferred)");
 
         const bool marked = rt.isQuarantineDeferred(handleA.slot);
@@ -76,7 +373,7 @@ int runA2A3aQuarantineTests()
     const auto reclaimedSecond = rt.retryDeferredQuarantineDestroy();
     expectTrue(reclaimedSecond == 0, "a second retry is a no-op (no double free)");
 
-    const bool destroyedAgain = rt.destroyQuarantineSlot(handleA.slot, 0);
+    const bool destroyedAgain = rt.destroyQuarantineSlot(handleA.slot, handleA.generation);
     expectTrue(!destroyedAgain, "destroy on a reclaimed slot returns false");
 
     // ---- A3-a: マークされていない Quarantined スロットは retry が触らない --------
@@ -94,10 +391,11 @@ int runA2A3aQuarantineTests()
     const auto handleC = rt.create(&payloadC);
     rt.quarantine(handleC);
     const auto slotC = handleC.slot;
+    const auto genC = handleC.generation;
 
     std::atomic<int> winners { 0 };
-    auto attempt = [&rt, slotC, &winners]() {
-        if (rt.destroyQuarantineSlot(slotC, 0))
+    auto attempt = [&rt, slotC, genC, &winners]() {
+        if (rt.destroyQuarantineSlot(slotC, genC))
             winners.fetch_add(1, std::memory_order_relaxed);
     };
 

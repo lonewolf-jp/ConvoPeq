@@ -1857,7 +1857,7 @@ static bool checkF2QuarantineDestroyHonoursPins()
     }
 
     // Move the slot to Quarantined (the lifecycle state the cleanup targets).
-    runtime->quarantineSlot(handle.slot);
+    runtime->quarantineSlot(handle.slot, handle.generation);
 
     // ★ 基準値: この時点の Free List 長。以降の増減はこの検査が起こしたものだけ。
     const auto freeCountBefore = runtime->freeSlotCountForTest();
@@ -1889,7 +1889,7 @@ static bool checkF2QuarantineDestroyHonoursPins()
         const auto beforeDeferred = runtime->deferredQuarantineDestroyCount();
 
         // (2) pin 保持中の destroy は拒否されること。
-        if (runtime->destroyQuarantineSlot(handle.slot, 0))
+        if (runtime->destroyQuarantineSlot(handle.slot, handle.generation))
         {
             std::fprintf(stderr, "[F2] FAIL: destroy succeeded while pinned\n");
             ok = false;
@@ -1971,7 +1971,7 @@ static bool checkF2QuarantineDestroyHonoursPins()
         if (runtime->hasFreeSlotForTest(handle.slot))
             break;
     }
-    if (!runtime->destroyQuarantineSlot(handle.slot, 0)
+    if (!runtime->destroyQuarantineSlot(handle.slot, handle.generation)
         && !runtime->hasFreeSlotForTest(handle.slot))
     {
         std::fprintf(stderr, "[F2] FAIL: destroy did not complete after the pins drained\n");
@@ -2004,7 +2004,7 @@ static bool checkF2QuarantineDestroyHonoursPins()
     }
 
     // (8) 二重 Destroy が拒否され、Free List 登録が増えないこと。
-    if (runtime->destroyQuarantineSlot(handle.slot, 0))
+    if (runtime->destroyQuarantineSlot(handle.slot, handle.generation))
     {
         std::fprintf(stderr, "[F2] FAIL: second destroy succeeded (double destroy)\n");
         ok = false;

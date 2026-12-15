@@ -2,6 +2,7 @@
 #include "AudioEngine.h"
 #include "DiagnosticsConfig.h"
 #include "RuntimePublicationOrchestrator.h"
+#include "ISRDSPQuarantineTransaction.h"
 
 #include <filesystem>
 #include <fstream>  // ★ A-7: epoch_reclaim_audit.json 出力用
@@ -483,16 +484,22 @@ void AudioEngine::onRuntimeRetiredNonRt(const RuntimePublishWorld* world) noexce
                                      convo::isr::RuntimeBoundary::NonRTWorld,
                                      world);
 
-    const std::uint32_t slot = static_cast<std::uint32_t>(world->generation % 256u);
+    // ★ Issue #321: world lifetime と DSP handle lifetime を分離する。
+    //   world retire の 256 レーン index は world generation から導くが、これは
+    //   DSPHandleRuntime の slot ではない。実 DSP handle を持たない world retire は
+    //   hasDspHandle=false とし、DSPHandleRuntime / DSPQuarantineManager の quarantine を
+    //   一切起動しない（world lane のみ進める）。
+    const std::uint32_t worldLaneSlot = static_cast<std::uint32_t>(world->generation % 256u);
     // ★ B-1.6: truncation 削除（uint64_t 化により情報損失ゼロ）
-    std::uint64_t generation = world->generation;
-    if (generation == 0u)
-        generation = 1u;
+    std::uint64_t worldGeneration = world->generation;
+    if (worldGeneration == 0u)
+        worldGeneration = 1u;
 
     convo::isr::RetireIntent intent{};
-    intent.dspSlot = slot;
-    intent.generation = generation;
+    intent.dspSlot = worldLaneSlot;
+    intent.generation = worldGeneration;
     intent.retireEpoch = static_cast<std::uint64_t>(world->generation);
+    intent.hasDspHandle = false;
 
     worldAuthority_.lifetime().emitRetireIntentNonRT(intent);
     // ★ work88 (P2-1 §1.1.5): setPendingIntentCount による RetireIntent 混入は廃止。
@@ -614,7 +621,18 @@ void AudioEngine::onRuntimeRetiredNonRt(const RuntimePublishWorld* world) noexce
         if (exceededDeferralThresholds)
         {
             convo::fetchAddAtomic(retireEscalationCount_, static_cast<std::uint64_t>(1), std::memory_order_acq_rel);
-            quarantineSlot(pendingSlot, generation, convo::isr::QuarantineReason::RetireDeferralTimeout);
+            if (pending.hasDspHandle)
+            {
+                // ★ Issue #321: generation は外側の world generation ではなく、
+                //   この pending handle に対応する generation を使う。
+                (void)quarantineSlot(pendingSlot, pendingGeneration,
+                                     convo::isr::QuarantineReason::RetireDeferralTimeout);
+            }
+            else
+            {
+                // world lane only（DSP handle lifetime には触れない）。
+                worldAuthority_.lifetime().quarantine(pendingSlot);
+            }
 
             const bool noReader = graceCompleted;
             const bool noExecutorReference = authoritativeOwnershipReleased;
@@ -634,7 +652,16 @@ void AudioEngine::onRuntimeRetiredNonRt(const RuntimePublishWorld* world) noexce
         }
         else
         {
-            quarantineSlot(pendingSlot, generation, convo::isr::QuarantineReason::RetireDeferralTimeout);
+            if (pending.hasDspHandle)
+            {
+                (void)quarantineSlot(pendingSlot, pendingGeneration,
+                                     convo::isr::QuarantineReason::RetireDeferralTimeout);
+            }
+            else
+            {
+                // world lane only（DSP handle lifetime には触れない）。
+                worldAuthority_.lifetime().quarantine(pendingSlot);
+            }
         }
     }
 
@@ -646,37 +673,61 @@ void AudioEngine::onRuntimeRetiredNonRt(const RuntimePublishWorld* world) noexce
     //   RetireIntent 滞留は Layer 1（AudioEngine::isFullyDrained）が実測で判定する。
     emitEvidenceTickNonRt(false);
 
-    // ★★★ PR1: Quarantineスロット再評価 — 前回Case Cで隔離されたスロットの解放条件を再確認
+    // ★★★ PR1 / Issue #321: Quarantineスロット再評価 — 前回Case Cで隔離されたスロットの解放条件を再確認
     {
+        std::lock_guard<std::recursive_mutex> transaction(
+            convo::isr::dspQuarantineTransactionMutex());
         const auto maxObservedGeneration = convo::consumeAtomic(
             youngestObservedGeneration_, std::memory_order_acquire);
         const auto callbackActiveCount = convo::consumeAtomic(
             rtLocalState_.audioCallbackActiveCount, std::memory_order_acquire);
 
         for (uint32_t qslot = 0; qslot < convo::isr::DSPHandleRuntime::MAX_DSP_SLOTS; ++qslot) {
-            if (!dspQuarantineManager_.isActive(qslot))
-                continue;
-            if (worldAuthority_.lifetime().laneOf(qslot) != convo::isr::RetireLane::Quarantine)
-                continue;
+            const auto lane = worldAuthority_.lifetime().laneOf(qslot);
+            if (dspQuarantineManager_.isActive(qslot)) {
+                if (lane != convo::isr::RetireLane::Quarantine)
+                    continue;
 
-            // 条件: Grace完了（このworldより新しい世代が観測されている、またはコールバック停止）
-            const bool graceCompleted = worldAuthority_.lifetime().isGracePeriodCompleted(
-                static_cast<uint64_t>(world->generation),
-                maxObservedGeneration,
-                callbackActiveCount);
-            if (!graceCompleted)
-                continue;
+                // 条件: Grace完了（このworldより新しい世代が観測されている、またはコールバック停止）
+                const bool graceCompleted = worldAuthority_.lifetime().isGracePeriodCompleted(
+                    static_cast<uint64_t>(world->generation),
+                    maxObservedGeneration,
+                    callbackActiveCount);
+                if (!graceCompleted)
+                    continue;
 
-            // 3系統解放（quarantineSlot の逆順）
-            // F-2 (2026-10-25): destroy the handle slot first. If a pin is still held,
-            // destroyQuarantineSlot() changes NOTHING (state stays Quarantined), so the
-            // whole 3-store teardown must be retried on a later tick. Reclaiming the
-            // world lane or clearing the quarantine flag here would make the
-            // grace/lane guard skip this slot forever (permanent leak).
-            if (!dspHandleRuntime_.destroyQuarantineSlot(qslot, 0))
+                // ★ Issue #321: cleanup は truth store に記録された実 generation を渡す。
+                //   expectedGeneration=0 の無条件許容は廃止。destroy が失敗したら
+                //   3系統（truth/runtime/lane）のいずれも解放しない。
+                const auto entry = dspQuarantineManager_.getEntry(qslot);
+                if (!entry.has_value() || entry->generation == 0)
+                    continue;
+                const std::uint64_t expectedGeneration = entry->generation;
+
+                if (!dspHandleRuntime_.destroyQuarantineSlot(qslot, expectedGeneration))
+                {
+                    // retry / invalidate が先に runtime だけ終端済みなら、
+                    // 同じ generation の Reclaimed を確認して lane/truth を回収する。
+                    if (!dspHandleRuntime_.isReclaimed({ qslot, expectedGeneration }))
+                        continue;
+                }
+                worldAuthority_.lifetime().reclaim(qslot);                          // 系統③: レーン解放
+                (void)dspQuarantineManager_.reclaimSlot(qslot, expectedGeneration); // 系統②: フラグ解放
                 continue;
-            worldAuthority_.lifetime().reclaim(qslot);                          // 系統③: レーン解放
-            dspQuarantineManager_.reclaimSlot(qslot, 0);              // 系統②: フラグ解放
+            }
+
+            // ★ Issue #321: truth store が active でない lane Quarantine は world retire の
+            //   256 レーン（DSP handle ではない）。DSP runtime には触れず、grace 完了後に
+            //   world lane のみ回収する。
+            if (lane == convo::isr::RetireLane::Quarantine)
+            {
+                const bool graceCompleted = worldAuthority_.lifetime().isGracePeriodCompleted(
+                    static_cast<uint64_t>(world->generation),
+                    maxObservedGeneration,
+                    callbackActiveCount);
+                if (graceCompleted)
+                    worldAuthority_.lifetime().reclaim(qslot);
+            }
         }
     }
 }

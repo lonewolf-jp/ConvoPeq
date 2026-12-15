@@ -5,6 +5,8 @@
 #include "ISRRetireOverflowRing.h"
 #include "ISRDSPHandle.h"
 #include "ISRDSPQuarantine.h"
+#include "ISRDSPQuarantineTransaction.h"
+#include "ISRRetire.h"
 #include <cassert>
 #include "AudioEngine.h"  // FUTURE-4 / CW-3c: RuntimeState 完全型（commit() の bake・prevWorld 用）
 
@@ -864,27 +866,57 @@ bool RuntimeIntentCoordinator::reclaimShutdownQuiescent(
 QuarantineService::QuarantineResult QuarantineService::executeQuarantine(
     DSPHandleRuntime& handleRuntime,
     DSPQuarantineManager& quarantineManager,
-    const QuarantineRequest& request) noexcept
+    const QuarantineRequest& request,
+    LifetimeState* laneProjection) noexcept
 {
-    // QSVC-1: State変更 + Audit を単一トランザクションとして実行
+    // QSVC-1 / Issue #321: 所有権・generation 検証から 3 系統の更新までを
+    // 単一トランザクションとして実行する。
     QuarantineResult result{};
 
-    // 1. State 変更 — DSPHandleRuntime::quarantine()
-    if (!request.handle.isNull() && request.handle.slot > 0) {
-        handleRuntime.quarantine(request.handle);
-        result.stateChanged = true;
+    const auto& handle = request.handle;
+    if (handle.isNull() || handle.slot == 0
+        || handle.slot >= DSPHandleRuntime::MAX_DSP_SLOTS
+        || handle.generation == 0)
+        return result;
+
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+
+    // 1. 事前検証（副作用なし）。拒否・Quarantined 再入では 3 系統を変更しない。
+    const auto precheck = handleRuntime.validateQuarantine(handle);
+    if (precheck != DSPQuarantineOutcome::Applied)
+        return result;
+    // Retired は resolve() が意図的に invalid を返すが quarantine は正当。
+    // それ以外の割当済み状態で instance を解決できない場合は変更しない。
+    if (!handleRuntime.isRetired(handle)
+        && handleRuntime.resolve(handle).instance == nullptr)
+        return result;
+    if (quarantineManager.isActive(handle.slot))
+        return result;
+
+    // 2. Runtime 遷移（CAS）。直前状態は失敗時ロールバック用に保持する。
+    const auto previousState = handleRuntime.slotStateOf(handle);
+    if (handleRuntime.tryQuarantine(handle) != DSPQuarantineOutcome::Applied)
+        return result;
+
+    // 3. Audit / truth store 更新。
+    const bool auditLogged = quarantineManager.quarantineHandle(
+        handle.slot,
+        handle.generation,
+        request.reason);
+    if (!auditLogged)
+    {
+        // transaction mutex 下では到達不能だが、部分更新を残さないよう戻す。
+        (void)handleRuntime.rollbackQuarantine(handle, previousState);
+        return result;
     }
 
-    // 2. Audit 記録 — DSPQuarantineManager::quarantineHandle()
-    const bool auditLogged = quarantineManager.quarantineHandle(
-        request.handle.slot,
-        request.handle.generation,
-        request.reason);
-    result.auditLogged = auditLogged;
+    // 4. lane projection 更新（渡された場合のみ。同一トランザクション）。
+    if (laneProjection != nullptr)
+        laneProjection->quarantine(handle.slot);
 
-    // ★ FUTURE-3/QSVC-5: Audit 失敗時も State は変更しない。Publish後は Immutable。Rollback 廃止。
-    //   Diagnostic カウンタのみ更新。（stateChanged は既に確定。rolledBack は削除 ── New World Publish が復旧担う。）
-
+    result.stateChanged = true;
+    result.auditLogged = true;
     return result;
 }
 

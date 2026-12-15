@@ -57,6 +57,8 @@
 
 #include "AudioEngineHarness.h"
 #include "DeferredPublicationTestAccess.h"
+#include "audioengine/ISRDSPQuarantine.h"
+#include "audioengine/ISRRetire.h"
 
 namespace {
 
@@ -166,7 +168,7 @@ static bool checkT01QuarantineDropReleasesCounter()
         return false;
 
     // terminal sink: quarantine lifecycle へ ownership を移管（state: Retired → Quarantined）
-    DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handle.slot);
+    DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handle.slot, handle.generation);
 
     e.drainDeferredRetireQueues(true);
 
@@ -233,11 +235,11 @@ static bool checkT02DestroyDropReleasesCounter()
         return false;
 
     // terminal sink: Quarantined → Reclaimed（production T5/T6 と同一の状態遷移）。
-    //   destroyQuarantineSlot(slot, 0): generation 照合を skip し、active/fading/crossfade
-    //   非関与を確認して DestroyPending 経由で Reclaimed + free-list 返却する。
+    //   destroyQuarantineSlot(slot, generation): generation 一致を確認し、
+    //   active/fading/crossfade 非関与を確認して DestroyPending 経由で Reclaimed + free-list 返却する。
     auto& rt = DeferredPublicationTestAccess::handleRuntime(e);
-    rt.quarantineSlot(handle.slot);
-    rt.destroyQuarantineSlot(handle.slot, 0);
+    rt.quarantineSlot(handle.slot, handle.generation);
+    rt.destroyQuarantineSlot(handle.slot, handle.generation);
     if (rt.isRetired(handle))
     {
         std::fprintf(stderr, "FAIL: T-02 test identity did not reach terminal state\n");
@@ -346,7 +348,7 @@ static bool checkT03BaselineReturnOracle()
     }
 
     // terminal resolution
-    DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handle.slot);
+    DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handle.slot, handle.generation);
     e.drainDeferredRetireQueues(true);
 
     if (stg9Present(e, handle))
@@ -509,7 +511,7 @@ static bool checkT04Inv1Inv2PropertyMatrix()
                 for (int k = 0; k < nLive; ++k)
                 {
                     if (!live[k]) continue;
-                    DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handles[k].slot);
+                    DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handles[k].slot, handles[k].generation);
                 }
                 break;
             case kDestroy:
@@ -517,8 +519,8 @@ static bool checkT04Inv1Inv2PropertyMatrix()
                 {
                     if (!live[k]) continue;
                     auto& rt = DeferredPublicationTestAccess::handleRuntime(e);
-                    rt.quarantineSlot(handles[k].slot);
-                    rt.destroyQuarantineSlot(handles[k].slot, 0);
+                    rt.quarantineSlot(handles[k].slot, handles[k].generation);
+                    rt.destroyQuarantineSlot(handles[k].slot, handles[k].generation);
                     if (rt.isRetired(handles[k]))
                     {
                         std::fprintf(stderr,
@@ -542,7 +544,7 @@ static bool checkT04Inv1Inv2PropertyMatrix()
         for (int k = 0; k < nLive; ++k)
         {
             if (live[k])
-                DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handles[k].slot);
+                DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handles[k].slot, handles[k].generation);
         }
         e.drainDeferredRetireQueues(true);
 
@@ -562,6 +564,153 @@ static bool checkT04Inv1Inv2PropertyMatrix()
     }
 
     std::printf("STG9ReclaimAccountingTests: T-04 PASS (INV-1/INV-2 property matrix)\n");
+    return true;
+}
+
+//==============================================================================
+// ★ Issue #321: engine 経路 (AudioEngine::quarantineSlot / world retire) の
+//   3 系統不変条件と world generation != DSP slot の分離回帰。
+//==============================================================================
+static bool checkIssue321EngineQuarantineAndWorldRetire()
+{
+    AudioEngineHarness h;
+    if (!h.start(48000.0, 512))
+    {
+        std::fprintf(stderr, "[Issue #321] harness start failed\n");
+        return false;
+    }
+    h.stop();
+    AudioEngine& e = h.engine();
+    auto& rt = DeferredPublicationTestAccess::handleRuntime(e);
+    auto& mgr = DeferredPublicationTestAccess::quarantineManager(e);
+    auto& lane = DeferredPublicationTestAccess::retirementLifetime(e);
+
+    // engine 経路の拒否は truth/runtime/lane のいずれも変更しない。
+    std::uint32_t freeSlot = 0;
+    for (std::uint32_t s = 1; s < convo::isr::DSPHandleRuntime::MAX_DSP_SLOTS; ++s)
+    {
+        if (rt.hasFreeSlotForTest(s) && rt.freeSlotMultiplicityForTest(s) == 1)
+        {
+            freeSlot = s;
+            break;
+        }
+    }
+    if (freeSlot == 0)
+    {
+        std::fprintf(stderr, "[Issue #321] no free slot found for rejection test\n");
+        return false;
+    }
+    const auto freeBefore = rt.freeSlotCountForTest();
+    const auto laneBefore = lane.laneOf(freeSlot);
+    const auto rejectedFree = DeferredPublicationTestAccess::engineQuarantineSlot(
+        e, freeSlot, 2, convo::isr::QuarantineReason::RetireDeferralTimeout);
+    if (rejectedFree
+        || mgr.isActive(freeSlot)
+        || lane.laneOf(freeSlot) != laneBefore
+        || rt.freeSlotCountForTest() != freeBefore
+        || rt.freeSlotMultiplicityForTest(freeSlot) != 1)
+    {
+        std::fprintf(stderr, "[Issue #321] engine free-slot rejection changed state\n");
+        return false;
+    }
+
+    alignas(64) static int dummyCore = 0;
+    const auto handle = rt.create(&dummyCore);
+    if (handle.isNull())
+    {
+        std::fprintf(stderr, "[Issue #321] runtime create failed\n");
+        return false;
+    }
+    const auto laneHandleBefore = lane.laneOf(handle.slot);
+    const auto rejectedGen = DeferredPublicationTestAccess::engineQuarantineSlot(
+        e, handle.slot, handle.generation + 13,
+        convo::isr::QuarantineReason::GenerationMismatch);
+    if (rejectedGen
+        || rt.slotStateOf(handle) != convo::isr::DSPState::Constructing
+        || mgr.isActive(handle.slot)
+        || lane.laneOf(handle.slot) != laneHandleBefore)
+    {
+        std::fprintf(stderr, "[Issue #321] engine generation-mismatch rejection changed state\n");
+        return false;
+    }
+
+    // world retire は DSP handle を持たない。world generation == 実 DSP slot でも
+    // その DSP slot を隔離しない（runtime/free list/truth store 不変）。
+    auto world = RuntimeState::createForTest();
+    world->worldId = 0x3210001u;
+    world->generation = static_cast<std::uint64_t>(handle.slot);
+    world->runtimeVersion = 1;
+    world->publication.epoch = 1;
+    world->topology.runtimeUuid = 0;
+    world->topology.fadingRuntimeUuid = 0;
+    world->execution.transitionActive = false;
+    const auto freeBeforeWorldRetire = rt.freeSlotCountForTest();
+    DeferredPublicationTestAccess::noteWorldPublishedForTest(e, world->worldId);
+    DeferredPublicationTestAccess::onRuntimeRetired(e, world.get());
+    if (rt.slotStateOf(handle) != convo::isr::DSPState::Constructing
+        || mgr.isActive(handle.slot)
+        || rt.freeSlotCountForTest() != freeBeforeWorldRetire)
+    {
+        std::fprintf(stderr, "[Issue #321] world retire quarantined a DSP slot\n");
+        return false;
+    }
+
+    // 正当な engine quarantine は 3 系統を更新し、再入は何も変更しない。
+    const bool applied = DeferredPublicationTestAccess::engineQuarantineSlot(
+        e, handle.slot, handle.generation,
+        convo::isr::QuarantineReason::PublishViolation);
+    const auto entry = mgr.getEntry(handle.slot);
+    if (!applied
+        || rt.slotStateOf(handle) != convo::isr::DSPState::Quarantined
+        || !mgr.isActive(handle.slot)
+        || !entry.has_value()
+        || entry->generation != handle.generation
+        || lane.laneOf(handle.slot) != convo::isr::RetireLane::Quarantine)
+    {
+        std::fprintf(stderr, "[Issue #321] valid engine quarantine did not update all systems\n");
+        return false;
+    }
+    const auto laneCount = lane.getQuarantineResidentCount();
+    const bool reentry = DeferredPublicationTestAccess::engineQuarantineSlot(
+        e, handle.slot, handle.generation,
+        convo::isr::QuarantineReason::PublishViolation);
+    if (reentry
+        || rt.slotStateOf(handle) != convo::isr::DSPState::Quarantined
+        || !mgr.isActive(handle.slot)
+        || lane.getQuarantineResidentCount() != laneCount)
+    {
+        std::fprintf(stderr, "[Issue #321] engine quarantine reentry changed state\n");
+        return false;
+    }
+
+    // next world retire の cleanup は記録済み実 generation で 3 系統を解放する。
+    auto world2 = RuntimeState::createForTest();
+    world2->worldId = 0x3210002u;
+    world2->generation = 2;
+    world2->runtimeVersion = 1;
+    world2->publication.epoch = 1;
+    world2->topology.runtimeUuid = 0;
+    world2->topology.fadingRuntimeUuid = 0;
+    world2->execution.transitionActive = false;
+    DeferredPublicationTestAccess::noteWorldPublishedForTest(e, world2->worldId);
+    DeferredPublicationTestAccess::onRuntimeRetired(e, world2.get());
+    if (rt.slotStateOf(handle) != convo::isr::DSPState::Reclaimed
+        || mgr.isActive(handle.slot)
+        || lane.laneOf(handle.slot) == convo::isr::RetireLane::Quarantine
+        || rt.freeSlotMultiplicityForTest(handle.slot) != 1)
+    {
+        std::fprintf(stderr,
+                     "[Issue #321] world retire cleanup did not release all systems "
+                     "(state=%d mgr=%d lane=%d mult=%zu free=%zu)\n",
+                     static_cast<int>(rt.slotStateOf(handle)),
+                     mgr.isActive(handle.slot) ? 1 : 0,
+                     static_cast<int>(lane.laneOf(handle.slot)),
+                     rt.freeSlotMultiplicityForTest(handle.slot),
+                     rt.freeSlotCountForTest());
+        return false;
+    }
+
+    std::printf("STG9ReclaimAccountingTests: Issue #321 PASS (engine quarantine/world retire)\n");
     return true;
 }
 
@@ -590,6 +739,11 @@ int runSTG9ReclaimAccountingTests()
     if (!checkT04Inv1Inv2PropertyMatrix())
     {
         std::fprintf(stderr, "FAIL: checkT04Inv1Inv2PropertyMatrix\n");
+        ok = false;
+    }
+    if (!checkIssue321EngineQuarantineAndWorldRetire())
+    {
+        std::fprintf(stderr, "FAIL: checkIssue321EngineQuarantineAndWorldRetire\n");
         ok = false;
     }
     if (ok)
