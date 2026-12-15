@@ -40,8 +40,10 @@ public:
     bool quarantineHandle(uint32_t slot, uint64_t generation,
                           QuarantineReason reason);
 
-    // A-1.2: slot解放（隔離解除）— generation 一致確認付き
-    void reclaimSlot(uint32_t slot, uint64_t generation);
+    // A-1.2: slot解放（隔離解除）— generation 一致必須。
+    // ★ Issue #321: generation 0 によるスキップは廃止。一致する未解決エントリのときだけ
+    //   解除し、true を返す。
+    [[nodiscard]] bool reclaimSlot(uint32_t slot, uint64_t generation) noexcept;
 
     // A-1.2: 隔離エントリ情報取得
     std::optional<QuarantineEntry> getEntry(uint32_t slot) const;
@@ -52,8 +54,8 @@ public:
     // A-1.2: 最長 quarantine 経過時間（秒）
     uint64_t getMaxEntryAgeSec() const noexcept;
 
-    // A-1.4: shutdown専用解放
-    bool destroyForShutdown(uint32_t slot);
+    // A-1.4: shutdown専用解放（generation 一致必須）
+    [[nodiscard]] bool destroyForShutdown(uint32_t slot, uint64_t generation) noexcept;
 
     // ★ PR1: quarantineActiveFlags_[] の確認
     bool isActive(uint32_t slot) const noexcept;

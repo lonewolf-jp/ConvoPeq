@@ -1,5 +1,6 @@
 #include "ISRDSPQuarantine.h"
 #include "AtomicAccess.h"
+#include "ISRDSPQuarantineTransaction.h"
 #include <algorithm>
 #include <chrono>
 
@@ -17,66 +18,66 @@ DSPQuarantineManager::DSPQuarantineManager(std::size_t maxSlots)
 bool DSPQuarantineManager::quarantineHandle(uint32_t slot, uint64_t generation,
                                               QuarantineReason reason)
 {
-    if (slot >= kMaxSlots)
+    // ★ Issue #321: slot 0 / 範囲外 / generation 0 は未割当として拒否。
+    if (slot == 0 || slot >= kMaxSlots || generation == 0)
         return false;
 
-    // ★ 二重加算防止: 既存エントリの有無を確認
+    // 3 系統 transaction と auditLog_ の両方を保持し、flag と監査エントリの
+    // 追加を他操作から見える中間状態なしに完了させる。
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+    std::lock_guard<std::mutex> lock(auditMutex_);
+
+    // ★ 二重加算防止: 既存エントリの有無を確認（既に隔離済みは冪等 no-op）。
     bool alreadyActive = convo::consumeAtomic(
         quarantineActiveFlags_[slot], std::memory_order_acquire);
     if (alreadyActive)
-        return false;  // 既に隔離済み
+        return false;
 
-    // RT側: active フラグ設定
-    convo::publishAtomic(quarantineActiveFlags_[slot], true, std::memory_order_release);
-
-    // NonRT側: 監査記録
     const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    // ★ BUG-061: push_back も vector 再確保を伴うため mutex 保護
-    {
-        std::lock_guard<std::mutex> lock(auditMutex_);
-        auditLog_.push_back(Entry{
-            .timestampUs = static_cast<uint64_t>(now),
-            .generation = generation,
-            .reason = reason,
-            .slot = slot,
-            .resolved = false
-        });
-    }
+
+    // RT側: active フラグ設定 + 監査記録を同一臨界区間で確定。
+    convo::publishAtomic(quarantineActiveFlags_[slot], true, std::memory_order_release);
+    auditLog_.push_back(Entry{
+        .timestampUs = static_cast<uint64_t>(now),
+        .generation = generation,
+        .reason = reason,
+        .slot = slot,
+        .resolved = false
+    });
     return true;
 }
 
-void DSPQuarantineManager::reclaimSlot(uint32_t slot, uint64_t generation)
+bool DSPQuarantineManager::reclaimSlot(uint32_t slot, uint64_t generation) noexcept
 {
-    if (slot >= kMaxSlots)
-        return;
+    // ★ Issue #321: generation 0 は必ず拒否（無条件解除の廃止）。
+    if (slot == 0 || slot >= kMaxSlots || generation == 0)
+        return false;
 
-    // ★ generation 一致確認: 異なる場合は削除しない
-    // ★ PR1: generation==0 の場合は generation チェックをスキップ
-    //   （再評価ループでは正確な generation を保持していないため）
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+    std::lock_guard<std::mutex> lock(auditMutex_);
+
     bool found = false;
-    {
-        std::lock_guard<std::mutex> lock(auditMutex_);
-        for (auto& entry : auditLog_) {
-            if (entry.slot == slot && !entry.resolved) {
-                if (generation != 0 && entry.generation != generation) {
-                    // generation が異なる → 新しい隔離情報を誤って消さない
-                    return;
-                }
-                entry.resolved = true;
-                found = true;
-                break;
+    for (auto& entry : auditLog_) {
+        if (entry.slot == slot && !entry.resolved) {
+            if (entry.generation != generation) {
+                // generation が異なる → 新しい隔離情報を誤って消さない
+                return false;
             }
+            entry.resolved = true;
+            found = true;
+            break;
         }
-        if (found)
-            compactAuditLogLocked();
     }
-
     if (!found)
-        return;
+        return false;
 
-    // RT側: active フラグ解除
+    // RT側: active フラグ解除（audit entry と同一臨界区間で更新）。
     convo::publishAtomic(quarantineActiveFlags_[slot], false, std::memory_order_release);
+    compactAuditLogLocked();
+    return true;
 }
 
 std::optional<QuarantineEntry> DSPQuarantineManager::getEntry(uint32_t slot) const
@@ -127,31 +128,11 @@ uint64_t DSPQuarantineManager::getMaxEntryAgeSec() const noexcept
     return maxAge;
 }
 
-bool DSPQuarantineManager::destroyForShutdown(uint32_t slot)
+bool DSPQuarantineManager::destroyForShutdown(uint32_t slot, uint64_t generation) noexcept
 {
-    if (slot >= kMaxSlots)
-        return false;
-
-    bool active = convo::consumeAtomic(
-        quarantineActiveFlags_[slot], std::memory_order_acquire);
-    if (!active)
-        return false;
-
-    // RT側: フラグ解除
-    convo::publishAtomic(quarantineActiveFlags_[slot], false, std::memory_order_release);
-
-    // NonRT側: 未解決エントリを resolved に
-    {
-        std::lock_guard<std::mutex> lock(auditMutex_);
-        for (auto& entry : auditLog_) {
-            if (entry.slot == slot && !entry.resolved) {
-                entry.resolved = true;
-                break;
-            }
-        }
-        compactAuditLogLocked();
-    }
-    return true;
+    // ★ Issue #321: shutdown cleanup も generation を必須にし、
+    //   runtime/free list を触る前に truth store だけ消える経路を防ぐ。
+    return reclaimSlot(slot, generation);
 }
 
 // ★ BUG-061: ロック保持済み呼び出し用（public compactAuditLog との二重ロック防止）

@@ -2143,6 +2143,10 @@ int runFpmM2();
     if (runSTG9ReclaimAccountingTests() != 0)
         return 1;
 
+    // ★ Issue #321: DSP quarantine ownership / 3-system no-change regression.
+    if (runA2A3aQuarantineTests() != 0)
+        return 1;
+
     // R-06 / U1: リングの機械的性質のみを検証する（呼び出し点は持たない）。
     if (runRtMeasureRingTests() != 0)
         return 1;

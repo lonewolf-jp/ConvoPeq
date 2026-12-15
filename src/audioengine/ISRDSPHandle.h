@@ -80,6 +80,20 @@ struct ResolvedDSP
 };
 
 /**
+ * ★ Issue #321: quarantine の遷移結果。
+ *   Applied          : Active/Retired 等の割当済み状態から Quarantined へ遷移した。
+ *   AlreadyQuarantined: 同じ generation の Quarantined が既に存在する（冪等・無変更）。
+ *   Rejected         : 未割当 / generation 0 / generation 不一致 /
+ *                      Reclaimed / DestroyPending 等。一切変更しない。
+ */
+enum class DSPQuarantineOutcome : uint8_t
+{
+    Applied = 0,
+    AlreadyQuarantined = 1,
+    Rejected = 2
+};
+
+/**
  * ★ F1' (2026-10-25): DSPCore の寿命 lease。
  *
  *   `tryPin(handle)` が成功したときだけ生成され、生存している間は
@@ -260,29 +274,78 @@ public:
     // NonRT: DSP を Retired に遷移（grace period 開始）
     void retire(DSPHandle handle);
 
-    // NonRT: 問題検出時に DSP を Quarantined に遷移
+    // NonRT: 問題検出時に DSP を Quarantined に遷移（後方互換 wrapper）。
+    //   実際の可否は tryQuarantine() が generation/state を検証して決める。
     void quarantine(DSPHandle handle);
+
+    // ★ Issue #321: generation + 許可状態を検証して Quarantined へ遷移。
+    //   検証から CAS まで transaction mutex で保護する。
+    //   State policy:
+    //     unallocated / generation 0 / generation mismatch -> Rejected
+    //     Reclaimed / DestroyPending                     -> Rejected
+    //     Constructing / Active / CrossfadingIn/Out /
+    //     Retired (matching generation)                  -> Applied
+    //     Quarantined (matching generation)              -> AlreadyQuarantined
+    //                                                       (idempotent no-op)
+    [[nodiscard]] DSPQuarantineOutcome tryQuarantine(DSPHandle handle) noexcept;
+
+    // ★ Issue #321: 遷移前の事前検証（副作用なし）。transaction mutex 下で
+    //   複数系統の更新前に呼ぶ。Applied は「遷移可能」を意味する。
+    [[nodiscard]] DSPQuarantineOutcome validateQuarantine(DSPHandle handle) const noexcept;
+
+    // ★ Issue #321: generation 一致時の現在 state（不一致/未割当は Reclaimed）。
+    //   複数系統トランザクションの失敗時ロールバック用。
+    [[nodiscard]] DSPState slotStateOf(DSPHandle handle) const noexcept;
+
+    // ★ Issue #321: transaction 内で行った Quarantined 遷移を直前の許可状態へ戻す。
+    //   現在も同じ generation / Quarantined のときだけ CAS で戻す。
+    [[nodiscard]] bool rollbackQuarantine(DSPHandle handle, DSPState previousState) noexcept;
+
+    // ★ Issue #321: Slot 直接 quarantine は generation 必須。
+    //   成功時のみ true（Applied）。未割当 / generation 0 / 不一致 / 終端状態は false。
+    [[nodiscard]] bool quarantineSlot(uint32_t slot, uint64_t expectedGeneration) noexcept;
 
     // ★ work70: 登録のロールバック（Constructing → Reclaimed）
     //   Only Constructing may be rolled back. Future intermediate states require redesign.
+    //   ★ Issue #321: 最終遷移（instance null → Reclaimed → free list push）は
+    //   dspQuarantineTransactionMutex() -> freeListMutex_ の順で保護する。
+    //   observer / pin drain は transaction の外に置き、既存 C-C interleaving を維持する。
     [[nodiscard]] bool rollbackRegistration(DSPHandle handle) noexcept;
-
-    // ★ A-1.3: Slot 直接 quarantine — generation 一致を要求しない
-    void quarantineSlot(uint32_t slot) noexcept;
 
     // ★ work88 (Phase 3): handle が Retired 状態か確認（保留 reclaim の再試行ガード用）。
     //   quarantineSlot が後から Quarantined に遷移した handle を requestReclaim が
     //   Retired に上書きしないようにする。Retired のままの場合のみ reclaim 対象とする。
     [[nodiscard]] bool isRetired(DSPHandle handle) const noexcept
     {
-        if (handle.isNull() || handle.slot >= MAX_DSP_SLOTS)
+        if (handle.isNull() || handle.slot == 0 || handle.slot >= MAX_DSP_SLOTS
+            || handle.generation == 0)
+            return false;
+        if (convo::consumeAtomic(registry_[handle.slot].generation, std::memory_order_acquire)
+            != handle.generation)
             return false;
         return convo::consumeAtomic(registry_[handle.slot].state, std::memory_order_acquire)
             == DSPState::Retired;
     }
 
+    // ★ Issue #321: cleanup 側が「同じ generation のまま既に Reclaimed」を
+    //   識別するための観測（状態遷移はしない）。
+    [[nodiscard]] bool isReclaimed(DSPHandle handle) const noexcept
+    {
+        if (handle.isNull() || handle.slot == 0 || handle.slot >= MAX_DSP_SLOTS
+            || handle.generation == 0)
+            return false;
+        if (convo::consumeAtomic(registry_[handle.slot].generation, std::memory_order_acquire)
+            != handle.generation)
+            return false;
+        return convo::consumeAtomic(registry_[handle.slot].state, std::memory_order_acquire)
+            == DSPState::Reclaimed;
+    }
+
     // ★ A-1.5: slot が crossfade に関与しているか確認
     bool isSlotInCrossfade(uint32_t slot) const noexcept;
+
+    // ★ Issue #321: generation を含む handle が crossfade に関与しているか確認。
+    bool isHandleInCrossfade(DSPHandle handle) const noexcept;
 
     // ★ A-1.4: shutdown専用解放（2段階: DestroyPending → Reclaimed）
     // F-2 (2026-10-25): pin contract. true = destroyed (slot returned to the free list),
@@ -372,10 +435,34 @@ public:
     void setRollbackDeferredMarkObserverForTest (RollbackDeferredMarkObserver observer,
                                                  void* context) noexcept;
 
-    // ★ A3-a: スロット単位マークの操作。RT からは呼ばない（破棄・再試行は NonRT）。
-    void markQuarantineDeferred(std::uint32_t slot) noexcept;
-    void clearQuarantineDeferred(std::uint32_t slot) noexcept;
+    // ★ Issue #321 テスト用観測点（NonRT 専用）。rollbackRegistration の最終遷移で、
+    //   generation / state / pin の再確認後、instance null → Reclaimed → free list push
+    //   の直前に 1 回だけ呼ばれる。製品経路では nullptr。
+    //   呼出し時は dspQuarantineTransactionMutex() と freeListMutex_ を保持している。
+    //   hook 内から registry 操作やロック取得を行わないこと（deadlock 防止）。
+    //   目的: rollback の最終変更が transaction に参加していることと、3 系統
+    //   quarantine との直列化を決定論的に検証する。
+    using RollbackFinalMutationObserver = void (*) (std::uint32_t slot,
+                                                    std::uint64_t generation,
+                                                    void* context);
+    void setRollbackFinalMutationObserverForTest (RollbackFinalMutationObserver observer,
+                                                  void* context) noexcept;
+
+    // ★ Issue #321 テスト用観測点（NonRT）。destroyQuarantineSlot が
+    //   Quarantined -> DestroyPending の CAS に成功した直後、Reclaimed へ進む前に
+    //   1 回だけ呼ばれる。DestroyPending 中の拒否が 3 系統を変えないことを固定する。
+    using QuarantineDestroyPendingObserver = void (*) (std::uint32_t slot,
+                                                       std::uint64_t generation,
+                                                       void* context);
+    void setQuarantineDestroyPendingObserverForTest (QuarantineDestroyPendingObserver observer,
+                                                     void* context) noexcept;
+
+    // ★ Issue #321: deferred marker は slot ごとの generation を保持する。
+    //   slot 再利用後に古い retry が新世代へ作用しないこと（rollback marker と同契約）。
+    void markQuarantineDeferred(std::uint32_t slot, std::uint64_t generation) noexcept;
+    void clearQuarantineDeferred(std::uint32_t slot, std::uint64_t generation) noexcept;
     [[nodiscard]] bool isQuarantineDeferred(std::uint32_t slot) const noexcept;
+    [[nodiscard]] std::uint64_t deferredQuarantineGenerationOf(std::uint32_t slot) const noexcept;
     [[nodiscard]] std::uint32_t deferredCount() const noexcept;
 
     // ★ P0-4B DELETE-7: shutdown 時のみ Coordinator をバイパスした強制 reclaim は
@@ -449,12 +536,10 @@ private:
 
 
     // F-2 (2026-10-25): non-zero while at least one quarantined slot could not be destroyed
-    // ★ A3-a (2026-11-01): スロット単位の deferred マーク（MAX_DSP_SLOTS = 256 -> 4 words）。
-    //   グローバルカウンタをやめ、「どのスロットが pin 残留で破棄できなかったか」を保持する。
-    //   再試行はマークされたスロットだけを走査する（commit 経路との重複を構造的に減らす）。
-    static constexpr std::uint32_t kDeferredMaskWords =
-        static_cast<std::uint32_t>(MAX_DSP_SLOTS / 64);
-    std::array<std::atomic<std::uint64_t>, kDeferredMaskWords> deferredQuarantineMask_{};
+    // ★ Issue #321: スロット単位の deferred marker を generation 付きで保持する。
+    //   0 = deferred なし。mark は 0 -> generation の CAS、clear は generation 一致 CAS。
+    //   古い retry が新しい世代の marker を消したり、新世代の slot を破棄したりしない。
+    std::array<std::atomic<std::uint64_t>, MAX_DSP_SLOTS> deferredQuarantineGeneration_{};
     // ★ P0-7 残存課題 (C-C) / generation 競合是正:
     //   rollbackRegistration が pin 残留で終端できなかった slot の **世代** を保持する。
     //   0 = deferred なし。create() の初回 generation は 1 なので 0 は予約値として安全。
@@ -466,6 +551,10 @@ private:
     void* deferredRollbackRetryObserverContext_ = nullptr;
     RollbackDeferredMarkObserver rollbackDeferredMarkObserver_ = nullptr;
     void* rollbackDeferredMarkObserverContext_ = nullptr;
+    RollbackFinalMutationObserver rollbackFinalMutationObserver_ = nullptr;
+    void* rollbackFinalMutationObserverContext_ = nullptr;
+    QuarantineDestroyPendingObserver quarantineDestroyPendingObserver_ = nullptr;
+    void* quarantineDestroyPendingObserverContext_ = nullptr;
     // ★ ADR-005 / (A6): compile-time invariants for the ISR DSPHandle runtime.
     //   DSPHandle is a 16-byte POD; its atomic requires atomic 16-byte CAS semantics
     //   (MSVC: lock-pool backend, is_lock_free()==false is accurate; all consumers NonRT).

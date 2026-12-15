@@ -4,6 +4,7 @@
 #include "AudioEngine.h"
 #include "DiagnosticsConfig.h"             // ★ D162-1R-B: footprint 破壊側ログ
 #include "ISRDSPQuarantine.h"
+#include "ISRDSPQuarantineTransaction.h"
 #include "RuntimeDrainAudit.h"
 #include "RuntimePublicationOrchestrator.h"
 #include "ISRRetireOverflowRing.h"         // ★ Phase1: RetireOverflowRing 完全型
@@ -179,50 +180,105 @@ bool AudioEngine::shouldRejectRebuildAdmissionForPressure() const noexcept
     return false;
 }
 
-// ★ A-1.6: 3系統の隔離を1トランザクションとして実行（1 truth + 2 projections）
+// ★ A-1.6 / Issue #321: 3系統の隔離を1トランザクションとして実行（1 truth + 2 projections）
+//   拒否条件（未割当 / generation 0 / 不一致 / Reclaimed / DestroyPending / 既に隔離済み）では
+//   truth store・DSPHandleRuntime・lane projection のいずれも変更しない。
 bool AudioEngine::quarantineSlot(uint32_t slot, uint64_t generation,
                                   convo::isr::QuarantineReason reason) noexcept
 {
     ASSERT_NON_RT_THREAD();
 
-    // Step 1: Truth store 更新（唯一の隔離判定）
-    const bool applied = dspQuarantineManager_.quarantineHandle(slot, generation, reason);
-
-    // Step 2: Truth 確認（既に隔離済みの場合は何もしない）
-    if (!applied)
+    if (slot == 0 || slot >= convo::isr::DSPHandleRuntime::MAX_DSP_SLOTS || generation == 0)
         return false;
 
-    // ★ B18: Step 2b — Projection 更新前に resolve() して retire に委譲する
-    //    resolve() は registry_ (state==Active) を読む必要があるため、
-    //    quarantineSlot() (state→Quarantined) より前に実行必須。
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+
     const convo::isr::DSPHandle handle{slot, generation};
+
+    // Step 1: 所有権・generation・許可状態の事前検証（副作用なし）。
+    //   Quarantined 再入は冪等 no-op（3 系統は既に整合している前提で何も変更しない）。
+    const auto precheck = dspHandleRuntime_.validateQuarantine(handle);
+    if (precheck != convo::isr::DSPQuarantineOutcome::Applied)
+        return false;
+
+    // truth store が既に active の場合は不整合を作らない（同一トランザクション内で確認）。
+    if (dspQuarantineManager_.isActive(slot))
+        return false;
+
+    // ★ B18: State 遷移前に resolve() する。
+    //   Retired は resolve() が意図的に valid=false を返すが quarantine は正当なため、
+    //   非 Retired で resolve 不能（instance なし等）のときだけ拒否する。
     const auto resolved = dspHandleRuntime_.resolve(handle);
     DSPCore* dsp = static_cast<DSPCore*>(resolved.instance);
+    const bool retired = dspHandleRuntime_.isRetired(handle);
+    if (dsp == nullptr && !retired)
+        return false;   // resolve 無効かつ Retired でない = 状態不整合。3 系統を変更しない
+
+    // Step 2: 3系統を同一トランザクションで更新。
+    //   transaction mutex 保持中かつ事前条件を確認済みなので runtime 遷移は成功する。
+    const auto previousState = dspHandleRuntime_.slotStateOf(handle);
+    const auto outcome = dspHandleRuntime_.tryQuarantine(handle);
+    if (outcome != convo::isr::DSPQuarantineOutcome::Applied)
+        return false;
+
+    // Step 2a: Truth store 更新（唯一の隔離判定）。同一 lock 下で active=false を確認済み。
+    //   万一失敗した場合は runtime 側だけを直前状態へ戻し、部分更新を残さない
+    //   （transaction mutex 保持中なのでロールバック CAS は他操作と競合しない）。
+    const bool applied = dspQuarantineManager_.quarantineHandle(slot, generation, reason);
+    if (!applied)
+    {
+        (void)dspHandleRuntime_.rollbackQuarantine(handle, previousState);
+        return false;
+    }
+
+    // Step 3: Projection 更新（truth を反映）。
+    worldAuthority_.lifetime().quarantine(slot);
+
+    // Step 4: DSPCore の物理 lifetime を retire に委譲する。
+    //   runtime state は既に Quarantined なので、retireDSPHandleForRuntime 内部の
+    //   retire/reclaim が Quarantined を上書き・Reclaimed 化することはない。
     if (dsp != nullptr) {
         // ★ D162-2-B (C′): quarantine も DSPCore の到達不能脱落点だった（D162-2-A §1 #14）。
-        //   意味論確定（orphan — 意図的 resident ownership ではない）:
-        //   (a) resolve は Quarantined state を拒否するため、quarantine 後は誰も DSPCore に
-        //       到達できない（RebuildDispatch RECOVERY-6 comment / ISRDSPHandle.cpp resolve）。
-        //   (b) DSPQuarantineManager は metadata（slot/generation/reason の audit log）のみを
-        //       保持し DSPCore* を保持しない（ISRDSPQuarantine.cpp:17-47）。
-        //   (c) Recovery は buildSource snapshot から再 build し、quarantined DSPCore を
-        //       参照しない（RECOVERY-SEMANTIC-001 / ProcessIntent.cpp:126-131）。
-        //   (d) quarantine 解放（Commit.cpp destroyForShutdown / destroyQuarantineSlot）は
-        //       slot 状態遷移のみで DSPCore を破壊しない。
-        //   よって台帳解除のみの retireDSPHandleForRuntime 直呼び（旧実装・コメントの
-        //   「EpochDomain 経由の deferred delete」は実体が無かった）から authority
-        //   （DSPLifetimeManager::retire = 台帳解除 + EBR 破壊権取得）に統一する。
         //   EBR は epoch gate 付きのため、quarantine 直前まで RT 参照があった場合も
         //   reader grace 経過後にのみ破壊される（INV-D162-5 準拠）。
         DSPLifetimeManager lifetimeMgr(*this);
-        lifetimeMgr.retire(dsp);  // EpochDomain 経由の deferred delete（EBR enqueue 含む）
+        lifetimeMgr.retire(dsp);
     }
 
-    // Step 3: Projection 更新（truth を反映）
-    dspHandleRuntime_.quarantineSlot(slot);
-    worldAuthority_.lifetime().quarantine(slot);
-
     return true;
+}
+
+// ★ Issue #321: deferred quarantine cleanup は runtime だけでなく truth store と
+//   lane projection も同一トランザクションで回収する。slot 再利用と競合しないよう
+//   transaction mutex を保持したまま destroy → truth reclaim → lane reclaim を行う。
+std::size_t AudioEngine::retryDeferredQuarantineCleanupNonRt() noexcept
+{
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+
+    std::size_t destroyed = 0;
+    for (uint32_t slot = 1; slot < convo::isr::DSPHandleRuntime::MAX_DSP_SLOTS; ++slot)
+    {
+        const std::uint64_t deferredGeneration =
+            dspHandleRuntime_.deferredQuarantineGenerationOf(slot);
+        if (deferredGeneration == 0)
+            continue;
+
+        if (!dspHandleRuntime_.destroyQuarantineSlot(slot, deferredGeneration))
+            continue;
+
+        ++destroyed;
+        const auto entry = dspQuarantineManager_.getEntry(slot);
+        if (entry.has_value() && entry->generation == deferredGeneration)
+            (void)dspQuarantineManager_.reclaimSlot(slot, deferredGeneration);
+        if (worldAuthority_.lifetime().laneOf(slot) == convo::isr::RetireLane::Quarantine)
+            worldAuthority_.lifetime().reclaim(slot);
+    }
+
+    // すでに他経路で終端済みの stale marker を掃除する（成功分は marker 解除済み）。
+    (void)dspHandleRuntime_.retryDeferredQuarantineDestroy();
+    return destroyed;
 }
 
 // ★ A-2.5: collectDrainAudit — shutdown 完了条件の監査構造体を収集

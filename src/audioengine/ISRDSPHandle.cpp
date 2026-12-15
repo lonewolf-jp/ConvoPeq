@@ -1,4 +1,5 @@
 #include "ISRDSPHandle.h"
+#include "ISRDSPQuarantineTransaction.h"
 
 #include <bit>
 #include "AtomicAccess.h"
@@ -9,6 +10,28 @@
 
 namespace convo {
 namespace isr {
+
+namespace {
+
+// ★ Issue #321: quarantine が許可される割当済み状態。
+//   未割当 / generation 0 / generation 不一致 / Reclaimed / DestroyPending は
+//   呼び出し側で拒否する。Quarantined は再入として無変更（AlreadyQuarantined）。
+[[nodiscard]] constexpr bool isQuarantineAllowedState(DSPState state) noexcept
+{
+    return state == DSPState::Constructing
+        || state == DSPState::Active
+        || state == DSPState::CrossfadingIn
+        || state == DSPState::CrossfadingOut
+        || state == DSPState::Retired;
+}
+
+[[nodiscard]] constexpr bool isAllocatedHandle(DSPHandle handle) noexcept
+{
+    return handle.slot != 0 && handle.slot < DSPHandleRuntime::MAX_DSP_SLOTS
+        && handle.generation != 0;
+}
+
+} // namespace
 
 DSPHandleRuntime::DSPHandleRuntime()
 {
@@ -49,6 +72,12 @@ DSPHandle DSPHandleRuntime::create(void* dspInstance)
 {
     if (dspInstance == nullptr)
         return DSPHandle::null();
+
+    // ★ Issue #321: slot 再利用は quarantine cleanup と同じ transaction に入る。
+    //   cleanup が runtime を Reclaimed にしてから truth/lane を解放する間に
+    //   create が割り込み、旧 generation の quarantine flag が新 slot に残るのを防ぐ。
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
 
     // ★ FUTURE-5 (work88): 線形スキャン → フリーリスト pop（O(1) 確保）
     convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
@@ -92,6 +121,9 @@ DSPHandle DSPHandleRuntime::create(void* dspInstance)
     //   rollback 責務は既に消滅している（残すと新世代の mark を CAS が拒否する）。
     //   freeListMutex_ 保持中で、新世代の handle はまだ誰も持たない = 競合しない。
     convo::publishAtomic(deferredRollbackGeneration_[slot], std::uint64_t{0},
+                         std::memory_order_release);
+    // ★ Issue #321: 同じく旧世代の quarantine deferred marker を掃除する。
+    convo::publishAtomic(deferredQuarantineGeneration_[slot], std::uint64_t{0},
                          std::memory_order_release);
     return DSPHandle{ slot, gen };
 }
@@ -161,8 +193,10 @@ void DSPHandlePin::release() noexcept
 
 bool DSPHandleRuntime::closePinsForDestroy(uint32_t slot, uint64_t expectedGeneration) noexcept
 {
-    if (slot >= MAX_DSP_SLOTS)
+    if (slot == 0 || slot >= MAX_DSP_SLOTS || expectedGeneration == 0)
         return false;
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
     auto& reg = registry_[slot];
     if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != expectedGeneration)
         return false;
@@ -249,8 +283,23 @@ ResolvedDSP DSPHandleRuntime::resolve(DSPHandle handle) const noexcept
 void DSPHandleRuntime::beginCrossfade(DSPHandle from, DSPHandle to, CrossfadeId id)
 {
     assert(!from.isNull() && !to.isNull());
-    convo::publishAtomic(registry_[from.slot].state, DSPState::CrossfadingOut, std::memory_order_release);
-    convo::publishAtomic(registry_[to.slot].state, DSPState::CrossfadingIn, std::memory_order_release);
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+
+    auto& fromReg = registry_[from.slot];
+    auto& toReg = registry_[to.slot];
+    if (from.slot == 0 || to.slot == 0
+        || from.slot >= MAX_DSP_SLOTS || to.slot >= MAX_DSP_SLOTS
+        || convo::consumeAtomic(fromReg.generation, std::memory_order_acquire) != from.generation
+        || convo::consumeAtomic(toReg.generation, std::memory_order_acquire) != to.generation)
+        return;
+    const auto fromState = convo::consumeAtomic(fromReg.state, std::memory_order_acquire);
+    const auto toState = convo::consumeAtomic(toReg.state, std::memory_order_acquire);
+    if (!isQuarantineAllowedState(fromState) || !isQuarantineAllowedState(toState))
+        return;
+
+    convo::publishAtomic(fromReg.state, DSPState::CrossfadingOut, std::memory_order_release);
+    convo::publishAtomic(toReg.state, DSPState::CrossfadingIn, std::memory_order_release);
 
     // ★ 監査指摘 (work88): push_back と Timer 側の endCrossfade/isSlotInCrossfade 走査の競合を防ぐ
     convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::CrossfadeRecords, crossfadeRecordsMutex_);
@@ -260,11 +309,20 @@ void DSPHandleRuntime::beginCrossfade(DSPHandle from, DSPHandle to, CrossfadeId 
 
 void DSPHandleRuntime::activate(DSPHandle handle)
 {
-    if (handle.isNull() || handle.slot >= MAX_DSP_SLOTS) {
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS) {
         return;
     }
 
-    convo::publishAtomic(registry_[handle.slot].state, DSPState::Active, std::memory_order_release);
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+    auto& reg = registry_[handle.slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+        return;
+    const auto state = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+    if (!isQuarantineAllowedState(state))
+        return;   // Quarantined / DestroyPending / Reclaimed を復活させない
+
+    convo::publishAtomic(reg.state, DSPState::Active, std::memory_order_release);
     convo::publishAtomic(activeRuntimeDSPHandle_, handle, std::memory_order_release);
     // ★ STG-11-D18 (F-A): in-flight fade の fading handle を消さない。
     //   従来の無条件 null は、重ね合わせ publish 時に先行 fade の retire 経路
@@ -275,6 +333,8 @@ void DSPHandleRuntime::activate(DSPHandle handle)
 
 void DSPHandleRuntime::endCrossfade(CrossfadeId id)
 {
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
     // ★ 監査指摘 (work88): beginCrossfade（CoordinatorLoop）との並行アクセスを防ぐため lock。
     convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::CrossfadeRecords, crossfadeRecordsMutex_);
     for (auto& record : crossfadeRecords_) {
@@ -284,14 +344,23 @@ void DSPHandleRuntime::endCrossfade(CrossfadeId id)
 
         record.active = false;
         // ★ STG-11-D18 (F-C): stale 書き込みのガード。
-        //   fromHandle → Retired は無条件のまま（到達状態は CrossfadingOut か
-        //   Retired のいずれかであり、両方とも Retired が正解のため）。
-        convo::publishAtomic(registry_[record.fromHandle.slot].state, DSPState::Retired, std::memory_order_release);
+        //   fromHandle → Retired は CrossfadingOut / Retired のときのみ。
+        //   quarantine など他所有権の状態は上書きしない。
+        if (record.fromHandle.slot != 0 && record.fromHandle.slot < MAX_DSP_SLOTS) {
+            auto& fromReg = registry_[record.fromHandle.slot];
+            const auto fromState = convo::consumeAtomic(fromReg.state, std::memory_order_acquire);
+            if (fromState == DSPState::CrossfadingOut || fromState == DSPState::Retired) {
+                convo::publishAtomic(fromReg.state, DSPState::Retired, std::memory_order_release);
+            }
+        }
         //   toHandle → Active は現在 CrossfadingIn の場合のみ。既に Retired
         //   （重ね合わせで即時 retire 済み）の DSP を Active に復活させない。
-        if (convo::consumeAtomic(registry_[record.toHandle.slot].state, std::memory_order_acquire)
-            == DSPState::CrossfadingIn) {
-            convo::publishAtomic(registry_[record.toHandle.slot].state, DSPState::Active, std::memory_order_release);
+        if (record.toHandle.slot != 0 && record.toHandle.slot < MAX_DSP_SLOTS) {
+            auto& toReg = registry_[record.toHandle.slot];
+            if (convo::consumeAtomic(toReg.state, std::memory_order_acquire)
+                == DSPState::CrossfadingIn) {
+                convo::publishAtomic(toReg.state, DSPState::Active, std::memory_order_release);
+            }
         }
         //   activeHandle は from/to のいずれかに一致する場合のみ toHandle へ。
         //   より新しい publish が既に進めている場合は上書きしない（stale 防止）。
@@ -315,24 +384,48 @@ void DSPHandleRuntime::endCrossfade(CrossfadeId id)
 
 void DSPHandleRuntime::retire(DSPHandle handle)
 {
-    if (!handle.isNull() && handle.slot < MAX_DSP_SLOTS) {
-        convo::publishAtomic(registry_[handle.slot].state, DSPState::Retired, std::memory_order_release);
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS)
+        return;
+
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+    auto& reg = registry_[handle.slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+        return;
+
+    // ★ Issue #321: Quarantined / DestroyPending / Reclaimed を Retired に
+    //   上書きしない（quarantine の所有権を retire/reclaim が壊さない）。
+    auto expected = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+    for (;;) {
+        if (!isQuarantineAllowedState(expected) || expected == DSPState::Retired)
+            return;
+        if (convo::compareExchangeAtomic(reg.state, expected, DSPState::Retired,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire))
+            return;
     }
 }
 
 void DSPHandleRuntime::reclaim(DSPHandle handle)
 {
-    if (handle.isNull() || handle.slot >= MAX_DSP_SLOTS)
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS)
         return;
+
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
     convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
     auto& reg = registry_[handle.slot];
     // ★ 監査指摘 (work88): stale handle 検出（generation 不一致なら slot は別世代で再利用中 —
     //   誤って新規 DSP の slot を Reclaimed 化しない）。FUTURE-5 generation タグの完全化。
     if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
         return;
-    // ★ 監査指摘 (work88): 二重 reclaim 防止（既に Reclaimed → free list へ重複 push せず、
-    //   同一 slot の二重割当（double-allocation）を構造的に排除）。
-    if (convo::consumeAtomic(reg.state, std::memory_order_acquire) == DSPState::Reclaimed)
+    // ★ Issue #321: Reclaimed（二重 reclaim）だけでなく、Quarantined / DestroyPending も
+    //   他所有権の状態として拒否する。特に Quarantined を Reclaimed に上書きして
+    //   slot を free list へ返すと ownership が壊れる。
+    const auto observedState = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+    if (observedState == DSPState::Reclaimed
+        || observedState == DSPState::DestroyPending
+        || observedState == DSPState::Quarantined)
         return;
 
     // ★ F1'-c (2026-10-25) audit finding F: reclaim() must HONOUR outstanding pins.
@@ -351,7 +444,11 @@ void DSPHandleRuntime::reclaim(DSPHandle handle)
 
     // ★ P0-6 (C-B): DestroyPending は「他の終端処理が所有している」状態であり、
     //   この関数は触ってはいけない。触ると同じ slot を 2 回 free list へ push する。
-    if (convo::consumeAtomic(reg.state, std::memory_order_acquire) == DSPState::DestroyPending)
+    //   transaction mutex 下なので再確認は安定だが、契約として明示する。
+    const auto stateBeforeDestroy = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+    if (stateBeforeDestroy == DSPState::DestroyPending
+        || stateBeforeDestroy == DSPState::Quarantined
+        || stateBeforeDestroy == DSPState::Reclaimed)
         return;
 
     // ★ F2' (2026-10-25): 状態を先に無効化し、その後に instance を消す。
@@ -363,6 +460,7 @@ void DSPHandleRuntime::reclaim(DSPHandle handle)
     convo::publishAtomic(reg.state, DSPState::Reclaimed, std::memory_order_release);
     // ★ C-C-3: この世代を終端したので deferred marker も世代一致で解除する。
     clearRollbackDeferred(handle.slot, handle.generation);
+    clearQuarantineDeferred(handle.slot, handle.generation);
     // ★ FUTURE-5 (work88): Reclaimed 済み slot をフリーリストへ戻す（O(1) 再利用）
     pushFreeSlotLocked(handle.slot);
 }
@@ -380,6 +478,9 @@ bool DSPHandleRuntime::invalidateForDestroy(void* dspInstance, int timeoutMs) no
 {
     if (dspInstance == nullptr)
         return true;   // 何も無い = 解放してよい
+
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
 
     // 1) 受付を閉じる（この時点で新しい pin は必ず失敗する）。
     //    スロットごとに generation を控えてから閉じる。
@@ -426,6 +527,7 @@ bool DSPHandleRuntime::invalidateForDestroy(void* dspInstance, int timeoutMs) no
             convo::publishAtomic(reg.instance, nullptr, std::memory_order_release);
             convo::publishAtomic(reg.state, DSPState::Reclaimed, std::memory_order_release);
             clearRollbackDeferred(targets[k].slot, targets[k].generation);
+            clearQuarantineDeferred(targets[k].slot, targets[k].generation);
 
             pushFreeSlotLocked(targets[k].slot);
         }
@@ -441,6 +543,9 @@ bool DSPHandleRuntime::invalidateForDestroyBySlot(uint32_t slot, uint64_t genera
 {
     if (slot >= MAX_DSP_SLOTS)
         return true;   // 未登録相当（解放してよい）
+
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
 
     // 1) 受付を閉じる（generation 不一致なら no-op）。
     (void)closePinsForDestroy(slot, generation);
@@ -465,6 +570,7 @@ bool DSPHandleRuntime::invalidateForDestroyBySlot(uint32_t slot, uint64_t genera
     convo::publishAtomic(reg.instance, nullptr, std::memory_order_release);
     convo::publishAtomic(reg.state, DSPState::Reclaimed, std::memory_order_release);
     clearRollbackDeferred(slot, generation);
+    clearQuarantineDeferred(slot, generation);
 
     pushFreeSlotLocked(slot);
     return true;
@@ -497,16 +603,98 @@ bool DSPHandleRuntime::waitForPinsToDrain(const void* targets, size_t targetCoun
     }
 }
 
+DSPQuarantineOutcome DSPHandleRuntime::validateQuarantine(DSPHandle handle) const noexcept
+{
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS)
+        return DSPQuarantineOutcome::Rejected;
+
+    const auto& reg = registry_[handle.slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+        return DSPQuarantineOutcome::Rejected;
+    if (handle.generation == 0)
+        return DSPQuarantineOutcome::Rejected;
+
+    const auto state = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+    if (state == DSPState::Quarantined)
+        return DSPQuarantineOutcome::AlreadyQuarantined;
+    if (!isQuarantineAllowedState(state))
+        return DSPQuarantineOutcome::Rejected;   // Reclaimed / DestroyPending
+    return DSPQuarantineOutcome::Applied;
+}
+
+DSPState DSPHandleRuntime::slotStateOf(DSPHandle handle) const noexcept
+{
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS)
+        return DSPState::Reclaimed;
+    const auto& reg = registry_[handle.slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+        return DSPState::Reclaimed;
+    return convo::consumeAtomic(reg.state, std::memory_order_acquire);
+}
+
+bool DSPHandleRuntime::rollbackQuarantine(DSPHandle handle, DSPState previousState) noexcept
+{
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS
+        || previousState == DSPState::Quarantined
+        || !isQuarantineAllowedState(previousState))
+        return false;
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+    auto& reg = registry_[handle.slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+        return false;
+    auto expected = DSPState::Quarantined;
+    return convo::compareExchangeAtomic(reg.state, expected, previousState,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire);
+}
+
+DSPQuarantineOutcome DSPHandleRuntime::tryQuarantine(DSPHandle handle) noexcept
+{
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS)
+        return DSPQuarantineOutcome::Rejected;
+
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+    auto& reg = registry_[handle.slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+        return DSPQuarantineOutcome::Rejected;
+    if (handle.generation == 0)
+        return DSPQuarantineOutcome::Rejected;
+
+    auto expected = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+    for (;;) {
+        if (expected == DSPState::Quarantined)
+            return DSPQuarantineOutcome::AlreadyQuarantined;
+        if (!isQuarantineAllowedState(expected))
+            return DSPQuarantineOutcome::Rejected;
+        if (convo::compareExchangeAtomic(reg.state, expected, DSPState::Quarantined,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire))
+            return DSPQuarantineOutcome::Applied;
+        // CAS 失敗時は observed 更新済み。transaction mutex 下で他変更系も
+        // 同じ mutex を取るため通常は競合しないが、再確認して契約を保つ。
+    }
+}
+
 void DSPHandleRuntime::quarantine(DSPHandle handle)
 {
-    if (!handle.isNull() && handle.slot < MAX_DSP_SLOTS) {
-        convo::publishAtomic(registry_[handle.slot].state, DSPState::Quarantined, std::memory_order_release);
-    }
+    (void)tryQuarantine(handle);
+}
+
+bool DSPHandleRuntime::quarantineSlot(uint32_t slot, uint64_t expectedGeneration) noexcept
+{
+    return tryQuarantine(DSPHandle{ slot, expectedGeneration })
+        == DSPQuarantineOutcome::Applied;
 }
 
 bool DSPHandleRuntime::rollbackRegistration(DSPHandle handle) noexcept
 {
-    if (handle.isNull() || handle.slot >= MAX_DSP_SLOTS) return false;
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS) return false;
+    // ★ Issue #321: rollback の最終遷移は 3 系統 quarantine / 他終端経路と直列化する。
+    //   関数全体を transaction mutex で包むと、既存 C-C テストが決定論的に作る
+    //   interleaving（observer 停止中の invalidate）を妨げるため、observer と pin drain
+    //   は transaction 外に置き、最終遷移の直前だけ transaction mutex を取得する。
     auto& reg = registry_[handle.slot];
 
     // ★ P0-7 残存課題 (C-C): rollback を他の終端処理と同じ所有権契約に統一する。
@@ -544,15 +732,22 @@ bool DSPHandleRuntime::rollbackRegistration(DSPHandle handle) noexcept
         return false;
     }
 
-    // 4) mutex 取得 → 5) generation/state の再確認 → 6) instance null →
-    //    7) Reclaimed → 8) free list push。
+    // 4) transaction mutex 取得 → 5) freeListMutex_ 取得 →
+    //    6) generation/state/pin の再確認 → 7) instance null → 8) Reclaimed →
+    //    9) free list push。
+    //   ★ Issue #321: lock order は transaction -> freeListMutex_。
+    //   最終遷移を transaction の内側に置くことで、3 系統 quarantine や
+    //   invalidate/reclaim が「state==Constructing を確認した後・更新前」に
+    //   割り込み、runtime=Reclaimed と truth/lane=Quarantined が併存するのを防ぐ。
     {
+        std::lock_guard<std::recursive_mutex> transaction(
+            convo::isr::dspQuarantineTransactionMutex());
         convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
 
         if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
             return false;   // mutex 待ちの間に slot が再利用された
 
-        // Constructing のままであること（他者が Active/Retired へ進めていたら rollback しない）。
+        // Constructing のままであること（他者が Active/Retired/Quarantined へ進めていたら rollback しない）。
         if (convo::consumeAtomic(reg.state, std::memory_order_acquire) != DSPState::Constructing)
             return false;
 
@@ -567,6 +762,11 @@ bool DSPHandleRuntime::rollbackRegistration(DSPHandle handle) noexcept
             return false;
         }
 
+        // ★ Issue #321: 最終遷移直前の観測点（両 mutex 保持中。製品経路は nullptr）。
+        if (rollbackFinalMutationObserver_ != nullptr)
+            rollbackFinalMutationObserver_(handle.slot, handle.generation,
+                                           rollbackFinalMutationObserverContext_);
+
         convo::publishAtomic(reg.instance, nullptr, std::memory_order_release);
         convo::publishAtomic(reg.state, DSPState::Reclaimed, std::memory_order_release);
         pushFreeSlotLocked(handle.slot);
@@ -575,15 +775,6 @@ bool DSPHandleRuntime::rollbackRegistration(DSPHandle handle) noexcept
     // 終端できたので deferred マークを外す（同じ世代のときだけ）。
     clearRollbackDeferred(handle.slot, handle.generation);
     return true;
-}
-
-// ★ A-1.3: Slot 直接 quarantine — generation 一致を要求しない
-void DSPHandleRuntime::quarantineSlot(uint32_t slot) noexcept
-{
-    if (slot >= MAX_DSP_SLOTS)
-        return;
-    convo::publishAtomic(registry_[slot].state, DSPState::Quarantined,
-                         std::memory_order_release);
 }
 
 // ★ A-1.5: slot が crossfade に関与しているか確認
@@ -599,35 +790,57 @@ bool DSPHandleRuntime::isSlotInCrossfade(uint32_t slot) const noexcept
     return false;
 }
 
-// ★ A-1.4: shutdown専用解放（2段階: DestroyPending → Reclaimed）
+bool DSPHandleRuntime::isHandleInCrossfade(DSPHandle handle) const noexcept
+{
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS)
+        return false;
+    convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::CrossfadeRecords, crossfadeRecordsMutex_);
+    for (const auto& record : crossfadeRecords_) {
+        if (record.active
+            && (record.fromHandle == handle || record.toHandle == handle))
+            return true;
+    }
+    return false;
+}
+
+// ★ A-1.4 / Issue #321: shutdown・cleanup 専用解放（2段階: DestroyPending → Reclaimed）。
+//   expectedGeneration は必須。0 や不一致、未割当、Reclaimed/DestroyPending は
+//   state も free list も変更せず false を返す。
 bool DSPHandleRuntime::destroyQuarantineSlot(
     uint32_t slot, uint64_t expectedGeneration) noexcept
 {
-    if (slot >= MAX_DSP_SLOTS)
+    if (slot == 0 || slot >= MAX_DSP_SLOTS || expectedGeneration == 0)
         return false;
 
-    // generation check
-    if (expectedGeneration != 0) {
-        const auto currentGen = convo::consumeAtomic(
-            registry_[slot].generation, std::memory_order_acquire);
-        if (currentGen != expectedGeneration)
-            return false;
-    }
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+
+    auto& reg = registry_[slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire)
+        != expectedGeneration)
+        return false;
 
     // ★ A2 (2026-11-01): 観測が Quarantined でなければ「他者が先に遷移させた正常系」として false。
     //   旧実装は CAS の前の観測値で assert していたため、正当な競合でも誤検出していた。
     //   assert は削除せず、CAS の結果に対する不変条件として下へ移す。
     const auto observed = convo::consumeAtomic(
-        registry_[slot].state, std::memory_order_acquire);
+        reg.state, std::memory_order_acquire);
     if (observed != DSPState::Quarantined)
         return false;
 
     // Phase 1: state check - not active / fading / crossfading
+    //   ★ Issue #321: slot だけでなく generation も一致する場合だけ「現役の参照」とみなす。
+    //   同じ slot の旧世代が active/fading に残っていても、現世代の quarantine cleanup を
+    //   不当にブロックしない。
+    const auto activeHandle = convo::consumeAtomic(activeRuntimeDSPHandle_,
+                                                   std::memory_order_acquire);
+    const auto fadingHandle = convo::consumeAtomic(fadingRuntimeDSPHandle_,
+                                                   std::memory_order_acquire);
     const bool activeHandleMatch =
-        (convo::consumeAtomic(activeRuntimeDSPHandle_, std::memory_order_acquire).slot == slot);
+        activeHandle.slot == slot && activeHandle.generation == expectedGeneration;
     const bool fadingHandleMatch =
-        (convo::consumeAtomic(fadingRuntimeDSPHandle_, std::memory_order_acquire).slot == slot);
-    const bool inCrossfade = isSlotInCrossfade(slot);
+        fadingHandle.slot == slot && fadingHandle.generation == expectedGeneration;
+    const bool inCrossfade = isHandleInCrossfade({ slot, expectedGeneration });
 
     if (activeHandleMatch || fadingHandleMatch || inCrossfade)
         return false;
@@ -640,20 +853,20 @@ bool DSPHandleRuntime::destroyQuarantineSlot(
     //   DSP's protection and freeing it while pinned. So: close the gate, and while any pin
     //   is still alive change NOTHING (state stays Quarantined, instance and slot retained).
     //   The engine retries from its reclaim tick / shutdown drain once the pins drain.
-    const auto pinnedGeneration = convo::consumeAtomic(
-        registry_[slot].generation, std::memory_order_acquire);
-    (void)closePinsForDestroy(slot, pinnedGeneration);
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire)
+        != expectedGeneration)
+        return false;
+    (void)closePinsForDestroy(slot, expectedGeneration);
     if (pinnedCount(slot) != 0)
     {
         // ★ A3-a: どのスロットが deferred かを記録する（グローバル +1 をやめる）。
-        markQuarantineDeferred(slot);
-        return false;   // deferred: nothing was modified
+        markQuarantineDeferred(slot, expectedGeneration);
+        return false;   // deferred: state/instance/slot は変更しない
     }
 
     // ★ A2 (2026-11-01): CAS が Quarantined -> DestroyPending の唯一の遷移所有者。
-    //   結果に基づいて検査する（assert は「CAS 成功時の不変条件」として保持）。
     auto expected = observed;
-    while (!convo::compareExchangeAtomic(registry_[slot].state,
+    while (!convo::compareExchangeAtomic(reg.state,
                                          expected, DSPState::DestroyPending,
                                          std::memory_order_acq_rel,
                                          std::memory_order_acquire))
@@ -669,35 +882,35 @@ bool DSPHandleRuntime::destroyQuarantineSlot(
     }
     assert(expected == DSPState::Quarantined);   // CAS 成功時の不変条件
 
+    // ★ Issue #321: DestroyPending 中の拒否契約を決定論的に検証するテスト観測点。
+    if (quarantineDestroyPendingObserver_ != nullptr)
+        quarantineDestroyPendingObserver_(slot, expectedGeneration,
+                                          quarantineDestroyPendingObserverContext_);
+
     // ★ P0-6 (C-B): Phase 2（instance=null → Reclaimed → free list push）を
-    //   freeListMutex の保護下で一体化する。旧実装は instance/state を mutex の外で
-    //   書いていたため、DestroyPending の間に invalidateForDestroy の step 3 が割り込み、
-    //   両方が free list へ push する競合が成立した。
-    //   DestroyPending を「終端処理中の所有権」として扱い、遷移と push を同じ
-    //   臨界区間で行うことで、push は「Reclaimed へ遷移させた唯一の所有者」だけになる。
+    //   freeListMutex の保護下で一体化する。
     {
         convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
-        // 状態がまだ自分が置いた DestroyPending のままであることを確認する。
-        // （他者が先に終端していれば Reclaimed になっている。）
-        if (convo::consumeAtomic(registry_[slot].state, std::memory_order_acquire)
+        if (convo::consumeAtomic(reg.generation, std::memory_order_acquire)
+            != expectedGeneration)
+            return false;
+        if (convo::consumeAtomic(reg.state, std::memory_order_acquire)
             != DSPState::DestroyPending)
         {
-            clearQuarantineDeferred(slot);
+            clearQuarantineDeferred(slot, expectedGeneration);
             return false;
         }
-        convo::publishAtomic(registry_[slot].instance, nullptr, std::memory_order_release);
-        convo::publishAtomic(registry_[slot].state, DSPState::Reclaimed,
+        convo::publishAtomic(reg.instance, nullptr, std::memory_order_release);
+        convo::publishAtomic(reg.state, DSPState::Reclaimed,
                              std::memory_order_release);
         // ★ C-C-3: この slot を終端したので、rollback deferred marker も
-        //   **現在の世代と一致するときだけ** 解除する。mutex 保持中は
-        //   create できないため generation は安定している。
-        clearRollbackDeferred(
-            slot, convo::consumeAtomic(registry_[slot].generation, std::memory_order_acquire));
+        //   **現在の世代と一致するときだけ** 解除する。
+        clearRollbackDeferred(slot, expectedGeneration);
         pushFreeSlotLocked(slot);
     }
 
-    // ★ A3-a: 回収できたので deferred マークを外す。
-    clearQuarantineDeferred(slot);
+    // ★ A3-a: 回収できたので deferred マークを外す（世代一致 CAS）。
+    clearQuarantineDeferred(slot, expectedGeneration);
     return true;
 }
 
@@ -706,6 +919,11 @@ bool DSPHandleRuntime::destroyQuarantineSlot(
 //   (AudioEngine::tryReclaimResources) and the shutdown cleanup.
 std::size_t DSPHandleRuntime::retryDeferredQuarantineDestroy() noexcept
 {
+    // ★ Issue #321: ここで transaction mutex を長時間保持しない。
+    //   retry は slot ごとに destroyQuarantineSlot() の transaction を使い、
+    //   marker の世代一致 CAS と状態 CAS で整合性を保つ。テスト用 observer が
+    //   retry 中に停止しても、別経路の destroy を妨げない。
+    //   （3 系統を一括回収する AudioEngine 側の helper は外側で transaction を保持する。）
     // ★ A3-a: マークされたスロットだけを対象にする。
     //   commit 経路が今まさに処理中のスロットへ横から触ることを避ける。
     if (deferredCount() == 0)
@@ -715,30 +933,31 @@ std::size_t DSPHandleRuntime::retryDeferredQuarantineDestroy() noexcept
 
     for (uint32_t slot = 1; slot < MAX_DSP_SLOTS; ++slot)
     {
-        if (!isQuarantineDeferred(slot))
+        const uint64_t deferredGeneration =
+            convo::consumeAtomic(deferredQuarantineGeneration_[slot],
+                                 std::memory_order_acquire);
+        if (deferredGeneration == 0)
             continue;
 
-        if (convo::consumeAtomic(registry_[slot].state, std::memory_order_acquire)
-            != DSPState::Quarantined)
+        auto& reg = registry_[slot];
+        if (convo::consumeAtomic(reg.generation, std::memory_order_acquire)
+                != deferredGeneration
+            || convo::consumeAtomic(reg.state, std::memory_order_acquire)
+                != DSPState::Quarantined
+            || convo::consumeAtomic(reg.instance, std::memory_order_acquire) == nullptr)
         {
-            clearQuarantineDeferred(slot);   // 他者が終端済み
-            continue;
-        }
-        if (convo::consumeAtomic(registry_[slot].instance, std::memory_order_acquire) == nullptr)
-        {
-            clearQuarantineDeferred(slot);   // 実体なし = マーク不要
+            clearQuarantineDeferred(slot, deferredGeneration);   // 他者終端 / 世代不一致
             continue;
         }
 
-        if (destroyQuarantineSlot(slot, 0))
+        if (destroyQuarantineSlot(slot, deferredGeneration))
         {
             ++destroyed;                     // 成功時は destroyQuarantineSlot が mark を外す
             continue;
         }
 
-        if (pinnedCount(slot) == 0)
-            clearQuarantineDeferred(slot);   // pin が解けたので再試行不要
-        // else: pin 残留のまま -> マークを保持して次回へ
+        // pin 残留 / active / crossfade 中は mark を保持して次回へ。
+        // 世代不一致の marker は上のチェックで既に解除済み。
     }
 
     return destroyed;
@@ -746,17 +965,19 @@ std::size_t DSPHandleRuntime::retryDeferredQuarantineDestroy() noexcept
 
 std::uint32_t DSPHandleRuntime::deferredQuarantineDestroyCount() const noexcept
 {
-    // ★ A3-a: 契約は従来どおり「保留中のスロット数」。マスクの popcount で返す。
+    // ★ Issue #321: 保留中のスロット数（generation marker が非 0 の数）。
     return deferredCount();
 }
 
-void DSPHandleRuntime::markQuarantineDeferred(std::uint32_t slot) noexcept
+void DSPHandleRuntime::markQuarantineDeferred(std::uint32_t slot, std::uint64_t generation) noexcept
 {
-    if (slot >= MAX_DSP_SLOTS)
+    if (slot == 0 || slot >= MAX_DSP_SLOTS || generation == 0)
         return;
-    convo::fetchOrAtomic(deferredQuarantineMask_[slot >> 6],
-                         std::uint64_t{1} << (slot & 63),
-                         std::memory_order_acq_rel);
+    uint64_t expected = 0;
+    (void)convo::compareExchangeAtomic(deferredQuarantineGeneration_[slot],
+                                       expected, generation,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire);
 }
 
 // ★ P0-7 残存課題 (C-C) / generation 競合是正:
@@ -892,37 +1113,52 @@ void DSPHandleRuntime::setRollbackDeferredMarkObserverForTest (
     rollbackDeferredMarkObserverContext_ = context;
 }
 
-void DSPHandleRuntime::clearQuarantineDeferred(std::uint32_t slot) noexcept
+void DSPHandleRuntime::setRollbackFinalMutationObserverForTest (
+    RollbackFinalMutationObserver observer, void* context) noexcept
 {
-    if (slot >= MAX_DSP_SLOTS)
+    rollbackFinalMutationObserver_ = observer;
+    rollbackFinalMutationObserverContext_ = context;
+}
+
+void DSPHandleRuntime::setQuarantineDestroyPendingObserverForTest (
+    QuarantineDestroyPendingObserver observer, void* context) noexcept
+{
+    quarantineDestroyPendingObserver_ = observer;
+    quarantineDestroyPendingObserverContext_ = context;
+}
+
+void DSPHandleRuntime::clearQuarantineDeferred(std::uint32_t slot, std::uint64_t generation) noexcept
+{
+    if (slot == 0 || slot >= MAX_DSP_SLOTS || generation == 0)
         return;
-    convo::fetchAndAtomic(deferredQuarantineMask_[slot >> 6],
-                          ~(std::uint64_t{1} << (slot & 63)),
-                          std::memory_order_acq_rel);
+    uint64_t expected = generation;
+    (void)convo::compareExchangeAtomic(deferredQuarantineGeneration_[slot],
+                                       expected, std::uint64_t{0},
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire);
 }
 
 bool DSPHandleRuntime::isQuarantineDeferred(std::uint32_t slot) const noexcept
 {
+    return deferredQuarantineGenerationOf(slot) != 0;
+}
+
+std::uint64_t DSPHandleRuntime::deferredQuarantineGenerationOf(std::uint32_t slot) const noexcept
+{
     if (slot >= MAX_DSP_SLOTS)
-        return false;
-    const auto word = convo::consumeAtomic(deferredQuarantineMask_[slot >> 6],
-                                           std::memory_order_acquire);
-    return ((word >> (slot & 63)) & std::uint64_t{1}) != 0;
+        return 0;
+    return convo::consumeAtomic(deferredQuarantineGeneration_[slot],
+                                std::memory_order_acquire);
 }
 
 std::uint32_t DSPHandleRuntime::deferredCount() const noexcept
 {
     std::uint32_t count = 0;
-    for (std::uint32_t i = 0; i < kDeferredMaskWords; ++i)
+    for (std::uint32_t slot = 0; slot < MAX_DSP_SLOTS; ++slot)
     {
-        const auto word = convo::consumeAtomic(deferredQuarantineMask_[i],
-                                               std::memory_order_acquire);
-#if defined(__cpp_lib_bitops) && __cpp_lib_bitops >= 201907L
-        count += static_cast<std::uint32_t>(std::popcount(word));
-#else
-        std::uint64_t w = word;
-        while (w != 0) { w &= (w - 1); ++count; }
-#endif
+        if (convo::consumeAtomic(deferredQuarantineGeneration_[slot],
+                                 std::memory_order_acquire) != 0)
+            ++count;
     }
     return count;
 }

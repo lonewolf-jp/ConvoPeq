@@ -102,6 +102,7 @@ struct CoeffSet {
 #include "ISRLifecycle.h"
 #include "ISRRTExecution.h"
 #include "ISRDSPHandle.h"
+#include "ISRDSPQuarantineTransaction.h"  // ★ Issue #321: 3系統 transaction lock
 #include "DSPHandleTable.h"   // ★ FUTURE-6 (work88): DSPCore* → DSPHandle O(1) 前方ハッシュテーブル
 #include "ISRClosure.h"
 #include "ISRClosureArtifactStore.h"
@@ -1771,6 +1772,9 @@ public:
     // ★ A-1.6: 3系統の隔離を1トランザクションとして実行
     bool quarantineSlot(uint32_t slot, uint64_t generation,
                         convo::isr::QuarantineReason reason) noexcept;
+
+    // ★ Issue #321: pin 解放後の deferred quarantine cleanup を 3 系統一括で実行。
+    [[nodiscard]] std::size_t retryDeferredQuarantineCleanupNonRt() noexcept;
 
     void drainDeferredRetireQueues(bool allowDuringShutdown) noexcept;
 
@@ -5998,6 +6002,11 @@ inline convo::isr::DSPHandle registerDSPHandleForRuntime(DSPCore* dsp) noexcept
     if (dsp == nullptr)
         return convo::isr::DSPHandle::null();
 
+    // ★ Issue #321: lock order は transaction -> runtimeDSPHandleMapMutex_。
+    //   quarantineSlot が transaction 保持中に lifetimeMgr.retire 経由で map mutex を
+    //   取るため、逆順取得で deadlock しないようここで先に transaction を取る。
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
     std::lock_guard<std::mutex> lock(runtimeDSPHandleMapMutex_);
 
     convo::isr::DSPHandle existing;
@@ -6092,6 +6101,9 @@ inline bool retireDSPHandleForRuntime(DSPCore* dsp) noexcept
     if (dsp == nullptr)
         return false;
 
+    // ★ Issue #321: lock order は transaction -> runtimeDSPHandleMapMutex_。
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
     std::lock_guard<std::mutex> lock(runtimeDSPHandleMapMutex_);
     convo::isr::DSPHandle handle;
     if (!runtimeDSPHandleMap_.find(dsp, handle))
