@@ -363,6 +363,241 @@ jobs:
   # 2) 検出能力の確認（手動実行専用）
   #    ランナーの作業ツリーにのみ #error を注入し、ビルドが実際に落ちることと
   #    原因がログに出ることを確認する。コミットしない（製品コードは変更しない）。
+  harness-testhooks:
+    name: Windows MSVC / Harness (test hooks ON)
+    needs: changes
+    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up MSVC (cl.exe) environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Ninja
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            try { choco install ninja -y --no-progress } catch { Write-Host "choco install failed: $_" }
+          }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            python -m pip install --quiet ninja
+          }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            throw "ninja is not available — this job never skips a build for missing tools."
+          }
+          ninja --version
+
+      # R-101: oneAPI (MKL + IPP) の導入をキャッシュする。
+      #   MKL/IPP の lib と include は自己完結しており、MKLROOT/IPPROOT を明示するため
+      #   インストール先の mkl\latest と ipp\latest をそのまま保存・復元できる。
+      #   hit: 復元だけで 4 点チェックを通る（winget を実行しない）
+      #   miss: 従来どおり winget で導入し、ジョブ終了時にキャッシュへ保存する
+      #   失敗時: 復元できなければ 4 点チェックが失敗し、winget 導入へフォールバックする
+      - name: Restore oneAPI (MKL + IPP) cache
+        id: oneapi-cache
+        uses: actions/cache@v4
+        with:
+          # latest は Intel インストーラが作るシンボリックリンクのため、
+          # 実体のバージョン付きディレクトリを保存する（復元後に junction を作り直す）。
+          path: |
+            C:\Program Files (x86)\Intel\oneAPI\mkl\2025.1
+            C:\Program Files (x86)\Intel\oneAPI\ipp\2022.1
+          key: oneapi-mkl-ipp-${{ runner.os }}-mkl2025.1-ipp2022.1-v2
+
+      - name: Install Intel oneAPI (MKL + IPP) via winget
+        shell: pwsh
+        run: |
+          $oneapi = $env:ONEAPI_ROOT_DIR
+          Write-Host "oneAPI cache hit: ${{ steps.oneapi-cache.outputs.cache-hit }}"
+          # latest が無い（キャッシュ復元直後）場合は実体への junction を作る。
+          foreach ($comp in @('mkl','ipp')) {
+            $latest = Join-Path $oneapi "$comp\latest"
+            if (Test-Path $latest) { continue }
+            $ver = Get-ChildItem (Join-Path $oneapi $comp) -Directory -ErrorAction SilentlyContinue |
+                   Where-Object { $_.Name -match '^\d{4}\.\d+$' } |
+                   Sort-Object Name -Descending | Select-Object -First 1
+            if ($ver) {
+              cmd /c mklink /J "$latest" "$($ver.FullName)" | Out-Null
+              Write-Host "created junction: $latest -> $($ver.FullName)"
+            }
+          }
+          # 必要物: ヘッダだけでなく import ライブラリも確認する（ヘッダのみで成功扱いにしない）。
+          $required = [ordered]@{
+            'mkl.h'        = "$oneapi\mkl\latest\include\mkl.h"
+            'ipp.h'        = "$oneapi\ipp\latest\include\ipp.h"
+            'mkl_core.lib' = "$oneapi\mkl\latest\lib\mkl_core.lib"
+            'ippcore.lib'  = "$oneapi\ipp\latest\lib\ippcore.lib"
+          }
+          function Get-Missing {
+            @($required.GetEnumerator() | Where-Object { -not (Test-Path $_.Value) } | ForEach-Object { $_.Key })
+          }
+          $missing = Get-Missing
+          if ($missing.Count -eq 0) {
+            Write-Host "oneAPI (MKL + IPP) already present and complete (headers + import libraries)."
+            exit 0
+          }
+          Write-Host "missing before install: $($missing -join ', ')"
+          winget --version
+          # 公式 winget パッケージ。Base Toolkit に MKL と IPP が含まれる。
+          winget install --id Intel.OneAPI.BaseToolkit -e --silent `
+            --accept-package-agreements --accept-source-agreements --disable-interactivity
+          # winget の終了コードは成功判定に使わない（導入済み・部分成功でも非 0 を返す実測がある）。
+          Write-Host "winget exit=$LASTEXITCODE (not the success criterion)"
+          $missing = Get-Missing
+          if ($missing.Count -ne 0) {
+            Get-ChildItem "$oneapi" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  oneAPI dir: $($_.Name)" }
+            throw ("Intel oneAPI (MKL + IPP) is not usable: missing " + ($missing -join ', ') + " - refusing to skip the build.")
+          }
+          Write-Host "oneAPI verified: headers and import libraries present."
+          exit 0
+
+      - name: Export oneAPI environment
+        shell: pwsh
+        run: |
+          $oneapi = $env:ONEAPI_ROOT_DIR
+          $mkl = Join-Path $oneapi 'mkl\latest'
+          $ipp = Join-Path $oneapi 'ipp\latest'
+          $mklVer = (Get-ChildItem (Join-Path $oneapi 'mkl') -Directory |
+                     Where-Object { $_.Name -match '^\d{4}\.\d+$' } |
+                     Sort-Object Name -Descending | Select-Object -First 1)
+          $ippVer = (Get-ChildItem (Join-Path $oneapi 'ipp') -Directory |
+                     Where-Object { $_.Name -match '^\d{4}\.\d+$' } |
+                     Sort-Object Name -Descending | Select-Object -First 1)
+          Write-Host "MKL dir: $mkl  (versioned: $($mklVer.Name))"
+          Write-Host "IPP dir: $ipp  (versioned: $($ippVer.Name))"
+          "MKLROOT=$mkl"        | Out-File -Append -FilePath $env:GITHUB_ENV
+          "IPPROOT=$ipp"        | Out-File -Append -FilePath $env:GITHUB_ENV
+          "CMAKE_PREFIX_PATH=$mkl;$mkl\lib\cmake\mkl;$ipp;$ipp\lib\cmake\ipp" |
+            Out-File -Append -FilePath $env:GITHUB_ENV
+
+      - name: Verify toolchain (fail closed)
+        shell: pwsh
+        run: |
+          $missing = @()
+          foreach ($tool in @('cl.exe', 'cmake.exe', 'ninja.exe')) {
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { $missing += $tool }
+          }
+          if ($missing.Count -gt 0) {
+            throw "Missing required build tools: $($missing -join ', ')"
+          }
+          cl.exe 2>&1 | Select-Object -First 1
+          cmake --version | Select-Object -First 1
+          ninja --version
+          Write-Host "MKLROOT=$env:MKLROOT"
+          Write-Host "IPPROOT=$env:IPPROOT"
+
+      - name: Configure (Release, MKL required)
+        shell: pwsh
+        env:
+          # R-111: CI ランナーには音声デバイスが無い。CMakeLists.txt は
+          #   `DEFINED ENV{CONVO_CI_BUILD}` のとき HeadlessAudioPathVerification を登録しない
+          #   設計（"CI環境は音声デバイスがないためスキップ"）なので、この CI ワークフローでのみ
+          #   定義する。ローカルビルドは環境変数を設定しないため影響を受けない。
+          CONVO_CI_BUILD: "1"
+        run: |
+          cmake -S . -B $env:BUILD_DIR -G "Ninja Multi-Config" `
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            -DCONVOPEQ_REQUIRE_MKL=ON -DCONVOPEQ_ENABLE_TEST_HOOKS=ON 2>&1 | Tee-Object -FilePath configure-testhooks.log
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
+          # MKL/IPP が「見つかった」と明示されること（不明のまま進ませない）
+          $mkl = Select-String -Path configure-testhooks.log -Pattern 'MKL: found'
+          $ipp = Select-String -Path configure-testhooks.log -Pattern 'Intel IPP found'
+          if (-not $mkl) { throw "CMake did not report MKL as found (CONVOPEQ_REQUIRE_MKL=ON)." }
+          if (-not $ipp) { throw "CMake did not report IPP as found." }
+          $mkl | ForEach-Object { Write-Host $_.Line }
+          $ipp | ForEach-Object { Write-Host $_.Line }
+
+      - name: Verify target compile definitions (fail closed)
+        shell: pwsh
+        run: |
+          $product = & ninja -C $env:BUILD_DIR -f build-Release.ninja -t commands ConvoPeq 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "Could not inspect ConvoPeq compile commands." }
+          $harness = & ninja -C $env:BUILD_DIR -f build-Release.ninja -t commands AudioEngineHarness 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "Could not inspect AudioEngineHarness compile commands." }
+          if ($product -match 'CONVOPEQ_ENABLE_TEST_HOOKS=1') { throw "Product ConvoPeq unexpectedly has test hooks enabled." }
+          if ($harness -notmatch 'CONVOPEQ_ENABLE_TEST_HOOKS=1') { throw "AudioEngineHarness is missing CONVOPEQ_ENABLE_TEST_HOOKS=1." }
+          Write-Host "Verified: ConvoPeq has no test hooks; AudioEngineHarness has hooks ON."
+
+      - name: Build JuceHeader.h (Release)
+        shell: pwsh
+        run: |
+          cmake --build $env:BUILD_DIR --config Release --target ConvoPeq_artefacts/JuceLibraryCode/JuceHeader.h 2>&1 |
+            Tee-Object -FilePath build-juceheader-testhooks.log
+          if ($LASTEXITCODE -ne 0) { throw "JuceHeader.h generation failed ($LASTEXITCODE)." }
+          $header = Join-Path $env:BUILD_DIR 'ConvoPeq_artefacts/JuceLibraryCode/JuceHeader.h'
+          if (-not (Test-Path $header)) { throw "JuceHeader.h was not generated: $header" }
+
+      - name: Build Release (AudioEngineHarness, test hooks ON)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cmake --build $env:BUILD_DIR --config Release --target AudioEngineHarness 2>&1 |
+            Tee-Object -FilePath build-testhooks.log
+          $rc = $LASTEXITCODE
+          $errors = Select-String -Path build-testhooks.log -Pattern 'error (C[0-9]+|LNK[0-9]+)' | Select-Object -First 40
+          if ($errors) {
+            "Compile/link errors (AudioEngineHarness, test hooks ON)" | Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
+            $errors | ForEach-Object { $_.Line } | Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          }
+          exit $rc
+
+      - name: Run AudioEngineHarness (Release, test hooks ON)
+        shell: pwsh
+        run: |
+          ctest --test-dir $env:BUILD_DIR -C Release -R "^AudioEngineHarness$" -V 2>&1 |
+            Tee-Object -FilePath harness-testhooks.log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) { throw "AudioEngineHarness failed (ctest exit $rc)." }
+
+      - name: Verify harness PASS and SKIP output (fail closed)
+        if: always()
+        shell: pwsh
+        run: |
+          $log = 'harness-testhooks.log'
+          $missing = @()
+          $required = @(
+            '[PASS] P13: deferred retry recovered after staleIdleBasis reject',
+            '[PASS] P17 inline GlobalSnapshot fade positive:',
+            '[PASS] P17 inline GlobalSnapshot fade negative:',
+            '[PASS] P17-B reclaim stages:',
+            '[PASS] P17-B negative1 (no pin):',
+            '[PASS] P17-B negative2 (pin held):',
+            'AudioEngineHarness: all publish pipeline tests PASS'
+          )
+          if (-not (Test-Path $log)) { $missing += 'harness-testhooks.log missing' }
+          else {
+            foreach ($token in $required) {
+              if (-not (Select-String -Path $log -SimpleMatch -Pattern $token -Quiet)) { $missing += "missing PASS: $token" }
+            }
+          }
+          $skipCount = if (Test-Path $log) { @(Select-String -Path $log -Pattern '\[SKIP\]').Count } else { -1 }
+          $lines = @("required_pass_count=$($required.Count)", "missing_count=$($missing.Count)", "skip_count=$skipCount") +
+            @($missing | ForEach-Object { "MISSING: $_" })
+          $lines | Set-Content -Path harness-testhooks-result.txt
+          $lines | ForEach-Object { Write-Host $_; $_ | Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY }
+          if ($missing.Count -gt 0 -or $skipCount -ne 0) {
+            throw "Harness output verification failed: missing=$($missing.Count), SKIP=$skipCount."
+          }
+          "Harness PASS markers complete; [SKIP] count is 0." |
+            Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload harness test-hooks logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-msvc-harness-testhooks-logs
+          path: |
+            configure-testhooks.log
+            build-juceheader-testhooks.log
+            build-testhooks.log
+            harness-testhooks.log
+            harness-testhooks-result.txt
+          if-no-files-found: warn
   # ---------------------------------------------------------------------------
   probe-intentional-failure:
     name: Windows MSVC / probe (intentional failure, dispatch only)
