@@ -1,11 +1,11 @@
-# Project Extract & Source Code: ConvoPeq
+# Project Extract & Source Code: ConvoPeq-md-fbd4db2b-20261216
 
-> Generated: 2026-12-10 10:36:18
+> Generated: 2026-12-16 16:52:39
 
 ## 📁 Directory Tree (Selected Targets Only)
 
 ```text
-└── ConvoPeq/
+└── ConvoPeq-md-fbd4db2b-20261216/
     ├── build.bat
     ├── CMakeLists.txt
     └── src/
@@ -88,6 +88,7 @@
         │   ├── ISRDSPHandle.h
         │   ├── ISRDSPQuarantine.cpp
         │   ├── ISRDSPQuarantine.h
+        │   ├── ISRDSPQuarantineTransaction.h
         │   ├── ISREvidenceExporter.cpp
         │   ├── ISREvidenceExporter.h
         │   ├── ISREvidenceRunIdentity.cpp
@@ -493,6 +494,14 @@
         │   ├── TailLayerMultiplierTests.cpp
         │   ├── TailLayerPerfTests.cpp
         │   ├── TerminalTelemetryContractTests.cpp
+        │   ├── tsan/
+        │   │   ├── stubs/
+        │   │   │   ├── ipp.h
+        │   │   │   ├── mkl.h
+        │   │   │   ├── mkl_dfti.h
+        │   │   │   ├── mkl_vml.h
+        │   │   │   └── mkl_vsl.h
+        │   │   └── WindowsCompatShim.h
         │   └── tsan-substrate/
         │       ├── CMakeLists.txt
         │       └── TsanSubstrateRaceTests.cpp
@@ -1102,9 +1111,30 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         "$ENV{IPPROOT}/include"
         ${CMAKE_CURRENT_SOURCE_DIR}/r8brain-free-src
     )
-    target_link_libraries(ISRSemanticValidationTests PRIVATE juce::juce_core juce::juce_gui_extra juce::juce_gui_basics r8brain)
-    # JuceHeader.h の生成を ISRSemanticValidationTests より先に行う
-    add_dependencies(ISRSemanticValidationTests ConvoPeq)
+    if(NOT MSVC)
+        # TSan test-only Windows/MKL/IPP compatibility layer.
+        target_include_directories(ISRSemanticValidationTests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/tsan/stubs
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/tsan
+        )
+    endif()
+    if(MSVC)
+        target_link_libraries(ISRSemanticValidationTests PRIVATE juce::juce_core juce::juce_gui_extra juce::juce_gui_basics r8brain)
+    else()
+        # TSan portability: juce_gui_extra pulls gtk/gtk.h on Linux. The test only
+        # needs juce_gui_basics (for juce::Colour) and curl (for juce_core).
+        target_link_libraries(ISRSemanticValidationTests PRIVATE juce::juce_core juce::juce_gui_basics r8brain)
+        if(TARGET CURL::libcurl)
+            target_link_libraries(ISRSemanticValidationTests PRIVATE CURL::libcurl)
+        else()
+            target_link_libraries(ISRSemanticValidationTests PRIVATE curl)
+        endif()
+    endif()
+    # JuceHeader.h の生成を ISRSemanticValidationTests より先に行う。
+    # TSan/Linux ではアプリ本体ではなく ConvoPeqJuceHeader に依存させる（後で定義）。
+    if(MSVC)
+        add_dependencies(ISRSemanticValidationTests ConvoPeq)
+    endif()
 
     # ★ work88 (P2-2): INV-3 / INV-5 不変条件テスト（RuntimePublicationCoordinator 直接使用）
     #   ISRSemanticValidationTests と同一パターンで ISR*.cpp を同一ターゲットに同梱する。
@@ -1534,6 +1564,14 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/JUCE/modules
     )
     target_link_libraries(ScopedEpochReaderTests PRIVATE juce::juce_core)
+    if(NOT MSVC)
+        # Linux/TSan: juce_core's WebInputStream needs libcurl at link time.
+        if(TARGET CURL::libcurl)
+            target_link_libraries(ScopedEpochReaderTests PRIVATE CURL::libcurl)
+        else()
+            target_link_libraries(ScopedEpochReaderTests PRIVATE curl)
+        endif()
+    endif()
     target_compile_features(ScopedEpochReaderTests PRIVATE cxx_std_20)
     target_compile_options(ScopedEpochReaderTests PRIVATE /EHsc /utf-8)
 
@@ -3354,7 +3392,6 @@ target_compile_definitions(ConvoPeq PRIVATE
     CONVOPEQ_ENABLE_CONVOLVER_SPLIT_STATE_UI=1
     $<$<BOOL:${CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS}>:CONVOPEQ_ENABLE_RUNTIME_DIAGNOSTICS=1>
     $<$<BOOL:${CONVOPEQ_ENABLE_LOAD_CHAIN_DIAGNOSTICS}>:CONVOPEQ_ENABLE_LOAD_CHAIN_DIAGNOSTICS=1>
-    $<$<BOOL:${CONVOPEQ_ENABLE_TEST_HOOKS}>:CONVOPEQ_ENABLE_TEST_HOOKS=1>
     $<$<BOOL:${CONVOPEQ_CORRECT_POLYPHASE_GAIN}>:CONVOPEQ_CORRECT_POLYPHASE_GAIN=1>
     # CONVOPEQ_DIAG_SAMPLE_MASK は DiagnosticsConfig.h で自動設定 (Release:0xFF, Debug:0x3F)。
     # CMake 変数 CONVOPEQ_DIAG_SAMPLE_MASK が明示的に指定された場合のみ上書きする。
@@ -3473,6 +3510,14 @@ endif()
 # JUCEヘッダー自動生成 (JuceHeader.h)
 #------------------------------------------------------------
 juce_generate_juce_header(ConvoPeq)
+
+# TSan/Linux: generate JuceHeader.h without building the ConvoPeq app body.
+# The Windows build keeps the app dependency above.
+if(NOT MSVC AND TARGET ISRSemanticValidationTests)
+    add_custom_target(ConvoPeqJuceHeader
+        DEPENDS "${CMAKE_BINARY_DIR}/ConvoPeq_artefacts/JuceLibraryCode/JuceHeader.h")
+    add_dependencies(ISRSemanticValidationTests ConvoPeqJuceHeader)
+endif()
 
 #------------------------------------------------------------
 # PGO (Profile-Guided Optimization) Support
@@ -3834,6 +3879,20 @@ if(ENABLE_TSAN)
             endif()
             target_compile_options(${_tsan_test} PRIVATE -fsanitize=thread)
             target_link_options(${_tsan_test} PRIVATE -fsanitize=thread)
+            if(NOT MSVC)
+                if(_tsan_test STREQUAL "ISRSemanticValidationTests")
+                    target_compile_definitions(${_tsan_test} PRIVATE CONVOPEQ_TSAN_PORTABILITY=1)
+                    target_compile_options(${_tsan_test} PRIVATE
+                        -include ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/tsan/WindowsCompatShim.h)
+                endif()
+                if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+                    # ★ WORK113 (D167 follow-up): 16B DSPHandle atomic の
+                    #   is_always_lock_free static_assert を clang/x86-64 で満たす。
+                    #   ENABLE_TSAN は直前で COMPILE_OPTIONS を空にするため、ここで付ける。
+                    target_compile_options(${_tsan_test} PRIVATE -mcx16)
+                    target_link_options(${_tsan_test} PRIVATE -mcx16)
+                endif()
+            endif()
         endif()
     endforeach()
     unset(_tsan_test)
@@ -6381,6 +6440,7 @@ AudioEngine::EQCacheManager::~EQCacheManager()
 #include "AudioEngine.h"
 #include "DiagnosticsConfig.h"
 #include "RuntimePublicationOrchestrator.h"
+#include "ISRDSPQuarantineTransaction.h"
 
 #include <filesystem>
 #include <fstream>  // ★ A-7: epoch_reclaim_audit.json 出力用
@@ -6862,16 +6922,22 @@ void AudioEngine::onRuntimeRetiredNonRt(const RuntimePublishWorld* world) noexce
                                      convo::isr::RuntimeBoundary::NonRTWorld,
                                      world);
 
-    const std::uint32_t slot = static_cast<std::uint32_t>(world->generation % 256u);
+    // ★ Issue #321: world lifetime と DSP handle lifetime を分離する。
+    //   world retire の 256 レーン index は world generation から導くが、これは
+    //   DSPHandleRuntime の slot ではない。実 DSP handle を持たない world retire は
+    //   hasDspHandle=false とし、DSPHandleRuntime / DSPQuarantineManager の quarantine を
+    //   一切起動しない（world lane のみ進める）。
+    const std::uint32_t worldLaneSlot = static_cast<std::uint32_t>(world->generation % 256u);
     // ★ B-1.6: truncation 削除（uint64_t 化により情報損失ゼロ）
-    std::uint64_t generation = world->generation;
-    if (generation == 0u)
-        generation = 1u;
+    std::uint64_t worldGeneration = world->generation;
+    if (worldGeneration == 0u)
+        worldGeneration = 1u;
 
     convo::isr::RetireIntent intent{};
-    intent.dspSlot = slot;
-    intent.generation = generation;
+    intent.dspSlot = worldLaneSlot;
+    intent.generation = worldGeneration;
     intent.retireEpoch = static_cast<std::uint64_t>(world->generation);
+    intent.hasDspHandle = false;
 
     worldAuthority_.lifetime().emitRetireIntentNonRT(intent);
     // ★ work88 (P2-1 §1.1.5): setPendingIntentCount による RetireIntent 混入は廃止。
@@ -6993,7 +7059,18 @@ void AudioEngine::onRuntimeRetiredNonRt(const RuntimePublishWorld* world) noexce
         if (exceededDeferralThresholds)
         {
             convo::fetchAddAtomic(retireEscalationCount_, static_cast<std::uint64_t>(1), std::memory_order_acq_rel);
-            quarantineSlot(pendingSlot, generation, convo::isr::QuarantineReason::RetireDeferralTimeout);
+            if (pending.hasDspHandle)
+            {
+                // ★ Issue #321: generation は外側の world generation ではなく、
+                //   この pending handle に対応する generation を使う。
+                (void)quarantineSlot(pendingSlot, pendingGeneration,
+                                     convo::isr::QuarantineReason::RetireDeferralTimeout);
+            }
+            else
+            {
+                // world lane only（DSP handle lifetime には触れない）。
+                worldAuthority_.lifetime().quarantine(pendingSlot);
+            }
 
             const bool noReader = graceCompleted;
             const bool noExecutorReference = authoritativeOwnershipReleased;
@@ -7013,7 +7090,16 @@ void AudioEngine::onRuntimeRetiredNonRt(const RuntimePublishWorld* world) noexce
         }
         else
         {
-            quarantineSlot(pendingSlot, generation, convo::isr::QuarantineReason::RetireDeferralTimeout);
+            if (pending.hasDspHandle)
+            {
+                (void)quarantineSlot(pendingSlot, pendingGeneration,
+                                     convo::isr::QuarantineReason::RetireDeferralTimeout);
+            }
+            else
+            {
+                // world lane only（DSP handle lifetime には触れない）。
+                worldAuthority_.lifetime().quarantine(pendingSlot);
+            }
         }
     }
 
@@ -7025,37 +7111,61 @@ void AudioEngine::onRuntimeRetiredNonRt(const RuntimePublishWorld* world) noexce
     //   RetireIntent 滞留は Layer 1（AudioEngine::isFullyDrained）が実測で判定する。
     emitEvidenceTickNonRt(false);
 
-    // ★★★ PR1: Quarantineスロット再評価 — 前回Case Cで隔離されたスロットの解放条件を再確認
+    // ★★★ PR1 / Issue #321: Quarantineスロット再評価 — 前回Case Cで隔離されたスロットの解放条件を再確認
     {
+        std::lock_guard<std::recursive_mutex> transaction(
+            convo::isr::dspQuarantineTransactionMutex());
         const auto maxObservedGeneration = convo::consumeAtomic(
             youngestObservedGeneration_, std::memory_order_acquire);
         const auto callbackActiveCount = convo::consumeAtomic(
             rtLocalState_.audioCallbackActiveCount, std::memory_order_acquire);
 
         for (uint32_t qslot = 0; qslot < convo::isr::DSPHandleRuntime::MAX_DSP_SLOTS; ++qslot) {
-            if (!dspQuarantineManager_.isActive(qslot))
-                continue;
-            if (worldAuthority_.lifetime().laneOf(qslot) != convo::isr::RetireLane::Quarantine)
-                continue;
+            const auto lane = worldAuthority_.lifetime().laneOf(qslot);
+            if (dspQuarantineManager_.isActive(qslot)) {
+                if (lane != convo::isr::RetireLane::Quarantine)
+                    continue;
 
-            // 条件: Grace完了（このworldより新しい世代が観測されている、またはコールバック停止）
-            const bool graceCompleted = worldAuthority_.lifetime().isGracePeriodCompleted(
-                static_cast<uint64_t>(world->generation),
-                maxObservedGeneration,
-                callbackActiveCount);
-            if (!graceCompleted)
-                continue;
+                // 条件: Grace完了（このworldより新しい世代が観測されている、またはコールバック停止）
+                const bool graceCompleted = worldAuthority_.lifetime().isGracePeriodCompleted(
+                    static_cast<uint64_t>(world->generation),
+                    maxObservedGeneration,
+                    callbackActiveCount);
+                if (!graceCompleted)
+                    continue;
 
-            // 3系統解放（quarantineSlot の逆順）
-            // F-2 (2026-10-25): destroy the handle slot first. If a pin is still held,
-            // destroyQuarantineSlot() changes NOTHING (state stays Quarantined), so the
-            // whole 3-store teardown must be retried on a later tick. Reclaiming the
-            // world lane or clearing the quarantine flag here would make the
-            // grace/lane guard skip this slot forever (permanent leak).
-            if (!dspHandleRuntime_.destroyQuarantineSlot(qslot, 0))
+                // ★ Issue #321: cleanup は truth store に記録された実 generation を渡す。
+                //   expectedGeneration=0 の無条件許容は廃止。destroy が失敗したら
+                //   3系統（truth/runtime/lane）のいずれも解放しない。
+                const auto entry = dspQuarantineManager_.getEntry(qslot);
+                if (!entry.has_value() || entry->generation == 0)
+                    continue;
+                const std::uint64_t expectedGeneration = entry->generation;
+
+                if (!dspHandleRuntime_.destroyQuarantineSlot(qslot, expectedGeneration))
+                {
+                    // retry / invalidate が先に runtime だけ終端済みなら、
+                    // 同じ generation の Reclaimed を確認して lane/truth を回収する。
+                    if (!dspHandleRuntime_.isReclaimed({ qslot, expectedGeneration }))
+                        continue;
+                }
+                worldAuthority_.lifetime().reclaim(qslot);                          // 系統③: レーン解放
+                (void)dspQuarantineManager_.reclaimSlot(qslot, expectedGeneration); // 系統②: フラグ解放
                 continue;
-            worldAuthority_.lifetime().reclaim(qslot);                          // 系統③: レーン解放
-            dspQuarantineManager_.reclaimSlot(qslot, 0);              // 系統②: フラグ解放
+            }
+
+            // ★ Issue #321: truth store が active でない lane Quarantine は world retire の
+            //   256 レーン（DSP handle ではない）。DSP runtime には触れず、grace 完了後に
+            //   world lane のみ回収する。
+            if (lane == convo::isr::RetireLane::Quarantine)
+            {
+                const bool graceCompleted = worldAuthority_.lifetime().isGracePeriodCompleted(
+                    static_cast<uint64_t>(world->generation),
+                    maxObservedGeneration,
+                    callbackActiveCount);
+                if (graceCompleted)
+                    worldAuthority_.lifetime().reclaim(qslot);
+            }
         }
     }
 }
@@ -9825,6 +9935,7 @@ struct CoeffSet {
 #include "ISRLifecycle.h"
 #include "ISRRTExecution.h"
 #include "ISRDSPHandle.h"
+#include "ISRDSPQuarantineTransaction.h"  // ★ Issue #321: 3系統 transaction lock
 #include "DSPHandleTable.h"   // ★ FUTURE-6 (work88): DSPCore* → DSPHandle O(1) 前方ハッシュテーブル
 #include "ISRClosure.h"
 #include "ISRClosureArtifactStore.h"
@@ -11056,7 +11167,8 @@ public:
     [[nodiscard]] convo::isr::RuntimeIntentCoordinator::PublishDecisionSnapshot makePublishDecisionSnapshot(
         const RuntimePublishWorld* newWorld,
         const convo::isr::DSPHandle& newHandle,
-        const convo::isr::DSPHandle& oldHandle) noexcept;
+        const convo::isr::DSPHandle& oldHandle,
+        bool idleMirror = false) noexcept;
 
     // ★ Phase-2.5: DSPTransition 等から HealthEvent を非同期投入
     //   DSPTransition は Non-RT スレッドで動作するため、onHealthEvent を直接呼び出しても安全。
@@ -11095,6 +11207,33 @@ public:
     bool debugRunEqDisabledBandKeyProbe() { return eqCacheManager.debugRunDisabledBandKeyProbe(); }
     // テスト専用: 40 段の衝突連鎖でも探索が成功することを検証する。
     bool debugRunEqCacheProbeDepthProbe() { return eqCacheManager.debugRunProbeDepthProbe(); }
+    // ★ Issue #314 / #317: idle publish の build 直前 hook。path 引数は呼び出し経路を表す:
+    //     1 = helper 経路（tryPublishIdleWorldFireAndForget）
+    //     2 = GlobalSnapshot fade 完了の inline 経路（timerCallback の tryCompleteFade ブロック）
+    //   null を渡すと解除する。Message Thread からのみ設定・解除する。
+    void setIdlePublishBeforeBuildHookForTest(void (*fn)(void*, int), void* ctx) noexcept
+    {
+        convo::publishAtomic(idlePublishBeforeBuildHookCtx, ctx, std::memory_order_release);
+        convo::publishAtomic(idlePublishBeforeBuildHook, fn, std::memory_order_release);
+    }
+    void noteStaleIdleBasisRejectForTest() noexcept
+    {
+        convo::fetchAddAtomic(staleIdleBasisRejectCount_, std::uint64_t{1},
+                              std::memory_order_acq_rel);
+    }
+    void noteIdleCurrentMismatchRejectForTest() noexcept
+    {
+        convo::fetchAddAtomic(idleCurrentMismatchRejectCount_, std::uint64_t{1},
+                              std::memory_order_acq_rel);
+    }
+    [[nodiscard]] std::uint64_t staleIdleBasisRejectCountForTest() const noexcept
+    {
+        return convo::consumeAtomic(staleIdleBasisRejectCount_, std::memory_order_acquire);
+    }
+    [[nodiscard]] std::uint64_t idleCurrentMismatchRejectCountForTest() const noexcept
+    {
+        return convo::consumeAtomic(idleCurrentMismatchRejectCount_, std::memory_order_acquire);
+    }
 #endif
     EQEditProcessor& getEQProcessor() { return uiEqEditor; }
     ThreadAffinityManager& getAffinityManager() noexcept { return affinityManager; }
@@ -11466,6 +11605,9 @@ public:
     // ★ A-1.6: 3系統の隔離を1トランザクションとして実行
     bool quarantineSlot(uint32_t slot, uint64_t generation,
                         convo::isr::QuarantineReason reason) noexcept;
+
+    // ★ Issue #321: pin 解放後の deferred quarantine cleanup を 3 系統一括で実行。
+    [[nodiscard]] std::size_t retryDeferredQuarantineCleanupNonRt() noexcept;
 
     void drainDeferredRetireQueues(bool allowDuringShutdown) noexcept;
 
@@ -12621,7 +12763,13 @@ public:
     LearningCommand learningCommandBuffer[learningCommandBufferSize] {};
     LearnerDispatchAction learnerDispatchBuffer[learnerDispatchBufferSize] {};
     std::atomic<bool> learnerDispatchOverflow { false };
+#if defined(CONVOPEQ_TSAN_PORTABILITY)
+    // Linux TSan test-only: clang/libstdc++ requires an explicitly initialized
+    // atomic for this aggregate; the Windows build keeps the original form.
+    std::atomic<LearnerDispatchAction> lastFailedAction { LearnerDispatchAction{} };
+#else
     std::atomic<LearnerDispatchAction> lastFailedAction {};
+#endif
 
     #pragma warning(push) // C4324 suppression scope begin: Intentional alignas padding for cache-line isolation / alignas による意図的なパディングを許容
     #pragma warning(disable : 4324) // Intentional alignas padding for cache-line isolation / alignas による意図的なパディングを許容
@@ -13580,6 +13728,13 @@ public:
     using AudioBlockTestHookFn = void (*)(void*);
     std::atomic<AudioBlockTestHookFn> audioBlockTestHook { nullptr };
     std::atomic<void*> audioBlockTestHookCtx { nullptr };
+    // ★ Issue #314: idle publish の build 直前に呼ばれる test-only hook。
+    //   path = 1: helper（publishIdleWorldForDeferredNonRt）。
+    using IdlePublishBeforeBuildHookFn = void (*)(void*, int);
+    std::atomic<IdlePublishBeforeBuildHookFn> idlePublishBeforeBuildHook { nullptr };
+    std::atomic<void*> idlePublishBeforeBuildHookCtx { nullptr };
+    std::atomic<std::uint64_t> staleIdleBasisRejectCount_ { 0 };
+    std::atomic<std::uint64_t> idleCurrentMismatchRejectCount_ { 0 };
 #endif
     [[nodiscard]] convo::IReaderEpochProvider& getRetireRouter() noexcept
     {
@@ -14487,6 +14642,12 @@ private:
 
     // テスト専用 Friend Test Access（本番 API は増やさない。Authority 境界を汚染しない）
     friend class DeferredPublicationTestAccess;
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+    // ★ Issue #317-A: GlobalSnapshot fade を実 startFade 経路で開始し、Timer の
+    //   inline idle publish 経路を E2E で駆動するためのテスト専用アクセス
+    //   （本体は Phase5Gate3CrossfadeTests.cpp。検証ビルドのみ）。
+    friend class P17InlineTestAccess;
+#endif
     // ★ WORK113: terminal shutdown の fail-closed 経路（reader admission 保留中）を実 dtor で
     //   検証するためのテスト専用アクセス。本体は
     //   src/tests/AudioEngineHarness/V11EngineRetireProtectionTests.cpp に定義する。
@@ -15043,6 +15204,9 @@ private:
     //   STG-6-D1 の「失敗ロードは publish しない」契約を破るため）。戻り値は sequence（0 = 未実施）。
     [[nodiscard]] convo::isr::PublicationSequenceId publishIdleWorldForDeferredNonRt(
         const TimerWorldView& view) noexcept;
+    // ★ Issue #314 follow-up: idle publish attempt の終端（Receipt 観測後）に baseline を
+    //   解放し、Reject 後に同じ World へ再試行できるようにする。Message Thread 専用。
+    void noteIdlePublishAttemptCompleted(convo::isr::PublicationSequenceId seq) noexcept;
     // ★ Phase 5 IRFix-R: Timer 1 tick 分をテストから駆動する（Harness には message loop が無く
     //   JUCE Timer が発火しないため。呼出し内容は timerCallback の該当区間と同一）。
     void driveDspCrossfadeTickForTestNonRt() noexcept;
@@ -15671,6 +15835,11 @@ inline convo::isr::DSPHandle registerDSPHandleForRuntime(DSPCore* dsp) noexcept
     if (dsp == nullptr)
         return convo::isr::DSPHandle::null();
 
+    // ★ Issue #321: lock order は transaction -> runtimeDSPHandleMapMutex_。
+    //   quarantineSlot が transaction 保持中に lifetimeMgr.retire 経由で map mutex を
+    //   取るため、逆順取得で deadlock しないようここで先に transaction を取る。
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
     std::lock_guard<std::mutex> lock(runtimeDSPHandleMapMutex_);
 
     convo::isr::DSPHandle existing;
@@ -15765,6 +15934,9 @@ inline bool retireDSPHandleForRuntime(DSPCore* dsp) noexcept
     if (dsp == nullptr)
         return false;
 
+    // ★ Issue #321: lock order は transaction -> runtimeDSPHandleMapMutex_。
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
     std::lock_guard<std::mutex> lock(runtimeDSPHandleMapMutex_);
     convo::isr::DSPHandle handle;
     if (!runtimeDSPHandleMap_.find(dsp, handle))
@@ -16299,7 +16471,8 @@ inline bool rollbackDSPHandleRegistration(convo::isr::DSPHandle handle) noexcept
     convo::aligned_unique_ptr<const RuntimePublishWorld> world,
     const RegistrationContext& regCtx,
     const convo::isr::DSPHandle& oldHandle,
-    std::uint64_t recoveryObligationId = 0) noexcept
+    std::uint64_t recoveryObligationId = 0,
+    bool idleMirror = false) noexcept
 {
     // ★ STG-11-D15-1: NonRT-only の明示。Audio / ISR スレッドは本 facade を呼ばない
     //   （audio-thread trySubmit は排除済み。呼び出し元は Message / Rebuild /
@@ -16361,7 +16534,7 @@ inline bool rollbackDSPHandleRegistration(convo::isr::DSPHandle handle) noexcept
     const auto mappedGen = static_cast<std::uint64_t>(newWorld->publication.mappedRuntimeGeneration);
 
     // B4: Decision + Handle を Producer 共通ヘルパーで生成（oldHandle = Producer ごとの retire 意図）
-    const auto decision = makePublishDecisionSnapshot(newWorld, rollbackHandle, oldHandle);
+    const auto decision = makePublishDecisionSnapshot(newWorld, rollbackHandle, oldHandle, idleMirror);
 
     // 1. async enqueue→commit gap を PendingPublishRegistry で埋める（lookup の fallback）
     worldAuthority_.registry().registerPublish(seqId, static_cast<const void*>(newWorld));
@@ -16452,7 +16625,8 @@ inline bool rollbackDSPHandleRegistration(convo::isr::DSPHandle handle) noexcept
     convo::aligned_unique_ptr<const RuntimePublishWorld> world,
     const RegistrationContext& regCtx,
     const convo::isr::DSPHandle& oldHandle,
-    std::uint64_t recoveryObligationId = 0) noexcept
+    std::uint64_t recoveryObligationId = 0,
+    bool idleMirror = false) noexcept
 {
     static constexpr int kPublishReceiptWaitTimeoutMs = 250;  // CoordinatorLoop 1ms 周期 ≫ 十分
 
@@ -16462,7 +16636,7 @@ inline bool rollbackDSPHandleRegistration(convo::isr::DSPHandle handle) noexcept
     const auto seqId = (preWorld != nullptr) ? preWorld->publication.sequenceId : 0;
 
     auto result = enqueueRuntimePublicationFireAndForget(std::move(world), regCtx, oldHandle,
-                                                          recoveryObligationId);
+                                                          recoveryObligationId, idleMirror);
 
     // 4. 完了通知を待つ（executePublish → orchestrator.onPublishCommitted → notifyPublishReceipt）。
     //    タイムアウトしても所有権は移譲済み（executePublish が後続で commit する）ため
@@ -17114,6 +17288,7 @@ public:
         // ★ Phase 5 IRFix-R: 観測専用カウンタ（Crossfade 完了判定・退役判定・Admission 判定には使わない）。
         std::atomic<std::uint64_t> dspCrossfadeCompletedCount_ { 0 };
         std::atomic<std::uint64_t> idlePublishOnCompletionCount_ { 0 };
+        std::atomic<std::uint64_t> idlePublishAttemptCompletedCount_ { 0 };
         std::atomic<std::uint64_t> idlePublishObservedOnCompletionCount_ { 0 };
         std::atomic<std::uint64_t> dspCrossfadeRegisterDeferredCount_ { 0 };
         std::atomic<std::uint64_t> deferredWakeAfterIdlePublishCount_ { 0 };
@@ -17191,6 +17366,10 @@ public:
         [[nodiscard]] std::uint64_t idlePublishEnqueueFailureCountForTest() const noexcept
         {
             return convo::consumeAtomic(idlePublishEnqueueFailureCount_, std::memory_order_acquire);
+        }
+        [[nodiscard]] std::uint64_t idlePublishAttemptCompletedCountForTest() const noexcept
+        {
+            return convo::consumeAtomic(idlePublishAttemptCompletedCount_, std::memory_order_acquire);
         }
         [[nodiscard]] std::uint64_t crossfadeAbortRequestCountForTest() const noexcept
         {
@@ -19231,15 +19410,48 @@ void AudioEngine::setNoiseShaperType(NoiseShaperType type)
         }
         else
         {
+            // ★ PR #310 P1 (2026-12-11): 旧 learner を破棄する前に Healthy Snapshot
+            //   pipeline を停止し、in-flight callback の完了を待つ。
+            //   Worker の publishHealthySnapshot() は noiseShaperLearner の生ポインタを
+            //   pipeline->withOwner() の内側で使う。detach() は inFlight_ == 0 まで
+            //   待つため、shutdown の戻り後は旧 learner を参照する callback は無い。
+            //   停止・差し替え・再起動は Message Thread 上で直列化される
+            //   （releaseResources() / ~AudioEngine も同じスレッド）。
+            const auto pipelineStateBefore =
+                convo::consumeAtomic(snapshotPipelineState_, std::memory_order_acquire);
+
             if (noiseShaperLearner)
             {
                 juce::Logger::writeToLog("[AudioEngine] setNoiseShaperType(Adaptive): calling learner->stopLearning()");
                 noiseShaperLearner->stopLearning();
             }
 
+            const SnapshotPipelineState pipelineShutdownState =
+                shutdownHealthySnapshotPipeline();
+
             noiseShaperLearner = std::make_unique<NoiseShaperLearner>(*this, audioCaptureQueue);
             noiseShaperLearner->setLearningMode(convo::consumeAtomic(pendingLearningMode, std::memory_order_acquire));
             resetLearningControlState();
+
+            // ★ 再起動条件: 「元々 Running だった」「停止が完了した（Stopped または
+            //   DetachedRunning）」「Engine が停止処理中でない」の 3 つ。
+            //   - NotStarted / Stopped を差し替え契機で Running にしない。
+            //   - DetachedRunning は「slot 閉鎖・pipeline 非公開・detach 完了・
+            //     worker の exit 未確認」である。detach が戻っているため旧 learner を
+            //     参照する callback は無く、古い worker は detach 済み pipeline の
+            //     withOwner() が false になるため engine に触れない。状態機械も
+            //     startHealthySnapshotPipeline() で Running/Stopping 以外からの起動を
+            //     許している（prepareToPlay と同じ経路）。したがって再起動してよい。
+            const bool shutdownCompleted =
+                pipelineShutdownState == SnapshotPipelineState::Stopped
+                || pipelineShutdownState == SnapshotPipelineState::DetachedRunning;
+
+            if (pipelineStateBefore == SnapshotPipelineState::Running
+                && shutdownCompleted
+                && ! isShutdownInProgress())
+            {
+                startHealthySnapshotPipeline();
+            }
         }
 
         juce::String typeName = "Psychoacoustic";
@@ -23820,6 +24032,11 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
     //   World 由来ポインタ（currentForPublish / fadingForPublish）をこのスコープの外へ持ち出さない。
     //   後続の判定は、同じ World から得た値のコピー（hadCurrentRuntime）だけを使う。
     bool hadCurrentRuntime = false;
+    // ★ WORK113 (D167 freeze): idle mirror の basis は World 由来 pointer の解決より前に取る。
+    //   pointer 解決 → basis 取得の順だと、その間に commit が成立した場合「古い pointer +
+    //   新しい basis」の world が作られ、executor の basis ガードを通過してしまう。
+    //   basis を先に取れば、その間の commit は basis 不一致として棄却される（安全側）。
+    const auto idleBasisSequence = getLastCommittedPublicationSequence();
     {
         const convo::RuntimeReaderContext messageCtx{ messageThreadRcuReader, convo::ObserveChannel::Message,
                                                       mtPrepareTagId_ };
@@ -23842,10 +24059,14 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
                                                                          policy,
                                                                          fadeTimeSec,
                                                                          transitionActive);
+                // ★ WORK113 (D167 freeze): pointer 解決前の basis を明示的に焼き込む。
+                worldOwner->publication.previousSequenceId = idleBasisSequence;
                 // ★ B4: idle publish (#2) — oldHandle は null 固定（old DSP retire 意図なし）
                 const auto pubResult1 = commitRuntimePublication(std::move(worldOwner),
                                          RegistrationContext::needsRegistration(currentForPublish),
-                                         convo::isr::DSPHandle::null());
+                                         convo::isr::DSPHandle::null(),
+                                         0,
+                                         /*idleMirror=*/true);
                 juce::ignoreUnused(pubResult1);
             }
         }
@@ -23980,6 +24201,9 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
                                                                      0.0,
                                                                      false);
             // ★ B4: idle publish (#3) — oldHandle は null 固定
+            //   ★ WORK113 (D167 freeze): 本 publish は新規 placeholder の所有権を運ぶため
+            //   idleMirror ガードの対象外（commit 拒否時は CallerDestroy の履行が別途必要）。
+            //   対象は既存 current の再掲のみ（#2/#6）。
             const auto pubResult2 = commitRuntimePublication(std::move(worldOwner),
                                      RegistrationContext::needsRegistration(placeholderRaw),
                                      convo::isr::DSPHandle::null());
@@ -24045,6 +24269,7 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
 #include "NoiseShaperLearner.h"
 #include "RuntimePublicationOrchestrator.h"  // ★ work37: clearDeferredForShutdown 完全型必要
 #include "ISRRetireOverflowRing.h"           // ★ Phase2: RetireOverflowEntry 完全型
+#include "ISRDSPQuarantineTransaction.h"     // ★ Issue #321: 3系統 quarantine transaction lock
 
 namespace {
 
@@ -24269,6 +24494,7 @@ void AudioEngine::releaseResources()
                                                                      0.0,
                                                                      false);
             // ★ B4: idle publish (#4) — 登録なし・oldHandle は null 固定
+            //   ★ WORK113 (D167 freeze): shutdown clear 経路のため idleMirror ガード対象外。
             const auto pubResult = commitRuntimePublication(std::move(worldOwner),
                                      RegistrationContext::none(),
                                      convo::isr::DSPHandle::null());
@@ -24534,7 +24760,7 @@ void AudioEngine::releaseResources()
         // F-2 (2026-10-25): last chance to finish quarantine-slot destruction that was
         // deferred while a pin was held. Owner: the slot (still Quarantined).
         {
-            const auto retried = dspHandleRuntime_.retryDeferredQuarantineDestroy();
+            const auto retried = retryDeferredQuarantineCleanupNonRt();
             if (retried > 0)
                 diagLog("[F1_C_QUARANTINE_SHUTDOWN] retried="
                         + juce::String(static_cast<int>(retried))
@@ -24572,23 +24798,34 @@ void AudioEngine::releaseResources()
                     + " -- performing shutdown cleanup");
 
             for (uint32_t slot = 0; slot < convo::isr::DSPHandleRuntime::MAX_DSP_SLOTS; ++slot) {
-                // 系統②: フラグ確認＋解放（非アクティブなら false → スキップ）
-                if (dspQuarantineManager_.destroyForShutdown(slot)) {
-                    // 系統①: DSPHandleRegistry の Quarantined→Reclaimed 遷移
-                    //   destroyForShutdown が quarantine フラグ確認を済ませているため安全
-                    if (!dspHandleRuntime_.destroyQuarantineSlot(slot, 0))
+                std::lock_guard<std::recursive_mutex> transaction(
+                    convo::isr::dspQuarantineTransactionMutex());
+                if (!dspQuarantineManager_.isActive(slot))
+                    continue;
+                const auto entry = dspQuarantineManager_.getEntry(slot);
+                if (!entry.has_value() || entry->generation == 0)
+                    continue;
+                const std::uint64_t expectedGeneration = entry->generation;
+
+                // ★ Issue #321: truth store を先に消さず、実 generation で runtime を終端する。
+                //   失敗時（pin 残留等）は 3 系統のいずれも解放せず保持する。
+                if (!dspHandleRuntime_.destroyQuarantineSlot(slot, expectedGeneration))
+                {
+                    if (!dspHandleRuntime_.isReclaimed({ slot, expectedGeneration }))
                     {
                         // F-2: a pin is still held at shutdown. Do NOT recycle the slot
-                        // and do NOT free: keep the world lane Quarantined and record the
+                        // and do NOT free: keep truth/runtime/lane intact and record the
                         // residue (leaked, not UAF) instead of forcing the release.
                         diagLog("[F1_C_QUARANTINE_SHUTDOWN] slot="
                                 + juce::String(static_cast<int>(slot))
                                 + " pinned: slot not recycled (leaked, not UAF)");
                         continue;
                     }
-                    // 系統③: レーン解放 + quarantineResidentCount--
-                    worldAuthority_.lifetime().reclaim(slot);
                 }
+                // 系統③: レーン解放 + quarantineResidentCount--
+                worldAuthority_.lifetime().reclaim(slot);
+                // 系統②: truth store 解放（同じ generation のときだけ）
+                (void)dspQuarantineManager_.reclaimSlot(slot, expectedGeneration);
             }
 
             // バッチ compaction（ループ内個別 compaction より効率的）
@@ -25432,7 +25669,8 @@ uint64_t AudioEngine::advanceRetireEpoch() noexcept
 [[nodiscard]] convo::isr::RuntimeIntentCoordinator::PublishDecisionSnapshot AudioEngine::makePublishDecisionSnapshot(
     const RuntimePublishWorld* newWorld,
     const convo::isr::DSPHandle& newHandle,
-    const convo::isr::DSPHandle& oldHandle) noexcept
+    const convo::isr::DSPHandle& oldHandle,
+    bool idleMirror) noexcept
 {
     // ★ R-13 (reader memory safety): this producer helper is reached from the Message
     //   thread, the RebuildThread and CoordinatorLoop workers. Register a reader before
@@ -25445,6 +25683,7 @@ uint64_t AudioEngine::advanceRetireEpoch() noexcept
     convo::isr::RuntimeIntentCoordinator::PublishDecisionSnapshot snapshot;
     snapshot.newHandle = newHandle;
     snapshot.oldHandle = oldHandle;
+    snapshot.idleMirror = idleMirror;
 
     if (newWorld == nullptr || oldHandle.isNull())
     {
@@ -27519,8 +27758,8 @@ void AudioEngine::tryReclaimResources() noexcept
     // ★ F1'-b: pin 残留で延期された破棄を再試行する。
     //   pin が解放されていれば、ここで初めて物理破棄が完了する。
     (void)retryDeferredDestroys();
-    // F-2: pin が外れた quarantine slot を破棄する（所有者はスロット）。
-    (void)dspHandleRuntime_.retryDeferredQuarantineDestroy();
+    // F-2 / Issue #321: pin が外れた quarantine slot を 3 系統一括で破棄する。
+    (void)retryDeferredQuarantineCleanupNonRt();
     // ★ P0-7 残存課題 (C-C): pin 残留で延期された rollback も同じ tick で再試行する。
     (void)dspHandleRuntime_.retryDeferredRollbackDestroy();
 }
@@ -27560,8 +27799,8 @@ void AudioEngine::drainDeferredRetireQueues(bool allowDuringShutdown) noexcept
     // ★ F1'-b (2026-10-25): pin 残留で延期された破棄を再試行する。
     //   drain の後に置くことで、retire 済み → pin 解放済み の順序が保証される。
     (void)retryDeferredDestroys();
-    // F-2 (2026-10-25): pin が外れた quarantine slot を破棄する（所有者はスロット）。
-    (void)dspHandleRuntime_.retryDeferredQuarantineDestroy();
+    // F-2 / Issue #321: pin が外れた quarantine slot を 3 系統一括で破棄する。
+    (void)retryDeferredQuarantineCleanupNonRt();
     // ★ C-C: pin 残留で延期された rollback も再試行する。
     //   世代一致・state==Constructing・pin==0 の 3 条件を retry 側が検査するため、
     //   通常運用中でも安全に呼べる（shutdown では producer join 後）。
@@ -28440,6 +28679,7 @@ void AudioEngine::requestLoadState (const juce::ValueTree& state)
 #include "AudioEngine.h"
 #include "DiagnosticsConfig.h"             // ★ D162-1R-B: footprint 破壊側ログ
 #include "ISRDSPQuarantine.h"
+#include "ISRDSPQuarantineTransaction.h"
 #include "RuntimeDrainAudit.h"
 #include "RuntimePublicationOrchestrator.h"
 #include "ISRRetireOverflowRing.h"         // ★ Phase1: RetireOverflowRing 完全型
@@ -28509,10 +28749,16 @@ DestroyOutcome AudioEngine::destroyDSPCoreNodeRetryable(void* p) noexcept
 #if defined(CONVOPEQ_ENABLE_DRAIN_TEST_FACTORY)
     // ★ WORK113 DQ-V2 v2: 破棄完了と解放経路の到達を、まだ有効なポインタで記録する。
     //   解放後の値は識別に使わない。
+    // ★ Issue #317 (2026-12-15): noteReleaseImminent は一致した対象の ID を返す
+    //   （不一致は 0）。aligned_free の後は、この ID だけで完了を記録する
+    //   （解放後のポインタ・DSPCore は参照しない）。
     convo::testobs::noteDestroyed (core);
-    convo::testobs::noteReleaseImminent (core);
+    const std::uint64_t releasedTargetId = convo::testobs::noteReleaseImminent (core);
 #endif
     convo::aligned_free(core);
+#if defined(CONVOPEQ_ENABLE_DRAIN_TEST_FACTORY)
+    convo::testobs::noteFreeCompleted (releasedTargetId);
+#endif
     return DestroyOutcome::Destroyed;
 }
 
@@ -28609,50 +28855,105 @@ bool AudioEngine::shouldRejectRebuildAdmissionForPressure() const noexcept
     return false;
 }
 
-// ★ A-1.6: 3系統の隔離を1トランザクションとして実行（1 truth + 2 projections）
+// ★ A-1.6 / Issue #321: 3系統の隔離を1トランザクションとして実行（1 truth + 2 projections）
+//   拒否条件（未割当 / generation 0 / 不一致 / Reclaimed / DestroyPending / 既に隔離済み）では
+//   truth store・DSPHandleRuntime・lane projection のいずれも変更しない。
 bool AudioEngine::quarantineSlot(uint32_t slot, uint64_t generation,
                                   convo::isr::QuarantineReason reason) noexcept
 {
     ASSERT_NON_RT_THREAD();
 
-    // Step 1: Truth store 更新（唯一の隔離判定）
-    const bool applied = dspQuarantineManager_.quarantineHandle(slot, generation, reason);
-
-    // Step 2: Truth 確認（既に隔離済みの場合は何もしない）
-    if (!applied)
+    if (slot == 0 || slot >= convo::isr::DSPHandleRuntime::MAX_DSP_SLOTS || generation == 0)
         return false;
 
-    // ★ B18: Step 2b — Projection 更新前に resolve() して retire に委譲する
-    //    resolve() は registry_ (state==Active) を読む必要があるため、
-    //    quarantineSlot() (state→Quarantined) より前に実行必須。
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+
     const convo::isr::DSPHandle handle{slot, generation};
+
+    // Step 1: 所有権・generation・許可状態の事前検証（副作用なし）。
+    //   Quarantined 再入は冪等 no-op（3 系統は既に整合している前提で何も変更しない）。
+    const auto precheck = dspHandleRuntime_.validateQuarantine(handle);
+    if (precheck != convo::isr::DSPQuarantineOutcome::Applied)
+        return false;
+
+    // truth store が既に active の場合は不整合を作らない（同一トランザクション内で確認）。
+    if (dspQuarantineManager_.isActive(slot))
+        return false;
+
+    // ★ B18: State 遷移前に resolve() する。
+    //   Retired は resolve() が意図的に valid=false を返すが quarantine は正当なため、
+    //   非 Retired で resolve 不能（instance なし等）のときだけ拒否する。
     const auto resolved = dspHandleRuntime_.resolve(handle);
     DSPCore* dsp = static_cast<DSPCore*>(resolved.instance);
+    const bool retired = dspHandleRuntime_.isRetired(handle);
+    if (dsp == nullptr && !retired)
+        return false;   // resolve 無効かつ Retired でない = 状態不整合。3 系統を変更しない
+
+    // Step 2: 3系統を同一トランザクションで更新。
+    //   transaction mutex 保持中かつ事前条件を確認済みなので runtime 遷移は成功する。
+    const auto previousState = dspHandleRuntime_.slotStateOf(handle);
+    const auto outcome = dspHandleRuntime_.tryQuarantine(handle);
+    if (outcome != convo::isr::DSPQuarantineOutcome::Applied)
+        return false;
+
+    // Step 2a: Truth store 更新（唯一の隔離判定）。同一 lock 下で active=false を確認済み。
+    //   万一失敗した場合は runtime 側だけを直前状態へ戻し、部分更新を残さない
+    //   （transaction mutex 保持中なのでロールバック CAS は他操作と競合しない）。
+    const bool applied = dspQuarantineManager_.quarantineHandle(slot, generation, reason);
+    if (!applied)
+    {
+        (void)dspHandleRuntime_.rollbackQuarantine(handle, previousState);
+        return false;
+    }
+
+    // Step 3: Projection 更新（truth を反映）。
+    worldAuthority_.lifetime().quarantine(slot);
+
+    // Step 4: DSPCore の物理 lifetime を retire に委譲する。
+    //   runtime state は既に Quarantined なので、retireDSPHandleForRuntime 内部の
+    //   retire/reclaim が Quarantined を上書き・Reclaimed 化することはない。
     if (dsp != nullptr) {
         // ★ D162-2-B (C′): quarantine も DSPCore の到達不能脱落点だった（D162-2-A §1 #14）。
-        //   意味論確定（orphan — 意図的 resident ownership ではない）:
-        //   (a) resolve は Quarantined state を拒否するため、quarantine 後は誰も DSPCore に
-        //       到達できない（RebuildDispatch RECOVERY-6 comment / ISRDSPHandle.cpp resolve）。
-        //   (b) DSPQuarantineManager は metadata（slot/generation/reason の audit log）のみを
-        //       保持し DSPCore* を保持しない（ISRDSPQuarantine.cpp:17-47）。
-        //   (c) Recovery は buildSource snapshot から再 build し、quarantined DSPCore を
-        //       参照しない（RECOVERY-SEMANTIC-001 / ProcessIntent.cpp:126-131）。
-        //   (d) quarantine 解放（Commit.cpp destroyForShutdown / destroyQuarantineSlot）は
-        //       slot 状態遷移のみで DSPCore を破壊しない。
-        //   よって台帳解除のみの retireDSPHandleForRuntime 直呼び（旧実装・コメントの
-        //   「EpochDomain 経由の deferred delete」は実体が無かった）から authority
-        //   （DSPLifetimeManager::retire = 台帳解除 + EBR 破壊権取得）に統一する。
         //   EBR は epoch gate 付きのため、quarantine 直前まで RT 参照があった場合も
         //   reader grace 経過後にのみ破壊される（INV-D162-5 準拠）。
         DSPLifetimeManager lifetimeMgr(*this);
-        lifetimeMgr.retire(dsp);  // EpochDomain 経由の deferred delete（EBR enqueue 含む）
+        lifetimeMgr.retire(dsp);
     }
 
-    // Step 3: Projection 更新（truth を反映）
-    dspHandleRuntime_.quarantineSlot(slot);
-    worldAuthority_.lifetime().quarantine(slot);
-
     return true;
+}
+
+// ★ Issue #321: deferred quarantine cleanup は runtime だけでなく truth store と
+//   lane projection も同一トランザクションで回収する。slot 再利用と競合しないよう
+//   transaction mutex を保持したまま destroy → truth reclaim → lane reclaim を行う。
+std::size_t AudioEngine::retryDeferredQuarantineCleanupNonRt() noexcept
+{
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+
+    std::size_t destroyed = 0;
+    for (uint32_t slot = 1; slot < convo::isr::DSPHandleRuntime::MAX_DSP_SLOTS; ++slot)
+    {
+        const std::uint64_t deferredGeneration =
+            dspHandleRuntime_.deferredQuarantineGenerationOf(slot);
+        if (deferredGeneration == 0)
+            continue;
+
+        if (!dspHandleRuntime_.destroyQuarantineSlot(slot, deferredGeneration))
+            continue;
+
+        ++destroyed;
+        const auto entry = dspQuarantineManager_.getEntry(slot);
+        if (entry.has_value() && entry->generation == deferredGeneration)
+            (void)dspQuarantineManager_.reclaimSlot(slot, deferredGeneration);
+        if (worldAuthority_.lifetime().laneOf(slot) == convo::isr::RetireLane::Quarantine)
+            worldAuthority_.lifetime().reclaim(slot);
+    }
+
+    // すでに他経路で終端済みの stale marker を掃除する（成功分は marker 解除済み）。
+    (void)dspHandleRuntime_.retryDeferredQuarantineDestroy();
+    return destroyed;
 }
 
 // ★ A-2.5: collectDrainAudit — shutdown 完了条件の監査構造体を収集
@@ -30029,6 +30330,23 @@ convo::isr::PublicationSequenceId AudioEngine::publishIdleWorldForDeferredNonRt(
     return seq;
 }
 
+// ★ Issue #314 follow-up: idle publish attempt の終端。Receipt の watermark が seq に
+//   到達した後（Pin 解放と同じ drain 経路）にだけ呼ばれる。enqueue 済みの sequence を
+//   Receipt 前に消さないため、二重 enqueue や Pin の二重管理にはならない。
+void AudioEngine::noteIdlePublishAttemptCompleted(convo::isr::PublicationSequenceId seq) noexcept
+{
+    jassert(juce::MessageManager::existsAndIsCurrentThread());
+
+    if (dspCrossfadeIdlePublishBaseline_.active
+        && dspCrossfadeIdlePublishBaseline_.idlePublishSequence == seq)
+    {
+        dspCrossfadeIdlePublishBaseline_.idlePublishSequence = 0;
+        idlePublishForDeferredAtWorldSequence_ = 0;
+        convo::fetchAddAtomic(idlePublishAttemptCompletedCount_, std::uint64_t{1},
+                              std::memory_order_acq_rel);
+    }
+}
+
 void AudioEngine::maybeWakeDeferredAfterIdleWorldNonRt() noexcept
 {
     if (! dspCrossfadeIdlePublishBaseline_.active)
@@ -30201,6 +30519,12 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
     // ★ Phase 5 Gate 2B: Guard B（MT:TimerFade）を共通化したもの。
     //   identity → activeHandle → Pin → Build → Registry 登録 → Enqueue の順序を守る。
     //   Receipt の同期待ちは行わない。Pin は registry が commit まで保持する。
+    // ★ Timer residual UAF (Issue #313): basis は Reader の World 取得より前に取る。
+    //   buildLegacyWorld() は build 時点の last committed を basis にするため、
+    //   identity 検査後〜build の間に rebuild が commit すると「古い current + 新しい basis」
+    //   の World が staleIdleBasis を通過し得る。ここで先に basis を固定し、build 後に
+    //   previousSequenceId を上書きする。idleMirror=true で Executor の二重ガードを有効にする。
+    const auto idleBasisSequence = getLastCommittedPublicationSequence();
     const convo::RuntimeReaderContext fadeCtx{ messageThreadRcuReader, channel, tagId };
     const auto fadeHandle = makeRuntimeReadHandle(fadeCtx);
     const auto* latestWorld = getRuntimeWorldFromReadHandle(fadeHandle);
@@ -30229,6 +30553,12 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
         return 0;
     }
 
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+    // ★ Issue #314: 検証ビルド専用。pin 取得後・build 直前に競合 commit を注入する。
+    if (auto* hook = convo::consumeAtomic(idlePublishBeforeBuildHook, std::memory_order_acquire))
+        hook(convo::consumeAtomic(idlePublishBeforeBuildHookCtx, std::memory_order_acquire), 1);
+#endif
+
     auto worldBuilder = convo::RuntimeBuilder(*this);
     // ★ P0-A (F1): idle World の dspProjection は active DSP を正本とする。
     //   currentBuildSnapshot_ は「最新の build 要求」であり commit 済み DSP の状態ではない。
@@ -30246,6 +30576,9 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
         return 0;
     }
 
+    // ★ Timer residual UAF (Issue #313): build 時の basis ではなく、Reader 取得前の basis を固定する。
+    //   build 後に commit が成立していれば、Executor の staleIdleBasis がこの World を棄却する。
+    worldOwner->publication.previousSequenceId = idleBasisSequence;
     const auto seq = worldOwner->publication.sequenceId;
 
     if (! pendingPublishPins_.tryInsert(seq, pin))
@@ -30260,7 +30593,9 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
     auto result = enqueueRuntimePublicationFireAndForget(
         std::move(worldOwner),
         RegistrationContext::alreadyRegistered(activeHandle),
-        convo::isr::DSPHandle::null());
+        convo::isr::DSPHandle::null(),
+        0,
+        true);
 
     if (! PublishStageResultTraits::isCommitted(result.stage)
         || result.ownership != OwnershipDisposition::Transferred)
@@ -30280,7 +30615,10 @@ void AudioEngine::driveDspCrossfadeTickForTestNonRt() noexcept
     pendingPublishPins_.drainCompletedNonRt(
         [this](convo::isr::PublicationSequenceId seq) noexcept
         {
-            return waitForPublishReceipt(seq, 0);
+            const bool completed = waitForPublishReceipt(seq, 0);
+            if (completed)
+                noteIdlePublishAttemptCompleted(seq);
+            return completed;
         });
     pollDspCrossfadeCompletionNonRt(view);
 }
@@ -30314,7 +30652,10 @@ void AudioEngine::timerCallback()
     pendingPublishPins_.drainCompletedNonRt(
         [this](convo::isr::PublicationSequenceId seq) noexcept
         {
-            return waitForPublishReceipt(seq, 0);
+            const bool completed = waitForPublishReceipt(seq, 0);
+            if (completed)
+                noteIdlePublishAttemptCompleted(seq);
+            return completed;
         });
 
     // ★ Phase 5 Gate 3: DSP クロスフェードの完了は CrossfadeRuntime の AudioThread ack のみ。
@@ -30868,6 +31209,10 @@ void AudioEngine::timerCallback()
         //   identity → activeHandle → Pin → Build → Registry 登録 → Enqueue の順序を守る。
         //   Receipt の同期待ちは行わない。Pin は registry が commit まで保持する。
         {
+            // ★ Timer residual UAF (Issue #313): basis は Reader の World 取得より前に取る。
+            //   buildLegacyWorld() の build 時 basis と current DSP が別 commit 時点に
+            //   属するのを防ぐ。build 後に previousSequenceId をこの値で上書きする。
+            const auto idleBasisSequence = getLastCommittedPublicationSequence();
             const convo::RuntimeReaderContext fadeCtx{ messageThreadRcuReader,
                                                        convo::ObserveChannel::Message,
                                                        mtTimerFadeTagId_ };
@@ -30898,6 +31243,16 @@ void AudioEngine::timerCallback()
                 }
                 else
                 {
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+                    // ★ Issue #317-A (2026-12-15): 検証ビルド専用。GlobalSnapshot fade 完了の
+                    //   inline 経路（timerCallback の tryCompleteFade ブロック）で、pin 取得成功後・
+                    //   World build 直前に競合 commit を注入する。path=2 はこの inline 経路を表す
+                    //   （helper 経路 tryPublishIdleWorldFireAndForget の hook は path=1 のまま）。
+                    if (auto* hook = convo::consumeAtomic(idlePublishBeforeBuildHook,
+                                                          std::memory_order_acquire))
+                        hook(convo::consumeAtomic(idlePublishBeforeBuildHookCtx,
+                                                  std::memory_order_acquire), 2);
+#endif
                     auto worldBuilder = convo::RuntimeBuilder(*this);
                     // ★ P0-A (F1): 自然完了の idle World も active DSP を正本とする
                     //   （currentBuildSnapshot_ は最新の build 要求であり commit 済み DSP ではない）。
@@ -30913,6 +31268,8 @@ void AudioEngine::timerCallback()
                     }
                     else
                     {
+                        // ★ Timer residual UAF (Issue #313): Reader 取得前の basis を固定する。
+                        worldOwner->publication.previousSequenceId = idleBasisSequence;
                         const auto seq = worldOwner->publication.sequenceId;
 
                         if (! pendingPublishPins_.tryInsert(seq, pin))
@@ -30927,7 +31284,9 @@ void AudioEngine::timerCallback()
                             auto result = enqueueRuntimePublicationFireAndForget(
                                 std::move(worldOwner),
                                 RegistrationContext::alreadyRegistered(activeHandle),
-                                convo::isr::DSPHandle::null());
+                                convo::isr::DSPHandle::null(),
+                                0,
+                                true);
 
                             if (! PublishStageResultTraits::isCommitted(result.stage)
                                 || result.ownership != OwnershipDisposition::Transferred)
@@ -31994,7 +32353,9 @@ bool AudioEngine::publishIdleWorldOnly(
     // ★ B4: idle publish (#6) — oldHandle は null 固定
     const auto pubResult = commitRuntimePublication(std::move(worldOwner),
                              RegistrationContext::needsRegistration(currentAfterFade),
-                             convo::isr::DSPHandle::null());
+                             convo::isr::DSPHandle::null(),
+                             0,
+                             /*idleMirror=*/true);
     juce::ignoreUnused(pubResult);
     return true;
 }
@@ -35086,13 +35447,21 @@ void HealthySnapshotWorker::run()
 
     PublicationSequenceId lastHandled = 0;
 
-    while (! threadShouldExit())
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    // ★ RB-56 J: プロセス終了時の「終了を確認できない entry」を作る seam。
+    //   製品ビルドではこの判定自体が存在しない。
+    const bool ignoreThreadExit = convo::c09s7test::workerIgnoresThreadExitForTest();
+#else
+    constexpr bool ignoreThreadExit = false;
+#endif
+
+    while (ignoreThreadExit || ! threadShouldExit())
     {
         // 通知は待たない。50 ms のポーリングだけ（設計 §2.4.3 の案A）。
         //   wait() の戻り値は「signal されたか」であり、時間の保証ではない。
         wait (kPollIntervalMs);
 
-        if (threadShouldExit())
+        if (! ignoreThreadExit && threadShouldExit())
             break;
 
         // ★ 段階10 r2（是正 #1）: 停止・交換で writer が変わっていたら降りる。
@@ -35193,6 +35562,19 @@ private:
 
 } // namespace convo::isr
 
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+// ★ C09S-7 段階10 RB-56 J (2026-12-10): プロセス終了時の最終回収を観測するための
+//   テスト専用 seam。CONVOPEQ_C09S7_ROLLBACK_TEST は AudioEngineHarness だけが
+//   定義するため、製品ビルドには宣言も判定も存在しない（RB-31 の対象外 TU）。
+//   true のとき worker は threadShouldExit() を無視し、supervisor の終了待ち
+//   （kProcessExitWaitMs）で終了を確認できない entry を作る。
+namespace convo::c09s7test
+{
+    void setWorkerIgnoresThreadExitForTest (bool ignore) noexcept;
+    [[nodiscard]] bool workerIgnoresThreadExitForTest() noexcept;
+}
+#endif
+
 ```
 
 ### 📄 `src\audioengine\HealthySnapshotWorkerId.h`
@@ -35243,6 +35625,8 @@ struct WorkerId
 ```
 #include "HealthySnapshotWorkerSupervisor.h"
 
+#include <cstdio>
+
 namespace convo::isr
 {
 
@@ -35264,6 +35648,8 @@ HealthySnapshotWorkerSupervisor::~HealthySnapshotWorkerSupervisor()
     //      無期限に待つか強制終了する。プロセス終了時点では OS が回収するため、
     //      意図的に手放す方が安全である（unique_ptr::release を通常の回収手段にはしない）。
     const std::lock_guard<std::mutex> lock (mutex_);
+
+    const std::size_t entryCount = entries_.size();
 
     for (auto& entry : entries_)
     {
@@ -35299,6 +35685,19 @@ HealthySnapshotWorkerSupervisor::~HealthySnapshotWorkerSupervisor()
     }
 
     entries_.clear();
+
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    // ★ C09S-7 段階10 RB-56 J (2026-12-10): プロセス終了時の最終回収の観測値。
+    //   この TU は AudioEngineHarness（CONVOPEQ_C09S7_ROLLBACK_TEST=1）だけが
+    //   この形でビルドする。製品ビルドには出力文そのものが存在しない。
+    std::fprintf (stderr,
+                  "[C09S7-J] supervisor exit: entries=%llu adopted=%llu reaped=%llu abandoned=%llu\n",
+                  static_cast<unsigned long long> (entryCount),
+                  static_cast<unsigned long long> (adoptedObjectCount_),
+                  static_cast<unsigned long long> (reapedObjectCount_),
+                  static_cast<unsigned long long> (abandonedObjectCount_));
+    std::fflush (stderr);
+#endif
 }
 
 WorkerId HealthySnapshotWorkerSupervisor::start (std::shared_ptr<HealthySnapshotPipeline> pipeline) noexcept
@@ -35395,6 +35794,14 @@ HealthyWorkerShutdownResult HealthySnapshotWorkerSupervisor::stopAndWait (Worker
         else
         {
             (void) entry.worker->waitForThreadToExit (0);
+
+            // ★ PR #310 P2 (2026-12-11): stop request より先に自走終了した worker も
+            //   回収対象にする。ここで stopRequested を立てないと
+            //   reapCompletedLocked() の eligible 条件（stopRequested &&
+            //   !isThreadRunning()）を満たさず、entry と pipeline が engine 終了まで
+            //   残る。未終了（timeout）の entry は isThreadRunning() が true のため
+            //   引き続き回収されない（破棄しない）。
+            entry.stopRequested = true;
         }
 
         // timeout は終了確認まで保持する。false でも entry を消さない。
@@ -37720,6 +38127,7 @@ private:
 
 ```
 #include "ISRDSPHandle.h"
+#include "ISRDSPQuarantineTransaction.h"
 
 #include <bit>
 #include "AtomicAccess.h"
@@ -37730,6 +38138,28 @@ private:
 
 namespace convo {
 namespace isr {
+
+namespace {
+
+// ★ Issue #321: quarantine が許可される割当済み状態。
+//   未割当 / generation 0 / generation 不一致 / Reclaimed / DestroyPending は
+//   呼び出し側で拒否する。Quarantined は再入として無変更（AlreadyQuarantined）。
+[[nodiscard]] constexpr bool isQuarantineAllowedState(DSPState state) noexcept
+{
+    return state == DSPState::Constructing
+        || state == DSPState::Active
+        || state == DSPState::CrossfadingIn
+        || state == DSPState::CrossfadingOut
+        || state == DSPState::Retired;
+}
+
+[[nodiscard]] constexpr bool isAllocatedHandle(DSPHandle handle) noexcept
+{
+    return handle.slot != 0 && handle.slot < DSPHandleRuntime::MAX_DSP_SLOTS
+        && handle.generation != 0;
+}
+
+} // namespace
 
 DSPHandleRuntime::DSPHandleRuntime()
 {
@@ -37770,6 +38200,12 @@ DSPHandle DSPHandleRuntime::create(void* dspInstance)
 {
     if (dspInstance == nullptr)
         return DSPHandle::null();
+
+    // ★ Issue #321: slot 再利用は quarantine cleanup と同じ transaction に入る。
+    //   cleanup が runtime を Reclaimed にしてから truth/lane を解放する間に
+    //   create が割り込み、旧 generation の quarantine flag が新 slot に残るのを防ぐ。
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
 
     // ★ FUTURE-5 (work88): 線形スキャン → フリーリスト pop（O(1) 確保）
     convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
@@ -37813,6 +38249,9 @@ DSPHandle DSPHandleRuntime::create(void* dspInstance)
     //   rollback 責務は既に消滅している（残すと新世代の mark を CAS が拒否する）。
     //   freeListMutex_ 保持中で、新世代の handle はまだ誰も持たない = 競合しない。
     convo::publishAtomic(deferredRollbackGeneration_[slot], std::uint64_t{0},
+                         std::memory_order_release);
+    // ★ Issue #321: 同じく旧世代の quarantine deferred marker を掃除する。
+    convo::publishAtomic(deferredQuarantineGeneration_[slot], std::uint64_t{0},
                          std::memory_order_release);
     return DSPHandle{ slot, gen };
 }
@@ -37882,8 +38321,10 @@ void DSPHandlePin::release() noexcept
 
 bool DSPHandleRuntime::closePinsForDestroy(uint32_t slot, uint64_t expectedGeneration) noexcept
 {
-    if (slot >= MAX_DSP_SLOTS)
+    if (slot == 0 || slot >= MAX_DSP_SLOTS || expectedGeneration == 0)
         return false;
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
     auto& reg = registry_[slot];
     if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != expectedGeneration)
         return false;
@@ -37970,8 +38411,23 @@ ResolvedDSP DSPHandleRuntime::resolve(DSPHandle handle) const noexcept
 void DSPHandleRuntime::beginCrossfade(DSPHandle from, DSPHandle to, CrossfadeId id)
 {
     assert(!from.isNull() && !to.isNull());
-    convo::publishAtomic(registry_[from.slot].state, DSPState::CrossfadingOut, std::memory_order_release);
-    convo::publishAtomic(registry_[to.slot].state, DSPState::CrossfadingIn, std::memory_order_release);
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+
+    auto& fromReg = registry_[from.slot];
+    auto& toReg = registry_[to.slot];
+    if (from.slot == 0 || to.slot == 0
+        || from.slot >= MAX_DSP_SLOTS || to.slot >= MAX_DSP_SLOTS
+        || convo::consumeAtomic(fromReg.generation, std::memory_order_acquire) != from.generation
+        || convo::consumeAtomic(toReg.generation, std::memory_order_acquire) != to.generation)
+        return;
+    const auto fromState = convo::consumeAtomic(fromReg.state, std::memory_order_acquire);
+    const auto toState = convo::consumeAtomic(toReg.state, std::memory_order_acquire);
+    if (!isQuarantineAllowedState(fromState) || !isQuarantineAllowedState(toState))
+        return;
+
+    convo::publishAtomic(fromReg.state, DSPState::CrossfadingOut, std::memory_order_release);
+    convo::publishAtomic(toReg.state, DSPState::CrossfadingIn, std::memory_order_release);
 
     // ★ 監査指摘 (work88): push_back と Timer 側の endCrossfade/isSlotInCrossfade 走査の競合を防ぐ
     convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::CrossfadeRecords, crossfadeRecordsMutex_);
@@ -37981,11 +38437,20 @@ void DSPHandleRuntime::beginCrossfade(DSPHandle from, DSPHandle to, CrossfadeId 
 
 void DSPHandleRuntime::activate(DSPHandle handle)
 {
-    if (handle.isNull() || handle.slot >= MAX_DSP_SLOTS) {
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS) {
         return;
     }
 
-    convo::publishAtomic(registry_[handle.slot].state, DSPState::Active, std::memory_order_release);
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+    auto& reg = registry_[handle.slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+        return;
+    const auto state = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+    if (!isQuarantineAllowedState(state))
+        return;   // Quarantined / DestroyPending / Reclaimed を復活させない
+
+    convo::publishAtomic(reg.state, DSPState::Active, std::memory_order_release);
     convo::publishAtomic(activeRuntimeDSPHandle_, handle, std::memory_order_release);
     // ★ STG-11-D18 (F-A): in-flight fade の fading handle を消さない。
     //   従来の無条件 null は、重ね合わせ publish 時に先行 fade の retire 経路
@@ -37996,6 +38461,8 @@ void DSPHandleRuntime::activate(DSPHandle handle)
 
 void DSPHandleRuntime::endCrossfade(CrossfadeId id)
 {
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
     // ★ 監査指摘 (work88): beginCrossfade（CoordinatorLoop）との並行アクセスを防ぐため lock。
     convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::CrossfadeRecords, crossfadeRecordsMutex_);
     for (auto& record : crossfadeRecords_) {
@@ -38005,14 +38472,23 @@ void DSPHandleRuntime::endCrossfade(CrossfadeId id)
 
         record.active = false;
         // ★ STG-11-D18 (F-C): stale 書き込みのガード。
-        //   fromHandle → Retired は無条件のまま（到達状態は CrossfadingOut か
-        //   Retired のいずれかであり、両方とも Retired が正解のため）。
-        convo::publishAtomic(registry_[record.fromHandle.slot].state, DSPState::Retired, std::memory_order_release);
+        //   fromHandle → Retired は CrossfadingOut / Retired のときのみ。
+        //   quarantine など他所有権の状態は上書きしない。
+        if (record.fromHandle.slot != 0 && record.fromHandle.slot < MAX_DSP_SLOTS) {
+            auto& fromReg = registry_[record.fromHandle.slot];
+            const auto fromState = convo::consumeAtomic(fromReg.state, std::memory_order_acquire);
+            if (fromState == DSPState::CrossfadingOut || fromState == DSPState::Retired) {
+                convo::publishAtomic(fromReg.state, DSPState::Retired, std::memory_order_release);
+            }
+        }
         //   toHandle → Active は現在 CrossfadingIn の場合のみ。既に Retired
         //   （重ね合わせで即時 retire 済み）の DSP を Active に復活させない。
-        if (convo::consumeAtomic(registry_[record.toHandle.slot].state, std::memory_order_acquire)
-            == DSPState::CrossfadingIn) {
-            convo::publishAtomic(registry_[record.toHandle.slot].state, DSPState::Active, std::memory_order_release);
+        if (record.toHandle.slot != 0 && record.toHandle.slot < MAX_DSP_SLOTS) {
+            auto& toReg = registry_[record.toHandle.slot];
+            if (convo::consumeAtomic(toReg.state, std::memory_order_acquire)
+                == DSPState::CrossfadingIn) {
+                convo::publishAtomic(toReg.state, DSPState::Active, std::memory_order_release);
+            }
         }
         //   activeHandle は from/to のいずれかに一致する場合のみ toHandle へ。
         //   より新しい publish が既に進めている場合は上書きしない（stale 防止）。
@@ -38036,24 +38512,48 @@ void DSPHandleRuntime::endCrossfade(CrossfadeId id)
 
 void DSPHandleRuntime::retire(DSPHandle handle)
 {
-    if (!handle.isNull() && handle.slot < MAX_DSP_SLOTS) {
-        convo::publishAtomic(registry_[handle.slot].state, DSPState::Retired, std::memory_order_release);
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS)
+        return;
+
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+    auto& reg = registry_[handle.slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+        return;
+
+    // ★ Issue #321: Quarantined / DestroyPending / Reclaimed を Retired に
+    //   上書きしない（quarantine の所有権を retire/reclaim が壊さない）。
+    auto expected = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+    for (;;) {
+        if (!isQuarantineAllowedState(expected) || expected == DSPState::Retired)
+            return;
+        if (convo::compareExchangeAtomic(reg.state, expected, DSPState::Retired,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire))
+            return;
     }
 }
 
 void DSPHandleRuntime::reclaim(DSPHandle handle)
 {
-    if (handle.isNull() || handle.slot >= MAX_DSP_SLOTS)
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS)
         return;
+
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
     convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
     auto& reg = registry_[handle.slot];
     // ★ 監査指摘 (work88): stale handle 検出（generation 不一致なら slot は別世代で再利用中 —
     //   誤って新規 DSP の slot を Reclaimed 化しない）。FUTURE-5 generation タグの完全化。
     if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
         return;
-    // ★ 監査指摘 (work88): 二重 reclaim 防止（既に Reclaimed → free list へ重複 push せず、
-    //   同一 slot の二重割当（double-allocation）を構造的に排除）。
-    if (convo::consumeAtomic(reg.state, std::memory_order_acquire) == DSPState::Reclaimed)
+    // ★ Issue #321: Reclaimed（二重 reclaim）だけでなく、Quarantined / DestroyPending も
+    //   他所有権の状態として拒否する。特に Quarantined を Reclaimed に上書きして
+    //   slot を free list へ返すと ownership が壊れる。
+    const auto observedState = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+    if (observedState == DSPState::Reclaimed
+        || observedState == DSPState::DestroyPending
+        || observedState == DSPState::Quarantined)
         return;
 
     // ★ F1'-c (2026-10-25) audit finding F: reclaim() must HONOUR outstanding pins.
@@ -38072,7 +38572,11 @@ void DSPHandleRuntime::reclaim(DSPHandle handle)
 
     // ★ P0-6 (C-B): DestroyPending は「他の終端処理が所有している」状態であり、
     //   この関数は触ってはいけない。触ると同じ slot を 2 回 free list へ push する。
-    if (convo::consumeAtomic(reg.state, std::memory_order_acquire) == DSPState::DestroyPending)
+    //   transaction mutex 下なので再確認は安定だが、契約として明示する。
+    const auto stateBeforeDestroy = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+    if (stateBeforeDestroy == DSPState::DestroyPending
+        || stateBeforeDestroy == DSPState::Quarantined
+        || stateBeforeDestroy == DSPState::Reclaimed)
         return;
 
     // ★ F2' (2026-10-25): 状態を先に無効化し、その後に instance を消す。
@@ -38084,6 +38588,7 @@ void DSPHandleRuntime::reclaim(DSPHandle handle)
     convo::publishAtomic(reg.state, DSPState::Reclaimed, std::memory_order_release);
     // ★ C-C-3: この世代を終端したので deferred marker も世代一致で解除する。
     clearRollbackDeferred(handle.slot, handle.generation);
+    clearQuarantineDeferred(handle.slot, handle.generation);
     // ★ FUTURE-5 (work88): Reclaimed 済み slot をフリーリストへ戻す（O(1) 再利用）
     pushFreeSlotLocked(handle.slot);
 }
@@ -38101,6 +38606,9 @@ bool DSPHandleRuntime::invalidateForDestroy(void* dspInstance, int timeoutMs) no
 {
     if (dspInstance == nullptr)
         return true;   // 何も無い = 解放してよい
+
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
 
     // 1) 受付を閉じる（この時点で新しい pin は必ず失敗する）。
     //    スロットごとに generation を控えてから閉じる。
@@ -38147,6 +38655,7 @@ bool DSPHandleRuntime::invalidateForDestroy(void* dspInstance, int timeoutMs) no
             convo::publishAtomic(reg.instance, nullptr, std::memory_order_release);
             convo::publishAtomic(reg.state, DSPState::Reclaimed, std::memory_order_release);
             clearRollbackDeferred(targets[k].slot, targets[k].generation);
+            clearQuarantineDeferred(targets[k].slot, targets[k].generation);
 
             pushFreeSlotLocked(targets[k].slot);
         }
@@ -38162,6 +38671,9 @@ bool DSPHandleRuntime::invalidateForDestroyBySlot(uint32_t slot, uint64_t genera
 {
     if (slot >= MAX_DSP_SLOTS)
         return true;   // 未登録相当（解放してよい）
+
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
 
     // 1) 受付を閉じる（generation 不一致なら no-op）。
     (void)closePinsForDestroy(slot, generation);
@@ -38186,6 +38698,7 @@ bool DSPHandleRuntime::invalidateForDestroyBySlot(uint32_t slot, uint64_t genera
     convo::publishAtomic(reg.instance, nullptr, std::memory_order_release);
     convo::publishAtomic(reg.state, DSPState::Reclaimed, std::memory_order_release);
     clearRollbackDeferred(slot, generation);
+    clearQuarantineDeferred(slot, generation);
 
     pushFreeSlotLocked(slot);
     return true;
@@ -38218,16 +38731,98 @@ bool DSPHandleRuntime::waitForPinsToDrain(const void* targets, size_t targetCoun
     }
 }
 
+DSPQuarantineOutcome DSPHandleRuntime::validateQuarantine(DSPHandle handle) const noexcept
+{
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS)
+        return DSPQuarantineOutcome::Rejected;
+
+    const auto& reg = registry_[handle.slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+        return DSPQuarantineOutcome::Rejected;
+    if (handle.generation == 0)
+        return DSPQuarantineOutcome::Rejected;
+
+    const auto state = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+    if (state == DSPState::Quarantined)
+        return DSPQuarantineOutcome::AlreadyQuarantined;
+    if (!isQuarantineAllowedState(state))
+        return DSPQuarantineOutcome::Rejected;   // Reclaimed / DestroyPending
+    return DSPQuarantineOutcome::Applied;
+}
+
+DSPState DSPHandleRuntime::slotStateOf(DSPHandle handle) const noexcept
+{
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS)
+        return DSPState::Reclaimed;
+    const auto& reg = registry_[handle.slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+        return DSPState::Reclaimed;
+    return convo::consumeAtomic(reg.state, std::memory_order_acquire);
+}
+
+bool DSPHandleRuntime::rollbackQuarantine(DSPHandle handle, DSPState previousState) noexcept
+{
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS
+        || previousState == DSPState::Quarantined
+        || !isQuarantineAllowedState(previousState))
+        return false;
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+    auto& reg = registry_[handle.slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+        return false;
+    auto expected = DSPState::Quarantined;
+    return convo::compareExchangeAtomic(reg.state, expected, previousState,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire);
+}
+
+DSPQuarantineOutcome DSPHandleRuntime::tryQuarantine(DSPHandle handle) noexcept
+{
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS)
+        return DSPQuarantineOutcome::Rejected;
+
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+    auto& reg = registry_[handle.slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
+        return DSPQuarantineOutcome::Rejected;
+    if (handle.generation == 0)
+        return DSPQuarantineOutcome::Rejected;
+
+    auto expected = convo::consumeAtomic(reg.state, std::memory_order_acquire);
+    for (;;) {
+        if (expected == DSPState::Quarantined)
+            return DSPQuarantineOutcome::AlreadyQuarantined;
+        if (!isQuarantineAllowedState(expected))
+            return DSPQuarantineOutcome::Rejected;
+        if (convo::compareExchangeAtomic(reg.state, expected, DSPState::Quarantined,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire))
+            return DSPQuarantineOutcome::Applied;
+        // CAS 失敗時は observed 更新済み。transaction mutex 下で他変更系も
+        // 同じ mutex を取るため通常は競合しないが、再確認して契約を保つ。
+    }
+}
+
 void DSPHandleRuntime::quarantine(DSPHandle handle)
 {
-    if (!handle.isNull() && handle.slot < MAX_DSP_SLOTS) {
-        convo::publishAtomic(registry_[handle.slot].state, DSPState::Quarantined, std::memory_order_release);
-    }
+    (void)tryQuarantine(handle);
+}
+
+bool DSPHandleRuntime::quarantineSlot(uint32_t slot, uint64_t expectedGeneration) noexcept
+{
+    return tryQuarantine(DSPHandle{ slot, expectedGeneration })
+        == DSPQuarantineOutcome::Applied;
 }
 
 bool DSPHandleRuntime::rollbackRegistration(DSPHandle handle) noexcept
 {
-    if (handle.isNull() || handle.slot >= MAX_DSP_SLOTS) return false;
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS) return false;
+    // ★ Issue #321: rollback の最終遷移は 3 系統 quarantine / 他終端経路と直列化する。
+    //   関数全体を transaction mutex で包むと、既存 C-C テストが決定論的に作る
+    //   interleaving（observer 停止中の invalidate）を妨げるため、observer と pin drain
+    //   は transaction 外に置き、最終遷移の直前だけ transaction mutex を取得する。
     auto& reg = registry_[handle.slot];
 
     // ★ P0-7 残存課題 (C-C): rollback を他の終端処理と同じ所有権契約に統一する。
@@ -38265,15 +38860,22 @@ bool DSPHandleRuntime::rollbackRegistration(DSPHandle handle) noexcept
         return false;
     }
 
-    // 4) mutex 取得 → 5) generation/state の再確認 → 6) instance null →
-    //    7) Reclaimed → 8) free list push。
+    // 4) transaction mutex 取得 → 5) freeListMutex_ 取得 →
+    //    6) generation/state/pin の再確認 → 7) instance null → 8) Reclaimed →
+    //    9) free list push。
+    //   ★ Issue #321: lock order は transaction -> freeListMutex_。
+    //   最終遷移を transaction の内側に置くことで、3 系統 quarantine や
+    //   invalidate/reclaim が「state==Constructing を確認した後・更新前」に
+    //   割り込み、runtime=Reclaimed と truth/lane=Quarantined が併存するのを防ぐ。
     {
+        std::lock_guard<std::recursive_mutex> transaction(
+            convo::isr::dspQuarantineTransactionMutex());
         convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
 
         if (convo::consumeAtomic(reg.generation, std::memory_order_acquire) != handle.generation)
             return false;   // mutex 待ちの間に slot が再利用された
 
-        // Constructing のままであること（他者が Active/Retired へ進めていたら rollback しない）。
+        // Constructing のままであること（他者が Active/Retired/Quarantined へ進めていたら rollback しない）。
         if (convo::consumeAtomic(reg.state, std::memory_order_acquire) != DSPState::Constructing)
             return false;
 
@@ -38288,6 +38890,11 @@ bool DSPHandleRuntime::rollbackRegistration(DSPHandle handle) noexcept
             return false;
         }
 
+        // ★ Issue #321: 最終遷移直前の観測点（両 mutex 保持中。製品経路は nullptr）。
+        if (rollbackFinalMutationObserver_ != nullptr)
+            rollbackFinalMutationObserver_(handle.slot, handle.generation,
+                                           rollbackFinalMutationObserverContext_);
+
         convo::publishAtomic(reg.instance, nullptr, std::memory_order_release);
         convo::publishAtomic(reg.state, DSPState::Reclaimed, std::memory_order_release);
         pushFreeSlotLocked(handle.slot);
@@ -38296,15 +38903,6 @@ bool DSPHandleRuntime::rollbackRegistration(DSPHandle handle) noexcept
     // 終端できたので deferred マークを外す（同じ世代のときだけ）。
     clearRollbackDeferred(handle.slot, handle.generation);
     return true;
-}
-
-// ★ A-1.3: Slot 直接 quarantine — generation 一致を要求しない
-void DSPHandleRuntime::quarantineSlot(uint32_t slot) noexcept
-{
-    if (slot >= MAX_DSP_SLOTS)
-        return;
-    convo::publishAtomic(registry_[slot].state, DSPState::Quarantined,
-                         std::memory_order_release);
 }
 
 // ★ A-1.5: slot が crossfade に関与しているか確認
@@ -38320,35 +38918,57 @@ bool DSPHandleRuntime::isSlotInCrossfade(uint32_t slot) const noexcept
     return false;
 }
 
-// ★ A-1.4: shutdown専用解放（2段階: DestroyPending → Reclaimed）
+bool DSPHandleRuntime::isHandleInCrossfade(DSPHandle handle) const noexcept
+{
+    if (!isAllocatedHandle(handle) || handle.slot >= MAX_DSP_SLOTS)
+        return false;
+    convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::CrossfadeRecords, crossfadeRecordsMutex_);
+    for (const auto& record : crossfadeRecords_) {
+        if (record.active
+            && (record.fromHandle == handle || record.toHandle == handle))
+            return true;
+    }
+    return false;
+}
+
+// ★ A-1.4 / Issue #321: shutdown・cleanup 専用解放（2段階: DestroyPending → Reclaimed）。
+//   expectedGeneration は必須。0 や不一致、未割当、Reclaimed/DestroyPending は
+//   state も free list も変更せず false を返す。
 bool DSPHandleRuntime::destroyQuarantineSlot(
     uint32_t slot, uint64_t expectedGeneration) noexcept
 {
-    if (slot >= MAX_DSP_SLOTS)
+    if (slot == 0 || slot >= MAX_DSP_SLOTS || expectedGeneration == 0)
         return false;
 
-    // generation check
-    if (expectedGeneration != 0) {
-        const auto currentGen = convo::consumeAtomic(
-            registry_[slot].generation, std::memory_order_acquire);
-        if (currentGen != expectedGeneration)
-            return false;
-    }
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+
+    auto& reg = registry_[slot];
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire)
+        != expectedGeneration)
+        return false;
 
     // ★ A2 (2026-11-01): 観測が Quarantined でなければ「他者が先に遷移させた正常系」として false。
     //   旧実装は CAS の前の観測値で assert していたため、正当な競合でも誤検出していた。
     //   assert は削除せず、CAS の結果に対する不変条件として下へ移す。
     const auto observed = convo::consumeAtomic(
-        registry_[slot].state, std::memory_order_acquire);
+        reg.state, std::memory_order_acquire);
     if (observed != DSPState::Quarantined)
         return false;
 
     // Phase 1: state check - not active / fading / crossfading
+    //   ★ Issue #321: slot だけでなく generation も一致する場合だけ「現役の参照」とみなす。
+    //   同じ slot の旧世代が active/fading に残っていても、現世代の quarantine cleanup を
+    //   不当にブロックしない。
+    const auto activeHandle = convo::consumeAtomic(activeRuntimeDSPHandle_,
+                                                   std::memory_order_acquire);
+    const auto fadingHandle = convo::consumeAtomic(fadingRuntimeDSPHandle_,
+                                                   std::memory_order_acquire);
     const bool activeHandleMatch =
-        (convo::consumeAtomic(activeRuntimeDSPHandle_, std::memory_order_acquire).slot == slot);
+        activeHandle.slot == slot && activeHandle.generation == expectedGeneration;
     const bool fadingHandleMatch =
-        (convo::consumeAtomic(fadingRuntimeDSPHandle_, std::memory_order_acquire).slot == slot);
-    const bool inCrossfade = isSlotInCrossfade(slot);
+        fadingHandle.slot == slot && fadingHandle.generation == expectedGeneration;
+    const bool inCrossfade = isHandleInCrossfade({ slot, expectedGeneration });
 
     if (activeHandleMatch || fadingHandleMatch || inCrossfade)
         return false;
@@ -38361,20 +38981,20 @@ bool DSPHandleRuntime::destroyQuarantineSlot(
     //   DSP's protection and freeing it while pinned. So: close the gate, and while any pin
     //   is still alive change NOTHING (state stays Quarantined, instance and slot retained).
     //   The engine retries from its reclaim tick / shutdown drain once the pins drain.
-    const auto pinnedGeneration = convo::consumeAtomic(
-        registry_[slot].generation, std::memory_order_acquire);
-    (void)closePinsForDestroy(slot, pinnedGeneration);
+    if (convo::consumeAtomic(reg.generation, std::memory_order_acquire)
+        != expectedGeneration)
+        return false;
+    (void)closePinsForDestroy(slot, expectedGeneration);
     if (pinnedCount(slot) != 0)
     {
         // ★ A3-a: どのスロットが deferred かを記録する（グローバル +1 をやめる）。
-        markQuarantineDeferred(slot);
-        return false;   // deferred: nothing was modified
+        markQuarantineDeferred(slot, expectedGeneration);
+        return false;   // deferred: state/instance/slot は変更しない
     }
 
     // ★ A2 (2026-11-01): CAS が Quarantined -> DestroyPending の唯一の遷移所有者。
-    //   結果に基づいて検査する（assert は「CAS 成功時の不変条件」として保持）。
     auto expected = observed;
-    while (!convo::compareExchangeAtomic(registry_[slot].state,
+    while (!convo::compareExchangeAtomic(reg.state,
                                          expected, DSPState::DestroyPending,
                                          std::memory_order_acq_rel,
                                          std::memory_order_acquire))
@@ -38390,35 +39010,35 @@ bool DSPHandleRuntime::destroyQuarantineSlot(
     }
     assert(expected == DSPState::Quarantined);   // CAS 成功時の不変条件
 
+    // ★ Issue #321: DestroyPending 中の拒否契約を決定論的に検証するテスト観測点。
+    if (quarantineDestroyPendingObserver_ != nullptr)
+        quarantineDestroyPendingObserver_(slot, expectedGeneration,
+                                          quarantineDestroyPendingObserverContext_);
+
     // ★ P0-6 (C-B): Phase 2（instance=null → Reclaimed → free list push）を
-    //   freeListMutex の保護下で一体化する。旧実装は instance/state を mutex の外で
-    //   書いていたため、DestroyPending の間に invalidateForDestroy の step 3 が割り込み、
-    //   両方が free list へ push する競合が成立した。
-    //   DestroyPending を「終端処理中の所有権」として扱い、遷移と push を同じ
-    //   臨界区間で行うことで、push は「Reclaimed へ遷移させた唯一の所有者」だけになる。
+    //   freeListMutex の保護下で一体化する。
     {
         convo::rtmeasure::LockScope lock(convo::rtmeasure::LockId::FreeList, freeListMutex_);
-        // 状態がまだ自分が置いた DestroyPending のままであることを確認する。
-        // （他者が先に終端していれば Reclaimed になっている。）
-        if (convo::consumeAtomic(registry_[slot].state, std::memory_order_acquire)
+        if (convo::consumeAtomic(reg.generation, std::memory_order_acquire)
+            != expectedGeneration)
+            return false;
+        if (convo::consumeAtomic(reg.state, std::memory_order_acquire)
             != DSPState::DestroyPending)
         {
-            clearQuarantineDeferred(slot);
+            clearQuarantineDeferred(slot, expectedGeneration);
             return false;
         }
-        convo::publishAtomic(registry_[slot].instance, nullptr, std::memory_order_release);
-        convo::publishAtomic(registry_[slot].state, DSPState::Reclaimed,
+        convo::publishAtomic(reg.instance, nullptr, std::memory_order_release);
+        convo::publishAtomic(reg.state, DSPState::Reclaimed,
                              std::memory_order_release);
         // ★ C-C-3: この slot を終端したので、rollback deferred marker も
-        //   **現在の世代と一致するときだけ** 解除する。mutex 保持中は
-        //   create できないため generation は安定している。
-        clearRollbackDeferred(
-            slot, convo::consumeAtomic(registry_[slot].generation, std::memory_order_acquire));
+        //   **現在の世代と一致するときだけ** 解除する。
+        clearRollbackDeferred(slot, expectedGeneration);
         pushFreeSlotLocked(slot);
     }
 
-    // ★ A3-a: 回収できたので deferred マークを外す。
-    clearQuarantineDeferred(slot);
+    // ★ A3-a: 回収できたので deferred マークを外す（世代一致 CAS）。
+    clearQuarantineDeferred(slot, expectedGeneration);
     return true;
 }
 
@@ -38427,6 +39047,11 @@ bool DSPHandleRuntime::destroyQuarantineSlot(
 //   (AudioEngine::tryReclaimResources) and the shutdown cleanup.
 std::size_t DSPHandleRuntime::retryDeferredQuarantineDestroy() noexcept
 {
+    // ★ Issue #321: ここで transaction mutex を長時間保持しない。
+    //   retry は slot ごとに destroyQuarantineSlot() の transaction を使い、
+    //   marker の世代一致 CAS と状態 CAS で整合性を保つ。テスト用 observer が
+    //   retry 中に停止しても、別経路の destroy を妨げない。
+    //   （3 系統を一括回収する AudioEngine 側の helper は外側で transaction を保持する。）
     // ★ A3-a: マークされたスロットだけを対象にする。
     //   commit 経路が今まさに処理中のスロットへ横から触ることを避ける。
     if (deferredCount() == 0)
@@ -38436,30 +39061,31 @@ std::size_t DSPHandleRuntime::retryDeferredQuarantineDestroy() noexcept
 
     for (uint32_t slot = 1; slot < MAX_DSP_SLOTS; ++slot)
     {
-        if (!isQuarantineDeferred(slot))
+        const uint64_t deferredGeneration =
+            convo::consumeAtomic(deferredQuarantineGeneration_[slot],
+                                 std::memory_order_acquire);
+        if (deferredGeneration == 0)
             continue;
 
-        if (convo::consumeAtomic(registry_[slot].state, std::memory_order_acquire)
-            != DSPState::Quarantined)
+        auto& reg = registry_[slot];
+        if (convo::consumeAtomic(reg.generation, std::memory_order_acquire)
+                != deferredGeneration
+            || convo::consumeAtomic(reg.state, std::memory_order_acquire)
+                != DSPState::Quarantined
+            || convo::consumeAtomic(reg.instance, std::memory_order_acquire) == nullptr)
         {
-            clearQuarantineDeferred(slot);   // 他者が終端済み
-            continue;
-        }
-        if (convo::consumeAtomic(registry_[slot].instance, std::memory_order_acquire) == nullptr)
-        {
-            clearQuarantineDeferred(slot);   // 実体なし = マーク不要
+            clearQuarantineDeferred(slot, deferredGeneration);   // 他者終端 / 世代不一致
             continue;
         }
 
-        if (destroyQuarantineSlot(slot, 0))
+        if (destroyQuarantineSlot(slot, deferredGeneration))
         {
             ++destroyed;                     // 成功時は destroyQuarantineSlot が mark を外す
             continue;
         }
 
-        if (pinnedCount(slot) == 0)
-            clearQuarantineDeferred(slot);   // pin が解けたので再試行不要
-        // else: pin 残留のまま -> マークを保持して次回へ
+        // pin 残留 / active / crossfade 中は mark を保持して次回へ。
+        // 世代不一致の marker は上のチェックで既に解除済み。
     }
 
     return destroyed;
@@ -38467,17 +39093,19 @@ std::size_t DSPHandleRuntime::retryDeferredQuarantineDestroy() noexcept
 
 std::uint32_t DSPHandleRuntime::deferredQuarantineDestroyCount() const noexcept
 {
-    // ★ A3-a: 契約は従来どおり「保留中のスロット数」。マスクの popcount で返す。
+    // ★ Issue #321: 保留中のスロット数（generation marker が非 0 の数）。
     return deferredCount();
 }
 
-void DSPHandleRuntime::markQuarantineDeferred(std::uint32_t slot) noexcept
+void DSPHandleRuntime::markQuarantineDeferred(std::uint32_t slot, std::uint64_t generation) noexcept
 {
-    if (slot >= MAX_DSP_SLOTS)
+    if (slot == 0 || slot >= MAX_DSP_SLOTS || generation == 0)
         return;
-    convo::fetchOrAtomic(deferredQuarantineMask_[slot >> 6],
-                         std::uint64_t{1} << (slot & 63),
-                         std::memory_order_acq_rel);
+    uint64_t expected = 0;
+    (void)convo::compareExchangeAtomic(deferredQuarantineGeneration_[slot],
+                                       expected, generation,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire);
 }
 
 // ★ P0-7 残存課題 (C-C) / generation 競合是正:
@@ -38613,37 +39241,52 @@ void DSPHandleRuntime::setRollbackDeferredMarkObserverForTest (
     rollbackDeferredMarkObserverContext_ = context;
 }
 
-void DSPHandleRuntime::clearQuarantineDeferred(std::uint32_t slot) noexcept
+void DSPHandleRuntime::setRollbackFinalMutationObserverForTest (
+    RollbackFinalMutationObserver observer, void* context) noexcept
 {
-    if (slot >= MAX_DSP_SLOTS)
+    rollbackFinalMutationObserver_ = observer;
+    rollbackFinalMutationObserverContext_ = context;
+}
+
+void DSPHandleRuntime::setQuarantineDestroyPendingObserverForTest (
+    QuarantineDestroyPendingObserver observer, void* context) noexcept
+{
+    quarantineDestroyPendingObserver_ = observer;
+    quarantineDestroyPendingObserverContext_ = context;
+}
+
+void DSPHandleRuntime::clearQuarantineDeferred(std::uint32_t slot, std::uint64_t generation) noexcept
+{
+    if (slot == 0 || slot >= MAX_DSP_SLOTS || generation == 0)
         return;
-    convo::fetchAndAtomic(deferredQuarantineMask_[slot >> 6],
-                          ~(std::uint64_t{1} << (slot & 63)),
-                          std::memory_order_acq_rel);
+    uint64_t expected = generation;
+    (void)convo::compareExchangeAtomic(deferredQuarantineGeneration_[slot],
+                                       expected, std::uint64_t{0},
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire);
 }
 
 bool DSPHandleRuntime::isQuarantineDeferred(std::uint32_t slot) const noexcept
 {
+    return deferredQuarantineGenerationOf(slot) != 0;
+}
+
+std::uint64_t DSPHandleRuntime::deferredQuarantineGenerationOf(std::uint32_t slot) const noexcept
+{
     if (slot >= MAX_DSP_SLOTS)
-        return false;
-    const auto word = convo::consumeAtomic(deferredQuarantineMask_[slot >> 6],
-                                           std::memory_order_acquire);
-    return ((word >> (slot & 63)) & std::uint64_t{1}) != 0;
+        return 0;
+    return convo::consumeAtomic(deferredQuarantineGeneration_[slot],
+                                std::memory_order_acquire);
 }
 
 std::uint32_t DSPHandleRuntime::deferredCount() const noexcept
 {
     std::uint32_t count = 0;
-    for (std::uint32_t i = 0; i < kDeferredMaskWords; ++i)
+    for (std::uint32_t slot = 0; slot < MAX_DSP_SLOTS; ++slot)
     {
-        const auto word = convo::consumeAtomic(deferredQuarantineMask_[i],
-                                               std::memory_order_acquire);
-#if defined(__cpp_lib_bitops) && __cpp_lib_bitops >= 201907L
-        count += static_cast<std::uint32_t>(std::popcount(word));
-#else
-        std::uint64_t w = word;
-        while (w != 0) { w &= (w - 1); ++count; }
-#endif
+        if (convo::consumeAtomic(deferredQuarantineGeneration_[slot],
+                                 std::memory_order_acquire) != 0)
+            ++count;
     }
     return count;
 }
@@ -38848,6 +39491,20 @@ struct ResolvedDSP
 };
 
 /**
+ * ★ Issue #321: quarantine の遷移結果。
+ *   Applied          : Active/Retired 等の割当済み状態から Quarantined へ遷移した。
+ *   AlreadyQuarantined: 同じ generation の Quarantined が既に存在する（冪等・無変更）。
+ *   Rejected         : 未割当 / generation 0 / generation 不一致 /
+ *                      Reclaimed / DestroyPending 等。一切変更しない。
+ */
+enum class DSPQuarantineOutcome : uint8_t
+{
+    Applied = 0,
+    AlreadyQuarantined = 1,
+    Rejected = 2
+};
+
+/**
  * ★ F1' (2026-10-25): DSPCore の寿命 lease。
  *
  *   `tryPin(handle)` が成功したときだけ生成され、生存している間は
@@ -39028,29 +39685,78 @@ public:
     // NonRT: DSP を Retired に遷移（grace period 開始）
     void retire(DSPHandle handle);
 
-    // NonRT: 問題検出時に DSP を Quarantined に遷移
+    // NonRT: 問題検出時に DSP を Quarantined に遷移（後方互換 wrapper）。
+    //   実際の可否は tryQuarantine() が generation/state を検証して決める。
     void quarantine(DSPHandle handle);
+
+    // ★ Issue #321: generation + 許可状態を検証して Quarantined へ遷移。
+    //   検証から CAS まで transaction mutex で保護する。
+    //   State policy:
+    //     unallocated / generation 0 / generation mismatch -> Rejected
+    //     Reclaimed / DestroyPending                     -> Rejected
+    //     Constructing / Active / CrossfadingIn/Out /
+    //     Retired (matching generation)                  -> Applied
+    //     Quarantined (matching generation)              -> AlreadyQuarantined
+    //                                                       (idempotent no-op)
+    [[nodiscard]] DSPQuarantineOutcome tryQuarantine(DSPHandle handle) noexcept;
+
+    // ★ Issue #321: 遷移前の事前検証（副作用なし）。transaction mutex 下で
+    //   複数系統の更新前に呼ぶ。Applied は「遷移可能」を意味する。
+    [[nodiscard]] DSPQuarantineOutcome validateQuarantine(DSPHandle handle) const noexcept;
+
+    // ★ Issue #321: generation 一致時の現在 state（不一致/未割当は Reclaimed）。
+    //   複数系統トランザクションの失敗時ロールバック用。
+    [[nodiscard]] DSPState slotStateOf(DSPHandle handle) const noexcept;
+
+    // ★ Issue #321: transaction 内で行った Quarantined 遷移を直前の許可状態へ戻す。
+    //   現在も同じ generation / Quarantined のときだけ CAS で戻す。
+    [[nodiscard]] bool rollbackQuarantine(DSPHandle handle, DSPState previousState) noexcept;
+
+    // ★ Issue #321: Slot 直接 quarantine は generation 必須。
+    //   成功時のみ true（Applied）。未割当 / generation 0 / 不一致 / 終端状態は false。
+    [[nodiscard]] bool quarantineSlot(uint32_t slot, uint64_t expectedGeneration) noexcept;
 
     // ★ work70: 登録のロールバック（Constructing → Reclaimed）
     //   Only Constructing may be rolled back. Future intermediate states require redesign.
+    //   ★ Issue #321: 最終遷移（instance null → Reclaimed → free list push）は
+    //   dspQuarantineTransactionMutex() -> freeListMutex_ の順で保護する。
+    //   observer / pin drain は transaction の外に置き、既存 C-C interleaving を維持する。
     [[nodiscard]] bool rollbackRegistration(DSPHandle handle) noexcept;
-
-    // ★ A-1.3: Slot 直接 quarantine — generation 一致を要求しない
-    void quarantineSlot(uint32_t slot) noexcept;
 
     // ★ work88 (Phase 3): handle が Retired 状態か確認（保留 reclaim の再試行ガード用）。
     //   quarantineSlot が後から Quarantined に遷移した handle を requestReclaim が
     //   Retired に上書きしないようにする。Retired のままの場合のみ reclaim 対象とする。
     [[nodiscard]] bool isRetired(DSPHandle handle) const noexcept
     {
-        if (handle.isNull() || handle.slot >= MAX_DSP_SLOTS)
+        if (handle.isNull() || handle.slot == 0 || handle.slot >= MAX_DSP_SLOTS
+            || handle.generation == 0)
+            return false;
+        if (convo::consumeAtomic(registry_[handle.slot].generation, std::memory_order_acquire)
+            != handle.generation)
             return false;
         return convo::consumeAtomic(registry_[handle.slot].state, std::memory_order_acquire)
             == DSPState::Retired;
     }
 
+    // ★ Issue #321: cleanup 側が「同じ generation のまま既に Reclaimed」を
+    //   識別するための観測（状態遷移はしない）。
+    [[nodiscard]] bool isReclaimed(DSPHandle handle) const noexcept
+    {
+        if (handle.isNull() || handle.slot == 0 || handle.slot >= MAX_DSP_SLOTS
+            || handle.generation == 0)
+            return false;
+        if (convo::consumeAtomic(registry_[handle.slot].generation, std::memory_order_acquire)
+            != handle.generation)
+            return false;
+        return convo::consumeAtomic(registry_[handle.slot].state, std::memory_order_acquire)
+            == DSPState::Reclaimed;
+    }
+
     // ★ A-1.5: slot が crossfade に関与しているか確認
     bool isSlotInCrossfade(uint32_t slot) const noexcept;
+
+    // ★ Issue #321: generation を含む handle が crossfade に関与しているか確認。
+    bool isHandleInCrossfade(DSPHandle handle) const noexcept;
 
     // ★ A-1.4: shutdown専用解放（2段階: DestroyPending → Reclaimed）
     // F-2 (2026-10-25): pin contract. true = destroyed (slot returned to the free list),
@@ -39140,10 +39846,34 @@ public:
     void setRollbackDeferredMarkObserverForTest (RollbackDeferredMarkObserver observer,
                                                  void* context) noexcept;
 
-    // ★ A3-a: スロット単位マークの操作。RT からは呼ばない（破棄・再試行は NonRT）。
-    void markQuarantineDeferred(std::uint32_t slot) noexcept;
-    void clearQuarantineDeferred(std::uint32_t slot) noexcept;
+    // ★ Issue #321 テスト用観測点（NonRT 専用）。rollbackRegistration の最終遷移で、
+    //   generation / state / pin の再確認後、instance null → Reclaimed → free list push
+    //   の直前に 1 回だけ呼ばれる。製品経路では nullptr。
+    //   呼出し時は dspQuarantineTransactionMutex() と freeListMutex_ を保持している。
+    //   hook 内から registry 操作やロック取得を行わないこと（deadlock 防止）。
+    //   目的: rollback の最終変更が transaction に参加していることと、3 系統
+    //   quarantine との直列化を決定論的に検証する。
+    using RollbackFinalMutationObserver = void (*) (std::uint32_t slot,
+                                                    std::uint64_t generation,
+                                                    void* context);
+    void setRollbackFinalMutationObserverForTest (RollbackFinalMutationObserver observer,
+                                                  void* context) noexcept;
+
+    // ★ Issue #321 テスト用観測点（NonRT）。destroyQuarantineSlot が
+    //   Quarantined -> DestroyPending の CAS に成功した直後、Reclaimed へ進む前に
+    //   1 回だけ呼ばれる。DestroyPending 中の拒否が 3 系統を変えないことを固定する。
+    using QuarantineDestroyPendingObserver = void (*) (std::uint32_t slot,
+                                                       std::uint64_t generation,
+                                                       void* context);
+    void setQuarantineDestroyPendingObserverForTest (QuarantineDestroyPendingObserver observer,
+                                                     void* context) noexcept;
+
+    // ★ Issue #321: deferred marker は slot ごとの generation を保持する。
+    //   slot 再利用後に古い retry が新世代へ作用しないこと（rollback marker と同契約）。
+    void markQuarantineDeferred(std::uint32_t slot, std::uint64_t generation) noexcept;
+    void clearQuarantineDeferred(std::uint32_t slot, std::uint64_t generation) noexcept;
     [[nodiscard]] bool isQuarantineDeferred(std::uint32_t slot) const noexcept;
+    [[nodiscard]] std::uint64_t deferredQuarantineGenerationOf(std::uint32_t slot) const noexcept;
     [[nodiscard]] std::uint32_t deferredCount() const noexcept;
 
     // ★ P0-4B DELETE-7: shutdown 時のみ Coordinator をバイパスした強制 reclaim は
@@ -39217,12 +39947,10 @@ private:
 
 
     // F-2 (2026-10-25): non-zero while at least one quarantined slot could not be destroyed
-    // ★ A3-a (2026-11-01): スロット単位の deferred マーク（MAX_DSP_SLOTS = 256 -> 4 words）。
-    //   グローバルカウンタをやめ、「どのスロットが pin 残留で破棄できなかったか」を保持する。
-    //   再試行はマークされたスロットだけを走査する（commit 経路との重複を構造的に減らす）。
-    static constexpr std::uint32_t kDeferredMaskWords =
-        static_cast<std::uint32_t>(MAX_DSP_SLOTS / 64);
-    std::array<std::atomic<std::uint64_t>, kDeferredMaskWords> deferredQuarantineMask_{};
+    // ★ Issue #321: スロット単位の deferred marker を generation 付きで保持する。
+    //   0 = deferred なし。mark は 0 -> generation の CAS、clear は generation 一致 CAS。
+    //   古い retry が新しい世代の marker を消したり、新世代の slot を破棄したりしない。
+    std::array<std::atomic<std::uint64_t>, MAX_DSP_SLOTS> deferredQuarantineGeneration_{};
     // ★ P0-7 残存課題 (C-C) / generation 競合是正:
     //   rollbackRegistration が pin 残留で終端できなかった slot の **世代** を保持する。
     //   0 = deferred なし。create() の初回 generation は 1 なので 0 は予約値として安全。
@@ -39234,6 +39962,10 @@ private:
     void* deferredRollbackRetryObserverContext_ = nullptr;
     RollbackDeferredMarkObserver rollbackDeferredMarkObserver_ = nullptr;
     void* rollbackDeferredMarkObserverContext_ = nullptr;
+    RollbackFinalMutationObserver rollbackFinalMutationObserver_ = nullptr;
+    void* rollbackFinalMutationObserverContext_ = nullptr;
+    QuarantineDestroyPendingObserver quarantineDestroyPendingObserver_ = nullptr;
+    void* quarantineDestroyPendingObserverContext_ = nullptr;
     // ★ ADR-005 / (A6): compile-time invariants for the ISR DSPHandle runtime.
     //   DSPHandle is a 16-byte POD; its atomic requires atomic 16-byte CAS semantics
     //   (MSVC: lock-pool backend, is_lock_free()==false is accurate; all consumers NonRT).
@@ -39306,6 +40038,7 @@ private:
 ```
 #include "ISRDSPQuarantine.h"
 #include "AtomicAccess.h"
+#include "ISRDSPQuarantineTransaction.h"
 #include <algorithm>
 #include <chrono>
 
@@ -39323,66 +40056,66 @@ DSPQuarantineManager::DSPQuarantineManager(std::size_t maxSlots)
 bool DSPQuarantineManager::quarantineHandle(uint32_t slot, uint64_t generation,
                                               QuarantineReason reason)
 {
-    if (slot >= kMaxSlots)
+    // ★ Issue #321: slot 0 / 範囲外 / generation 0 は未割当として拒否。
+    if (slot == 0 || slot >= kMaxSlots || generation == 0)
         return false;
 
-    // ★ 二重加算防止: 既存エントリの有無を確認
+    // 3 系統 transaction と auditLog_ の両方を保持し、flag と監査エントリの
+    // 追加を他操作から見える中間状態なしに完了させる。
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+    std::lock_guard<std::mutex> lock(auditMutex_);
+
+    // ★ 二重加算防止: 既存エントリの有無を確認（既に隔離済みは冪等 no-op）。
     bool alreadyActive = convo::consumeAtomic(
         quarantineActiveFlags_[slot], std::memory_order_acquire);
     if (alreadyActive)
-        return false;  // 既に隔離済み
+        return false;
 
-    // RT側: active フラグ設定
-    convo::publishAtomic(quarantineActiveFlags_[slot], true, std::memory_order_release);
-
-    // NonRT側: 監査記録
     const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    // ★ BUG-061: push_back も vector 再確保を伴うため mutex 保護
-    {
-        std::lock_guard<std::mutex> lock(auditMutex_);
-        auditLog_.push_back(Entry{
-            .timestampUs = static_cast<uint64_t>(now),
-            .generation = generation,
-            .reason = reason,
-            .slot = slot,
-            .resolved = false
-        });
-    }
+
+    // RT側: active フラグ設定 + 監査記録を同一臨界区間で確定。
+    convo::publishAtomic(quarantineActiveFlags_[slot], true, std::memory_order_release);
+    auditLog_.push_back(Entry{
+        .timestampUs = static_cast<uint64_t>(now),
+        .generation = generation,
+        .reason = reason,
+        .slot = slot,
+        .resolved = false
+    });
     return true;
 }
 
-void DSPQuarantineManager::reclaimSlot(uint32_t slot, uint64_t generation)
+bool DSPQuarantineManager::reclaimSlot(uint32_t slot, uint64_t generation) noexcept
 {
-    if (slot >= kMaxSlots)
-        return;
+    // ★ Issue #321: generation 0 は必ず拒否（無条件解除の廃止）。
+    if (slot == 0 || slot >= kMaxSlots || generation == 0)
+        return false;
 
-    // ★ generation 一致確認: 異なる場合は削除しない
-    // ★ PR1: generation==0 の場合は generation チェックをスキップ
-    //   （再評価ループでは正確な generation を保持していないため）
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+    std::lock_guard<std::mutex> lock(auditMutex_);
+
     bool found = false;
-    {
-        std::lock_guard<std::mutex> lock(auditMutex_);
-        for (auto& entry : auditLog_) {
-            if (entry.slot == slot && !entry.resolved) {
-                if (generation != 0 && entry.generation != generation) {
-                    // generation が異なる → 新しい隔離情報を誤って消さない
-                    return;
-                }
-                entry.resolved = true;
-                found = true;
-                break;
+    for (auto& entry : auditLog_) {
+        if (entry.slot == slot && !entry.resolved) {
+            if (entry.generation != generation) {
+                // generation が異なる → 新しい隔離情報を誤って消さない
+                return false;
             }
+            entry.resolved = true;
+            found = true;
+            break;
         }
-        if (found)
-            compactAuditLogLocked();
     }
-
     if (!found)
-        return;
+        return false;
 
-    // RT側: active フラグ解除
+    // RT側: active フラグ解除（audit entry と同一臨界区間で更新）。
     convo::publishAtomic(quarantineActiveFlags_[slot], false, std::memory_order_release);
+    compactAuditLogLocked();
+    return true;
 }
 
 std::optional<QuarantineEntry> DSPQuarantineManager::getEntry(uint32_t slot) const
@@ -39433,31 +40166,11 @@ uint64_t DSPQuarantineManager::getMaxEntryAgeSec() const noexcept
     return maxAge;
 }
 
-bool DSPQuarantineManager::destroyForShutdown(uint32_t slot)
+bool DSPQuarantineManager::destroyForShutdown(uint32_t slot, uint64_t generation) noexcept
 {
-    if (slot >= kMaxSlots)
-        return false;
-
-    bool active = convo::consumeAtomic(
-        quarantineActiveFlags_[slot], std::memory_order_acquire);
-    if (!active)
-        return false;
-
-    // RT側: フラグ解除
-    convo::publishAtomic(quarantineActiveFlags_[slot], false, std::memory_order_release);
-
-    // NonRT側: 未解決エントリを resolved に
-    {
-        std::lock_guard<std::mutex> lock(auditMutex_);
-        for (auto& entry : auditLog_) {
-            if (entry.slot == slot && !entry.resolved) {
-                entry.resolved = true;
-                break;
-            }
-        }
-        compactAuditLogLocked();
-    }
-    return true;
+    // ★ Issue #321: shutdown cleanup も generation を必須にし、
+    //   runtime/free list を触る前に truth store だけ消える経路を防ぐ。
+    return reclaimSlot(slot, generation);
 }
 
 // ★ BUG-061: ロック保持済み呼び出し用（public compactAuditLog との二重ロック防止）
@@ -39541,8 +40254,10 @@ public:
     bool quarantineHandle(uint32_t slot, uint64_t generation,
                           QuarantineReason reason);
 
-    // A-1.2: slot解放（隔離解除）— generation 一致確認付き
-    void reclaimSlot(uint32_t slot, uint64_t generation);
+    // A-1.2: slot解放（隔離解除）— generation 一致必須。
+    // ★ Issue #321: generation 0 によるスキップは廃止。一致する未解決エントリのときだけ
+    //   解除し、true を返す。
+    [[nodiscard]] bool reclaimSlot(uint32_t slot, uint64_t generation) noexcept;
 
     // A-1.2: 隔離エントリ情報取得
     std::optional<QuarantineEntry> getEntry(uint32_t slot) const;
@@ -39553,8 +40268,8 @@ public:
     // A-1.2: 最長 quarantine 経過時間（秒）
     uint64_t getMaxEntryAgeSec() const noexcept;
 
-    // A-1.4: shutdown専用解放
-    bool destroyForShutdown(uint32_t slot);
+    // A-1.4: shutdown専用解放（generation 一致必須）
+    [[nodiscard]] bool destroyForShutdown(uint32_t slot, uint64_t generation) noexcept;
 
     // ★ PR1: quarantineActiveFlags_[] の確認
     bool isActive(uint32_t slot) const noexcept;
@@ -39586,6 +40301,39 @@ private:
     mutable std::mutex auditMutex_;
     std::vector<Entry> auditLog_;
 };
+
+} // namespace convo::isr
+
+```
+
+### 📄 `src\audioengine\ISRDSPQuarantineTransaction.h`
+
+```
+#pragma once
+
+#include <mutex>
+
+namespace convo::isr {
+
+// ★ Issue #321: DSP quarantine / cleanup は 3 系統
+//   (1) DSPQuarantineManager truth store
+//   (2) DSPHandleRuntime state registry + free list
+//   (3) EpochControl worldAuthority lane projection
+// を 1 トランザクションとして更新する。
+//
+// 検証から状態遷移までの間に別スレッドが割り込み、3 系統が食い違うことを防ぐため、
+// 変更系 API（quarantine / cleanup / reclaim / rollback final mutation / slot 再利用）は
+// この mutex を最外側で保持する。すべて NonRT 専用の冷経路であり、RT 経路
+// （resolve / tryPin）はこの mutex を取得しない。
+//
+// 既存の lock 順序は transactionMutex -> freeListMutex / auditMutex /
+// crossfadeRecordsMutex。逆順取得を作らないこと。再入（AudioEngine から
+// DSPHandleRuntime 内部メソッドを呼ぶ等）を許すため recursive_mutex を使う。
+[[nodiscard]] inline std::recursive_mutex& dspQuarantineTransactionMutex() noexcept
+{
+    static std::recursive_mutex mutex;
+    return mutex;
+}
 
 } // namespace convo::isr
 
@@ -42402,6 +43150,8 @@ void LifecycleBarrierRuntime::publishShutdownBarrier()
 ```
 #pragma once
 
+#include "AtomicAccess.h"
+
 #include <atomic>
 #include <mutex>
 #include <cstdint>
@@ -42539,7 +43289,7 @@ private:
 public:
     [[nodiscard]] uint64_t currentLifecycleEpoch() const noexcept
     {
-        return epochCounter_.load(std::memory_order_acquire);
+        return convo::consumeAtomic (epochCounter_, std::memory_order_acquire);
     }
 private:
 
@@ -44084,11 +44834,16 @@ class RetireOverflowRing;
  */
 struct RetireIntent
 {
+    // ★ Issue #321: world retire では 256 レーン配列の world lane index。
+    //   hasDspHandle == true のときだけ DSPHandleRuntime の slot として扱う。
     uint32_t dspSlot;
     uint64_t generation;  // ★ B-1: 64bit化
     uint64_t retireEpoch;
     // ★ Phase 5: 優先度フィールド（デフォルト Normal）
     RetirePriority priority{RetirePriority::Normal};
+    // ★ Issue #321: DSP handle lifetime を所有する intent か。
+    //   world 由来の intent は false（world lane のみを進め、DSP handle を隔離しない）。
+    bool hasDspHandle{false};
 };
 
 /**
@@ -48612,6 +49367,8 @@ private:
 #include "ISRRetireOverflowRing.h"
 #include "ISRDSPHandle.h"
 #include "ISRDSPQuarantine.h"
+#include "ISRDSPQuarantineTransaction.h"
+#include "ISRRetire.h"
 #include <cassert>
 #include "AudioEngine.h"  // FUTURE-4 / CW-3c: RuntimeState 完全型（commit() の bake・prevWorld 用）
 
@@ -49471,27 +50228,57 @@ bool RuntimeIntentCoordinator::reclaimShutdownQuiescent(
 QuarantineService::QuarantineResult QuarantineService::executeQuarantine(
     DSPHandleRuntime& handleRuntime,
     DSPQuarantineManager& quarantineManager,
-    const QuarantineRequest& request) noexcept
+    const QuarantineRequest& request,
+    LifetimeState* laneProjection) noexcept
 {
-    // QSVC-1: State変更 + Audit を単一トランザクションとして実行
+    // QSVC-1 / Issue #321: 所有権・generation 検証から 3 系統の更新までを
+    // 単一トランザクションとして実行する。
     QuarantineResult result{};
 
-    // 1. State 変更 — DSPHandleRuntime::quarantine()
-    if (!request.handle.isNull() && request.handle.slot > 0) {
-        handleRuntime.quarantine(request.handle);
-        result.stateChanged = true;
+    const auto& handle = request.handle;
+    if (handle.isNull() || handle.slot == 0
+        || handle.slot >= DSPHandleRuntime::MAX_DSP_SLOTS
+        || handle.generation == 0)
+        return result;
+
+    std::lock_guard<std::recursive_mutex> transaction(
+        convo::isr::dspQuarantineTransactionMutex());
+
+    // 1. 事前検証（副作用なし）。拒否・Quarantined 再入では 3 系統を変更しない。
+    const auto precheck = handleRuntime.validateQuarantine(handle);
+    if (precheck != DSPQuarantineOutcome::Applied)
+        return result;
+    // Retired は resolve() が意図的に invalid を返すが quarantine は正当。
+    // それ以外の割当済み状態で instance を解決できない場合は変更しない。
+    if (!handleRuntime.isRetired(handle)
+        && handleRuntime.resolve(handle).instance == nullptr)
+        return result;
+    if (quarantineManager.isActive(handle.slot))
+        return result;
+
+    // 2. Runtime 遷移（CAS）。直前状態は失敗時ロールバック用に保持する。
+    const auto previousState = handleRuntime.slotStateOf(handle);
+    if (handleRuntime.tryQuarantine(handle) != DSPQuarantineOutcome::Applied)
+        return result;
+
+    // 3. Audit / truth store 更新。
+    const bool auditLogged = quarantineManager.quarantineHandle(
+        handle.slot,
+        handle.generation,
+        request.reason);
+    if (!auditLogged)
+    {
+        // transaction mutex 下では到達不能だが、部分更新を残さないよう戻す。
+        (void)handleRuntime.rollbackQuarantine(handle, previousState);
+        return result;
     }
 
-    // 2. Audit 記録 — DSPQuarantineManager::quarantineHandle()
-    const bool auditLogged = quarantineManager.quarantineHandle(
-        request.handle.slot,
-        request.handle.generation,
-        request.reason);
-    result.auditLogged = auditLogged;
+    // 4. lane projection 更新（渡された場合のみ。同一トランザクション）。
+    if (laneProjection != nullptr)
+        laneProjection->quarantine(handle.slot);
 
-    // ★ FUTURE-3/QSVC-5: Audit 失敗時も State は変更しない。Publish後は Immutable。Rollback 廃止。
-    //   Diagnostic カウンタのみ更新。（stateChanged は既に確定。rolledBack は削除 ── New World Publish が復旧担う。）
-
+    result.stateChanged = true;
+    result.auditLogged = true;
     return result;
 }
 
@@ -49770,52 +50557,135 @@ bool RuntimeIntentCoordinator::resolveRecoveryObligation(std::uint64_t obligatio
 //   pending は K を超えて増加しない（5 に達した後の 6 件目は saturated で捨てる）。
 //   Builder-local の kMaxRecoveryConsecutiveFailures=4 (AudioEngine.RebuildDispatch.cpp)
 //   は別ドメインのカウンタであり、この K とは無関係である。
-void RuntimeIntentCoordinator::postRecoveryFailureSignal(std::uint64_t obligationId) noexcept
+// ── ★ Issue #309 C 案: shared matched-slot processing ──────────────────────────────
+//   Baseline postRecoveryFailureSignal() steps 1.c〜1.j are moved HERE verbatim:
+//     (1) CAS budget read   — only after the caller confirmed the full-ID match
+//     (2) budget exhaustion — casExhausted +1, drop
+//     (3) attempts++
+//     (4) terminal check    — droppedTerminal +1, drop
+//     (5) saturation check  — saturated +1, drop
+//     (6) full-word CAS (pending + 1) — posted
+//     (7) CAS-failure ID re-check — slot reuse → droppedStale +1, drop
+//     (8) retry with the CAS-updated word (benign contention)
+//   `w` is the word the CALLER just read; this helper never reloads it (identical load
+//   count and ordering to the baseline). Returns true iff the pending CAS was won.
+bool RuntimeIntentCoordinator::signalMatchedSlot(std::size_t slotIndex,
+                                                 std::uint64_t obligationId,
+                                                 RecoveryLifecycleWord w) noexcept
 {
+    auto& life = recoveryAdmissions_.slot(slotIndex).lifecycle;
+    // ★ 段階10 (設計 §2.8.3 項目 4): CAS 再試行を有界にする（現行の位置・意味を維持）。
+    const std::uint32_t casBudget =
+        convo::consumeAtomic(recoverySignalCasBudgetForTest_, std::memory_order_acquire);
+    std::uint32_t attempts = 0;
+    for (;;) {
+        if (attempts >= casBudget) {
+            convo::fetchAddAtomic(recoveryFailureSignalCasExhaustedCount_, std::uint64_t{1}, std::memory_order_release);
+            return false;
+        }
+        ++attempts;
+        if (w.state != static_cast<std::uint8_t>(ObligationState::Live)) {
+            convo::fetchAddAtomic(recoveryFailureSignalDroppedTerminalCount_, std::uint64_t{1}, std::memory_order_release);
+            return false;
+        }
+        if (w.pending >= kMaxObligationConsecutiveFailures) {
+            convo::fetchAddAtomic(recoveryFailureSignalSaturatedCount_, std::uint64_t{1}, std::memory_order_release);
+            return false;
+        }
+        RecoveryLifecycleWord desired = w;
+        desired.pending = static_cast<std::uint8_t>(w.pending + 1);
+        if (life.compare_exchange_strong(w, desired, std::memory_order_acq_rel)) // NOLINT(atomic-dot-call): T3c 16B full-word CAS (D152-R2) — helper 置換不可の設計固定プロトコル
+            return true;   // posted
+        if (w.obligationId != obligationId) {
+            // slot reused (id monotonic) → this observation belongs to a dead obligation
+            convo::fetchAddAtomic(recoveryFailureSignalDroppedStaleCount_, std::uint64_t{1}, std::memory_order_release);
+            return false;
+        }
+        // benign contention (adjudicate/attach changed the word) → retry with updated w
+    }
+}
+
+// ── ★ Issue #309 C 案: production path (advisory index + unchanged linear fallback) ──
+//   Index hit (full-ID re-verified) → shared processing. Empty / alias / stale / corrupt
+//   entries miss → the unchanged 0..31 linear scan. The index never updates pending by
+//   itself (I-C1), and there is no invalidate (stale entries only cost one fallback).
+//   kReportPath is TEST-ONLY: `if constexpr` makes the production instantiation branch-free.
+template <bool kReportPath>
+bool RuntimeIntentCoordinator::postRecoveryFailureSignalImpl(std::uint64_t obligationId,
+                                                             SignalPath* pathOut) noexcept
+{
+    (void)pathOut;   // unused in the production instantiation
+
     if (obligationId == 0) {
         convo::fetchAddAtomic(recoveryFailureSignalDroppedInvalidCount_, std::uint64_t{1}, std::memory_order_release);
-        return;
+        return false;
     }
-    for (std::size_t i = 0; i < recoveryAdmissions_.kCapacity; ++i) {
-        auto& life = recoveryAdmissions_.slot(i).lifecycle;
-        RecoveryLifecycleWord w = life.load(std::memory_order_acquire); // NOLINT(atomic-dot-call): T3c 16B full-word CAS (D152-R2) — helper 置換不可の設計固定プロトコル
+
+    // ONE lifecycle load site (index hit and linear fallback share it), so the reviewed
+    // NOLINT allowance for this file stays unchanged. The helper never reloads the word.
+    auto trySlot = [&](std::size_t slot) -> std::optional<bool> {
+        RecoveryLifecycleWord w = recoveryAdmissions_.slot(slot).lifecycle.load(std::memory_order_acquire); // NOLINT(atomic-dot-call): T3c 16B full-word CAS (D152-R2) — helper 置換不可の設計固定プロトコル
         if (w.obligationId != obligationId)
-            continue;
-        // ★ 段階10 (設計 §2.8.3 項目 4): CAS 再試行を有界にする。
-        //   数え方は総試行回数（成功 1 回 + 失敗 n 回）。上限に達したら signal を捨てて計数する。
-        //   ★ 捨てる方向は安全側である（budget の進行が 1 遅れる = retry が 1 回増える）。
-        const std::uint32_t casBudget =
-            convo::consumeAtomic(recoverySignalCasBudgetForTest_, std::memory_order_acquire);
-        std::uint32_t attempts = 0;
-        for (;;) {
-            if (attempts >= casBudget) {
-                convo::fetchAddAtomic(recoveryFailureSignalCasExhaustedCount_, std::uint64_t{1}, std::memory_order_release);
-                return;
+            return std::nullopt;                                  // miss / alias / stale tag
+        return signalMatchedSlot(slot, obligationId, w);
+    };
+
+    if (const auto hint = recoveryAdmissions_.lookupIndex(obligationId)) {
+        if (const auto posted = trySlot(*hint)) {
+            if constexpr (kReportPath) {
+                if (pathOut != nullptr)
+                    *pathOut = SignalPath::IndexHit;
             }
-            ++attempts;
-            if (w.state != static_cast<std::uint8_t>(ObligationState::Live)) {
-                convo::fetchAddAtomic(recoveryFailureSignalDroppedTerminalCount_, std::uint64_t{1}, std::memory_order_release);
-                return;
-            }
-            if (w.pending >= kMaxObligationConsecutiveFailures) {
-                convo::fetchAddAtomic(recoveryFailureSignalSaturatedCount_, std::uint64_t{1}, std::memory_order_release);
-                return;
-            }
-            RecoveryLifecycleWord desired = w;
-            desired.pending = static_cast<std::uint8_t>(w.pending + 1);
-            if (life.compare_exchange_strong(w, desired, std::memory_order_acq_rel)) // NOLINT(atomic-dot-call): T3c 16B full-word CAS (D152-R2) — helper 置換不可の設計固定プロトコル
-                return;   // posted
-            if (w.obligationId != obligationId) {
-                // slot reused (id monotonic) → this observation belongs to a dead obligation
-                convo::fetchAddAtomic(recoveryFailureSignalDroppedStaleCount_, std::uint64_t{1}, std::memory_order_release);
-                return;
-            }
-            // benign contention (adjudicate/attach changed the word) → retry with updated w
+            return *posted;
         }
+        // full-ID mismatch (alias / stale entry) → fall through to the linear scan
+    }
+
+    if constexpr (kReportPath) {
+        if (pathOut != nullptr)
+            *pathOut = SignalPath::Fallback;
+    }
+
+    for (std::size_t i = 0; i < recoveryAdmissions_.kCapacity; ++i) {
+        if (const auto posted = trySlot(i))
+            return *posted;
     }
     // no slot carries this id → stale/unknown observation
     convo::fetchAddAtomic(recoveryFailureSignalDroppedStaleCount_, std::uint64_t{1}, std::memory_order_release);
+    return false;
 }
+
+void RuntimeIntentCoordinator::postRecoveryFailureSignal(std::uint64_t obligationId) noexcept
+{
+    (void)postRecoveryFailureSignalImpl<false>(obligationId, nullptr);
+}
+
+// ★ TEST-ONLY: identical path, reports which route supplied the slot.
+bool RuntimeIntentCoordinator::postRecoveryFailureSignalForTest(std::uint64_t obligationId,
+                                                               SignalPath& pathOut) noexcept
+{
+    SignalPath tmp = SignalPath::Fallback;
+    const bool posted = postRecoveryFailureSignalImpl<true>(obligationId, &tmp);
+    pathOut = tmp;
+    return posted;
+}
+
+// ★ TEST-ONLY: advisory index observation / injection (no production caller).
+std::uint64_t RuntimeIntentCoordinator::indexRawForTest(std::uint64_t obligationId) const noexcept
+{
+    return recoveryAdmissions_.rawIndexForTest(obligationId);
+}
+
+void RuntimeIntentCoordinator::setIndexRawForTest(std::uint64_t obligationId, std::uint64_t raw) noexcept
+{
+    recoveryAdmissions_.setRawIndexForTest(obligationId, raw);
+}
+
+bool RuntimeIntentCoordinator::indexAtomicLockFreeForTest() noexcept
+{
+    return RecoveryAdmissionTable<kMaxLogicalRecoveryObligations>::indexAtomicLockFree();
+}
+
 
 // T2 consumer (CoordinatorLoop ONLY — runCoordinatorPhase, after processIntent, before redrive):
 //   per slot with pending>0:
@@ -50287,11 +51157,14 @@ namespace convo::isr {
 // ★ P0-4C: 前方宣言（完全定義は ISRDSPQuarantine.h）
 enum class QuarantineReason : int;
 class DSPQuarantineManager;
+class LifetimeState;
 
 // ★ P0-5: QuarantineService — State変更 + Audit を単一トランザクションとして実行
 //   QSVC-1: State変更 + Audit を単一トランザクション。
 //   QSVC-3: State + Audit の整合性を保証。
-//   QSVC-5: 失敗時は State + Audit + Receipt の3状態をロールバック。
+//   QSVC-5 / Issue #321: 所有権・generation 検証に失敗した操作は
+//     truth store / handle runtime / lane projection を一切変更しない
+//     （部分的更新をロールバックに依存させない）。
 class QuarantineService {
 public:
     struct QuarantineRequest {
@@ -50303,13 +51176,16 @@ public:
      struct QuarantineResult {
          bool stateChanged{false};
          bool auditLogged{false};
-         // ★ FUTURE-3/QSVC-5: rolledBack 削除。Audit 失敗→State 不変（Publish後は Immutable）。Rollback 禁止。
+         // ★ FUTURE-3/QSVC-5 / Issue #321: 拒否時は全系統不変。rolledBack は持たない。
      };
 
+    // ★ Issue #321: laneProjection を渡した場合は lane も同一トランザクションで更新する。
+    //   拒否時は truth store / handle runtime / lane のいずれも変更しない。
     QuarantineResult executeQuarantine(
         DSPHandleRuntime& handleRuntime,
         DSPQuarantineManager& quarantineManager,
-        const QuarantineRequest& request) noexcept;
+        const QuarantineRequest& request,
+        LifetimeState* laneProjection = nullptr) noexcept;
 };
 
 enum class PublishAuthority : uint8_t { Granted = 1 };
@@ -50731,6 +51607,18 @@ public:
     public:
         static constexpr std::size_t kCapacity = Capacity;
 
+        // ── ★ Issue #309 C 案: advisory obligation index (8 byte / entry) ─────────────
+        //   Encoding: index = id & 63 selects the entry; raw = (id & ~63) | (slot + 1).
+        //   raw != 0 marks an occupied entry (slot + 1 never yields 0).
+        //   The index is ADVISORY: the lifecycle word's full obligationId remains the only
+        //   authority — a hit must be re-verified before any pending update (I-C1).
+        //   No invalidate: stale entries simply miss the full-ID check and fall back.
+        static constexpr std::size_t kIndexSize = 2 * Capacity;
+        static_assert(Capacity > 0 && Capacity <= 63,
+                      "C plan: the index encoding reserves 6 bits for slot+1");
+        static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
+                      "C plan: the 8-byte index atomic must be lock-free (Windows x64 / MSVC)");
+
         // ★ D152-R1 §4 / D152-R2 §3: runtime is_lock_free() probe of the 16-byte lifecycle atomic.
         //   Follows the ISRDSPHandle.cpp:12-27 precedent EXACTLY: on MSVC, atomic<16B by-value>
         //   uses the STL lock-pool backend and is_lock_free()==false is an ACCURATE report
@@ -50748,6 +51636,26 @@ public:
                 return ok;
             }();
             (void)isLockFree;   // unused in Release
+            // ★ Issue #309 C 案: the 8-byte index probe is a SEPARATE item (do not conflate
+            //   with the 16-byte lifecycle probe above).
+            (void)indexAtomicLockFree();
+            // Deterministic empty index (advisory): zero every entry before first use.
+            for (auto& entry : index_)
+                convo::publishAtomic(entry, std::uint64_t{0}, std::memory_order_release);
+        }
+
+        // ★ Issue #309 C 案: runtime lock-free probe for the 8-byte index atomic.
+        //   Independent of the 16-byte lifecycle probe (whose MSVC value is false/lock-pool).
+        static bool indexAtomicLockFree() noexcept {
+            static const bool v = [] {
+                std::atomic<std::uint64_t> test{0};
+                const bool ok = test.is_lock_free();
+#if !defined(_MSC_VER)
+                assert(ok && "C plan: atomic<uint64_t> index must be lock-free on the target");
+#endif
+                return ok;
+            }();
+            return v;
         }
 
         // Find a Live obligation by coalesce key (for coalescing a new attempt onto an existing O).
@@ -50812,6 +51720,8 @@ public:
                     continue; // slot became Live (single-inserter CL makes this unreachable; defensive)
                 // (3) liveCount_ ONLY on the Live-publishing winner
                 convo::fetchAddAtomic(liveCount_, std::uint64_t{1}, std::memory_order_release);
+                // (4) ★ Issue #309 C 案: publish the advisory index AFTER Live publication.
+                publishIndex(id, i);
                 return i;
             }
             return std::nullopt; // invariant guard (unreachable while L < Capacity)
@@ -50862,8 +51772,46 @@ public:
             return slots_[i].lifecycle.load(std::memory_order_acquire).adjudicated; // NOLINT(atomic-dot-call): T3c 16B full-word CAS (D152-R2) — helper 置換不可の設計固定プロトコル
         }
 
+        // ── ★ Issue #309 C 案: advisory index (see the encoding note above) ──────────
+        static constexpr std::uint64_t encodeIndexEntry(std::uint64_t id, std::size_t slot) noexcept {
+            return (id & ~std::uint64_t{63}) | (static_cast<std::uint64_t>(slot) + 1u);
+        }
+        static constexpr std::size_t indexEntrySlot(std::uint64_t raw) noexcept {
+            return static_cast<std::size_t>((raw & std::uint64_t{63}) - 1u);
+        }
+
+        // Advisory hint lookup. Returns the slot ONLY when the entry's 58-bit id tag matches.
+        // Empty / alias / corrupt / out-of-range entries return nullopt → linear fallback.
+        std::optional<std::size_t> lookupIndex(std::uint64_t id) const noexcept {
+            const auto raw = convo::consumeAtomic(index_[static_cast<std::size_t>(id & std::uint64_t{63})],
+                                                  std::memory_order_acquire);
+            const auto low = raw & std::uint64_t{63};
+            if (low == 0 || low > static_cast<std::uint64_t>(kCapacity))
+                return std::nullopt;                                  // empty / corrupt
+            if ((raw & ~std::uint64_t{63}) != (id & ~std::uint64_t{63}))
+                return std::nullopt;                                  // alias / stale tag
+            return indexEntrySlot(raw);
+        }
+
+        // Publish AFTER the Live-publishing CAS and liveCount_ (tryInsert step 4).
+        void publishIndex(std::uint64_t id, std::size_t slot) noexcept {
+            convo::publishAtomic(index_[static_cast<std::size_t>(id & std::uint64_t{63})],
+                                 encodeIndexEntry(id, slot), std::memory_order_release);
+        }
+
+        // TEST-ONLY observation / injection (no production caller).
+        std::uint64_t rawIndexForTest(std::uint64_t id) const noexcept {
+            return convo::consumeAtomic(index_[static_cast<std::size_t>(id & std::uint64_t{63})],
+                                        std::memory_order_acquire);
+        }
+        void setRawIndexForTest(std::uint64_t id, std::uint64_t raw) noexcept {
+            convo::publishAtomic(index_[static_cast<std::size_t>(id & std::uint64_t{63})],
+                                 raw, std::memory_order_release);
+        }
+
     private:
         std::array<LogicalRecoveryObligation, kCapacity> slots_{};
+        std::array<std::atomic<std::uint64_t>, kIndexSize> index_{};   // ★ Issue #309 C 案 (advisory)
         std::atomic<std::uint64_t> liveCount_{0};
         LogicalRecoveryObligationId nextId_{1}; // single-writer (CoordinatorLoop)
         RecoveryGeneration nextRecoveryGeneration_{1}; // ★ G-4.2: single-writer, monotonic in-episode recovery ordinal (!= intentId)
@@ -50902,6 +51850,18 @@ public:
        //   convention (D152 §8: no jassert — the TEST-ONLY wrapper legitimately runs on other threads).
        void postRecoveryFailureSignal(std::uint64_t obligationId) noexcept;
        void adjudicateRecoveryFailureSignals() noexcept;
+
+       // ── ★ Issue #309 C 案 (TEST-ONLY observation of the advisory index) ──────────
+       //   SignalPath reports whether the advisory index supplied the slot (IndexHit) or the
+       //   linear fallback did (Fallback). The production instantiation has no path branch.
+       enum class SignalPath : std::uint8_t { Fallback = 0, IndexHit = 1 };
+       // TEST-ONLY: runs the identical production path and reports the path taken.
+       //   Returns true iff this call won the pending CAS (same meaning as the counters).
+       bool postRecoveryFailureSignalForTest(std::uint64_t obligationId, SignalPath& pathOut) noexcept;
+       // TEST-ONLY: advisory index entry observation / injection (no production caller).
+       std::uint64_t indexRawForTest(std::uint64_t obligationId) const noexcept;
+       void setIndexRawForTest(std::uint64_t obligationId, std::uint64_t raw) noexcept;
+       static bool indexAtomicLockFreeForTest() noexcept;
 
        // ★ TEST-ONLY (D152 §7; h:147 setRetireAcceptedCount precedent): synchronous compatibility
        //   wrapper = postRecoveryFailureSignal + immediate adjudicate on the CALLING thread.
@@ -51045,6 +52005,10 @@ public:
         bool needsCrossfade;
         bool oldHasIR;
         bool newHasIR;
+        // ★ WORK113 (D167 freeze): true = current/fading を再掲するだけの idle mirror。
+        //   commit 時点で basis（previousSequenceId）が最新 commit と一致しない場合、
+        //   world を swap せず破棄する（retired DSP を current に再掲する UAF の遮断）。
+        bool idleMirror = false;
         double fadeTimeSec;
         DSPHandle newHandle;
         DSPHandle oldHandle;
@@ -51489,6 +52453,14 @@ private:
     //   concurrent postSignal changed pending) retries with the CAS-updated current word.
     bool casDelivery(std::size_t slotIdx, std::uint64_t oblId, ObligationDeliveryState to) noexcept;
 
+    // ★ Issue #309 C 案: shared matched-slot processing (the existing 9-step order, unchanged)
+    //   + the path-reporting implementation. `w` is the lifecycle word the caller just read;
+    //   the helper MUST NOT reload it (load count and ordering stay identical to the baseline).
+    bool signalMatchedSlot(std::size_t slotIndex, std::uint64_t obligationId,
+                           RecoveryLifecycleWord w) noexcept;
+    template <bool kReportPath>
+    bool postRecoveryFailureSignalImpl(std::uint64_t obligationId, SignalPath* pathOut) noexcept;
+
     // ── ★ D105-R5-8: Logical Recovery Obligation table (capacity-enforced, lock-free) ──
     RecoveryAdmissionTable<kMaxLogicalRecoveryObligations> recoveryAdmissions_;
     std::atomic<std::uint64_t> recoveryCoalescedCount_{0};                   // coalesce-before-capacity hits
@@ -51685,7 +52657,8 @@ void QuarantineIntentHandler::handle(const Intent& intent, IntentHandlerContext&
     const auto qResult = ctx.quarantine.executeQuarantine(
         ctx.engine.dspHandleRuntime(),
         ctx.engine.dspQuarantineManager(),
-        request);
+        request,
+        &ctx.engine.worldAuthority().lifetime());
 
     // ★ work88 (六次レビュー — Recovery 発行経路の配線漏れ修正):
     //   quarantine 実行後に Recovery Intent を発行する（Recovery = quarantined 除外した
@@ -56180,16 +57153,16 @@ private:
             // C3: writer の inflight 加算 → closed 読みは store-buffer リトマスであり、
             // acquire/release へ弱めると「writer が closed を見落とし、waiter が inflight==0 を見る」
             // 結果が許される。seq_cst を維持する（計画 §5.2）。
-            inflight.fetch_add (1, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            inflight.fetch_add (1, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 
             // 閉鎖は記録全体で 1 つのフラグ（spec 2.6 の recordingClosed）。
-            if (recordingClosed.load (std::memory_order_seq_cst))   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            if (recordingClosed.load (std::memory_order_seq_cst))   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
             {
                 convo::fetchSubAtomic (inflight, 1, std::memory_order_release);
                 return;
             }
 
-            const std::uint64_t genNow = generation.load (std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            const std::uint64_t genNow = generation.load (std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 
             if (tls.ring == kInvalidRing || tls.generation != genNow)
             {
@@ -56216,10 +57189,10 @@ private:
         void release (std::uint32_t ring, std::uint64_t gen,
                       const std::atomic<bool>& recordingClosed) noexcept
         {
-            inflight.fetch_add (1, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            inflight.fetch_add (1, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 
-            if (recordingClosed.load (std::memory_order_seq_cst)   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
-                || generation.load (std::memory_order_seq_cst) != gen   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            if (recordingClosed.load (std::memory_order_seq_cst)   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+                || generation.load (std::memory_order_seq_cst) != gen   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
                 || ring == kInvalidRing)
             {
                 convo::fetchSubAtomic (inflight, 1, std::memory_order_release);
@@ -56232,13 +57205,13 @@ private:
 
         [[nodiscard]] bool isIdle() const noexcept
         {
-            return inflight.load (std::memory_order_seq_cst) == 0;   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            return inflight.load (std::memory_order_seq_cst) == 0;   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
         }
 
         // 絶対期限まで待つ（全リングで 1 つの期限を共有する）。
         [[nodiscard]] bool waitIdleUntil (std::uint64_t deadlineNs) const noexcept
         {
-            while (inflight.load (std::memory_order_seq_cst) != 0)   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+            while (inflight.load (std::memory_order_seq_cst) != 0)   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
             {
                 if (clockNowNs() >= deadlineNs)
                     return false;
@@ -56535,7 +57508,7 @@ inline RetirePerEntryRecorder* RetirePerEntryRecorder::instance() noexcept
 inline bool RetirePerEntryRecorder::enableAndReset() noexcept
 {
     // 1) 記録全体を閉じる（1 つのフラグ）。
-    recordingClosed_.store (true, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+    recordingClosed_.store (true, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 
     // 2) 全リングで 1 つの期限を共有する（spec 2.6: 全体で 50 ms）。
     const std::uint64_t deadline = RingSetOf<PerEntryRecord, kEntryRings, kEntryCapacity>::clockNowNs()
@@ -56565,13 +57538,13 @@ inline bool RetirePerEntryRecorder::enableAndReset() noexcept
 
     // 5) 再開は 1 つの境界で行う（リングごとに順番に開かない）。
     convo::publishAtomic (enabled_, true, std::memory_order_release);
-    recordingClosed_.store (false, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+    recordingClosed_.store (false, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
     return true;
 }
 
 inline void RetirePerEntryRecorder::closeForDump() noexcept
 {
-    recordingClosed_.store (true, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
+    recordingClosed_.store (true, std::memory_order_seq_cst);   // NOLINT(atomic-dot-call) NOLINT(forbidden-seq-cst) C3: seq_cst required (store-buffer litmus; dotcall plan §5.2)
 }
 
 inline void RetirePerEntryRecorder::recordEntry (const PerEntryRecord& r) noexcept
@@ -64760,26 +65733,60 @@ struct PublishExecutor {
         //   S1（hasOwner == false）は committed == false であり、Execution tail の
         //   失敗分岐へ入る。Published も Healthy も出ない。
         bool committed = false;
+        // ★ WORK113 (D167 freeze): idle mirror の basis 検証。
+        //   idle mirror は build 時点の published world の current/fading を再掲するだけであり、
+        //   build 後に in-flight structural rebuild 等が commit され得る。その場合、world が指す
+        //   DSP は既に retire/reclaim 済みで、swap すると retired DSP を再び current に据える
+        //   UAF になる（D167: CoordinatorLoop の activeDsp->eqRt()）。次のいずれかなら swap しない:
+        //     (1) basis（build 時の last committed）が現在の last committed と不一致
+        //         = build 後に commit が成立した（retire は commit の tail でのみ起きる）。
+        //     (2) world の current が現在の published world の current と不一致
+        //         = producer が pointer を読んだ後に commit が成立した（basis 取り直しの窓）。
+        //   破棄しても後続の rebuild が正しい world を publish する（idle mirror は liveness のみ）。
+        const RuntimePublishWorld* publishedForIdleGuard =
+            hasOwner ? ctx.engine.observePublishedWorld() : nullptr;
+        const bool idleCurrentMismatch =
+            hasOwner && p.decision.idleMirror && newWorld->engine.current != nullptr
+            && (publishedForIdleGuard == nullptr
+                || publishedForIdleGuard->engine.current != newWorld->engine.current);
+        const bool staleIdleBasis =
+            hasOwner && p.decision.idleMirror
+            && (newWorld->publication.previousSequenceId
+                    != ctx.engine.getLastCommittedPublicationSequence()
+                || idleCurrentMismatch);
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+        // ★ Issue #314: Reject 理由を test から識別する。production の分岐は変更しない。
+        if (hasOwner && p.decision.idleMirror)
+        {
+            if (idleCurrentMismatch)
+                ctx.engine.noteIdleCurrentMismatchRejectForTest();
+            else if (staleIdleBasis)
+                ctx.engine.noteStaleIdleBasisRejectForTest();
+        }
+#endif
         if (hasOwner)
         {
-            const_cast<RuntimeState*>(owner.get())->sealRecursively();   // PR-5: publish 前 immutable 化
-            oldWorld = authority.publish(std::move(owner),
-                                         RuntimeWorldAuthority::PublishMetadata{
-                                             p.boundary, p.version, intent.sequenceId,
-                                             p.epoch, p.mappedGeneration },
-                                         &committed);
-            // ★ work88（監査軽微指摘2）: publish() は seqId==0 / commit Faulted のみ失敗
-            //   （producer 保証 + FIFO で到達不能）。失敗時は world が publish() 内で破棄されるため
-            //   *newWorld を deref しない（dangling deref 防止）。committed==true のみ bridge 実行。
-            AudioEngine::RuntimePublicationBridge bridge{ ctx.engine, ctx.engine.runtimePublicationValidator_ };
-            if (committed)
+            if (!staleIdleBasis)
             {
-                // ★ X4-B: 従来は core publishWorld が内部で実行していた didPublish/willRetire/retire。
-                //   Bridge は残る（十八次別視点8調査）— X4-B 後も didPublish/willRetire/retire を
-                //   PublishExecutor の Execution tail から呼ぶ。
-                bridge.didPublishRuntimeNonRt(*newWorld);
-                bridge.willRetireRuntimeNonRt(oldWorld);
-                bridge.retirePublishedRuntimeWorldNonRt(oldWorld, false);
+                const_cast<RuntimeState*>(owner.get())->sealRecursively();   // PR-5: publish 前 immutable 化
+                oldWorld = authority.publish(std::move(owner),
+                                             RuntimeWorldAuthority::PublishMetadata{
+                                                 p.boundary, p.version, intent.sequenceId,
+                                                 p.epoch, p.mappedGeneration },
+                                             &committed);
+                // ★ work88（監査軽微指摘2）: publish() は seqId==0 / commit Faulted のみ失敗
+                //   （producer 保証 + FIFO で到達不能）。失敗時は world が publish() 内で破棄されるため
+                //   *newWorld を deref しない（dangling deref 防止）。committed==true のみ bridge 実行。
+                AudioEngine::RuntimePublicationBridge bridge{ ctx.engine, ctx.engine.runtimePublicationValidator_ };
+                if (committed)
+                {
+                    // ★ X4-B: 従来は core publishWorld が内部で実行していた didPublish/willRetire/retire。
+                    //   Bridge は残る（十八次別視点8調査）— X4-B 後も didPublish/willRetire/retire を
+                    //   PublishExecutor の Execution tail から呼ぶ。
+                    bridge.didPublishRuntimeNonRt(*newWorld);
+                    bridge.willRetireRuntimeNonRt(oldWorld);
+                    bridge.retirePublishedRuntimeWorldNonRt(oldWorld, false);
+                }
             }
         }
         // ★ D2: commit succeeded ⇒ drop the pending registry entry
@@ -65420,6 +66427,7 @@ inline constexpr std::uint64_t kSeqHalfModulus = std::uint64_t{1} << 63;
 #pragma once
 
 #include "SessionInitRetryPolicy.h"
+#include "AtomicAccess.h"
 
 #include <atomic>
 #include <cstdint>
@@ -65926,18 +66934,18 @@ public:
     // RB-35 測定の開始時にだけ呼ぶ。戻り値は直前の状態。
     static bool begin() noexcept
     {
-        return enabled_.exchange (true, std::memory_order_acq_rel);
+        return convo::exchangeAtomic (enabled_, true, std::memory_order_acq_rel);
     }
 
     // RB-35 測定の終了時に必ず呼ぶ（残留させない）。
     static void end() noexcept
     {
-        enabled_.store (false, std::memory_order_release);
+        convo::publishAtomic (enabled_, false, std::memory_order_release);
     }
 
     [[nodiscard]] static bool isActive() noexcept
     {
-        return enabled_.load (std::memory_order_acquire);
+        return convo::consumeAtomic (enabled_, std::memory_order_acquire);
     }
 
 private:
@@ -66145,6 +67153,24 @@ struct SessionInitRetryEvaluation
         && failedKey.adaptiveCoeffBankIndex == candidate.adaptiveCoeffBankIndex;
 }
 
+// 比較不能な failedKey（全 0）か。UnstableCapture の契約をテストからも確認できる。
+[[nodiscard]] constexpr bool isZeroRetryKey(const RollbackSessionKey& key) noexcept
+{
+    return key.sessionId == 0 && key.sampleRateHz == 0
+        && key.bitDepth == 0 && key.adaptiveCoeffBankIndex == 0;
+}
+
+// ★ PR #310 Task 1A: 不変条件
+//   state.reason == UnstableCapture なら failedKey は全 0。
+//   初期化・失敗記録・reason 遷移のすべての出口でこれを維持する。
+constexpr void enforceUnstableFailedKeyInvariant(SessionInitRetryState& state) noexcept
+{
+    if (state.reason == SessionInitFailureReason::UnstableCapture)
+    {
+        state.failedKey = {};
+    }
+}
+
 // activeSession との同一性比較に使う 3 要素比較。sessionId は見ない。
 [[nodiscard]] constexpr bool sameSessionForCompare(
     const RollbackSessionKey& a, const RollbackSessionKey& b) noexcept
@@ -66202,7 +67228,17 @@ struct SessionInitRetryEvaluation
         return result;
     }
 
-    if (!isSameRetryCandidate(state.failedKey, candidate))
+    // ★ PR #310 Task 1A (2026-12-12): UnstableCapture が継続している間は
+    //   候補値の比較（条件 3）を行わない。Unstable の failedKey は無効値
+    //   （全 0）のまま保持する契約なので、正規化後の candidate と必ず不一致に
+    //   なり、条件 3 が毎回成立して 250 ms の backoff を迂回してしまう。
+    //   安定回復（条件 2）は上で評価済みであり、この抑止は影響しない。
+    const bool unstableStillUnstable =
+        state.reason == SessionInitFailureReason::UnstableCapture
+        && !input.captureIsStable;
+
+    if (!unstableStillUnstable
+        && !isSameRetryCandidate(state.failedKey, candidate))
     {
         result.decision = SessionInitRetryDecision::Attempt;   // 条件 3
         result.matchedCondition = SessionInitRetryCondition::CandidateChanged;
@@ -66242,24 +67278,34 @@ struct SessionInitRetryEvaluation
 //   倍にして 5,000 で頭打ちにする（RB-34 #1〜#8）。
 constexpr void recordSessionInitFailure(
     SessionInitRetryState& state, const SessionInitRetryInput& input,
-    const RollbackSessionKey& normalizedCandidate) noexcept
+    const RollbackSessionKey& normalizedCandidate,
+    SessionInitFailureReason nextReason) noexcept
 {
-    // ★ C09S-7 (2026-12-06) 修正2: バックオフのリセット判定は、呼び出し前の
-    //   state（旧 reason / 旧 failedKey / 旧 failedEngineRateHz）だけで決まる。
-    //   条件 2〜4 のどれかで試行が許可されていたなら初期値へ戻し、
-    //   同一条件の連続失敗（条件 5 のみ）なら倍にする。
-    //   ここで条件 2 も扱うことで、Learner 側の呼び出し順序に依存しない。
+    // 旧 reason は「許可された試行の失敗か」の判定にだけ使う（C-4 の順序）。
+    // 新しい reason は「次の状態で failedKey を有効にしてよいか」を決める。
+    const bool oldUnstable =
+        state.reason == SessionInitFailureReason::UnstableCapture;
+    const bool nextUnstable =
+        nextReason == SessionInitFailureReason::UnstableCapture;
+    const bool unstableContinues = oldUnstable && nextUnstable;
+
+    // 条件 2: 旧 reason が Unstable で、今回の失敗が Unstable ではない。
+    //   failedKey を無効値のまま保持しているため、候補比較では回復を判定できない。
     const bool permittedByUnstableRecovery =
-        state.reason == SessionInitFailureReason::UnstableCapture
-        && input.captureIsStable
+        oldUnstable && !nextUnstable && input.captureIsStable
         && normalizedCandidate.sampleRateHz > 0
         && normalizedCandidate.sampleRateHz != kRateCaptureFailed;
 
+    // 条件 3: Unstable の継続中は failedKey が全 0 であり、候補比較を行わない。
     const bool keyChanged =
-        !state.armed || !isSameRetryCandidate(state.failedKey, normalizedCandidate);
+        !state.armed
+        || (!unstableContinues
+            && !isSameRetryCandidate(state.failedKey, normalizedCandidate));
 
+    // 条件 4: 外部レートの回復。次の失敗が Unstable なら回復として扱わない。
     const bool recoveredEngineRate =
         state.reason == SessionInitFailureReason::NoValidSampleRate
+        && !nextUnstable
         && input.engineRateHz != kRateCaptureFailed
         && input.engineRateHz > 0
         && input.engineRateHz != state.failedEngineRateHz;
@@ -66273,9 +67319,81 @@ constexpr void recordSessionInitFailure(
         state.backoffMs = kSessionInitRetryMaxDelayMs;
 
     state.armed = true;
-    state.failedKey = normalizedCandidate;
+
+    // ★ Task 1A: 最終 reason が Unstable なら failedKey は全 0。
+    //   Unstable 以外では、評価済みの normalizedCandidate をそのまま記録する。
+    if (nextUnstable)
+        state.failedKey = {};
+    else
+        state.failedKey = normalizedCandidate;
+
     state.failedEngineRateHz = input.engineRateHz;
     state.nextAttemptMs = input.nowMs + state.backoffMs;
+}
+
+// 既存の 3 引数呼出し（純粋関数テスト）は「次の reason = 現在の reason」として扱う。
+constexpr void recordSessionInitFailure(
+    SessionInitRetryState& state, const SessionInitRetryInput& input,
+    const RollbackSessionKey& normalizedCandidate) noexcept
+{
+    recordSessionInitFailure(state, input, normalizedCandidate, state.reason);
+}
+
+// ★ PR #310 P1 (2026-12-11): 製品とテストが同じ実装を通るための純粋関数。
+//   これまで NoiseShaperLearner の private static にあった組み立てをここへ移し、
+//   Learner 側は薄いラッパーにする。テストはこの関数を直接呼ぶため、
+//   製品側の規則が変わればテストも同じ関数の変更として検出できる。
+[[nodiscard]] inline SessionInitRetryInput makeSessionInitRetryInput(
+    const RollbackSessionKey& candidate, int engineRateHz,
+    bool capturedIsStable, std::uint64_t nowMs, bool resume) noexcept
+{
+    SessionInitRetryInput input;
+    input.candidate = candidate;
+    input.engineRateHz = engineRateHz;
+    input.captureIsStable = capturedIsStable;
+    input.resume = resume;
+    input.nowMs = nowMs;
+    return input;
+}
+
+[[nodiscard]] inline SessionInitRetryState makeInitialRetryState(
+    const SessionInitRetryInput& input, bool capturedIsStable,
+    SessionInitFailureReason reason) noexcept
+{
+    SessionInitRetryState state;
+    state.armed = true;
+    state.resume = input.resume;
+    state.reason = reason;
+    state.failedEngineRateHz = input.engineRateHz;
+    state.backoffMs = kSessionInitRetryInitialDelayMs;
+    state.nextAttemptMs = input.nowMs + kSessionInitRetryInitialDelayMs;
+
+    // ★ PR #310 Task 1A: 最終 reason が UnstableCapture なら failedKey は全 0。
+    //   capturedIsStable だけで決めず、reason を基準にする。Unstable 以外で
+    //   取得が安定している場合だけ正規化した candidate を記録する。
+    if (reason == SessionInitFailureReason::UnstableCapture)
+        state.failedKey = {};
+    else if (capturedIsStable)
+        state.failedKey = normalizeForComparison(input.candidate, input.engineRateHz);
+    else
+        state.failedKey = {};
+
+    enforceUnstableFailedKeyInvariant(state);
+    return state;
+}
+
+[[nodiscard]] inline SessionInitRetryState advanceRetryAfterFailure(
+    SessionInitRetryState state, const SessionInitRetryInput& input,
+    const RollbackSessionKey& normalizedCandidate,
+    SessionInitFailureReason reason) noexcept
+{
+    // 記録処理は「呼び出し前の state」と「新しい reason」の両方を見る。
+    // 旧 reason は条件 2/4 の回復判定に、新 reason は failedKey の有効性に使う。
+    recordSessionInitFailure(state, input, normalizedCandidate, reason);
+    state.resume = input.resume;
+    state.reason = reason;
+    enforceUnstableFailedKeyInvariant(state);
+    return state;
 }
 
 // 成功時にゲートをクリアする。resume は保持する（RB-34 #12）。
@@ -66285,6 +67403,7 @@ constexpr void clearSessionInitRetry(SessionInitRetryState& state) noexcept
     state.armed = false;
     state.backoffMs = 0;
     state.nextAttemptMs = 0;
+    enforceUnstableFailedKeyInvariant(state);
 }
 
 // HardReset 後の drain wildcard（設計 §4.7.3.2）。
@@ -66358,6 +67477,20 @@ struct DrainSessionDecision
     if (normalizedCandidate.sessionId == 0)
     {
         // 新しい ID を観測していない。ワイルドカードを開始しない。
+        return decision;
+    }
+
+    // ★ PR #310 Task 1B (2026-12-12): wildcard 中に候補の sessionId が
+    //   active と同じ値へ戻った場合は、wildcard を解除して通常の drain に戻す。
+    //   ID が一致しているため active の ID で drain しても同じ DSP のブロックを
+    //   取りこぼさない（3 要素が同一であることは上で確認済み）。
+    //   hardResetGeneration は「同一 activeSession 中の HardReset 回数」の履歴
+    //   なので、解除だけを理由にゼロクリアしない。
+    if (state.wildcard && normalizedCandidate.sessionId == activeKey.sessionId)
+    {
+        decision.nextState = {};
+        decision.nextState.hardResetGeneration = state.hardResetGeneration;
+        decision.drainSessionId = activeKey.sessionId;
         return decision;
     }
 
@@ -78380,6 +79513,7 @@ struct DiagSink;
 #include "core/OwnerLease.h"
 #include "DspNumericPolicy.h"
 #include "DftiHandle.h"
+#include "audioengine/AtomicAccess.h"
 
 class AudioEngine;
 namespace convo::isr { class RuntimeIntentCoordinator; }
@@ -79113,8 +80247,6 @@ private:
     struct StereoConvolver;
 #include "convolver/ConvolverProcessor.LoaderThreadInline.h"
 
-#include "audioengine/AtomicAccess.h"
-
     struct IncrementalRebuildJob
     {
         enum class Stage
@@ -79543,13 +80675,13 @@ private:
         std::atomic<bool>& busy;
         explicit LatencyCacheWriterGuard (std::atomic<bool>& b) noexcept : busy (b)
         {
-            while (busy.exchange (true, std::memory_order_acquire))
+            while (convo::exchangeAtomic (busy, true, std::memory_order_acquire))
             {
             }
         }
         ~LatencyCacheWriterGuard() noexcept
         {
-            busy.store (false, std::memory_order_release);
+            convo::publishAtomic (busy, false, std::memory_order_release);
         }
         LatencyCacheWriterGuard (const LatencyCacheWriterGuard&) = delete;
         LatencyCacheWriterGuard& operator= (const LatencyCacheWriterGuard&) = delete;
@@ -80812,10 +81944,24 @@ private:
 //     - 入口（attempts）
 //     - Deferred を返す直前（deferredAttempts）
 //     - 破棄完了から aligned_free の直前（destroyedAttempts / released）
+//     - aligned_free から戻った直後（freeCompleted / freeCompletedId） … ★ Issue #317
 //   である。どの呼び出しも有効なポインタで行われる（解放後に触らない）。
+//
+//   ★ Issue #317 (2026-12-15): 同期と ID 対応
+//     - target pointer / targetId の対応とカウンタの更新は同一 mutex で直列化する。
+//     - noteReleaseImminent(p) は「一致した対象の ID」を返す。一致しなければ 0 を返し
+//       状態を変更しない。呼び出し側は aligned_free の後に、その ID だけで
+//       noteFreeCompleted(id) を呼ぶ（解放後のポインタは参照しない）。
+//     - noteFreeCompleted(id) は id != 0 かつ id == targetId のときだけ完了を記録する。
+//     - テストは個別フィールドを直接読まず snapshot() を使う（一括読み出し）。
+//     - mutex 取得の例外は noexcept の外へ出さず observationFailures に記録して
+//       観測失敗を明示する（成功扱いにしない）。
+//     - freeCompleted は convo::aligned_free の呼び出しが戻ったことを意味する。
+//       OS による物理ページ返却の完了を意味しない。
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 #include "audioengine/AtomicAccess.h"
 
@@ -80832,6 +81978,10 @@ struct RetryableDestroyLog
     std::atomic<std::uint32_t> deferredAttempts { 0 };  // Deferred で戻った回数
     std::atomic<std::uint32_t> destroyedAttempts { 0 }; // Destroyed で戻った回数
     std::atomic<bool> released { false };               // 解放経路に到達した（解放直前）
+    std::atomic<bool> freeCompleted { false };          // aligned_free から戻った
+    std::atomic<std::uint64_t> freeCompletedId { 0 };   // freeCompleted の対象 ID
+    std::atomic<std::uint64_t> observationFailures { 0 }; // 観測失敗（mutex 例外等）
+    std::mutex mutex;                                   // テスト専用: 上記の対応を直列化
 };
 
 inline RetryableDestroyLog& log() noexcept
@@ -80847,75 +81997,213 @@ inline std::atomic<std::uint64_t>& nextTargetId() noexcept
     return n;
 }
 
-// 観測対象を設定し、計数を 0 に戻す。戻り値はこの対象の識別子。
+inline void noteObservationFailure() noexcept
+{
+    (void) convo::fetchAddAtomic (log().observationFailures, std::uint64_t{1},
+                                  std::memory_order_acq_rel);
+}
+
+// 観測対象を設定し、計数を 0 に戻す。戻り値はこの対象の識別子（失敗時 0）。
 inline std::uint64_t setTarget (const void* p) noexcept
 {
     auto& l = log();
-    const std::uint64_t id =
-        convo::fetchAddAtomic (nextTargetId(), std::uint64_t{1}, std::memory_order_acq_rel) + 1;
-    convo::publishAtomic (l.attempts, std::uint32_t{0}, std::memory_order_relaxed);
-    convo::publishAtomic (l.deferredAttempts, std::uint32_t{0}, std::memory_order_relaxed);
-    convo::publishAtomic (l.destroyedAttempts, std::uint32_t{0}, std::memory_order_relaxed);
-    convo::publishAtomic (l.released, false, std::memory_order_relaxed);
-    convo::publishAtomic (l.targetId, id, std::memory_order_release);
-    convo::publishAtomic (l.target, p, std::memory_order_release);
-    return id;
+    try
+    {
+        const std::uint64_t id =
+            convo::fetchAddAtomic (nextTargetId(), std::uint64_t{1}, std::memory_order_acq_rel) + 1;
+        std::unique_lock<std::mutex> lock (l.mutex);
+        convo::publishAtomic (l.attempts, std::uint32_t{0}, std::memory_order_relaxed);
+        convo::publishAtomic (l.deferredAttempts, std::uint32_t{0}, std::memory_order_relaxed);
+        convo::publishAtomic (l.destroyedAttempts, std::uint32_t{0}, std::memory_order_relaxed);
+        convo::publishAtomic (l.released, false, std::memory_order_relaxed);
+        convo::publishAtomic (l.freeCompleted, false, std::memory_order_relaxed);
+        convo::publishAtomic (l.freeCompletedId, std::uint64_t{0}, std::memory_order_relaxed);
+        convo::publishAtomic (l.targetId, id, std::memory_order_release);
+        convo::publishAtomic (l.target, p, std::memory_order_release);
+        return id;
+    }
+    catch (...)
+    {
+        noteObservationFailure();
+        return 0;
+    }
 }
 
 // 観測対象を解除する。ポインタを保持し続けない（解放・アドレス再利用の前に必ず呼ぶ）。
 inline void clearTarget() noexcept
 {
     auto& l = log();
-    convo::publishAtomic (l.target, static_cast<const void*>(nullptr), std::memory_order_release);
-    convo::publishAtomic (l.targetId, std::uint64_t{0}, std::memory_order_release);
+    try
+    {
+        std::unique_lock<std::mutex> lock (l.mutex);
+        convo::publishAtomic (l.target, static_cast<const void*>(nullptr), std::memory_order_release);
+        convo::publishAtomic (l.targetId, std::uint64_t{0}, std::memory_order_release);
+    }
+    catch (...)
+    {
+        noteObservationFailure();
+    }
 }
 
 inline bool hasTarget() noexcept
 {
-    return convo::consumeAtomic (log().target, std::memory_order_acquire) != nullptr;
+    auto& l = log();
+    try
+    {
+        std::unique_lock<std::mutex> lock (l.mutex);
+        return convo::consumeAtomic (l.target, std::memory_order_acquire) != nullptr;
+    }
+    catch (...)
+    {
+        noteObservationFailure();
+        return false;
+    }
 }
 
 inline std::uint64_t currentTargetId() noexcept
 {
-    return convo::consumeAtomic (log().targetId, std::memory_order_acquire);
-}
-
-inline bool matches (const void* p) noexcept
-{
-    const void* t = convo::consumeAtomic (log().target, std::memory_order_acquire);
-    return t != nullptr && t == p;
+    auto& l = log();
+    try
+    {
+        std::unique_lock<std::mutex> lock (l.mutex);
+        return convo::consumeAtomic (l.targetId, std::memory_order_acquire);
+    }
+    catch (...)
+    {
+        noteObservationFailure();
+        return 0;
+    }
 }
 
 inline void noteEntry (const void* p) noexcept
 {
-    if (matches (p))
-        (void) convo::fetchAddAtomic (log().attempts, std::uint32_t{1}, std::memory_order_acq_rel);
+    auto& l = log();
+    try
+    {
+        std::unique_lock<std::mutex> lock (l.mutex);
+        if (convo::consumeAtomic (l.target, std::memory_order_acquire) == p && p != nullptr)
+            (void) convo::fetchAddAtomic (l.attempts, std::uint32_t{1}, std::memory_order_acq_rel);
+    }
+    catch (...)
+    {
+        noteObservationFailure();
+    }
 }
 
 inline void noteDeferred (const void* p) noexcept
 {
-    if (matches (p))
-        (void) convo::fetchAddAtomic (log().deferredAttempts, std::uint32_t{1},
-                                      std::memory_order_acq_rel);
+    auto& l = log();
+    try
+    {
+        std::unique_lock<std::mutex> lock (l.mutex);
+        if (convo::consumeAtomic (l.target, std::memory_order_acquire) == p && p != nullptr)
+            (void) convo::fetchAddAtomic (l.deferredAttempts, std::uint32_t{1},
+                                          std::memory_order_acq_rel);
+    }
+    catch (...)
+    {
+        noteObservationFailure();
+    }
 }
 
 inline void noteDestroyed (const void* p) noexcept
 {
-    if (matches (p))
-        (void) convo::fetchAddAtomic (log().destroyedAttempts, std::uint32_t{1},
-                                      std::memory_order_acq_rel);
+    auto& l = log();
+    try
+    {
+        std::unique_lock<std::mutex> lock (l.mutex);
+        if (convo::consumeAtomic (l.target, std::memory_order_acquire) == p && p != nullptr)
+            (void) convo::fetchAddAtomic (l.destroyedAttempts, std::uint32_t{1},
+                                          std::memory_order_acq_rel);
+    }
+    catch (...)
+    {
+        noteObservationFailure();
+    }
 }
 
 // 解放経路に到達したことの記録。aligned_free の直前に呼ぶ（ポインタはまだ有効）。
-// 照合したら target を外す。解放後に同じアドレスが別の DSPCore に再利用されても、
-// 古い観測対象として誤計数しない。targetId と各計数は残す（テストは読める）。
-inline void noteReleaseImminent (const void* p) noexcept
+// 一致した場合のみ、その対象の ID を返し target を外す。
+// 不一致（対象外・target 未設定）の場合は 0 を返し、状態を変更しない。
+inline std::uint64_t noteReleaseImminent (const void* p) noexcept
 {
     auto& l = log();
-    if (! matches (p))
+    try
+    {
+        std::unique_lock<std::mutex> lock (l.mutex);
+        if (p == nullptr)
+            return 0;
+        if (convo::consumeAtomic (l.target, std::memory_order_acquire) != p)
+            return 0;
+
+        const std::uint64_t id = convo::consumeAtomic (l.targetId, std::memory_order_acquire);
+        convo::publishAtomic (l.target, static_cast<const void*>(nullptr), std::memory_order_release);
+        convo::publishAtomic (l.released, true, std::memory_order_release);
+        return id;
+    }
+    catch (...)
+    {
+        noteObservationFailure();
+        return 0;
+    }
+}
+
+// aligned_free から戻った後の完了記録。解放後のポインタは参照しない（ID のみ）。
+// id != 0 かつ id == targetId のときだけ記録する。
+inline void noteFreeCompleted (std::uint64_t id) noexcept
+{
+    if (id == 0)
         return;
-    convo::publishAtomic (l.target, static_cast<const void*>(nullptr), std::memory_order_release);
-    convo::publishAtomic (l.released, true, std::memory_order_release);
+    auto& l = log();
+    try
+    {
+        std::unique_lock<std::mutex> lock (l.mutex);
+        if (convo::consumeAtomic (l.targetId, std::memory_order_acquire) != id)
+            return;
+        convo::publishAtomic (l.freeCompletedId, id, std::memory_order_release);
+        convo::publishAtomic (l.freeCompleted, true, std::memory_order_release);
+    }
+    catch (...)
+    {
+        noteObservationFailure();
+    }
+}
+
+// テスト用の一括スナップショット。個別フィールドを直接読まず本関数の結果を使う。
+struct Snapshot
+{
+    std::uint64_t targetId = 0;
+    std::uint32_t attempts = 0;
+    std::uint32_t deferredAttempts = 0;
+    std::uint32_t destroyedAttempts = 0;
+    bool released = false;
+    bool freeCompleted = false;
+    std::uint64_t freeCompletedId = 0;
+    std::uint64_t observationFailures = 0;
+};
+
+inline Snapshot snapshot() noexcept
+{
+    Snapshot s {};
+    auto& l = log();
+    try
+    {
+        std::unique_lock<std::mutex> lock (l.mutex);
+        s.targetId = convo::consumeAtomic (l.targetId, std::memory_order_acquire);
+        s.attempts = convo::consumeAtomic (l.attempts, std::memory_order_acquire);
+        s.deferredAttempts = convo::consumeAtomic (l.deferredAttempts, std::memory_order_acquire);
+        s.destroyedAttempts = convo::consumeAtomic (l.destroyedAttempts, std::memory_order_acquire);
+        s.released = convo::consumeAtomic (l.released, std::memory_order_acquire);
+        s.freeCompleted = convo::consumeAtomic (l.freeCompleted, std::memory_order_acquire);
+        s.freeCompletedId = convo::consumeAtomic (l.freeCompletedId, std::memory_order_acquire);
+        s.observationFailures = convo::consumeAtomic (l.observationFailures, std::memory_order_acquire);
+    }
+    catch (...)
+    {
+        noteObservationFailure();
+        s.observationFailures = convo::consumeAtomic (l.observationFailures, std::memory_order_acquire);
+    }
+    return s;
 }
 
 } // namespace convo::testobs
@@ -81749,7 +83037,7 @@ public:
         //   ネスト時は外側の enter が同じフェンスを実行済みなので不要。
         //   対になる Reclaimer 側フェンスは getMinReaderEpoch() にある。
         if (previousDepth == 0)
-            std::atomic_thread_fence(std::memory_order_seq_cst);
+            std::atomic_thread_fence(std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) H-03: paired enterReader CAS fence; SB/Dekker exclusion
 
         // ★ WORK113: 予約〜enter の admission を epoch / depth の公開後に終了する。
         //   これにより shutdown の waitForReaderAdmissions が戻った時点で、
@@ -81964,7 +83252,7 @@ public:
         //   「Reader が旧ポインタを読む」と「Reclaimer が参加を観測しない」の同時成立を
         //   禁止する。証明は H03-memory-model-analysis.md。
         const uint64_t observedEpoch = currentEpoch();
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) H-03: paired enterReader CAS fence; SB/Dekker exclusion
 
         uint64_t minEpoch = observedEpoch;
 
@@ -83406,6 +84694,8 @@ public:
 //   LatencyUiState を shared_ptr で保持し、owner へは state の mutex 越しにだけ触る。
 //   破棄側は detachOwner() で owner を外し、実行中の callback の終了を待つ。
 
+#include "audioengine/AtomicAccess.h"
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -83425,16 +84715,16 @@ public:
     // 0 = 既に予約済み（その consumer が最新値を拾う）か、通知不要。
     [[nodiscard]] Ticket request (int total) noexcept
     {
-        latest_.store (total, std::memory_order_seq_cst);
+        convo::publishAtomic (latest_, total, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
 
         if (total == lastNotified_.load (std::memory_order_relaxed))
             return kNoTicket;
 
         const Ticket next = nextTicket_.fetch_add (1, std::memory_order_relaxed) + 1;
         Ticket expected = kNoTicket;
-        if (! pending_.compare_exchange_strong (expected, next,
-                                                std::memory_order_seq_cst,
-                                                std::memory_order_seq_cst))
+        if (! convo::compareExchangeAtomic (pending_, expected, next,
+                                            std::memory_order_seq_cst, // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
+                                            std::memory_order_seq_cst)) // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
             return kNoTicket;   // 他者が予約済み
 
         return next;
@@ -83457,20 +84747,20 @@ public:
             return kNoTicket;
 
         Ticket expected = ticket;
-        if (! pending_.compare_exchange_strong (expected, kNoTicket,
-                                                 std::memory_order_seq_cst,
-                                                 std::memory_order_seq_cst))
+        if (! convo::compareExchangeAtomic (pending_, expected, kNoTicket,
+                                            std::memory_order_seq_cst, // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
+                                            std::memory_order_seq_cst)) // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
             return kNoTicket;   // 自分の予約ではない（complete 済み / 他者が解放済み）
 
-        if (latest_.load (std::memory_order_seq_cst)
+        if (convo::consumeAtomic (latest_, std::memory_order_seq_cst) // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
             == lastNotified_.load (std::memory_order_relaxed))
             return kNoTicket;   // 未通知の更新は無い
 
         const Ticket next = nextTicket_.fetch_add (1, std::memory_order_relaxed) + 1;
         expected = kNoTicket;
-        if (! pending_.compare_exchange_strong (expected, next,
-                                                 std::memory_order_seq_cst,
-                                                 std::memory_order_seq_cst))
+        if (! convo::compareExchangeAtomic (pending_, expected, next,
+                                            std::memory_order_seq_cst, // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
+                                            std::memory_order_seq_cst)) // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
             return kNoTicket;   // 他者が先に予約した
 
         return next;
@@ -83481,9 +84771,9 @@ public:
     // latest を通知済みとして畳む。以後の request は改めて予約を試みる。
     void abandonNotifications() noexcept
     {
-        const int latest = latest_.load (std::memory_order_seq_cst);
-        lastNotified_.store (latest, std::memory_order_seq_cst);
-        pending_.store (kNoTicket, std::memory_order_seq_cst);
+        const int latest = convo::consumeAtomic (latest_, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
+        convo::publishAtomic (lastNotified_, latest, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
+        convo::publishAtomic (pending_, kNoTicket, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
     }
 
     // consumer 側（Message thread）。true = UI へ変更通知を送るべき。
@@ -83499,7 +84789,7 @@ public:
                                  Hook afterRelease = nullptr,
                                  void* hookContext = nullptr) noexcept
     {
-        const int latest = latest_.load (std::memory_order_seq_cst);
+        const int latest = convo::consumeAtomic (latest_, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
         bool changed = false;
 
         if (latest != lastNotified_.load (std::memory_order_relaxed))
@@ -83511,7 +84801,7 @@ public:
         if (beforeRelease != nullptr)
             beforeRelease (hookContext);
 
-        pending_.store (kNoTicket, std::memory_order_seq_cst);
+        convo::publishAtomic (pending_, kNoTicket, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
 
         if (afterRelease != nullptr)
             afterRelease (hookContext);
@@ -83519,7 +84809,7 @@ public:
         // ★ lost update の窓を閉じる: producer が pending を観測して値を書いた場合、
         //   その書き込みは上の pending 解放より S 順で前なので、この seq_cst load は
         //   必ずその値を観測する。
-        const int after = latest_.load (std::memory_order_seq_cst);
+        const int after = convo::consumeAtomic (latest_, std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) C-09: single total order S; lost-update prevention
         if (after != latest)
         {
             lastNotified_.store (after, std::memory_order_relaxed);
@@ -85357,7 +86647,7 @@ class RetainedRetireLaneLock
 public:
     void lock() noexcept
     {
-        while (flag_.test_and_set (std::memory_order_acquire))
+        while (flag_.test_and_set (std::memory_order_acquire)) // NOLINT(atomic-dot-call) atomic_flag: Non-RT deferred-delete lane; keep test_and_set(acquire)
         {
         }
     }
@@ -85368,7 +86658,7 @@ public:
     }
 
 private:
-    std::atomic_flag flag_ = ATOMIC_FLAG_INIT;
+    std::atomic_flag flag_ = ATOMIC_FLAG_INIT; // NOLINT(forbidden-symbol) atomic_flag: Non-RT spinlock; std guarantees lock-free
 };
 
 // Node は `Node* laneNext` を持つこと。
@@ -112188,6 +113478,11 @@ NoiseShaperLearner::NoiseShaperLearner(AudioEngine& engineRef,
 
 NoiseShaperLearner::~NoiseShaperLearner()
 {
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    // ★ PR #310 P1 (2026-12-11): テスト専用。破棄の時点を観測する。
+    convo::c09s7test::onLearnerDestructed();
+#endif
+
     // ★ C-09 (2026-12-04): 保存 thread pool ジョブ / Message Thread 通知が
     //   owner を触り終えるまで待つ。以後の callback は withOwner() が no-op になる。
     if (ownerLease_ != nullptr)
@@ -112230,6 +113525,14 @@ void NoiseShaperLearner::startLearning(bool resume)
     // 全フラグを明示リセット
     convo::publishAtomic(stopRequested, false, std::memory_order_release);
     convo::publishAtomic(errorMessage, nullptr, std::memory_order_release);
+    // ★ C09S-7 段階5 是正 (2026-12-11): 前回 Worker の停止時刻を引き継がない
+    //   （E9 の stop_req_ms）。初期化は「前回 Worker の join 完了後・新しい Worker の
+    //   起動前」であるここで 1 回だけ行う。Worker 起動処理の中で 0 に戻すと、
+    //   起動直後の停止要求が記録した時刻を上書きして消失させる（Owner 指摘）。
+    //   stopLearning() は shutdownWorkerThread() で join まで完結するため、この地点に
+    //   走行中の Worker は存在せず、初期化と停止要求は競合しない。
+    convo::publishAtomic(stopRequestedAtMs_, static_cast<std::uint64_t>(0),
+                         std::memory_order_release);
 
     WorkerState expectedState = WorkerState::Idle;
     // Transition:
@@ -112950,9 +114253,9 @@ void NoiseShaperLearner::workerThreadMain(std::stop_token stopToken)
         convo::publishAtomic(diagnosticLogEnabled_,
                              engine.isC09S7DiagnosticLogEnabled(),
                              std::memory_order_release);
-        // 前回 Worker の停止時刻を引き継がない（E9 の stop_req_ms）。
-        convo::publishAtomic(stopRequestedAtMs_, static_cast<std::uint64_t>(0),
-                             std::memory_order_release);
+        // ★ C09S-7 段階5 是正 (2026-12-11): 停止要求時刻はここで初期化しない。
+        //   起動処理中の初期化は、直後に届いた停止要求の時刻を 0 で上書きし得る。
+        //   初期化の所有は startLearning()（新しい Worker の起動前）へ移した。
         // ★ C09S-7 段階5 r3 (Owner 決定 §3.3): 評価回数は「周回単位」で測る。
         //   0 に戻すのは各周回の開始であり、Worker 開始時ではない。
         //   初期化は 0 のままでよい（最初の周回開始で改めて 0 になる）。
@@ -113844,13 +115147,10 @@ convo::SessionInitRetryInput NoiseShaperLearner::makeSessionInitRetryInput(
     const AudioEngine& engineRef, const SignatureCaptureResult& captured,
     std::uint64_t nowMs, bool resume) const noexcept
 {
-    convo::SessionInitRetryInput input;
-    input.candidate = toKey(captured.signature);   // 実測のまま（正規化しない）
-    input.engineRateHz = engineRateHz(engineRef);
-    input.captureIsStable = captured.status == SignatureCaptureStatus::Captured;
-    input.resume = resume;
-    input.nowMs = nowMs;
-    return input;
+    // ★ PR #310 P1 (2026-12-11): 組み立ては純粋ヘッダの 1 か所だけ。
+    return convo::makeSessionInitRetryInput(
+        toKey(captured.signature), engineRateHz(engineRef),
+        captured.status == SignatureCaptureStatus::Captured, nowMs, resume);
 }
 
 // ★ C09S-7 段階5 (2026-12-06): E9（停止応答）。
@@ -114235,15 +115535,9 @@ convo::SessionInitRetryState NoiseShaperLearner::advanceRetryAfterFailure(
     const convo::RollbackSessionKey& normalizedCandidate,
     convo::SessionInitFailureReason reason) noexcept
 {
-    // ★ C09S-7 (2026-12-06) 修正2: recordSessionInitFailure() は
-    //   「呼び出し前の state」だけで条件 2〜4 の回復を判定する。
-    //   したがって新しい reason と resume は、記録処理の後で設定する。
-    //   先に上書きすると NoValidSampleRate からの回復（条件 4）や
-    //   UnstableCapture からの回復（条件 2）の判定が失われる。
-    convo::recordSessionInitFailure(state, input, normalizedCandidate);
-    state.resume = input.resume;
-    state.reason = reason;
-    return state;
+    // ★ PR #310 P1 (2026-12-11): 実装は純粋ヘッダの 1 か所だけ。
+    //   テストも同じ関数を呼ぶ（製品規則の変更を検出できる）。
+    return convo::advanceRetryAfterFailure(state, input, normalizedCandidate, reason);
 }
 
 convo::SessionInitRetryState NoiseShaperLearner::makeInitialRetryState(
@@ -114251,27 +115545,9 @@ convo::SessionInitRetryState NoiseShaperLearner::makeInitialRetryState(
     const SignatureCaptureResult& captured,
     convo::SessionInitFailureReason reason) noexcept
 {
-    convo::SessionInitRetryState state;
-    state.armed = true;
-    state.resume = input.resume;
-    state.reason = reason;
-    state.failedEngineRateHz = input.engineRateHz;
-    state.backoffMs = convo::kSessionInitRetryInitialDelayMs;
-    state.nextAttemptMs = input.nowMs + convo::kSessionInitRetryInitialDelayMs;
-
-    // ★ C09S-7 (2026-12-06) 修正1: failedKey は「比較に使える実測キー」だけを
-    //   記録する。Unstable の取得結果には有効な candidate が無いため、
-    //   正規化してはならない（全 0 の署名を bank 代表値で補うと、実在しない
-    //   セッションを failedKey として捏造し、条件 3 の比較を狂わせる）。
-    //   Unstable では failedKey を全 0（無効値）のまま残す。条件 2 は
-    //   failedKey ではなく reason と取得の安定性で判定するため、この値で
-    //   回復判定は失われない。
-    if (captured.status == SignatureCaptureStatus::Captured)
-        state.failedKey = convo::normalizeForComparison(input.candidate, input.engineRateHz);
-    else
-        state.failedKey = {};
-
-    return state;
+    // ★ PR #310 P1 (2026-12-11): 実装は純粋ヘッダの 1 か所だけ。
+    return convo::makeInitialRetryState(
+        input, captured.status == SignatureCaptureStatus::Captured, reason);
 }
 
 void NoiseShaperLearner::resetLearningSession(const SignatureCaptureResult& captured,
@@ -115150,6 +116426,12 @@ namespace convo::c09s7test
     //   （ロック保持中に待つと publisher が止まり、テスト側の stopLearning() が
     //   join で固まる）。
     void onPublishBeforeFinalTokenCheck() noexcept;
+
+    // ★ PR #310 P1 (2026-12-11): learner の破棄を観測する seam（テスト専用）。
+    //   setNoiseShaperType の差し替えが in-flight publish の完了を待ってから
+    //   旧 learner を破棄することを、破棄回数で決定論的に検証する。
+    //   製品ビルドでは宣言・呼び出しとも存在しない。
+    void onLearnerDestructed() noexcept;
 
     // ★ C09S-7 段階6: 学習ワーカーの 1 周の観測（設計 §9.10.1 の延長）。
     //   path は C09S7CyclePath の値、evaluations はその周の評価回数、
@@ -118336,7 +119618,7 @@ public:
             //   store buffer に参加表明が残ったまま旧 state を load すると、reclaimer が
             //   kIdleEpoch を観測して解放できる（Dekker）。Writer 側 fence は不要
             //   （retire entry の release 公開は exchange の後）。
-            std::atomic_thread_fence(std::memory_order_seq_cst);
+            std::atomic_thread_fence(std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) H-03: paired enterReader fence; SB/Dekker exclusion
         }
     }
 
@@ -118563,7 +119845,7 @@ public:
         //   間に seq_cst フェンスを置くと、[atomics.order]/4.4 の single total order S に
         //   より enterReader() のフェンスと対になって SB（store buffering）を禁止する。
         const uint64_t observedGlobalEpoch = convo::consumeAtomic(globalEpoch, std::memory_order_acquire); // acquire: swap の fetchAdd acq_rel と HB
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst); // NOLINT(forbidden-seq-cst) H-03: paired getMinReaderEpoch fence; SB/Dekker exclusion
 
         // ★ H-03: minEpoch は必ず observedGlobalEpoch 以下に保つ。
         //   reclaim が成立する（entryEpoch < minEpoch）なら観測値は entryEpoch より
@@ -121371,12 +122653,20 @@ int main()
 #include <JuceHeader.h>
 
 #include "audioengine/ISRDSPHandle.h"
+#include "audioengine/ISRDSPQuarantine.h"
+#include "audioengine/ISRDSPQuarantineTransaction.h"
+#include "audioengine/ISRRuntimePublicationCoordinator.h"
+#include "audioengine/ISRRetire.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <thread>
 
 using convo::isr::DSPHandleRuntime;
+using convo::isr::DSPQuarantineOutcome;
+using convo::isr::DSPState;
 
 namespace {
 
@@ -121395,10 +122685,672 @@ void expectTrue(bool condition, const char* what)
     }
 }
 
+bool waitForFlag(const std::atomic<bool>& flag, int timeoutMs)
+{
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(timeoutMs);
+    while (!flag.load(std::memory_order_acquire))
+    {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+// ★ Issue #321: rollback 最終遷移の決定論的観測点。
+//   hook は transaction mutex + freeListMutex_ 保持中に呼ばれるため、
+//   hook 内では atomic フラグ操作と待機だけを行う（runtime API を呼ばない）。
+struct RollbackFinalGate
+{
+    std::atomic<bool> entered{false};
+    std::atomic<bool> proceed{false};
+    std::atomic<int> calls{0};
+    std::atomic<std::uint32_t> slot{0};
+    std::atomic<std::uint64_t> generation{0};
+};
+
+void rollbackFinalMutationObserver(std::uint32_t slot, std::uint64_t generation,
+                                   void* raw)
+{
+    auto* gate = static_cast<RollbackFinalGate*>(raw);
+    if (gate == nullptr)
+        return;
+    gate->calls.fetch_add(1, std::memory_order_acq_rel);
+    gate->slot.store(slot, std::memory_order_release);
+    gate->generation.store(generation, std::memory_order_release);
+    gate->entered.store(true, std::memory_order_release);
+    while (!gate->proceed.load(std::memory_order_acquire))
+        std::this_thread::yield();
+}
+
+// ★ Issue #321: rollback 最終遷移の transaction 参加と 3 系統 quarantine の
+//   直列化を A〜D の順序で決定論的に検証する（sleep による時間調整はしない）。
+void runIssue321RollbackQuarantineTransactionChecks()
+{
+    using convo::isr::DSPQuarantineManager;
+    using convo::isr::LifetimeState;
+    using convo::isr::QuarantineReason;
+    using convo::isr::QuarantineService;
+    using convo::isr::RetireLane;
+
+    // --- A: rollback 最終遷移 vs 3 系統 quarantine（rollback が先に確定） ---------
+    {
+        DSPHandleRuntime rt;
+        DSPQuarantineManager mgr;
+        LifetimeState lane;
+        QuarantineService service;
+        alignas(64) static int payloadA {};
+        const auto h = rt.create(&payloadA);
+        expectTrue(!h.isNull(), "I321-RB-A: create handle");
+        const auto freeBeforeRollback = rt.freeSlotCountForTest();
+
+        RollbackFinalGate gate;
+        rt.setRollbackFinalMutationObserverForTest(&rollbackFinalMutationObserver, &gate);
+
+        std::atomic<bool> rollbackOk{false};
+        std::thread rollbackThread([&rt, h, &rollbackOk]
+        {
+            const bool ok = rt.rollbackRegistration(h);
+            rollbackOk.store(ok, std::memory_order_release);
+        });
+
+        const bool entered = waitForFlag(gate.entered, 5000);
+        bool txHeldByRollback = false;
+        if (entered)
+        {
+            std::unique_lock<std::recursive_mutex> probe(
+                convo::isr::dspQuarantineTransactionMutex(), std::try_to_lock);
+            txHeldByRollback = !probe.owns_lock();
+        }
+        expectTrue(entered
+                       && gate.slot.load(std::memory_order_acquire) == h.slot
+                       && gate.generation.load(std::memory_order_acquire) == h.generation,
+                   "I321-RB-A: rollback reached final mutation observer");
+        expectTrue(txHeldByRollback,
+                   "I321-RB-A: rollback final mutation holds transaction mutex");
+
+        std::thread quarantineThread;
+        std::atomic<bool> quarantineDone{false};
+        std::atomic<bool> quarantineApplied{false};
+        bool quarantineCompletedWhileHeld = false;
+        if (entered)
+        {
+            quarantineThread = std::thread([&]
+            {
+                const auto r = service.executeQuarantine(
+                    rt, mgr,
+                    { h, QuarantineReason::PublishViolation, 30 },
+                    &lane);
+                quarantineApplied.store(r.stateChanged || r.auditLogged,
+                                        std::memory_order_release);
+                quarantineDone.store(true, std::memory_order_release);
+            });
+            quarantineCompletedWhileHeld = waitForFlag(quarantineDone, 100);
+        }
+        expectTrue(entered && !quarantineCompletedWhileHeld,
+                   "I321-RB-A: quarantine blocks while rollback final mutation is paused");
+
+        gate.proceed.store(true, std::memory_order_release);
+        rollbackThread.join();
+        if (quarantineThread.joinable())
+            quarantineThread.join();
+        rt.setRollbackFinalMutationObserverForTest(nullptr, nullptr);
+
+        expectTrue(rollbackOk.load(std::memory_order_acquire)
+                       && !quarantineApplied.load(std::memory_order_acquire),
+                   "I321-RB-A: rollback wins and concurrent quarantine is rejected");
+        const auto entry = mgr.getEntry(h.slot);
+        expectTrue(rt.slotStateOf(h) == DSPState::Reclaimed
+                       && !mgr.isActive(h.slot)
+                       && !entry.has_value()
+                       && lane.laneOf(h.slot) != RetireLane::Quarantine
+                       && lane.getQuarantineResidentCount() == 0
+                       && rt.freeSlotMultiplicityForTest(h.slot) == 1
+                       && rt.freeSlotCountForTest() == freeBeforeRollback + 1,
+                   "I321-RB-A: rollback leaves truth/runtime/lane consistent");
+    }
+
+    // --- B: quarantine が先に確定 → rollback / deferred retry は上書きしない ------
+    {
+        DSPHandleRuntime rt;
+        DSPQuarantineManager mgr;
+        LifetimeState lane;
+        QuarantineService service;
+
+        alignas(64) static int payloadB1 {};
+        const auto h1 = rt.create(&payloadB1);
+        const auto q1 = service.executeQuarantine(
+            rt, mgr, { h1, QuarantineReason::PublishViolation, 31 }, &lane);
+        expectTrue(q1.stateChanged && q1.auditLogged
+                       && rt.slotStateOf(h1) == DSPState::Quarantined
+                       && mgr.isActive(h1.slot)
+                       && lane.laneOf(h1.slot) == RetireLane::Quarantine,
+                   "I321-RB-B: quarantine commits all three systems");
+        const auto laneCountB1 = lane.getQuarantineResidentCount();
+        const auto freeCountB1 = rt.freeSlotCountForTest();
+        const auto entryB1 = mgr.getEntry(h1.slot);
+        expectTrue(!rt.rollbackRegistration(h1),
+                   "I321-RB-B: rollback after quarantine rejected");
+        expectTrue(rt.retryDeferredRollbackDestroy() == 0,
+                   "I321-RB-B: deferred rollback retry after quarantine is no-op");
+        const auto entryB1After = mgr.getEntry(h1.slot);
+        expectTrue(rt.slotStateOf(h1) == DSPState::Quarantined
+                       && mgr.isActive(h1.slot)
+                       && entryB1.has_value() && entryB1After.has_value()
+                       && entryB1After->generation == h1.generation
+                       && lane.laneOf(h1.slot) == RetireLane::Quarantine
+                       && lane.getQuarantineResidentCount() == laneCountB1
+                       && rt.freeSlotCountForTest() == freeCountB1
+                       && rt.freeSlotMultiplicityForTest(h1.slot) == 0,
+                   "I321-RB-B: rejected rollback leaves all three systems unchanged");
+        {
+            std::lock_guard<std::recursive_mutex> transaction(
+                convo::isr::dspQuarantineTransactionMutex());
+            const bool destroyed = rt.destroyQuarantineSlot(h1.slot, h1.generation);
+            const bool reclaimed = mgr.reclaimSlot(h1.slot, h1.generation);
+            if (destroyed)
+                lane.reclaim(h1.slot);
+            expectTrue(destroyed && reclaimed
+                           && rt.slotStateOf(h1) == DSPState::Reclaimed
+                           && !mgr.isActive(h1.slot)
+                           && lane.laneOf(h1.slot) != RetireLane::Quarantine
+                           && rt.freeSlotMultiplicityForTest(h1.slot) == 1,
+                       "I321-RB-B: 3-system cleanup releases runtime/truth/lane");
+        }
+
+        // B2: deferred marker が残った状態で quarantine が確定し、retry が負ける。
+        alignas(64) static int payloadB2 {};
+        const auto h2 = rt.create(&payloadB2);
+        auto pin = rt.tryPin(h2);
+        expectTrue(static_cast<bool>(pin), "I321-RB-B2: pin acquired");
+        expectTrue(!rt.rollbackRegistration(h2),
+                   "I321-RB-B2: pinned rollback deferred");
+        expectTrue(rt.deferredRollbackGenerationOf(h2.slot) == h2.generation,
+                   "I321-RB-B2: deferred marker records generation");
+        pin = decltype(pin) {};
+        const auto q2 = service.executeQuarantine(
+            rt, mgr, { h2, QuarantineReason::PublishViolation, 32 }, &lane);
+        expectTrue(q2.stateChanged && q2.auditLogged
+                       && rt.slotStateOf(h2) == DSPState::Quarantined
+                       && mgr.isActive(h2.slot)
+                       && lane.laneOf(h2.slot) == RetireLane::Quarantine,
+                   "I321-RB-B2: quarantine commits while rollback marker pending");
+        const auto retried = rt.retryDeferredRollbackDestroy();
+        const auto entryB2 = mgr.getEntry(h2.slot);
+        expectTrue(retried == 0
+                       && rt.deferredRollbackGenerationOf(h2.slot) == 0
+                       && rt.deferredRollbackCount() == 0
+                       && rt.slotStateOf(h2) == DSPState::Quarantined
+                       && mgr.isActive(h2.slot)
+                       && entryB2.has_value() && entryB2->generation == h2.generation
+                       && lane.laneOf(h2.slot) == RetireLane::Quarantine
+                       && rt.freeSlotMultiplicityForTest(h2.slot) == 0,
+                   "I321-RB-B2: deferred retry clears marker without overriding quarantine");
+        {
+            std::lock_guard<std::recursive_mutex> transaction(
+                convo::isr::dspQuarantineTransactionMutex());
+            const bool destroyed = rt.destroyQuarantineSlot(h2.slot, h2.generation);
+            const bool reclaimed = mgr.reclaimSlot(h2.slot, h2.generation);
+            if (destroyed)
+                lane.reclaim(h2.slot);
+            expectTrue(destroyed && reclaimed
+                           && rt.slotStateOf(h2) == DSPState::Reclaimed
+                           && !mgr.isActive(h2.slot)
+                           && lane.laneOf(h2.slot) != RetireLane::Quarantine
+                           && rt.freeSlotMultiplicityForTest(h2.slot) == 1,
+                       "I321-RB-B2: cleanup after deferred quarantine releases all three systems");
+        }
+    }
+
+    // --- C: deferred rollback retry の最終遷移 vs 3 系統 quarantine ---------------
+    {
+        DSPHandleRuntime rt;
+        DSPQuarantineManager mgr;
+        LifetimeState lane;
+        QuarantineService service;
+        alignas(64) static int payloadC {};
+        const auto h = rt.create(&payloadC);
+        auto pin = rt.tryPin(h);
+        expectTrue(static_cast<bool>(pin), "I321-RB-C: pin acquired");
+        expectTrue(!rt.rollbackRegistration(h),
+                   "I321-RB-C: rollback deferred while pinned");
+        expectTrue(rt.deferredRollbackGenerationOf(h.slot) == h.generation,
+                   "I321-RB-C: deferred marker recorded");
+        pin = decltype(pin) {};
+        const auto freeBeforeRetry = rt.freeSlotCountForTest();
+
+        RollbackFinalGate gate;
+        rt.setRollbackFinalMutationObserverForTest(&rollbackFinalMutationObserver, &gate);
+        std::atomic<std::size_t> retriedResult{0};
+        std::thread retryThread([&rt, &retriedResult]
+        {
+            retriedResult.store(rt.retryDeferredRollbackDestroy(),
+                                std::memory_order_release);
+        });
+        const bool entered = waitForFlag(gate.entered, 5000);
+        bool txHeldByRetry = false;
+        if (entered)
+        {
+            std::unique_lock<std::recursive_mutex> probe(
+                convo::isr::dspQuarantineTransactionMutex(), std::try_to_lock);
+            txHeldByRetry = !probe.owns_lock();
+        }
+        expectTrue(entered
+                       && gate.slot.load(std::memory_order_acquire) == h.slot
+                       && gate.generation.load(std::memory_order_acquire) == h.generation,
+                   "I321-RB-C: deferred retry reached final mutation observer");
+        expectTrue(txHeldByRetry,
+                   "I321-RB-C: deferred retry final mutation holds transaction mutex");
+
+        std::thread quarantineThread;
+        std::atomic<bool> quarantineDone{false};
+        std::atomic<bool> quarantineApplied{false};
+        bool quarantineCompletedWhileHeld = false;
+        if (entered)
+        {
+            quarantineThread = std::thread([&]
+            {
+                const auto r = service.executeQuarantine(
+                    rt, mgr,
+                    { h, QuarantineReason::RetireDeferralTimeout, 33 },
+                    &lane);
+                quarantineApplied.store(r.stateChanged || r.auditLogged,
+                                        std::memory_order_release);
+                quarantineDone.store(true, std::memory_order_release);
+            });
+            quarantineCompletedWhileHeld = waitForFlag(quarantineDone, 100);
+        }
+        expectTrue(entered && !quarantineCompletedWhileHeld,
+                   "I321-RB-C: quarantine blocks while deferred retry final mutation is paused");
+
+        gate.proceed.store(true, std::memory_order_release);
+        retryThread.join();
+        if (quarantineThread.joinable())
+            quarantineThread.join();
+        rt.setRollbackFinalMutationObserverForTest(nullptr, nullptr);
+
+        expectTrue(retriedResult.load(std::memory_order_acquire) == 1
+                       && !quarantineApplied.load(std::memory_order_acquire)
+                       && rt.deferredRollbackCount() == 0
+                       && rt.slotStateOf(h) == DSPState::Reclaimed
+                       && !mgr.isActive(h.slot)
+                       && lane.laneOf(h.slot) != RetireLane::Quarantine
+                       && lane.getQuarantineResidentCount() == 0
+                       && rt.freeSlotMultiplicityForTest(h.slot) == 1
+                       && rt.freeSlotCountForTest() == freeBeforeRetry + 1,
+                   "I321-RB-C: deferred retry wins with consistent truth/runtime/lane");
+    }
+
+    // --- D: rollback 最終遷移 vs invalidateForDestroyBySlot（二重 push 防止） ----
+    {
+        DSPHandleRuntime rt;
+        alignas(64) static int payloadD {};
+        const auto h = rt.create(&payloadD);
+        const auto freeAfterCreate = rt.freeSlotCountForTest();
+
+        RollbackFinalGate gate;
+        rt.setRollbackFinalMutationObserverForTest(&rollbackFinalMutationObserver, &gate);
+        std::atomic<bool> rollbackOk{false};
+        std::thread rollbackThread([&rt, h, &rollbackOk]
+        {
+            rollbackOk.store(rt.rollbackRegistration(h), std::memory_order_release);
+        });
+        const bool entered = waitForFlag(gate.entered, 5000);
+        bool txHeldByRollback = false;
+        if (entered)
+        {
+            std::unique_lock<std::recursive_mutex> probe(
+                convo::isr::dspQuarantineTransactionMutex(), std::try_to_lock);
+            txHeldByRollback = !probe.owns_lock();
+        }
+        expectTrue(entered && txHeldByRollback,
+                   "I321-RB-D: rollback final mutation holds transaction mutex");
+
+        std::thread invalidateThread;
+        std::atomic<bool> invalidateDone{false};
+        std::atomic<bool> invalidateResult{false};
+        bool invalidateCompletedWhileHeld = false;
+        if (entered)
+        {
+            invalidateThread = std::thread([&rt, h, &invalidateDone, &invalidateResult]
+            {
+                invalidateResult.store(
+                    rt.invalidateForDestroyBySlot(h.slot, h.generation, 200),
+                    std::memory_order_release);
+                invalidateDone.store(true, std::memory_order_release);
+            });
+            invalidateCompletedWhileHeld = waitForFlag(invalidateDone, 100);
+        }
+        expectTrue(entered && !invalidateCompletedWhileHeld,
+                   "I321-RB-D: invalidate cannot interleave rollback final mutation");
+
+        gate.proceed.store(true, std::memory_order_release);
+        rollbackThread.join();
+        if (invalidateThread.joinable())
+            invalidateThread.join();
+        rt.setRollbackFinalMutationObserverForTest(nullptr, nullptr);
+
+        expectTrue(rollbackOk.load(std::memory_order_acquire)
+                       && invalidateResult.load(std::memory_order_acquire),
+                   "I321-RB-D: rollback wins and invalidate observes Reclaimed");
+        expectTrue(rt.slotStateOf(h) == DSPState::Reclaimed
+                       && rt.freeSlotMultiplicityForTest(h.slot) == 1
+                       && rt.freeSlotCountForTest() == freeAfterCreate + 1,
+                   "I321-RB-D: exactly one free-list push (no double free)");
+
+        // 逆順: invalidate が先に確定した場合、rollback は何も push しない。
+        alignas(64) static int payloadD2 {};
+        const auto h2 = rt.create(&payloadD2);
+        const auto freeBeforeD2 = rt.freeSlotCountForTest();
+        expectTrue(rt.invalidateForDestroyBySlot(h2.slot, h2.generation, 200),
+                   "I321-RB-D2: invalidate first succeeds");
+        expectTrue(!rt.rollbackRegistration(h2),
+                   "I321-RB-D2: rollback after invalidate rejected");
+        expectTrue(rt.slotStateOf(h2) == DSPState::Reclaimed
+                       && rt.freeSlotMultiplicityForTest(h2.slot) == 1
+                       && rt.freeSlotCountForTest() == freeBeforeD2 + 1,
+                   "I321-RB-D2: invalidate-first leaves exactly one free-list entry");
+    }
+}
+
+// ★ Issue #321: generation/state 検証と 3 系統 (truth/runtime/lane) の不変更契約。
+void runIssue321QuarantineOwnershipChecks()
+{
+    // --- runtime: 未割当/free slot、generation 不一致、終端状態、再入 -----------
+    {
+        DSPHandleRuntime rt;
+        const std::uint32_t freeSlot = 2;
+        const auto freeBefore = rt.freeSlotCountForTest();
+        const bool wasFree = rt.hasFreeSlotForTest(freeSlot)
+            && rt.freeSlotMultiplicityForTest(freeSlot) == 1;
+
+        expectTrue(rt.tryQuarantine({ freeSlot, 0 }) == DSPQuarantineOutcome::Rejected,
+                   "I321: free slot generation 0 quarantine rejected");
+        expectTrue(rt.tryQuarantine({ freeSlot, 2 }) == DSPQuarantineOutcome::Rejected,
+                   "I321: unallocated slot nonzero generation quarantine rejected");
+        expectTrue(!rt.quarantineSlot(freeSlot, 0),
+                   "I321: quarantineSlot(free,0) rejected");
+        expectTrue(!rt.quarantineSlot(freeSlot, 2),
+                   "I321: quarantineSlot(free,2) rejected");
+        expectTrue(wasFree && rt.hasFreeSlotForTest(freeSlot)
+                       && rt.freeSlotMultiplicityForTest(freeSlot) == 1
+                       && rt.freeSlotCountForTest() == freeBefore,
+                   "I321: rejected free-slot quarantine leaves free list unchanged");
+
+        alignas(64) static int payload321A {};
+        const auto h = rt.create(&payload321A);
+        expectTrue(!h.isNull(), "I321: create handle for mismatch test");
+        const auto freeAfterCreate = rt.freeSlotCountForTest();
+        expectTrue(rt.tryQuarantine({ h.slot, h.generation + 7 })
+                       == DSPQuarantineOutcome::Rejected,
+                   "I321: generation mismatch quarantine rejected");
+        expectTrue(rt.slotStateOf(h) == DSPState::Constructing
+                       && rt.freeSlotCountForTest() == freeAfterCreate,
+                   "I321: generation mismatch leaves runtime state/free list unchanged");
+
+        // Active / Retired は正当な generation なら許可。
+        alignas(64) static int payload321Active {};
+        const auto activeHandle = rt.create(&payload321Active);
+        rt.activate(activeHandle);
+        expectTrue(rt.slotStateOf(activeHandle) == DSPState::Active,
+                   "I321: handle reaches Active");
+        expectTrue(rt.tryQuarantine(activeHandle) == DSPQuarantineOutcome::Applied,
+                   "I321: Active handle quarantine applied");
+        expectTrue(rt.slotStateOf(activeHandle) == DSPState::Quarantined,
+                   "I321: Active handle becomes Quarantined");
+
+        // 以下は active pointer に紐づかない別ハンドルで再入/破棄を検証する。
+        expectTrue(rt.tryQuarantine(h) == DSPQuarantineOutcome::Applied,
+                   "I321: Constructing handle quarantine applied");
+        expectTrue(rt.slotStateOf(h) == DSPState::Quarantined,
+                   "I321: Constructing handle becomes Quarantined");
+
+        // Quarantined 再入は冪等 no-op（状態・free list 不変）。
+        const auto freeAtQuarantine = rt.freeSlotCountForTest();
+        expectTrue(rt.tryQuarantine(h) == DSPQuarantineOutcome::AlreadyQuarantined,
+                   "I321: Quarantined reentry is idempotent no-op");
+        expectTrue(!rt.quarantineSlot(h.slot, h.generation),
+                   "I321: quarantineSlot on Quarantined returns false (no transition)");
+        expectTrue(rt.slotStateOf(h) == DSPState::Quarantined
+                       && rt.freeSlotCountForTest() == freeAtQuarantine,
+                   "I321: Quarantined reentry changes nothing");
+
+        // destroy は generation 0 / 不一致を拒否し、state/free list を変えない。
+        expectTrue(!rt.destroyQuarantineSlot(h.slot, 0),
+                   "I321: destroyQuarantineSlot generation 0 rejected");
+        expectTrue(!rt.destroyQuarantineSlot(h.slot, h.generation + 5),
+                   "I321: destroyQuarantineSlot generation mismatch rejected");
+        expectTrue(rt.slotStateOf(h) == DSPState::Quarantined
+                       && rt.freeSlotCountForTest() == freeAtQuarantine
+                       && !rt.hasFreeSlotForTest(h.slot),
+                   "I321: rejected destroy leaves runtime state/free list unchanged");
+        expectTrue(rt.destroyQuarantineSlot(h.slot, h.generation),
+                   "I321: destroyQuarantineSlot with real generation succeeds");
+        expectTrue(rt.slotStateOf(h) == DSPState::Reclaimed
+                       && rt.freeSlotMultiplicityForTest(h.slot) == 1,
+                   "I321: destroy returns slot exactly once to free list");
+        expectTrue(rt.tryQuarantine(h) == DSPQuarantineOutcome::Rejected,
+                   "I321: Reclaimed slot quarantine rejected");
+
+        alignas(64) static int payload321B {};
+        const auto retired = rt.create(&payload321B);
+        rt.retire(retired);
+        expectTrue(rt.slotStateOf(retired) == DSPState::Retired,
+                   "I321: handle reaches Retired");
+        expectTrue(rt.tryQuarantine(retired) == DSPQuarantineOutcome::Applied,
+                   "I321: Retired handle quarantine applied");
+
+        // deferred marker は実 generation を保持し、retry が同じ世代だけを終端する。
+        alignas(64) static int payload321C {};
+        const auto pinnedHandle = rt.create(&payload321C);
+        expectTrue(rt.tryQuarantine(pinnedHandle) == DSPQuarantineOutcome::Applied,
+                   "I321: pinned handle quarantine applied");
+        {
+            auto pin = rt.tryPin(pinnedHandle);
+            expectTrue(static_cast<bool>(pin), "I321: pin acquired");
+            expectTrue(!rt.destroyQuarantineSlot(pinnedHandle.slot, pinnedHandle.generation),
+                       "I321: pinned destroy deferred");
+            expectTrue(rt.deferredQuarantineGenerationOf(pinnedHandle.slot)
+                           == pinnedHandle.generation,
+                       "I321: deferred marker stores real generation");
+        }
+        expectTrue(rt.retryDeferredQuarantineDestroy() == 1
+                       && !rt.isQuarantineDeferred(pinnedHandle.slot)
+                       && rt.deferredQuarantineGenerationOf(pinnedHandle.slot) == 0
+                       && rt.freeSlotMultiplicityForTest(pinnedHandle.slot) == 1,
+                   "I321: deferred retry destroys same generation exactly once");
+    }
+
+    // --- 3 系統 (truth store / DSPHandleRuntime / lane projection) --------------
+    {
+        DSPHandleRuntime rt;
+        convo::isr::DSPQuarantineManager mgr;
+        convo::isr::LifetimeState lane;
+        convo::isr::QuarantineService service;
+
+        const std::uint32_t freeSlot = 2;
+        const auto freeBefore = rt.freeSlotCountForTest();
+        const auto laneBefore = lane.laneOf(freeSlot);
+        const auto rejectedFree = service.executeQuarantine(
+            rt, mgr,
+            { { freeSlot, 2 }, convo::isr::QuarantineReason::RetireDeferralTimeout, 0 },
+            &lane);
+        expectTrue(!rejectedFree.stateChanged && !rejectedFree.auditLogged,
+                   "I321-3: free slot quarantine rejected by service");
+        expectTrue(!mgr.isActive(freeSlot) && mgr.residentCount() == 0
+                       && lane.laneOf(freeSlot) == laneBefore
+                       && lane.getQuarantineResidentCount() == 0
+                       && rt.freeSlotCountForTest() == freeBefore
+                       && rt.freeSlotMultiplicityForTest(freeSlot) == 1,
+                   "I321-3: rejected free slot leaves truth/runtime/lane unchanged");
+
+        alignas(64) static int payload321D {};
+        const auto active = rt.create(&payload321D);
+        rt.activate(active);
+        const auto laneActiveBefore = lane.laneOf(active.slot);
+        const auto rejectedMismatch = service.executeQuarantine(
+            rt, mgr,
+            { { active.slot, active.generation + 9 },
+              convo::isr::QuarantineReason::GenerationMismatch, 0 },
+            &lane);
+        expectTrue(!rejectedMismatch.stateChanged && !rejectedMismatch.auditLogged
+                       && rt.slotStateOf(active) == DSPState::Active
+                       && !mgr.isActive(active.slot)
+                       && lane.laneOf(active.slot) == laneActiveBefore
+                       && lane.getQuarantineResidentCount() == 0,
+                   "I321-3: generation mismatch leaves truth/runtime/lane unchanged");
+
+        const auto applied = service.executeQuarantine(
+            rt, mgr,
+            { active, convo::isr::QuarantineReason::PublishViolation, 7 },
+            &lane);
+        const auto entry = mgr.getEntry(active.slot);
+        expectTrue(applied.stateChanged && applied.auditLogged
+                       && rt.slotStateOf(active) == DSPState::Quarantined
+                       && mgr.isActive(active.slot)
+                       && entry.has_value() && entry->generation == active.generation
+                       && lane.laneOf(active.slot) == convo::isr::RetireLane::Quarantine
+                       && lane.getQuarantineResidentCount() == 1,
+                   "I321-3: valid Active quarantine updates all three systems");
+
+        const auto countBeforeReentry = lane.getQuarantineResidentCount();
+        const auto reentry = service.executeQuarantine(
+            rt, mgr,
+            { active, convo::isr::QuarantineReason::PublishViolation, 8 },
+            &lane);
+        expectTrue(!reentry.stateChanged && !reentry.auditLogged
+                       && rt.slotStateOf(active) == DSPState::Quarantined
+                       && mgr.isActive(active.slot)
+                       && mgr.getEntry(active.slot).has_value()
+                       && mgr.getEntry(active.slot)->generation == active.generation
+                       && lane.laneOf(active.slot) == convo::isr::RetireLane::Quarantine
+                       && lane.getQuarantineResidentCount() == countBeforeReentry,
+                   "I321-3: Quarantined reentry is idempotent and changes no store");
+
+        // cleanup も実 generation 必須。誤 generation は truth/runtime/lane を変えない。
+        alignas(64) static int payload321Cleanup {};
+        const auto cleanup = rt.create(&payload321Cleanup);
+        const auto appliedCleanup = service.executeQuarantine(
+            rt, mgr,
+            { cleanup, convo::isr::QuarantineReason::PublishViolation, 8 },
+            &lane);
+        expectTrue(appliedCleanup.stateChanged && appliedCleanup.auditLogged,
+                   "I321-3: cleanup fixture quarantined via service");
+        const auto freeBeforeCleanup = rt.freeSlotCountForTest();
+        expectTrue(rt.destroyQuarantineSlot(cleanup.slot, cleanup.generation),
+                   "I321-3: cleanup destroys runtime with real generation");
+        expectTrue(!mgr.reclaimSlot(cleanup.slot, cleanup.generation + 1),
+                   "I321-3: manager rejects mismatched generation cleanup");
+        expectTrue(mgr.isActive(cleanup.slot)
+                       && lane.laneOf(cleanup.slot) == convo::isr::RetireLane::Quarantine
+                       && rt.freeSlotCountForTest() == freeBeforeCleanup + 1
+                       && rt.freeSlotMultiplicityForTest(cleanup.slot) == 1,
+                   "I321-3: mismatched truth cleanup leaves truth/runtime/lane unchanged");
+        expectTrue(mgr.reclaimSlot(cleanup.slot, cleanup.generation),
+                   "I321-3: manager reclaims matching generation");
+        lane.reclaim(cleanup.slot);
+        expectTrue(!mgr.isActive(cleanup.slot)
+                       && lane.laneOf(cleanup.slot) == convo::isr::RetireLane::Reclaim,
+                   "I321-3: matching cleanup releases truth and lane");
+
+        // DestroyPending 中の quarantine 拒否は 3 系統を変更しない（決定論的観測点）。
+        alignas(64) static int payload321Pending {};
+        const auto pendingDestroy = rt.create(&payload321Pending);
+        const auto appliedPending = service.executeQuarantine(
+            rt, mgr,
+            { pendingDestroy, convo::isr::QuarantineReason::RetireDeferralTimeout, 9 },
+            &lane);
+        expectTrue(appliedPending.stateChanged && appliedPending.auditLogged,
+                   "I321-3: DestroyPending fixture quarantined");
+
+        struct PendingObserverContext
+        {
+            DSPHandleRuntime* rt = nullptr;
+            convo::isr::DSPQuarantineManager* mgr = nullptr;
+            convo::isr::LifetimeState* lane = nullptr;
+            convo::isr::QuarantineService* service = nullptr;
+            convo::isr::DSPHandle handle {};
+            bool sawDestroyPending = false;
+            bool tryQuarantineRejected = false;
+            bool serviceRejectedUnchanged = false;
+        };
+        static PendingObserverContext pendingCtx;
+        pendingCtx = PendingObserverContext{ &rt, &mgr, &lane, &service, pendingDestroy };
+        rt.setQuarantineDestroyPendingObserverForTest(
+            [](std::uint32_t, std::uint64_t, void* raw) noexcept
+            {
+                auto* c = static_cast<PendingObserverContext*>(raw);
+                c->sawDestroyPending =
+                    c->rt->slotStateOf(c->handle) == DSPState::DestroyPending;
+                c->tryQuarantineRejected =
+                    c->rt->tryQuarantine(c->handle) == DSPQuarantineOutcome::Rejected;
+                const auto r = c->service->executeQuarantine(
+                    *c->rt, *c->mgr,
+                    { c->handle, convo::isr::QuarantineReason::RetireDeferralTimeout, 10 },
+                    c->lane);
+                const auto entry = c->mgr->getEntry(c->handle.slot);
+                c->serviceRejectedUnchanged =
+                    !r.stateChanged && !r.auditLogged
+                    && c->mgr->isActive(c->handle.slot)
+                    && entry.has_value()
+                    && entry->generation == c->handle.generation
+                    && c->lane->laneOf(c->handle.slot)
+                        == convo::isr::RetireLane::Quarantine;
+            },
+            &pendingCtx);
+
+        const bool pendingDestroyed =
+            rt.destroyQuarantineSlot(pendingDestroy.slot, pendingDestroy.generation);
+        rt.setQuarantineDestroyPendingObserverForTest(nullptr, nullptr);
+        expectTrue(pendingDestroyed
+                       && pendingCtx.sawDestroyPending
+                       && pendingCtx.tryQuarantineRejected
+                       && pendingCtx.serviceRejectedUnchanged,
+                   "I321-3: DestroyPending rejects quarantine with no system changes");
+        (void)mgr.reclaimSlot(pendingDestroy.slot, pendingDestroy.generation);
+        lane.reclaim(pendingDestroy.slot);
+
+        // Retired は coercion 許可、Reclaimed は拒否。
+        alignas(64) static int payload321E {};
+        const auto retired = rt.create(&payload321E);
+        rt.retire(retired);
+        const auto appliedRetired = service.executeQuarantine(
+            rt, mgr,
+            { retired, convo::isr::QuarantineReason::RetireDeferralTimeout, 9 },
+            &lane);
+        expectTrue(appliedRetired.stateChanged && appliedRetired.auditLogged
+                       && rt.slotStateOf(retired) == DSPState::Quarantined
+                       && mgr.isActive(retired.slot)
+                       && lane.laneOf(retired.slot) == convo::isr::RetireLane::Quarantine,
+                   "I321-3: valid Retired quarantine updates all three systems");
+
+        alignas(64) static int payload321F {};
+        const auto reclaimed = rt.create(&payload321F);
+        expectTrue(rt.rollbackRegistration(reclaimed),
+                   "I321-3: rollback creates Reclaimed handle");
+        const auto laneReclaimedBefore = lane.laneOf(reclaimed.slot);
+        const auto laneCountBeforeReclaimed = lane.getQuarantineResidentCount();
+        const auto rejectedReclaimed = service.executeQuarantine(
+            rt, mgr,
+            { reclaimed, convo::isr::QuarantineReason::RetireDeferralTimeout, 10 },
+            &lane);
+        expectTrue(!rejectedReclaimed.stateChanged && !rejectedReclaimed.auditLogged
+                       && rt.slotStateOf(reclaimed) == DSPState::Reclaimed
+                       && mgr.getEntry(reclaimed.slot).has_value() == false
+                       && lane.laneOf(reclaimed.slot) == laneReclaimedBefore
+                       && lane.getQuarantineResidentCount() == laneCountBeforeReclaimed,
+                   "I321-3: Reclaimed handle rejected with no system changes");
+    }
+}
+
 } // namespace
 
 int runA2A3aQuarantineTests()
 {
+    runIssue321QuarantineOwnershipChecks();
+    runIssue321RollbackQuarantineTransactionChecks();
+
     DSPHandleRuntime rt;
 
     alignas(64) static int payloadA {};
@@ -121416,7 +123368,7 @@ int runA2A3aQuarantineTests()
         const bool pinned = static_cast<bool>(pin);
         expectTrue(pinned, "a pin can be taken");
 
-        const bool destroyedWhilePinned = rt.destroyQuarantineSlot(handleA.slot, 0);
+        const bool destroyedWhilePinned = rt.destroyQuarantineSlot(handleA.slot, handleA.generation);
         expectTrue(!destroyedWhilePinned, "destroy with a live pin returns false (deferred)");
 
         const bool marked = rt.isQuarantineDeferred(handleA.slot);
@@ -121440,7 +123392,7 @@ int runA2A3aQuarantineTests()
     const auto reclaimedSecond = rt.retryDeferredQuarantineDestroy();
     expectTrue(reclaimedSecond == 0, "a second retry is a no-op (no double free)");
 
-    const bool destroyedAgain = rt.destroyQuarantineSlot(handleA.slot, 0);
+    const bool destroyedAgain = rt.destroyQuarantineSlot(handleA.slot, handleA.generation);
     expectTrue(!destroyedAgain, "destroy on a reclaimed slot returns false");
 
     // ---- A3-a: マークされていない Quarantined スロットは retry が触らない --------
@@ -121458,10 +123410,11 @@ int runA2A3aQuarantineTests()
     const auto handleC = rt.create(&payloadC);
     rt.quarantine(handleC);
     const auto slotC = handleC.slot;
+    const auto genC = handleC.generation;
 
     std::atomic<int> winners { 0 };
-    auto attempt = [&rt, slotC, &winners]() {
-        if (rt.destroyQuarantineSlot(slotC, 0))
+    auto attempt = [&rt, slotC, genC, &winners]() {
+        if (rt.destroyQuarantineSlot(slotC, genC))
             winners.fetch_add(1, std::memory_order_relaxed);
     };
 
@@ -125416,6 +127369,25 @@ namespace convo::c09s7test
         g_lifecycleHook.store(hook, std::memory_order_release);
     }
 
+    // ★ C09S-7 段階10 RB-56 J (2026-12-10): プロセス終了時の最終回収を観測する seam。
+    //   true のとき worker は threadShouldExit() を無視する。supervisor の static
+    //   デストラクタは kProcessExitWaitMs 待っても終了を確認できず、entry を
+    //   release して abandonedObjectCount を増やす（製品コードは変更しない）。
+    namespace
+    {
+        std::atomic<bool> g_workerIgnoresThreadExit { false };
+    }
+
+    void setWorkerIgnoresThreadExitForTest(bool ignore) noexcept
+    {
+        g_workerIgnoresThreadExit.store(ignore, std::memory_order_release);
+    }
+
+    bool workerIgnoresThreadExitForTest() noexcept
+    {
+        return g_workerIgnoresThreadExit.load(std::memory_order_acquire);
+    }
+
     // ★ C09S-7 段階10 r3: worker の初回初期化完了 / capture 完了の通知。
     namespace
     {
@@ -125454,6 +127426,22 @@ namespace convo::c09s7test
     void setPublishBeforeFinalTokenCheckHookForTest(void (*hook)()) noexcept
     {
         g_publishBeforeFinalTokenCheckHook.store(hook, std::memory_order_release);
+    }
+
+    // ★ PR #310 P1 (2026-12-11): learner の破棄回数（テスト専用）。
+    namespace
+    {
+        std::atomic<std::uint64_t> g_learnerDestructionCount { 0 };
+    }
+
+    void onLearnerDestructed() noexcept
+    {
+        g_learnerDestructionCount.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    std::uint64_t learnerDestructionCountForTest() noexcept
+    {
+        return g_learnerDestructionCount.load(std::memory_order_acquire);
     }
 
     void setWorkerInitialSessionInitializedHookForTest(void (*hook)(bool)) noexcept
@@ -125978,6 +127966,29 @@ struct C09S7EngineTestAccess
     static AudioEngine::SnapshotPipelineState pipelineState (AudioEngine& engine) noexcept
     {
         return convo::consumeAtomic (engine.snapshotPipelineState_, std::memory_order_acquire);
+    }
+
+    // ★ PR #310 P1 (2026-12-11): Engine lifecycle をテストから固定する。
+    //   EngineLifecycleState は private のため、friend の中でだけ名前を使い、
+    //   テスト側とは int で受け渡す。
+    static int engineLifecycleValue (AudioEngine& engine) noexcept
+    {
+        return static_cast<int> (convo::consumeAtomic (engine.lifecycleState,
+                                                      std::memory_order_acquire));
+    }
+
+    static void setEngineLifecycleValue (AudioEngine& engine, int value) noexcept
+    {
+        convo::publishAtomic (engine.lifecycleState,
+                              static_cast<AudioEngine::EngineLifecycleState> (value),
+                              std::memory_order_release);
+    }
+
+    static void setEngineLifecycleReleasing (AudioEngine& engine) noexcept
+    {
+        convo::publishAtomic (engine.lifecycleState,
+                              AudioEngine::EngineLifecycleState::Releasing,
+                              std::memory_order_release);
     }
 
     static std::uint64_t pipelineLatest (AudioEngine& engine) noexcept
@@ -130474,6 +132485,388 @@ void runProducerStopBeforePublishWrite()
     delete queue;
 }
 
+
+//══════════════════════════════════════════════════════════════════════════════
+// ★ PR #310 P1 (2026-12-11): setNoiseShaperType の learner 差し替えと
+//   HealthySnapshot worker の in-flight publish の競合（UAF）。
+//
+//   1. pipeline を Running にし、worker 経由の publish を最終照合のフックで止める。
+//   2. 別スレッドで setNoiseShaperType(Adaptive) を実行する。
+//      修正後は shutdownHealthySnapshotPipeline() が detach で in-flight の
+//      完了を待つため、旧 learner は callback の完了まで破棄されない。
+//   3. フックを解放すると publish が完了し、setter が learner を差し替える。
+//   破棄回数（onLearnerDestructed）で「いつ破棄されたか」を検証する。
+//══════════════════════════════════════════════════════════════════════════════
+namespace
+{
+    struct P1LifetimeGate
+    {
+        std::atomic<bool> entered { false };
+        std::atomic<bool> released { false };
+    };
+    P1LifetimeGate* g_p1_lifetime_gate = nullptr;
+
+    // 固定 sleep ではなく、条件が成立するまで 1 ms 刻みで待つ（上限付き）。
+    template <typename Predicate>
+    bool waitUpToMs (Predicate predicate, int timeoutMs)
+    {
+        const auto deadline = std::chrono::steady_clock::now()
+                            + std::chrono::milliseconds (timeoutMs);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (predicate())
+                return true;
+            std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        }
+        return predicate();
+    }
+}
+
+void runP1LearnerReplacementWaitsForInflightPublish()
+{
+    std::printf ("PR310-P1 learner replacement waits for the in-flight publish\n");
+
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    auto engineOwner = std::make_unique<AudioEngine>();
+    AudioEngine& engine = *engineOwner;
+    auto* queue = new LockFreeRingBuffer<AudioBlock, 4096>();
+    auto* learner = new NoiseShaperLearner (engine, *queue);
+    engine.noiseShaperLearner.reset (learner);
+
+    // 既定の型から Adaptive への切替を作る。
+    engine.setNoiseShaperType (AudioEngine::NoiseShaperType::Psychoacoustic);
+
+    C09S7EngineTestAccess::startPipeline (engine);
+    check (C09S7EngineTestAccess::pipelineState (engine)
+               == AudioEngine::SnapshotPipelineState::Running,
+           "P1 preconditions: the pipeline is running");
+    C09S7EngineTestAccess::setSampleRate (engine, 48000.0);
+    C09S7EngineTestAccess::setDitherBitDepth (engine, 24);
+    C09S7EngineTestAccess::setAdaptiveBankIndex (engine, kBank48000_24);
+
+    WorkerInitHookGuard initGate;
+    learner->startLearning (true);
+    check (waitForWorkerInitialSession(), "P1 preconditions: the learner initialized a session");
+    C09S7RollbackTestAccess::resetLearningSession (
+        *learner, C09S7RollbackTestAccess::captured (
+                      C09S7RollbackTestAccess::makeSignature (501, 48000, 24, kBank48000_24)),
+        false);
+    check (learner->isSnapshotSourceLive(), "P1 preconditions: the learner is live");
+
+    const auto oldWorkerId = C09S7EngineTestAccess::workerIdValue (engine);
+    const auto destroyedBefore = convo::c09s7test::learnerDestructionCountForTest();
+
+    P1LifetimeGate gate;
+    g_p1_lifetime_gate = &gate;
+    convo::c09s7test::setPublishBeforeFinalTokenCheckHookForTest ([] () noexcept
+    {
+        g_p1_lifetime_gate->entered.store (true, std::memory_order_release);
+        while (! g_p1_lifetime_gate->released.load (std::memory_order_acquire))
+            std::this_thread::yield();
+    });
+
+    check (C09S7EngineTestAccess::notify (engine, 1),
+           "P1 the publish request is accepted");
+
+    const bool entered = waitUpToMs (
+        [&] { return gate.entered.load (std::memory_order_acquire); }, 3000);
+    check (entered, "P1 the worker reached the publish linearization gate");
+
+    // ★ 製品のライフサイクル前提: setNoiseShaperType() は Message Thread から呼ぶ。
+    //   ここではテスト本体（JUCE 初期化済みの主スレッド = Message Thread）から呼ぶ。
+    //   別スレッドは「callback の停止・解放の制御」だけを行う。
+    std::atomic<bool> stoppingSeen { false };
+    std::atomic<bool> setterStillBlocked { false };
+    std::atomic<std::uint64_t> destructionsWhileBlocked { 0 };
+    std::thread releaser ([&]
+    {
+        stoppingSeen.store (waitUpToMs (
+            [&] { return C09S7EngineTestAccess::pipelineState (engine)
+                           == AudioEngine::SnapshotPipelineState::Stopping; }, 4000),
+            std::memory_order_release);
+
+        // worker 停止待ち（kSnapshotStopWaitMs = 2000 ms）を越えて callback を保持し、
+        // 「timeout しても detach() が排出するまで learner を破棄しない」経路を通す。
+        std::this_thread::sleep_for (std::chrono::milliseconds (2300));
+        setterStillBlocked.store (! gate.released.load (std::memory_order_acquire),
+                                  std::memory_order_release);
+        destructionsWhileBlocked.store (convo::c09s7test::learnerDestructionCountForTest(),
+                                       std::memory_order_release);
+        gate.released.store (true, std::memory_order_release);
+    });
+
+    // Message Thread 上で実行し、callback の完了（detach）まで戻らない。
+    engine.setNoiseShaperType (AudioEngine::NoiseShaperType::Adaptive9thOrder);
+    releaser.join();
+
+    convo::c09s7test::setPublishBeforeFinalTokenCheckHookForTest (nullptr);
+    g_p1_lifetime_gate = nullptr;
+
+    check (stoppingSeen.load (std::memory_order_acquire),
+           "P1 the setter began the pipeline shutdown");
+    check (setterStillBlocked.load (std::memory_order_acquire),
+           "P1 the setter was still blocked in detach when the callback was released");
+    check (destructionsWhileBlocked.load (std::memory_order_acquire) == destroyedBefore,
+           "P1 the old learner is not destroyed while the callback is in flight (past the stop timeout)");
+    check (convo::c09s7test::learnerDestructionCountForTest() == destroyedBefore + 1,
+           "P1 the old learner is destroyed exactly once after the callback");
+    check (C09S7EngineTestAccess::pipelineState (engine)
+               == AudioEngine::SnapshotPipelineState::Running,
+           "P1 the pipeline is restarted because it was running");
+    check (C09S7EngineTestAccess::workerIdValue (engine) != 0,
+           "P1 the restarted pipeline has a worker id");
+    check (C09S7EngineTestAccess::workerIdValue (engine) != oldWorkerId,
+           "P1 the restarted pipeline uses a new worker id");
+    check (engine.noiseShaperLearner != nullptr, "P1 the new learner is installed");
+
+    // 古い worker は callback の完了後に自走終了する（liveness の観測）。
+    const convo::isr::WorkerId oldId { oldWorkerId };
+    const bool oldWorkerExited = waitUpToMs (
+        [&] { return ! convo::isr::HealthySnapshotWorkerSupervisor::instance()
+                           .workerObjectAlive (oldId); }, 4000);
+    check (oldWorkerExited, "P1 the old worker exits after the callback is released");
+
+    // 新しい learner へのアクセスがクラッシュしないこと（UAF なし）。
+    check (C09S7EngineTestAccess::publishDirect (engine, 2),
+           "P1 the new learner accepts a publish without use-after-free");
+
+    // ── timeout で未終了の entry を破棄しないことの検証 ──────────────────
+    //   再起動後の worker を publish フックで止め、timeout 0 の stopAndWait が
+    //   entry を回収しないことを確かめる。フックを解放してから回収する。
+    {
+        auto& supervisor = convo::isr::HealthySnapshotWorkerSupervisor::instance();
+        const auto reapedBefore = supervisor.reapedObjectCount();
+        const auto workerId = C09S7EngineTestAccess::workerIdValue (engine);
+
+        P1LifetimeGate gate2;
+        g_p1_lifetime_gate = &gate2;
+        convo::c09s7test::setPublishBeforeFinalTokenCheckHookForTest ([] () noexcept
+        {
+            g_p1_lifetime_gate->entered.store (true, std::memory_order_release);
+            while (! g_p1_lifetime_gate->released.load (std::memory_order_acquire))
+                std::this_thread::yield();
+        });
+
+        check (C09S7EngineTestAccess::notify (engine, 3), "P1 the second publish is requested");
+        const bool entered2 = waitUpToMs (
+            [&] { return gate2.entered.load (std::memory_order_acquire); }, 3000);
+        check (entered2, "P1 the restarted worker reached the publish gate");
+
+        const convo::isr::WorkerId id { workerId };
+        const auto timedOut = supervisor.stopAndWait (id, 0);
+        check (timedOut.found, "P1 the running worker is found on a 0 ms stop");
+        check (! timedOut.exitConfirmed,
+               "P1 a worker inside publish is not confirmed within a 0 ms timeout");
+        check (supervisor.reapCompleted() == 0,
+               "P1 a timed-out running entry is not reaped");
+        check (supervisor.workerObjectAlive (id),
+               "P1 the running entry is still registered (the worker does not destroy itself)");
+        check (supervisor.reapedObjectCount() == reapedBefore,
+               "P1 the reap counter does not advance for the timed-out entry");
+
+        gate2.released.store (true, std::memory_order_release);
+        const auto stopped = supervisor.stopAndWait (id, 2000);
+        check (stopped.found && stopped.exitConfirmed,
+               "P1 the worker exits after the callback is released");
+        check (supervisor.reapCompleted() == 1,
+               "P1 the exited entry is reaped on the next reap");
+
+        convo::c09s7test::setPublishBeforeFinalTokenCheckHookForTest (nullptr);
+        g_p1_lifetime_gate = nullptr;
+    }
+
+    (void) C09S7EngineTestAccess::shutdownPipeline (engine);
+    delete queue;   // 旧 learner（注入）は差し替え時に破棄済み
+}
+
+void runP1ConcurrentShutdownIsSerialized()
+{
+    std::printf ("PR310-P1 a concurrent pipeline shutdown is serialized with the replacement\n");
+
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    auto engineOwner = std::make_unique<AudioEngine>();
+    AudioEngine& engine = *engineOwner;
+    auto* queue = new LockFreeRingBuffer<AudioBlock, 4096>();
+    auto* learner = new NoiseShaperLearner (engine, *queue);
+    engine.noiseShaperLearner.reset (learner);
+
+    engine.setNoiseShaperType (AudioEngine::NoiseShaperType::Psychoacoustic);
+    C09S7EngineTestAccess::startPipeline (engine);
+    C09S7EngineTestAccess::setSampleRate (engine, 48000.0);
+    C09S7EngineTestAccess::setDitherBitDepth (engine, 24);
+    C09S7EngineTestAccess::setAdaptiveBankIndex (engine, kBank48000_24);
+
+    WorkerInitHookGuard initGate;
+    learner->startLearning (true);
+    check (waitForWorkerInitialSession(), "P1c preconditions: the learner initialized a session");
+    C09S7RollbackTestAccess::resetLearningSession (
+        *learner, C09S7RollbackTestAccess::captured (
+                      C09S7RollbackTestAccess::makeSignature (601, 48000, 24, kBank48000_24)),
+        false);
+
+    const auto destroyedBefore = convo::c09s7test::learnerDestructionCountForTest();
+
+    P1LifetimeGate gate;
+    g_p1_lifetime_gate = &gate;
+    convo::c09s7test::setPublishBeforeFinalTokenCheckHookForTest ([] () noexcept
+    {
+        g_p1_lifetime_gate->entered.store (true, std::memory_order_release);
+        while (! g_p1_lifetime_gate->released.load (std::memory_order_acquire))
+            std::this_thread::yield();
+    });
+    check (C09S7EngineTestAccess::notify (engine, 1), "P1c the publish is requested");
+    const bool entered = waitUpToMs (
+        [&] { return gate.entered.load (std::memory_order_acquire); }, 3000);
+    check (entered, "P1c the worker reached the publish gate");
+
+    // ★ setter は Message Thread（この主スレッド）から呼ぶ。
+    //   2 本目の shutdown は「直列化の防御」を確かめるため、あえて別スレッドから
+    //   呼ぶ（製品の通常経路ではない）。デッドロックしないことが目的である。
+    std::atomic<bool> secondStarted { false };
+    std::atomic<bool> secondCompleted { false };
+    std::atomic<bool> secondWaited { false };
+    std::atomic<int> secondState { -1 };
+    std::thread second ([&]
+    {
+        secondStarted.store (waitUpToMs (
+            [&] { return C09S7EngineTestAccess::pipelineState (engine)
+                           == AudioEngine::SnapshotPipelineState::Stopping; }, 4000),
+            std::memory_order_release);
+
+        secondWaited.store (secondStarted.load (std::memory_order_acquire), std::memory_order_release);
+        const auto s = C09S7EngineTestAccess::shutdownPipeline (engine);
+        secondState.store (static_cast<int> (s), std::memory_order_release);
+        secondCompleted.store (true, std::memory_order_release);
+    });
+
+    std::thread releaser ([&]
+    {
+        (void) waitUpToMs (
+            [&] { return secondStarted.load (std::memory_order_acquire); }, 4000);
+        // 2 本目が shutdown mutex で待っていることを観測してから解放する。
+        std::this_thread::sleep_for (std::chrono::milliseconds (250));
+        gate.released.store (true, std::memory_order_release);
+    });
+
+    engine.setNoiseShaperType (AudioEngine::NoiseShaperType::Adaptive9thOrder);
+    releaser.join();
+    second.join();
+    convo::c09s7test::setPublishBeforeFinalTokenCheckHookForTest (nullptr);
+    g_p1_lifetime_gate = nullptr;
+
+    check (secondStarted.load (std::memory_order_acquire),
+           "P1c the second shutdown reached the serialization point");
+    check (secondCompleted.load (std::memory_order_acquire),
+           "P1c the second shutdown completed (no deadlock)");
+    check (convo::c09s7test::learnerDestructionCountForTest() == destroyedBefore + 1,
+           "P1c the old learner is destroyed exactly once");
+
+    const auto finalState = C09S7EngineTestAccess::pipelineState (engine);
+    const bool coherent = finalState == AudioEngine::SnapshotPipelineState::Running
+                       || finalState == AudioEngine::SnapshotPipelineState::Stopped
+                       || finalState == AudioEngine::SnapshotPipelineState::DetachedRunning;
+    check (coherent, "P1c the final pipeline state is a coherent state");
+    if (finalState == AudioEngine::SnapshotPipelineState::Running)
+        check (C09S7EngineTestAccess::workerIdValue (engine) != 0,
+               "P1c a running pipeline has a worker id");
+    check (engine.noiseShaperLearner != nullptr, "P1c the new learner is installed");
+    check (C09S7EngineTestAccess::engineLifecycleValue (engine) >= 0,
+           "P1c the engine lifecycle is readable");
+
+    (void) C09S7EngineTestAccess::shutdownPipeline (engine);
+    delete queue;
+}
+
+void runP1ReplacementRestartConditions()
+{
+    std::printf ("PR310-P1 the replacement restarts only a running pipeline\n");
+
+    juce::ScopedJuceInitialiser_GUI juceInit;
+
+    // (a) NotStarted: 差し替えても Running にしない。
+    {
+        auto owner = std::make_unique<AudioEngine>();
+        auto* queue = new LockFreeRingBuffer<AudioBlock, 4096>();
+        owner->noiseShaperLearner.reset (new NoiseShaperLearner (*owner, *queue));
+        owner->setNoiseShaperType (AudioEngine::NoiseShaperType::Psychoacoustic);
+        owner->setNoiseShaperType (AudioEngine::NoiseShaperType::Adaptive9thOrder);
+        check (C09S7EngineTestAccess::pipelineState (*owner)
+                   == AudioEngine::SnapshotPipelineState::NotStarted,
+               "P1 NotStarted is not changed to Running by the replacement");
+        delete queue;
+    }
+
+    // (b) Stopped: 差し替えても Running にしない。
+    {
+        auto owner = std::make_unique<AudioEngine>();
+        auto* queue = new LockFreeRingBuffer<AudioBlock, 4096>();
+        owner->noiseShaperLearner.reset (new NoiseShaperLearner (*owner, *queue));
+        owner->setNoiseShaperType (AudioEngine::NoiseShaperType::Psychoacoustic);
+        C09S7EngineTestAccess::startPipeline (*owner);
+        const auto stopped = C09S7EngineTestAccess::shutdownPipeline (*owner);
+        check (stopped == AudioEngine::SnapshotPipelineState::Stopped,
+               "P1 preconditions: the pipeline is stopped");
+        owner->setNoiseShaperType (AudioEngine::NoiseShaperType::Adaptive9thOrder);
+        check (C09S7EngineTestAccess::pipelineState (*owner)
+                   == AudioEngine::SnapshotPipelineState::Stopped,
+               "P1 Stopped is not changed to Running by the replacement");
+        delete queue;
+    }
+
+    // (c) Engine が Releasing: 再起動しない。
+    {
+        auto owner = std::make_unique<AudioEngine>();
+        auto* queue = new LockFreeRingBuffer<AudioBlock, 4096>();
+        owner->noiseShaperLearner.reset (new NoiseShaperLearner (*owner, *queue));
+        owner->setNoiseShaperType (AudioEngine::NoiseShaperType::Psychoacoustic);
+        C09S7EngineTestAccess::startPipeline (*owner);
+        check (C09S7EngineTestAccess::pipelineState (*owner)
+                   == AudioEngine::SnapshotPipelineState::Running,
+               "P1 preconditions: the pipeline is running");
+        const int previous = C09S7EngineTestAccess::engineLifecycleValue (*owner);
+        C09S7EngineTestAccess::setEngineLifecycleReleasing (*owner);
+        owner->setNoiseShaperType (AudioEngine::NoiseShaperType::Adaptive9thOrder);
+        check (C09S7EngineTestAccess::pipelineState (*owner)
+                   == AudioEngine::SnapshotPipelineState::Stopped,
+               "P1 the pipeline is not restarted while the engine is shutting down");
+        C09S7EngineTestAccess::setEngineLifecycleValue (*owner, previous);
+        delete queue;
+    }
+}
+
+void runP2SupervisorReapsSelfExitedWorker()
+{
+    std::printf ("PR310-P2 stopAndWait marks a self-exited worker for reaping\n");
+
+    auto& supervisor = convo::isr::HealthySnapshotWorkerSupervisor::instance();
+    auto pipeline = std::make_shared<convo::isr::HealthySnapshotPipeline>();
+    const auto reapedBefore = supervisor.reapedObjectCount();
+
+    auto reservation = supervisor.reserve (pipeline);
+    check (reservation.id.valid(), "P2 reserve returns a valid id");
+    pipeline->publishWriter (reservation.id);
+    const auto launched = supervisor.launch (std::move (reservation));
+    check (launched.valid(), "P2 launch succeeds after the writer id is published");
+    check (supervisor.isRegistered (launched), "P2 the launched worker is registered");
+
+    // stop request を出さずに起動ゲートを閉じ、worker を自走終了させる。
+    pipeline->publishWriter (convo::isr::WorkerId {});
+    const bool selfExited = waitUpToMs (
+        [&] { return ! supervisor.workerObjectAlive (launched); }, 3000);
+    check (selfExited, "P2 the worker exited on its own before the stop request");
+
+    const auto stop = supervisor.stopAndWait (launched, 2000);
+    check (stop.found, "P2 the self-exited worker is found");
+    check (stop.exitConfirmed, "P2 the self-exited worker is confirmed exited");
+
+    const auto reaped = supervisor.reapCompleted();
+    check (reaped == 1, "P2 the self-exited entry is reaped");
+    check (supervisor.reapedObjectCount() == reapedBefore + 1,
+           "P2 the reap counter advances for the self-exited entry");
+    check (! supervisor.isRegistered (launched), "P2 the reaped entry is removed");
+    check (! supervisor.workerObjectAlive (launched), "P2 the worker object is gone");
+}
+
 //══════════════════════════════════════════════════════════════════════════════
 // ★ C09S-7 段階10 r4 計4: 公開経路が sessionMutex を保持する時間（I/O 割合）
 //
@@ -130554,6 +132947,59 @@ void runProducerCaptureCriticalSection()
     delete queue;
 }
 
+//══════════════════════════════════════════════════════════════════════════════
+// ★ C09S-7 段階10 RB-56 J (2026-12-10): プロセス終了時の最終回収。
+//
+//   設計（producer-test-plan-r2.3 §3.5 手順 J）の要求:
+//     1. engine を構築し、worker を起動する（threadShouldExit() を見ない seam を有効）。
+//     2. releaseResources も ~AudioEngine も呼ばずに main から戻る
+//        （supervisor の static 破棄を走らせる）。
+//     3. 終了コードと、ログの abandonedObjectCount / reapedObjectCount を読む。
+//
+//   実装上の区別:
+//     - 独立実行ファイルは追加せず、既存の AudioEngineHarness の専用引数
+//       （--c09s7-process-exit <reaped|abandoned>）で独立プロセスとして実行する。
+//       CMakeLists を変更しないため（新しい target を足すと CMake の変更承認が
+//       別途必要になる）。プロセスの独立性・終了コード・ログの観測条件は同じ。
+//     - engine と JUCE 初期化は意図的に leak する。~AudioEngine を呼ばない要求と、
+//       static 破棄の順序で JUCE を先に落とさないための処置である。
+//     - 計数は supervisor の static デストラクタが stderr に 1 行だけ出す
+//       （[C09S7-J] supervisor exit: ...）。この出力は
+//       CONVOPEQ_C09S7_ROLLBACK_TEST 付きビルドにだけ存在する。
+//══════════════════════════════════════════════════════════════════════════════
+int runC09S7ProcessExitTest (const char* mode)
+{
+    const bool abandoned = (mode != nullptr && std::strcmp (mode, "abandoned") == 0);
+
+    std::printf ("[C09S7-J] mode=%s begin\n", abandoned ? "abandoned" : "reaped");
+    std::fflush (stdout);
+
+    // JUCE はプロセス終了まで維持する（supervisor の static 破棄より先に
+    // shutdownJuce_GUI が走らないようにする）。プロセス終了なので leak は許容する。
+    new juce::ScopedJuceInitialiser_GUI();
+
+    convo::c09s7test::setWorkerIgnoresThreadExitForTest (abandoned);
+
+    // ~AudioEngine を呼ばない（main から戻るまで生かす）。
+    auto* engine = new AudioEngine();
+    engine->startHealthySnapshotPipeline();
+
+    const auto id = C09S7EngineTestAccess::workerIdValue (*engine);
+    std::printf ("[C09S7-J] workerId=%llu registered=%d\n",
+                 static_cast<unsigned long long> (id),
+                 C09S7EngineTestAccess::supervisorIsRegistered (id) ? 1 : 0);
+    std::fflush (stdout);
+
+    if (id == 0)
+    {
+        std::fprintf (stderr, "[C09S7-J] FAIL the pipeline did not start a worker\n");
+        return 2;
+    }
+
+    // ここから main へ戻る。supervisor の static デストラクタが最終回収を行う。
+    return 0;
+}
+
 int runC09S7RollbackTests()
 {
     std::printf ("=== C09S7RollbackTests (C09S-7 rollback) ===\n");
@@ -130608,6 +133054,12 @@ int runC09S7RollbackTests()
     runProducerOldCaptureNeverLeaksIntoNewRun();
     runProducerStopBoundaryAloneRejectsPublish();
     runProducerStopBeforePublishWrite();
+
+    // ★ PR #310 P1/P2 (2026-12-11): learner 差し替えの寿命と supervisor の回収。
+    runP1LearnerReplacementWaitsForInflightPublish();
+    runP1ConcurrentShutdownIsSerialized();
+    runP1ReplacementRestartConditions();
+    runP2SupervisorReapsSelfExitedWorker();
 
     // ★ C09S-7 段階10 r4: 初回初期化フックの active 値（成功・失敗・Retry）。
     runProducerInitHookActiveValue();
@@ -137147,6 +139599,17 @@ public:
         return e.runtimeOrchestrator_->observePublishedWorldSequenceNonRt();
     }
 
+    // ★ Issue #321 PR2: 対象 publication の Receipt 完了を sequence 単位で直接確認する
+    //   （観測のみ・状態変更なし）。AudioEngine::waitForPublishReceipt(seq, 0) は
+    //   PublishReceiptWaiter::waitFor(seq, 0) を呼び、modular な watermark
+    //   isCompleted(seq, lastCompleted_) で当該 sequence の完了を判定する。
+    //   DeferredPublicationTestAccess は AudioEngine の friend なので既存 API をそのまま使う。
+    [[nodiscard]] static bool publishReceiptCompletedForTest(
+        AudioEngine& e, convo::isr::PublicationSequenceId seq) noexcept
+    {
+        return seq != 0 && e.waitForPublishReceipt(seq, 0);
+    }
+
     [[nodiscard]] static convo::isr::PublicationSequenceId effectiveDeferredSequence(AudioEngine& e) noexcept
     {
         return e.runtimeOrchestrator_->effectiveDeferredSequenceNonRt();
@@ -137225,6 +139688,36 @@ public:
     static convo::isr::DSPHandleRuntime& handleRuntime(AudioEngine& e) noexcept
     {
         return e.dspHandleRuntime_;
+    }
+
+    // ★ Issue #321: 3系統 (truth store / DSPHandleRuntime / lane) 回帰テスト用観測点。
+    static convo::isr::DSPQuarantineManager& quarantineManager(AudioEngine& e) noexcept
+    {
+        return e.dspQuarantineManager_;
+    }
+
+    static convo::isr::LifetimeState& retirementLifetime(AudioEngine& e) noexcept
+    {
+        return e.worldAuthority_.lifetime();
+    }
+
+    static bool engineQuarantineSlot(AudioEngine& e, std::uint32_t slot,
+                                     std::uint64_t generation,
+                                     convo::isr::QuarantineReason reason) noexcept
+    {
+        return e.quarantineSlot(slot, generation, reason);
+    }
+
+    // onRuntimeRetiredNonRt の監査カウンタを単体テストで釣り合わせる（test-only）。
+    static void noteWorldPublishedForTest(AudioEngine& e, std::uint64_t worldId) noexcept
+    {
+        e.worldLifecycleAudit_.onWorldPublished(worldId, 0, {});
+    }
+
+    static void onRuntimeRetired(AudioEngine& e,
+                                 const RuntimePublishWorld* world) noexcept
+    {
+        e.onRuntimeRetiredNonRt(world);
     }
 
     // ===== HD-1 (V-11 handle lifetime): production destroy path, no handle retire =====
@@ -137316,9 +139809,10 @@ public:
     {
         return e.dspHandleRuntime_.isQuarantineDeferred(slot);
     }
-    static void quarantineSlotForTest(AudioEngine& e, std::uint32_t slot) noexcept
+    static bool quarantineSlotForTest(AudioEngine& e, std::uint32_t slot,
+                                      std::uint64_t generation) noexcept
     {
-        e.dspHandleRuntime_.quarantineSlot(slot);
+        return e.dspHandleRuntime_.quarantineSlot(slot, generation);
     }
     static std::size_t retryDeferredQuarantineForTest(AudioEngine& e) noexcept
     {
@@ -143073,6 +145567,7 @@ int runPayloadTierEvidenceTests()
 
 #include "audioengine/CrossfadeRuntime.h"
 #include "audioengine/AudioEngine.h"
+#include "audioengine/RuntimeBuilder.h"
 #include "AudioEngineHarness.h"
 #include "DeferredPublicationTestAccess.h"
 
@@ -144848,6 +147343,838 @@ bool checkP12ReevaluationLimit()
     return true;
 }
 
+// ★ Timer residual UAF (Issue #313): Executor 側の stale idle World 棄却と Pin 解放を
+//   実際の publish facade で固定する。Timer の basis 先行取得は P13 source contract が、
+//   このテストは「古い current + 古い basis の idle World が commit されないこと」を確認する。
+bool checkP13StaleIdleWorldRejected()
+{
+    AudioEngineHarness h;
+    if (! h.start(48000.0, 512))
+        return false;
+
+    AudioEngine& e = h.engine();
+    if (! irfixrWaitUntil(20.0, [&] {
+            const auto* w = e.observePublishedWorld();
+            return w != nullptr && w->engine.current != nullptr
+                && w->publication.sequenceId >= 2;
+        }))
+    {
+        std::fprintf(stderr, "P13: startup world did not settle\n");
+        h.stop();
+        return false;
+    }
+
+    const auto* initial = e.observePublishedWorld();
+    auto* staleCurrent = static_cast<AudioEngine::DSPCore*>(initial->engine.current);
+    const auto staleBasis = initial->publication.sequenceId;
+
+    auto handle = DeferredPublicationTestAccess::handleRuntime(e).create(staleCurrent);
+    auto pin = DeferredPublicationTestAccess::handleRuntime(e).tryPin(handle);
+    if (handle.isNull() || ! pin)
+    {
+        std::fprintf(stderr, "P13: could not pin the initial current DSP\n");
+        h.stop();
+        return false;
+    }
+
+    // (1) 古い current を pin したまま、新しい World が commit される。
+    convo::RuntimeBuilder builder(e);
+    auto newer = builder.buildRuntimePublishWorld(nullptr, nullptr,
+                                                  convo::TransitionPolicy::SmoothOnly, 0.0, false);
+    if (! newer)
+    {
+        std::fprintf(stderr, "P13: newer world build failed\n");
+        h.stop();
+        return false;
+    }
+    const auto newerResult = e.commitRuntimePublication(
+        std::move(newer), AudioEngine::RegistrationContext::none(),
+        convo::isr::DSPHandle::null());
+    if (newerResult.stage != convo::PublishStageResult::Success)
+    {
+        std::fprintf(stderr, "P13: newer commit not accepted (stage=%d)\n",
+                     static_cast<int>(newerResult.stage));
+        h.stop();
+        return false;
+    }
+    const auto newerSeq = e.getLastCommittedPublicationSequence();
+    if (newerSeq <= staleBasis)
+    {
+        std::fprintf(stderr, "P13: newer commit did not advance the sequence (%llu <= %llu)\n",
+                     static_cast<unsigned long long>(newerSeq),
+                     static_cast<unsigned long long>(staleBasis));
+        h.stop();
+        return false;
+    }
+
+    // (2) 古い current + 古い basis の idle World を enqueue する（idleMirror=true）。
+    auto stale = builder.buildRuntimePublishWorld(staleCurrent, nullptr,
+                                                  convo::TransitionPolicy::SmoothOnly, 0.0, false);
+    if (! stale)
+    {
+        std::fprintf(stderr, "P13: stale world build failed\n");
+        h.stop();
+        return false;
+    }
+    stale->publication.previousSequenceId = staleBasis;
+
+    const auto beforeSeq = e.getLastCommittedPublicationSequence();
+    const auto result = e.commitRuntimePublication(
+        std::move(stale), AudioEngine::RegistrationContext::alreadyRegistered(handle),
+        convo::isr::DSPHandle::null(), 0, true);
+
+    // Executor に到達したことを確認する。Pin registry の解放はこのテストでは主張しない
+    // （local pin は DSP 寿命の保持だけに使う）。Receipt 駆動の Pin 解放は
+    // checkP13DeferredRetryAfterReject（test hooks build）が実 Timer 経路で確認する。
+    if (result.stage != convo::PublishStageResult::Success)
+    {
+        std::fprintf(stderr, "P13: stale world enqueue was not accepted (stage=%d)\n",
+                     static_cast<int>(result.stage));
+        h.stop();
+        return false;
+    }
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+    if (! irfixrDriveTicksUntil(e, 5.0, [&] {
+            return e.idleCurrentMismatchRejectCountForTest() >= 1;
+        }))
+    {
+        std::fprintf(stderr, "P13: current-mismatch reject was not observed\n");
+        h.stop();
+        return false;
+    }
+#endif
+
+    const auto afterSeq = e.getLastCommittedPublicationSequence();
+    if (afterSeq != beforeSeq)
+    {
+        std::fprintf(stderr, "P13: stale idle world advanced the committed sequence (%llu -> %llu)\n",
+                     static_cast<unsigned long long>(beforeSeq),
+                     static_cast<unsigned long long>(afterSeq));
+        h.stop();
+        return false;
+    }
+
+    const auto* still = e.observePublishedWorld();
+    if (still == nullptr || still->engine.current != nullptr)
+    {
+        std::fprintf(stderr, "P13: stale idle world replaced the newer published world\n");
+        h.stop();
+        return false;
+    }
+
+    // (4) 後続 publish が正常に進む。
+    auto next = builder.buildRuntimePublishWorld(nullptr, nullptr,
+                                                 convo::TransitionPolicy::SmoothOnly, 0.0, false);
+    if (! next)
+    {
+        std::fprintf(stderr, "P13: subsequent world build failed\n");
+        h.stop();
+        return false;
+    }
+    const auto nextResult = e.commitRuntimePublication(
+        std::move(next), AudioEngine::RegistrationContext::none(),
+        convo::isr::DSPHandle::null());
+    if (nextResult.stage != convo::PublishStageResult::Success
+        || e.getLastCommittedPublicationSequence() <= afterSeq)
+    {
+        std::fprintf(stderr, "P13: subsequent publish did not recover\n");
+        h.stop();
+        return false;
+    }
+
+    std::printf("  [PASS] P13: stale idle world rejected (current mismatch), next publish recovered\n");
+    h.stop();
+    return true;
+}
+
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+struct TimerIdleRetryRaceState
+{
+    std::atomic<bool> hookEntered{false};
+    std::atomic<bool> commitDone{false};
+    std::atomic<int> hookCalls{0};
+    std::atomic<bool> helperOk{false};
+};
+
+void timerIdleRetryRaceHook(void* ctx, int path)
+{
+    auto* state = static_cast<TimerIdleRetryRaceState*>(ctx);
+    if (path != 1)
+        return;
+    if (state->hookCalls.fetch_add(1, std::memory_order_acq_rel) != 0)
+        return;
+
+    state->hookEntered.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (! state->commitDone.load(std::memory_order_acquire)
+           && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::yield();
+    }
+}
+#endif
+
+// ★ Issue #314 follow-up: idle publish が非同期 Reject された後、Deferred retry が
+//   停止しないことを実際の Timer 経路・PublishExecutor・Receipt・Pin registry で確認する。
+//   helper path の pin 取得後・build 直前に、fading を保持したまま current を再 publish し、
+//   staleIdleBasis 単独（current mismatch なし）の Reject を作る。修正前は
+//   baseline.idlePublishSequence が非ゼロのまま残り、Deferred が停止する。
+bool checkP13DeferredRetryAfterReject()
+{
+#if !CONVOPEQ_ENABLE_TEST_HOOKS
+    std::printf("  [SKIP] P13: deferred retry after reject (test hooks off)\n");
+    return true;
+#else
+    AudioEngineHarness h;
+    if (! h.start(48000.0, 512))
+        return false;
+
+    AudioEngine& e = h.engine();
+    convo::isr::PublicationSequenceId fadingSeq = 0;
+    std::uint64_t fadingUuid = 0;
+    if (! irfixrLoadIRAndStartCrossfade(h, e, fadingSeq, fadingUuid))
+    {
+        std::fprintf(stderr, "P13 retry: crossfade setup failed\n");
+        h.stop();
+        return false;
+    }
+
+    if (! irfixrDriveTicksUntil(e, 30.0, [&] {
+            return e.dspCrossfadeTelemetry().dspCrossfadeCompleted >= 1;
+        }))
+    {
+        std::fprintf(stderr, "P13 retry: DSP crossfade did not complete\n");
+        h.stop();
+        return false;
+    }
+
+    // Deferred request を作る（P5 と同じ前提）。
+    DeferredPublicationTestAccess::setFadingRuntimePresent(e, true);
+    e.requestRebuild(convo::RebuildKind::Structural);
+    const bool deferred = irfixrWaitUntil(30.0, [&] {
+        return DeferredPublicationTestAccess::orchestrator(e).hasDeferredRequest();
+    });
+    DeferredPublicationTestAccess::setFadingRuntimePresent(e, false);
+    if (! deferred)
+    {
+        std::fprintf(stderr, "P13 retry: deferred request was not created\n");
+        h.stop();
+        return false;
+    }
+
+    const auto* worldBefore = e.observePublishedWorld();
+    if (worldBefore == nullptr || worldBefore->engine.current == nullptr
+        || worldBefore->engine.fading == nullptr)
+    {
+        std::fprintf(stderr, "P13 retry: expected current/fading world\n");
+        h.stop();
+        return false;
+    }
+
+    auto* current = static_cast<AudioEngine::DSPCore*>(worldBefore->engine.current);
+    auto* fading = static_cast<AudioEngine::DSPCore*>(worldBefore->engine.fading);
+    const auto staleBasis = e.getLastCommittedPublicationSequence();
+    const auto currentHandle = DeferredPublicationTestAccess::handleRuntime(e).create(current);
+    if (currentHandle.isNull())
+    {
+        std::fprintf(stderr, "P13 retry: current handle missing\n");
+        h.stop();
+        return false;
+    }
+
+    TimerIdleRetryRaceState state;
+    e.setIdlePublishBeforeBuildHookForTest(&timerIdleRetryRaceHook, &state);
+
+    std::thread helper([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (! state.hookEntered.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (! state.hookEntered.load(std::memory_order_acquire))
+        {
+            state.commitDone.store(true, std::memory_order_release);
+            return;
+        }
+
+        // fading を保持したまま current を再 publish し、sequence だけを進める。
+        // idleMirror=true で既存の二重ガードを通す（current は一致する）。
+        convo::RuntimeBuilder builder(e);
+        auto newer = builder.buildRuntimePublishWorld(
+            current, fading, convo::TransitionPolicy::SmoothOnly, 0.0, true);
+        bool ok = false;
+        if (newer != nullptr)
+        {
+            const auto result = e.commitRuntimePublication(
+                std::move(newer),
+                AudioEngine::RegistrationContext::alreadyRegistered(currentHandle),
+                convo::isr::DSPHandle::null(),
+                0,
+                true);
+            ok = result.stage == convo::PublishStageResult::Success
+                && e.getLastCommittedPublicationSequence() > staleBasis;
+        }
+        state.helperOk.store(ok, std::memory_order_release);
+        state.commitDone.store(true, std::memory_order_release);
+    });
+
+    // Phase 1: 最初の idle publish が staleIdleBasis 単独で Reject され、Receipt で
+    //   Pin が解放され、attempt の終端が記録されるまで駆動する。
+    const bool rejected = irfixrDriveTicksUntil(e, 30.0, [&] {
+        return state.hookCalls.load(std::memory_order_acquire) >= 1
+            && e.staleIdleBasisRejectCountForTest() >= 1
+            && e.pendingPublishPinCountForTest() == 0
+            && e.idlePublishAttemptCompletedCountForTest() >= 1;
+    });
+
+    e.setIdlePublishBeforeBuildHookForTest(nullptr, nullptr);
+    if (helper.joinable())
+        helper.join();
+
+    // Phase 2: 注入 commit により最初の Deferred request は stale discard される。
+    //   その後の新しい rebuild 要求（次のイベント）で idle publish を再試行でき、
+    //   fading が解消されることを確認する。baseline reset が無いとここで停止する。
+    bool recovered = false;
+    convo::isr::PublicationSequenceId phase3TargetPublicationSeq = 0;
+    if (rejected && state.helperOk.load(std::memory_order_acquire))
+    {
+        DeferredPublicationTestAccess::setFadingRuntimePresent(e, true);
+        e.requestRebuild(convo::RebuildKind::Structural);
+        const bool deferredAgain = irfixrWaitUntil(30.0, [&] {
+            return DeferredPublicationTestAccess::orchestrator(e).hasDeferredRequest();
+        });
+        DeferredPublicationTestAccess::setFadingRuntimePresent(e, false);
+        if (deferredAgain)
+        {
+            recovered = irfixrDriveTicksUntil(e, 30.0, [&] {
+                const auto* world = e.observePublishedWorld();
+                const bool done = world != nullptr
+                    && world->topology.fadingRuntimeUuid == 0
+                    && ! DeferredPublicationTestAccess::orchestrator(e).hasDeferredRequest();
+                if (done)
+                    phase3TargetPublicationSeq = world->publication.sequenceId;
+                return done;
+            });
+        }
+    }
+
+    // Phase 3: 再試行で fading が World から消えた後、保留 retire が Timer 経路で完了し、
+    //   Phase 3 対象 publication の Receipt が完了し、pending publish pin が 0 になるまで
+    //   有界タイムアウトで駆動する。タイムアウトは retired=false として FAIL。
+    bool retired = false;
+    if (recovered)
+    {
+        retired = irfixrDriveTicksUntil(e, 10.0, [&] {
+            return e.pendingDspRetireCountForTest() == 0
+                && e.pendingDspRetireCountersForTest().retiredByTimer >= 1
+                && DeferredPublicationTestAccess::publishReceiptCompletedForTest(
+                       e, phase3TargetPublicationSeq)
+                && e.pendingPublishPinCountForTest() == 0;
+        });
+    }
+
+    const auto pinCounters = e.pendingPublishPinCountersForTest();
+    const auto* finalWorld = e.observePublishedWorld();
+    const bool targetReceiptCompleted =
+        DeferredPublicationTestAccess::publishReceiptCompletedForTest(
+            e, phase3TargetPublicationSeq);
+    const bool ok = rejected
+        && recovered
+        && retired
+        && state.helperOk.load(std::memory_order_acquire)
+        && finalWorld != nullptr
+        && finalWorld->topology.fadingRuntimeUuid == 0
+        && e.staleIdleBasisRejectCountForTest() >= 1
+        && e.idleCurrentMismatchRejectCountForTest() == 0
+        && e.pendingPublishPinCountForTest() == 0
+        && pinCounters.releasedByReceipt >= 1
+        && pinCounters.removedByEnqueueFailure == 0
+        && e.idlePublishAttemptCompletedCountForTest() >= 1
+        && e.dspCrossfadeTelemetry().idlePublishOnCompletion >= 2
+        && phase3TargetPublicationSeq != 0
+        && targetReceiptCompleted;
+
+    if (! ok)
+    {
+        p0Diag("P13 retry", e);
+        std::fprintf(stderr, "P13 retry: staleRequest=%d\n",
+                     DeferredPublicationTestAccess::orchestrator(e).isDeferredRequestStale() ? 1 : 0);
+        std::fprintf(stderr,
+                     "P13 retry: rejected=%d recovered=%d retired=%d helper=%d fading=%llu "
+                     "basisReject=%llu currentReject=%llu "
+                     "pins=%zu receipt=%llu enqueueFail=%llu completed=%llu idlePublish=%llu "
+                     "pendingRetire=%zu\n",
+                     rejected ? 1 : 0,
+                     recovered ? 1 : 0,
+                     retired ? 1 : 0,
+                     state.helperOk.load(std::memory_order_acquire) ? 1 : 0,
+                     static_cast<unsigned long long>(
+                         finalWorld != nullptr ? finalWorld->topology.fadingRuntimeUuid : 0),
+                     static_cast<unsigned long long>(e.staleIdleBasisRejectCountForTest()),
+                     static_cast<unsigned long long>(e.idleCurrentMismatchRejectCountForTest()),
+                     e.pendingPublishPinCountForTest(),
+                     static_cast<unsigned long long>(pinCounters.releasedByReceipt),
+                     static_cast<unsigned long long>(pinCounters.removedByEnqueueFailure),
+                     static_cast<unsigned long long>(e.idlePublishAttemptCompletedCountForTest()),
+                     static_cast<unsigned long long>(
+                         e.dspCrossfadeTelemetry().idlePublishOnCompletion),
+                     e.pendingDspRetireCountForTest());
+        h.stop();
+        return false;
+    }
+
+    std::printf("  [PASS] P13: deferred retry recovered after staleIdleBasis reject "
+                "(receipt pins=%llu, basisReject=%llu)\n",
+                static_cast<unsigned long long>(pinCounters.releasedByReceipt),
+                static_cast<unsigned long long>(e.staleIdleBasisRejectCountForTest()));
+    h.stop();
+    return true;
+#endif
+}
+
+//==============================================================================
+// ★ Issue #317-A (2026-12-15): 真の GlobalSnapshot fade inline 経路（tryCompleteFade ブロック）
+//   pin 成功後・World build 直前の hook（path=2）で commit を注入し、staleIdleBasis /
+//   idleCurrentMismatch の Reject と Receipt による Pin 解放を確認する。
+//   helper 経路（tryPublishIdleWorldFireAndForget）の hook は path=1 のまま。
+//==============================================================================
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+class P17InlineTestAccess
+{
+public:
+    // ★ Issue #317-A: GlobalSnapshot fade を生産の createSnapshotFromCurrentState()
+    //   （= m_coordinator.startFade）で開始する。snapshot 内容を変えるため inputHeadroomGain
+    //   だけを直接更新する（rebuild intent は発行しない）。
+    static void startGlobalSnapshotFade(AudioEngine& e, std::uint64_t generation,
+                                        double gain) noexcept
+    {
+        convo::publishAtomic(e.inputHeadroomGain, gain, std::memory_order_release);
+        e.createSnapshotFromCurrentState(generation);
+    }
+};
+
+struct P17InlineHookState
+{
+    AudioEngine* engine { nullptr };
+    std::atomic<int> path1 { 0 };
+    std::atomic<int> path2 { 0 };
+    std::atomic<void*> current { nullptr };
+    std::atomic<std::uint32_t> handleSlot { 0 };
+    std::atomic<std::uint64_t> handleGeneration { 0 };
+    std::atomic<bool> entered { false };
+    std::atomic<bool> injectDone { false };
+    std::atomic<bool> injectOk { false };
+};
+
+void p17InlineHook(void* ctx, int path)
+{
+    auto* s = static_cast<P17InlineHookState*>(ctx);
+    if (path == 1) { s->path1.fetch_add(1, std::memory_order_acq_rel); return; }
+    if (path != 2) return;
+    if (s->path2.fetch_add(1, std::memory_order_acq_rel) != 0) return;
+    if (s->engine != nullptr)
+    {
+        const auto* w = s->engine->observePublishedWorld();
+        if (w != nullptr)
+            s->current.store(w->engine.current, std::memory_order_release);
+        const auto h = s->engine->dspHandleRuntime().getActiveRuntimeDSPHandle();
+        s->handleSlot.store(h.slot, std::memory_order_release);
+        s->handleGeneration.store(h.generation, std::memory_order_release);
+    }
+    s->entered.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (! s->injectDone.load(std::memory_order_acquire)
+           && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+}
+#endif
+
+bool checkP17InlineGlobalSnapshotFade(bool inject)
+{
+#if !CONVOPEQ_ENABLE_TEST_HOOKS
+    std::printf("  [SKIP] P17 inline GlobalSnapshot fade (%s): test hooks off\n",
+                inject ? "positive" : "negative");
+    return true;
+#else
+    const char* const label = inject ? "positive" : "negative";
+    AudioEngineHarness h;
+    if (! h.start(48000.0, 512))
+        return false;
+    AudioEngine& e = h.engine();
+
+    auto waitUntil = [&](double sec, const std::function<bool()>& pred) {
+        const auto deadline = std::chrono::steady_clock::now()
+                            + std::chrono::duration<double>(sec);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            DeferredPublicationTestAccess::driveFullTimerTick(e);
+            if (pred()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return pred();
+    };
+
+    if (! waitUntil(20.0, [&] {
+            const auto* w = e.observePublishedWorld();
+            return w != nullptr && w->engine.current != nullptr && ! e.isFading()
+                && e.getLastCreatedEqHashForDebug() != 0;
+        }))
+    {
+        std::fprintf(stderr, "P17 %s: precondition failed: no settled current world/snapshot\n", label);
+        h.stop();
+        return false;
+    }
+
+    // 初期 structural rebuild の完了を待つ: current / active handle が同一のまま
+    // 数十 tick 連続し、pending retire が 0 であることを安定条件にする。
+    {
+        auto* stableCurrent = e.observePublishedWorld()->engine.current;
+        auto stableHandle = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+        int stableTicks = 0;
+        bool stable = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            DeferredPublicationTestAccess::driveFullTimerTick(e);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            const auto* w = e.observePublishedWorld();
+            const auto h = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+            const bool same = w != nullptr && w->engine.current != nullptr
+                && w->engine.current == stableCurrent && h == stableHandle
+                && ! e.isFading() && e.pendingDspRetireCountForTest() == 0
+                && e.getLastCreatedEqHashForDebug() != 0;
+            if (same)
+            {
+                if (++stableTicks >= 30) { stable = true; break; }
+            }
+            else
+            {
+                stableTicks = 0;
+                stableCurrent = (w != nullptr) ? w->engine.current : nullptr;
+                stableHandle = h;
+            }
+        }
+        if (! stable)
+        {
+            std::fprintf(stderr, "P17 %s: invalid run: world did not stabilize\n", label);
+            h.stop();
+            return false;
+        }
+    }
+
+    const auto* w0 = e.observePublishedWorld();
+    auto* const current = static_cast<AudioEngine::DSPCore*>(w0->engine.current);
+    const std::uint64_t snapshotGeneration = w0->generation;
+    const bool irNotLoaded = ! w0->dspProjection.irLoaded;
+    const auto activeHandle = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+    const auto resolved = e.dspHandleRuntime().resolve(activeHandle);
+    const bool handleOk = ! activeHandle.isNull()
+        && resolved.valid && ! resolved.isStale
+        && static_cast<const void*>(resolved.instance) == static_cast<const void*>(current);
+    const std::size_t pendingRetire0 = e.pendingDspRetireCountForTest();
+    if (! irNotLoaded || ! handleOk || pendingRetire0 != 0)
+    {
+        std::fprintf(stderr,
+                     "P17 %s: precondition failed: irNotLoaded=%d handleOk=%d pendingRetire=%zu\n",
+                     label, irNotLoaded ? 1 : 0, handleOk ? 1 : 0, pendingRetire0);
+        h.stop();
+        return false;
+    }
+
+    // fadeSamples >= blockSize (512)。GlobalSnapshot fade をこの値で開始させる。
+    constexpr int kFadeSamples = 2048;
+    e.setEQFadeSamples(kFadeSamples);
+
+    const auto seqBefore = e.getLastCommittedPublicationSequence();
+    const auto stale0 = e.staleIdleBasisRejectCountForTest();
+    const auto mism0 = e.idleCurrentMismatchRejectCountForTest();
+    const auto pin0 = e.pendingPublishPinCountersForTest();
+    const std::size_t pending0 = e.pendingPublishPinCountForTest();
+    (void) pending0;
+
+    P17InlineHookState st;
+    st.engine = &e;
+    e.setIdlePublishBeforeBuildHookForTest(&p17InlineHook, &st);
+
+    // GlobalSnapshot fade を開始する（Audio Thread が advanceFade し、Timer の
+    // tryCompleteFade が true を返して inline 経路へ入る）。
+    P17InlineTestAccess::startGlobalSnapshotFade(e, snapshotGeneration, 0.25);
+    if (! e.isFading())
+    {
+        std::fprintf(stderr, "P17 %s: precondition failed: GlobalSnapshot fade did not start\n", label);
+        e.setIdlePublishBeforeBuildHookForTest(nullptr, nullptr);
+        h.stop();
+        return false;
+    }
+
+    std::thread injector([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (! st.entered.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (! st.entered.load(std::memory_order_acquire))
+        {
+            st.injectDone.store(true, std::memory_order_release);
+            return;
+        }
+        if (inject)
+        {
+            // ★ ASan 対策: 競合 rebuild で旧 current が退役済みになり得るため、
+            //   hook 時点で pin された current と active handle を使う。
+            auto* hookCurrent = static_cast<AudioEngine::DSPCore*>(
+                st.current.load(std::memory_order_acquire));
+            const convo::isr::DSPHandle hookHandle {
+                st.handleSlot.load(std::memory_order_acquire),
+                st.handleGeneration.load(std::memory_order_acquire) };
+            bool ok = false;
+            if (hookCurrent != nullptr && ! hookHandle.isNull())
+            {
+                convo::RuntimeBuilder builder(e);
+                auto newer = builder.buildRuntimePublishWorld(
+                    hookCurrent, nullptr, convo::TransitionPolicy::SmoothOnly, 0.0, false);
+                if (newer != nullptr)
+                {
+                    const auto r = e.commitRuntimePublication(
+                        std::move(newer),
+                        AudioEngine::RegistrationContext::alreadyRegistered(hookHandle),
+                        convo::isr::DSPHandle::null(), 0, true);
+                    ok = r.stage == convo::PublishStageResult::Success
+                        && e.getLastCommittedPublicationSequence() > seqBefore;
+                }
+            }
+            st.injectOk.store(ok, std::memory_order_release);
+        }
+        st.injectDone.store(true, std::memory_order_release);
+    });
+
+    bool sawFading = false;
+    bool hookFired = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 400; ++i)
+    {
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
+        if (e.isFading()) sawFading = true;
+        if (st.path2.load(std::memory_order_acquire) >= 1
+            && st.injectDone.load(std::memory_order_acquire))
+        {
+            hookFired = true;
+            break;
+        }
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 20.0)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    e.setIdlePublishBeforeBuildHookForTest(nullptr, nullptr);
+    if (injector.joinable())
+        injector.join();
+
+    if (! hookFired)
+    {
+        std::fprintf(stderr,
+                     "P17 %s: invalid run: inline hook path=2 not reached (path1=%d path2=%d sawFading=%d)\n",
+                     label, st.path1.load(), st.path2.load(), sawFading ? 1 : 0);
+        h.stop();
+        return false;
+    }
+
+    bool released = false;
+    for (int i = 0; i < 2000; ++i)
+    {
+        const auto p = e.pendingPublishPinCountersForTest();
+        if (p.releasedByReceipt > pin0.releasedByReceipt
+            && e.pendingPublishPinCountForTest() == 0)
+        {
+            released = true;
+            break;
+        }
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    const auto pin1 = e.pendingPublishPinCountersForTest();
+    const auto stale1 = e.staleIdleBasisRejectCountForTest();
+    const auto mism1 = e.idleCurrentMismatchRejectCountForTest();
+    const auto seqAfter = e.getLastCommittedPublicationSequence();
+    const int path1 = st.path1.load();
+    const int path2 = st.path2.load();
+    const bool injectOk = inject ? st.injectOk.load() : true;
+
+    // ★ Issue #317-A: Positive は Reject + Receipt Pin 解放後に 2 回目の GlobalSnapshot
+    //   fade を実行し、注入 commit 1 回分とは別に、後続 idle publish が公開 World の
+    //   publication.sequenceId をさらに前進させることを確認する。
+    bool recoveryOk = true;
+    std::uint64_t recoverySeq = seqAfter;
+    auto stale2 = stale1;
+    auto mism2 = mism1;
+    int recoveryTicks = 0;
+    if (inject)
+    {
+        recoveryOk = false;
+        const auto* wBeforeRecovery = e.observePublishedWorld();
+        if (wBeforeRecovery != nullptr && wBeforeRecovery->engine.current != nullptr)
+        {
+            const std::uint64_t recoveryGeneration = wBeforeRecovery->generation;
+            const auto worldSeqBeforeRecovery = wBeforeRecovery->publication.sequenceId;
+            e.setEQFadeSamples(kFadeSamples);
+            P17InlineTestAccess::startGlobalSnapshotFade(e, recoveryGeneration, 0.125);
+            if (e.isFading())
+            {
+                const auto recoveryDeadline = std::chrono::steady_clock::now()
+                                            + std::chrono::seconds(20);
+                while (std::chrono::steady_clock::now() < recoveryDeadline)
+                {
+                    DeferredPublicationTestAccess::driveFullTimerTick(e);
+                    ++recoveryTicks;
+                    const auto* w = e.observePublishedWorld();
+                    const auto curSeq = (w != nullptr)
+                        ? w->publication.sequenceId : 0;
+                    if (curSeq > worldSeqBeforeRecovery
+                        && e.pendingPublishPinCountForTest() == 0)
+                    {
+                        recoverySeq = curSeq;
+                        recoveryOk = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            }
+        }
+        stale2 = e.staleIdleBasisRejectCountForTest();
+        mism2 = e.idleCurrentMismatchRejectCountForTest();
+        recoveryOk = recoveryOk && recoverySeq > seqAfter
+            && e.pendingPublishPinCountForTest() == 0
+            && stale2 == stale1
+            && mism2 == mism1;
+    }
+
+    const bool commonOk = path2 >= 1 && path1 == 0 && injectOk && released
+        && (pin1.releasedByReceipt - pin0.releasedByReceipt) >= 1
+        && (pin1.removedByEnqueueFailure - pin0.removedByEnqueueFailure) == 0
+        && e.pendingPublishPinCountForTest() == 0
+        && seqAfter > seqBefore;
+    const bool ok = inject
+        ? (commonOk && (stale1 - stale0) >= 1 && (mism1 - mism0) == 0 && recoveryOk)
+        : (commonOk && (stale1 - stale0) == 0 && (mism1 - mism0) == 0);
+
+    std::printf("  [%s] P17 inline GlobalSnapshot fade %s: path1=%d path2=%d sawFading=%d "
+                "commitDelta=%llu staleDelta=%llu mismatchDelta=%llu releasedByReceipt=%llu "
+                "removedByEnqueue=%llu pins=%zu recoverySeqDelta=%llu recoveryTicks=%d "
+                "recoveryStaleDelta=%llu recoveryMismatchDelta=%llu\n",
+                ok ? "PASS" : "FAIL", label, path1, path2, sawFading ? 1 : 0,
+                static_cast<unsigned long long>(seqAfter - seqBefore),
+                static_cast<unsigned long long>(stale1 - stale0),
+                static_cast<unsigned long long>(mism1 - mism0),
+                static_cast<unsigned long long>(pin1.releasedByReceipt - pin0.releasedByReceipt),
+                static_cast<unsigned long long>(pin1.removedByEnqueueFailure - pin0.removedByEnqueueFailure),
+                e.pendingPublishPinCountForTest(),
+                static_cast<unsigned long long>(recoverySeq - seqAfter), recoveryTicks,
+                static_cast<unsigned long long>(stale2 - stale1),
+                static_cast<unsigned long long>(mism2 - mism1));
+    if (inject && ! recoveryOk)
+    {
+        std::fprintf(stderr,
+                     "P17 positive: recovery after reject failed (seqAfter=%llu recoverySeq=%llu "
+                     "pins=%zu staleDelta=%llu mismatchDelta=%llu)\n",
+                     static_cast<unsigned long long>(seqAfter),
+                     static_cast<unsigned long long>(recoverySeq),
+                     e.pendingPublishPinCountForTest(),
+                     static_cast<unsigned long long>(stale2 - stale1),
+                     static_cast<unsigned long long>(mism2 - mism1));
+    }
+    h.stop();
+    return ok;
+#endif
+}
+
+// ★ Timer residual UAF (Issue #313): 両経路の basis 管理順序を固定する。
+//   basis は Reader の World 取得より前、previousSequenceId の上書きは build 後・seq 取得前、
+//   enqueue は idleMirror=true（第5引数）で呼ぶ。動的競合テストは Executor 側で別途行う。
+bool checkTimerIdleBasisOrdering()
+{
+    std::string src;
+    if (! readProductionSource("src/audioengine/AudioEngine.Timer.cpp", src))
+        return false;
+
+    const auto compact = [](std::string s)
+    {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s)
+        {
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+                out.push_back(c);
+        }
+        return out;
+    };
+
+    const auto checkBlock = [&](const char* label,
+                                const std::string& block) -> bool
+    {
+        const auto basisPos = block.find("const auto idleBasisSequence = getLastCommittedPublicationSequence();");
+        const auto readerPos = block.find("const convo::RuntimeReaderContext fadeCtx");
+        const auto buildPos = block.find("buildRuntimePublishWorld(");
+        const auto assignPos = block.find("worldOwner->publication.previousSequenceId = idleBasisSequence;");
+        const auto seqPos = block.find("const auto seq = worldOwner->publication.sequenceId;");
+        const auto enqueuePos = block.find("enqueueRuntimePublicationFireAndForget(");
+
+        if (basisPos == std::string::npos || readerPos == std::string::npos
+            || buildPos == std::string::npos || assignPos == std::string::npos
+            || seqPos == std::string::npos || enqueuePos == std::string::npos)
+        {
+            std::fprintf(stderr, "P13: %s basis/reader/build/assign/enqueue marker missing\n", label);
+            return false;
+        }
+        if (! (basisPos < readerPos))
+        {
+            std::fprintf(stderr, "P13: %s basis must be captured before the reader world\n", label);
+            return false;
+        }
+        if (! (buildPos < assignPos && assignPos < seqPos))
+        {
+            std::fprintf(stderr, "P13: %s previousSequenceId must be set after build and before seq\n", label);
+            return false;
+        }
+
+        const auto callEnd = block.find(");", enqueuePos);
+        if (callEnd == std::string::npos)
+        {
+            std::fprintf(stderr, "P13: %s enqueue call end missing\n", label);
+            return false;
+        }
+        const auto call = compact(block.substr(enqueuePos, callEnd + 2 - enqueuePos));
+        if (call.find("DSPHandle::null(),0,true)") == std::string::npos)
+        {
+            std::fprintf(stderr, "P13: %s enqueue must pass idleMirror=true as the fifth argument\n", label);
+            return false;
+        }
+        return true;
+    };
+
+    const auto helperPos = src.find("AudioEngine::tryPublishIdleWorldFireAndForget(");
+    const auto helperEnd = src.find("void AudioEngine::driveDspCrossfadeTickForTestNonRt()", helperPos);
+    if (helperPos == std::string::npos || helperEnd == std::string::npos || helperEnd <= helperPos)
+    {
+        std::fprintf(stderr, "P13: Timer helper block missing\n");
+        return false;
+    }
+    if (! checkBlock("helper", src.substr(helperPos, helperEnd - helperPos)))
+        return false;
+
+    const auto inlinePos = src.find("// Phase4: フェード完了時の RuntimeGraph を idle 状態へ同期する。");
+    const auto inlineEnd = src.find("// Guard B 解放", inlinePos);
+    if (inlinePos == std::string::npos || inlineEnd == std::string::npos || inlineEnd <= inlinePos)
+    {
+        std::fprintf(stderr, "P13: Timer inline block missing\n");
+        return false;
+    }
+    if (! checkBlock("inline", src.substr(inlinePos, inlineEnd - inlinePos)))
+        return false;
+
+    std::printf("  [PASS] P13: Timer idle publish basis ordering (helper + inline)\n");
+    return true;
+}
+
 } // namespace
 
 int runPhase5IRFixRTests()
@@ -144857,6 +148184,16 @@ int runPhase5IRFixRTests()
     if (! checkP7SourceContracts())
     {
         std::fprintf(stderr, "FAIL: P7 source contracts\n");
+        ok = false;
+    }
+    if (! checkTimerIdleBasisOrdering())
+    {
+        std::fprintf(stderr, "FAIL: P13 Timer idle publish basis ordering\n");
+        ok = false;
+    }
+    if (! checkP13StaleIdleWorldRejected())
+    {
+        std::fprintf(stderr, "FAIL: P13 stale idle world rejection\n");
         ok = false;
     }
     if (! checkP5IdlePublishAndTimerRetire())
@@ -144906,7 +148243,7 @@ int runPhase5IRFixRTests()
     }
 
     if (ok)
-        std::printf("Phase5IRFixRTests: PASS (P5/P6/P7/P8/P9/P10/P11/P12/P0)\n");
+        std::printf("Phase5IRFixRTests: PASS (P5/P6/P7/P8/P9/P10/P11/P12/P13/P0)\n");
     return ok ? 0 : 1;
 }
 
@@ -144935,9 +148272,34 @@ int runPhase5Gate3CrossfadeTests()
         std::fprintf(stderr, "FAIL: P4 structural contracts\n");
         ok = false;
     }
+    if (! checkTimerIdleBasisOrdering())
+    {
+        std::fprintf(stderr, "FAIL: P13 Timer idle publish basis ordering\n");
+        ok = false;
+    }
+    if (! checkP13StaleIdleWorldRejected())
+    {
+        std::fprintf(stderr, "FAIL: P13 stale idle world rejection\n");
+        ok = false;
+    }
+    if (! checkP13DeferredRetryAfterReject())
+    {
+        std::fprintf(stderr, "FAIL: P13 deferred retry after reject\n");
+        ok = false;
+    }
+    if (! checkP17InlineGlobalSnapshotFade(true))
+    {
+        std::fprintf(stderr, "FAIL: P17 inline GlobalSnapshot fade positive\n");
+        ok = false;
+    }
+    if (! checkP17InlineGlobalSnapshotFade(false))
+    {
+        std::fprintf(stderr, "FAIL: P17 inline GlobalSnapshot fade negative\n");
+        ok = false;
+    }
 
     if (ok)
-        std::printf("Phase5Gate3CrossfadeTests: PASS (P1/P2/P3/P4)\n");
+        std::printf("Phase5Gate3CrossfadeTests: PASS (P1/P2/P3/P4/P13)\n");
     return ok ? 0 : 1;
 }
 
@@ -148991,10 +152353,23 @@ static int runUiEqCoordinatorReclaimOnly()
     return ok ? 0 : 1;
 }
 
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+// C09S7RollbackTests.cpp: RB-56 J（プロセス終了時の最終回収）の専用入口。
+int runC09S7ProcessExitTest (const char* mode);
+#endif
+
 int main(int argc, char* argv[])
 {
     // 出力を無バッファにする。Debug で中断したとき、どの検査まで進んだかを失わないため。
     std::setvbuf (stdout, nullptr, _IONBF, 0);
+
+#if defined(CONVOPEQ_C09S7_ROLLBACK_TEST)
+    // ★ C09S-7 段階10 RB-56 J (2026-12-10): 独立プロセスで最終回収を観測する。
+    //   reaped    : 通常 worker。supervisor の static デストラクタが終了を確認して回収する。
+    //   abandoned : threadShouldExit() を無視する seam。終了を確認できず手放す。
+    if (argc >= 3 && std::string(argv[1]) == "--c09s7-process-exit")
+        return runC09S7ProcessExitTest (argv[2]);
+#endif
 
     // N1 (PR #168): オフライン音声分析モード。エンジンやスレッドを起動せず、
     //   AudioEngineHarness --n1-analysis <出力先> <post|pre>
@@ -149393,6 +152768,10 @@ int runFpmM2();
 
     // ★ STG-9-D1 / RC-1: reclaim accounting 終端回帰（新規 CTest target なし）。
     if (runSTG9ReclaimAccountingTests() != 0)
+        return 1;
+
+    // ★ Issue #321: DSP quarantine ownership / 3-system no-change regression.
+    if (runA2A3aQuarantineTests() != 0)
         return 1;
 
     // R-06 / U1: リングの機械的性質のみを検証する（呼び出し点は持たない）。
@@ -161919,13 +165298,52 @@ int runSTG8RecoveryObligationTests()
 //     lifecycle と counter の 1:1）には DSPHandleRuntime の state 遷移だけが関与する。
 //     使うのは AudioEngine::quarantineSlot の Step 3 と同一の状態遷移である。
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
+#include <thread>
 
 #include "AudioEngineHarness.h"
 #include "DeferredPublicationTestAccess.h"
+#include "audioengine/ISRDSPQuarantine.h"
+#include "audioengine/ISRDSPQuarantineTransaction.h"
+#include "audioengine/ISRRetire.h"
 
 namespace {
+
+// ★ Issue #321: engine 経路の rollback 最終遷移 vs 3 系統 quarantine 用の観測点。
+//   hook は transaction mutex + freeListMutex_ 保持中に呼ばれるため、
+//   atomic 操作と待機だけを行う。
+struct Issue321RollbackGate
+{
+    std::atomic<bool> entered{false};
+    std::atomic<bool> proceed{false};
+};
+
+void issue321RollbackFinalObserver(std::uint32_t, std::uint64_t, void* raw)
+{
+    auto* gate = static_cast<Issue321RollbackGate*>(raw);
+    if (gate == nullptr)
+        return;
+    gate->entered.store(true, std::memory_order_release);
+    while (!gate->proceed.load(std::memory_order_acquire))
+        std::this_thread::yield();
+}
+
+bool issue321WaitFlag(const std::atomic<bool>& flag, int timeoutMs)
+{
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(timeoutMs);
+    while (!flag.load(std::memory_order_acquire))
+    {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
 
 // ---- 観測ヘルパ -------------------------------------------------------
 
@@ -162033,7 +165451,7 @@ static bool checkT01QuarantineDropReleasesCounter()
         return false;
 
     // terminal sink: quarantine lifecycle へ ownership を移管（state: Retired → Quarantined）
-    DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handle.slot);
+    DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handle.slot, handle.generation);
 
     e.drainDeferredRetireQueues(true);
 
@@ -162100,11 +165518,11 @@ static bool checkT02DestroyDropReleasesCounter()
         return false;
 
     // terminal sink: Quarantined → Reclaimed（production T5/T6 と同一の状態遷移）。
-    //   destroyQuarantineSlot(slot, 0): generation 照合を skip し、active/fading/crossfade
-    //   非関与を確認して DestroyPending 経由で Reclaimed + free-list 返却する。
+    //   destroyQuarantineSlot(slot, generation): generation 一致を確認し、
+    //   active/fading/crossfade 非関与を確認して DestroyPending 経由で Reclaimed + free-list 返却する。
     auto& rt = DeferredPublicationTestAccess::handleRuntime(e);
-    rt.quarantineSlot(handle.slot);
-    rt.destroyQuarantineSlot(handle.slot, 0);
+    rt.quarantineSlot(handle.slot, handle.generation);
+    rt.destroyQuarantineSlot(handle.slot, handle.generation);
     if (rt.isRetired(handle))
     {
         std::fprintf(stderr, "FAIL: T-02 test identity did not reach terminal state\n");
@@ -162213,7 +165631,7 @@ static bool checkT03BaselineReturnOracle()
     }
 
     // terminal resolution
-    DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handle.slot);
+    DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handle.slot, handle.generation);
     e.drainDeferredRetireQueues(true);
 
     if (stg9Present(e, handle))
@@ -162376,7 +165794,7 @@ static bool checkT04Inv1Inv2PropertyMatrix()
                 for (int k = 0; k < nLive; ++k)
                 {
                     if (!live[k]) continue;
-                    DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handles[k].slot);
+                    DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handles[k].slot, handles[k].generation);
                 }
                 break;
             case kDestroy:
@@ -162384,8 +165802,8 @@ static bool checkT04Inv1Inv2PropertyMatrix()
                 {
                     if (!live[k]) continue;
                     auto& rt = DeferredPublicationTestAccess::handleRuntime(e);
-                    rt.quarantineSlot(handles[k].slot);
-                    rt.destroyQuarantineSlot(handles[k].slot, 0);
+                    rt.quarantineSlot(handles[k].slot, handles[k].generation);
+                    rt.destroyQuarantineSlot(handles[k].slot, handles[k].generation);
                     if (rt.isRetired(handles[k]))
                     {
                         std::fprintf(stderr,
@@ -162409,7 +165827,7 @@ static bool checkT04Inv1Inv2PropertyMatrix()
         for (int k = 0; k < nLive; ++k)
         {
             if (live[k])
-                DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handles[k].slot);
+                DeferredPublicationTestAccess::handleRuntime(e).quarantineSlot(handles[k].slot, handles[k].generation);
         }
         e.drainDeferredRetireQueues(true);
 
@@ -162429,6 +165847,242 @@ static bool checkT04Inv1Inv2PropertyMatrix()
     }
 
     std::printf("STG9ReclaimAccountingTests: T-04 PASS (INV-1/INV-2 property matrix)\n");
+    return true;
+}
+
+//==============================================================================
+// ★ Issue #321: engine 経路 (AudioEngine::quarantineSlot / world retire) の
+//   3 系統不変条件と world generation != DSP slot の分離回帰。
+//==============================================================================
+static bool checkIssue321EngineQuarantineAndWorldRetire()
+{
+    AudioEngineHarness h;
+    if (!h.start(48000.0, 512))
+    {
+        std::fprintf(stderr, "[Issue #321] harness start failed\n");
+        return false;
+    }
+    h.stop();
+    AudioEngine& e = h.engine();
+    auto& rt = DeferredPublicationTestAccess::handleRuntime(e);
+    auto& mgr = DeferredPublicationTestAccess::quarantineManager(e);
+    auto& lane = DeferredPublicationTestAccess::retirementLifetime(e);
+
+    // engine 経路の拒否は truth/runtime/lane のいずれも変更しない。
+    std::uint32_t freeSlot = 0;
+    for (std::uint32_t s = 1; s < convo::isr::DSPHandleRuntime::MAX_DSP_SLOTS; ++s)
+    {
+        if (rt.hasFreeSlotForTest(s) && rt.freeSlotMultiplicityForTest(s) == 1)
+        {
+            freeSlot = s;
+            break;
+        }
+    }
+    if (freeSlot == 0)
+    {
+        std::fprintf(stderr, "[Issue #321] no free slot found for rejection test\n");
+        return false;
+    }
+    const auto freeBefore = rt.freeSlotCountForTest();
+    const auto laneBefore = lane.laneOf(freeSlot);
+    const auto rejectedFree = DeferredPublicationTestAccess::engineQuarantineSlot(
+        e, freeSlot, 2, convo::isr::QuarantineReason::RetireDeferralTimeout);
+    if (rejectedFree
+        || mgr.isActive(freeSlot)
+        || lane.laneOf(freeSlot) != laneBefore
+        || rt.freeSlotCountForTest() != freeBefore
+        || rt.freeSlotMultiplicityForTest(freeSlot) != 1)
+    {
+        std::fprintf(stderr, "[Issue #321] engine free-slot rejection changed state\n");
+        return false;
+    }
+
+    alignas(64) static int dummyCore = 0;
+    const auto handle = rt.create(&dummyCore);
+    if (handle.isNull())
+    {
+        std::fprintf(stderr, "[Issue #321] runtime create failed\n");
+        return false;
+    }
+    const auto laneHandleBefore = lane.laneOf(handle.slot);
+    const auto rejectedGen = DeferredPublicationTestAccess::engineQuarantineSlot(
+        e, handle.slot, handle.generation + 13,
+        convo::isr::QuarantineReason::GenerationMismatch);
+    if (rejectedGen
+        || rt.slotStateOf(handle) != convo::isr::DSPState::Constructing
+        || mgr.isActive(handle.slot)
+        || lane.laneOf(handle.slot) != laneHandleBefore)
+    {
+        std::fprintf(stderr, "[Issue #321] engine generation-mismatch rejection changed state\n");
+        return false;
+    }
+
+    // world retire は DSP handle を持たない。world generation == 実 DSP slot でも
+    // その DSP slot を隔離しない（runtime/free list/truth store 不変）。
+    auto world = RuntimeState::createForTest();
+    world->worldId = 0x3210001u;
+    world->generation = static_cast<std::uint64_t>(handle.slot);
+    world->runtimeVersion = 1;
+    world->publication.epoch = 1;
+    world->topology.runtimeUuid = 0;
+    world->topology.fadingRuntimeUuid = 0;
+    world->execution.transitionActive = false;
+    const auto freeBeforeWorldRetire = rt.freeSlotCountForTest();
+    DeferredPublicationTestAccess::noteWorldPublishedForTest(e, world->worldId);
+    DeferredPublicationTestAccess::onRuntimeRetired(e, world.get());
+    if (rt.slotStateOf(handle) != convo::isr::DSPState::Constructing
+        || mgr.isActive(handle.slot)
+        || rt.freeSlotCountForTest() != freeBeforeWorldRetire)
+    {
+        std::fprintf(stderr, "[Issue #321] world retire quarantined a DSP slot\n");
+        return false;
+    }
+
+    // 正当な engine quarantine は 3 系統を更新し、再入は何も変更しない。
+    const bool applied = DeferredPublicationTestAccess::engineQuarantineSlot(
+        e, handle.slot, handle.generation,
+        convo::isr::QuarantineReason::PublishViolation);
+    const auto entry = mgr.getEntry(handle.slot);
+    if (!applied
+        || rt.slotStateOf(handle) != convo::isr::DSPState::Quarantined
+        || !mgr.isActive(handle.slot)
+        || !entry.has_value()
+        || entry->generation != handle.generation
+        || lane.laneOf(handle.slot) != convo::isr::RetireLane::Quarantine)
+    {
+        std::fprintf(stderr, "[Issue #321] valid engine quarantine did not update all systems\n");
+        return false;
+    }
+    const auto laneCount = lane.getQuarantineResidentCount();
+    const bool reentry = DeferredPublicationTestAccess::engineQuarantineSlot(
+        e, handle.slot, handle.generation,
+        convo::isr::QuarantineReason::PublishViolation);
+    if (reentry
+        || rt.slotStateOf(handle) != convo::isr::DSPState::Quarantined
+        || !mgr.isActive(handle.slot)
+        || lane.getQuarantineResidentCount() != laneCount)
+    {
+        std::fprintf(stderr, "[Issue #321] engine quarantine reentry changed state\n");
+        return false;
+    }
+
+    // next world retire の cleanup は記録済み実 generation で 3 系統を解放する。
+    auto world2 = RuntimeState::createForTest();
+    world2->worldId = 0x3210002u;
+    world2->generation = 2;
+    world2->runtimeVersion = 1;
+    world2->publication.epoch = 1;
+    world2->topology.runtimeUuid = 0;
+    world2->topology.fadingRuntimeUuid = 0;
+    world2->execution.transitionActive = false;
+    DeferredPublicationTestAccess::noteWorldPublishedForTest(e, world2->worldId);
+    DeferredPublicationTestAccess::onRuntimeRetired(e, world2.get());
+    if (rt.slotStateOf(handle) != convo::isr::DSPState::Reclaimed
+        || mgr.isActive(handle.slot)
+        || lane.laneOf(handle.slot) == convo::isr::RetireLane::Quarantine
+        || rt.freeSlotMultiplicityForTest(handle.slot) != 1)
+    {
+        std::fprintf(stderr,
+                     "[Issue #321] world retire cleanup did not release all systems "
+                     "(state=%d mgr=%d lane=%d mult=%zu free=%zu)\n",
+                     static_cast<int>(rt.slotStateOf(handle)),
+                     mgr.isActive(handle.slot) ? 1 : 0,
+                     static_cast<int>(lane.laneOf(handle.slot)),
+                     rt.freeSlotMultiplicityForTest(handle.slot),
+                     rt.freeSlotCountForTest());
+        return false;
+    }
+
+    // ★ Issue #321: engine quarantine と rollback 最終遷移の直列化。
+    //   rollback が final mutation observer で停止中、engine quarantine は transaction
+    //   mutex で待機し、rollback 完了後に Reclaimed を見て拒否される。
+    //   truth store / lane / runtime の 3 系統が混在しないことを固定する。
+    {
+        alignas(64) static int dummyCore2 = 0;
+        const auto rollbackHandle = rt.create(&dummyCore2);
+        if (rollbackHandle.isNull())
+        {
+            std::fprintf(stderr, "[Issue #321] rollback fixture create failed\n");
+            return false;
+        }
+        const auto freeBeforeRollback = rt.freeSlotCountForTest();
+        const auto laneBeforeRollback = lane.laneOf(rollbackHandle.slot);
+        const auto laneCountBeforeRollback = lane.getQuarantineResidentCount();
+
+        Issue321RollbackGate gate;
+        rt.setRollbackFinalMutationObserverForTest(&issue321RollbackFinalObserver, &gate);
+        std::atomic<bool> rollbackOk{false};
+        std::thread rollbackThread([&]
+        {
+            rollbackOk.store(
+                DeferredPublicationTestAccess::rollbackRegistrationForTest(e, rollbackHandle),
+                std::memory_order_release);
+        });
+        const bool entered = issue321WaitFlag(gate.entered, 5000);
+        bool txHeld = false;
+        if (entered)
+        {
+            std::unique_lock<std::recursive_mutex> probe(
+                convo::isr::dspQuarantineTransactionMutex(), std::try_to_lock);
+            txHeld = !probe.owns_lock();
+        }
+        std::thread quarantineThread;
+        std::atomic<bool> quarantineDone{false};
+        std::atomic<bool> quarantineApplied{false};
+        bool quarantineCompletedWhileHeld = false;
+        if (entered)
+        {
+            quarantineThread = std::thread([&]
+            {
+                quarantineApplied.store(
+                    DeferredPublicationTestAccess::engineQuarantineSlot(
+                        e, rollbackHandle.slot, rollbackHandle.generation,
+                        convo::isr::QuarantineReason::RetireDeferralTimeout),
+                    std::memory_order_release);
+                quarantineDone.store(true, std::memory_order_release);
+            });
+            quarantineCompletedWhileHeld = issue321WaitFlag(quarantineDone, 100);
+        }
+        gate.proceed.store(true, std::memory_order_release);
+        rollbackThread.join();
+        if (quarantineThread.joinable())
+            quarantineThread.join();
+        rt.setRollbackFinalMutationObserverForTest(nullptr, nullptr);
+
+        const auto rollbackEntry = mgr.getEntry(rollbackHandle.slot);
+        if (!entered || !txHeld
+            || quarantineCompletedWhileHeld
+            || !rollbackOk.load(std::memory_order_acquire)
+            || quarantineApplied.load(std::memory_order_acquire)
+            || rt.slotStateOf(rollbackHandle) != convo::isr::DSPState::Reclaimed
+            || mgr.isActive(rollbackHandle.slot)
+            || rollbackEntry.has_value()
+            || lane.laneOf(rollbackHandle.slot) == convo::isr::RetireLane::Quarantine
+            || lane.laneOf(rollbackHandle.slot) != laneBeforeRollback
+            || lane.getQuarantineResidentCount() != laneCountBeforeRollback
+            || rt.freeSlotMultiplicityForTest(rollbackHandle.slot) != 1
+            || rt.freeSlotCountForTest() != freeBeforeRollback + 1)
+        {
+            std::fprintf(stderr,
+                         "[Issue #321] engine rollback/quarantine not serialized "
+                         "(entered=%d txHeld=%d qWhileHeld=%d rb=%d q=%d state=%d "
+                         "mgr=%d lane=%d mult=%zu free=%zu/%zu)\n",
+                         entered ? 1 : 0,
+                         txHeld ? 1 : 0,
+                         quarantineCompletedWhileHeld ? 1 : 0,
+                         rollbackOk.load(std::memory_order_acquire) ? 1 : 0,
+                         quarantineApplied.load(std::memory_order_acquire) ? 1 : 0,
+                         static_cast<int>(rt.slotStateOf(rollbackHandle)),
+                         mgr.isActive(rollbackHandle.slot) ? 1 : 0,
+                         static_cast<int>(lane.laneOf(rollbackHandle.slot)),
+                         rt.freeSlotMultiplicityForTest(rollbackHandle.slot),
+                         rt.freeSlotCountForTest(),
+                         freeBeforeRollback + 1);
+            return false;
+        }
+    }
+
+    std::printf("STG9ReclaimAccountingTests: Issue #321 PASS (engine quarantine/world retire)\n");
     return true;
 }
 
@@ -162457,6 +166111,11 @@ int runSTG9ReclaimAccountingTests()
     if (!checkT04Inv1Inv2PropertyMatrix())
     {
         std::fprintf(stderr, "FAIL: checkT04Inv1Inv2PropertyMatrix\n");
+        ok = false;
+    }
+    if (!checkIssue321EngineQuarantineAndWorldRetire())
+    {
+        std::fprintf(stderr, "FAIL: checkIssue321EngineQuarantineAndWorldRetire\n");
         ok = false;
     }
     if (ok)
@@ -163393,6 +167052,8 @@ inline std::string formatTransitionLine(const TransitionResult& tr, const std::s
 #include "DeferredPublicationTestAccess.h"
 #include "audioengine/ISRRetireRouter.h"
 #include "core/DrainTestObservation.h"   // ★ WORK113 DQ-V2 v2: テスト専用の破棄観測
+#include "audioengine/RuntimeBuilder.h"      // ★ Issue #317-B: null-current World の構築
+#include "audioengine/DSPLifetimeManager.h"  // ★ Issue #317-B: 生産 retire 経路
 
 #include <atomic>
 #include <chrono>
@@ -165221,7 +168882,7 @@ static bool checkF2QuarantineDestroyHonoursPins()
     }
 
     // Move the slot to Quarantined (the lifecycle state the cleanup targets).
-    runtime->quarantineSlot(handle.slot);
+    runtime->quarantineSlot(handle.slot, handle.generation);
 
     // ★ 基準値: この時点の Free List 長。以降の増減はこの検査が起こしたものだけ。
     const auto freeCountBefore = runtime->freeSlotCountForTest();
@@ -165253,7 +168914,7 @@ static bool checkF2QuarantineDestroyHonoursPins()
         const auto beforeDeferred = runtime->deferredQuarantineDestroyCount();
 
         // (2) pin 保持中の destroy は拒否されること。
-        if (runtime->destroyQuarantineSlot(handle.slot, 0))
+        if (runtime->destroyQuarantineSlot(handle.slot, handle.generation))
         {
             std::fprintf(stderr, "[F2] FAIL: destroy succeeded while pinned\n");
             ok = false;
@@ -165335,7 +168996,7 @@ static bool checkF2QuarantineDestroyHonoursPins()
         if (runtime->hasFreeSlotForTest(handle.slot))
             break;
     }
-    if (!runtime->destroyQuarantineSlot(handle.slot, 0)
+    if (!runtime->destroyQuarantineSlot(handle.slot, handle.generation)
         && !runtime->hasFreeSlotForTest(handle.slot))
     {
         std::fprintf(stderr, "[F2] FAIL: destroy did not complete after the pins drained\n");
@@ -165368,7 +169029,7 @@ static bool checkF2QuarantineDestroyHonoursPins()
     }
 
     // (8) 二重 Destroy が拒否され、Free List 登録が増えないこと。
-    if (runtime->destroyQuarantineSlot(handle.slot, 0))
+    if (runtime->destroyQuarantineSlot(handle.slot, handle.generation))
     {
         std::fprintf(stderr, "[F2] FAIL: second destroy succeeded (double destroy)\n");
         ok = false;
@@ -166935,6 +170596,14 @@ public:
         engine.m_coordinator.switchImmediate (snapshot);
     }
 
+    // ★ Issue #317-B: GlobalSnapshot fade を生産の createSnapshotFromCurrentState() で開始する。
+    //   snapshot 内容を変えるため inputHeadroomGain だけを直接更新する。
+    static void startSnapshotFade (AudioEngine& engine, std::uint64_t generation) noexcept
+    {
+        convo::publishAtomic (engine.inputHeadroomGain, 0.25, std::memory_order_release);
+        engine.createSnapshotFromCurrentState (generation);
+    }
+
     static convo::SnapshotCoordinator::FinalizeRetireCounts
         finalizeCounts (AudioEngine& engine) noexcept
     {
@@ -167882,17 +171551,24 @@ struct DeferredObservation
     std::uint32_t deferred { 0 };
     std::uint32_t destroyed { 0 };
     bool released { false };
+    bool freeCompleted { false };
+    std::uint64_t freeCompletedId { 0 };
+    std::uint64_t observationFailures { 0 };
 };
 
 DeferredObservation readDeferredObservation() noexcept
 {
+    // ★ Issue #317: 個別フィールドを直接読まず、一括スナップショットを使う。
+    const auto s = convo::testobs::snapshot();
     DeferredObservation o;
-    auto& l = convo::testobs::log();
-    o.id = convo::consumeAtomic (l.targetId, std::memory_order_acquire);
-    o.attempts = convo::consumeAtomic (l.attempts, std::memory_order_acquire);
-    o.deferred = convo::consumeAtomic (l.deferredAttempts, std::memory_order_acquire);
-    o.destroyed = convo::consumeAtomic (l.destroyedAttempts, std::memory_order_acquire);
-    o.released = convo::consumeAtomic (l.released, std::memory_order_acquire);
+    o.id = s.targetId;
+    o.attempts = s.attempts;
+    o.deferred = s.deferredAttempts;
+    o.destroyed = s.destroyedAttempts;
+    o.released = s.released;
+    o.freeCompleted = s.freeCompleted;
+    o.freeCompletedId = s.freeCompletedId;
+    o.observationFailures = s.observationFailures;
     return o;
 }
 
@@ -169007,6 +172683,660 @@ bool checkReaderExitShutdownRace()
     return ok;
 }
 
+//==============================================================================
+// ★ Issue #317-B (2026-12-15): RCU/EpochDomain による最初の reclaim 阻止と、
+//   Handle Pin（PendingPublishPinRegistry）による deferred destroy 後の破棄阻止を
+//   独立の Stage として検証する。物理 free 完了は aligned_free 復帰後の
+//   freeCompleted（testobs）で観測する。
+//==============================================================================
+namespace p17b
+{
+struct Stage1Result
+{
+    bool ok = false;
+    bool commitOk = false;
+    bool refsNone = false;
+    bool ebrHeld = false;
+    bool deferredDeltaZero = true;
+    bool destroyedDeltaZero = true;
+    bool freeCompletedFalse = true;
+    std::uint64_t retireEpoch = 0;
+    std::uint64_t minReaderEpoch = 0;
+    std::uint64_t currentEpoch = 0;
+    std::uint32_t activeReaders = 0;
+    std::uint32_t activeDepthReaders = 0;
+    std::uint32_t attempts = 0;
+    std::uint32_t deferred = 0;
+    std::uint32_t destroyed = 0;
+    bool released = false;
+    bool freeCompleted = false;
+};
+
+bool worldRefsNone(AudioEngine& e, AudioEngine::DSPCore* c) noexcept
+{
+    const auto* w = e.observePublishedWorld();
+    if (w == nullptr)
+        return false;
+    return w->engine.current != c
+        && w->engine.fading != c
+        && w->engine.transition.current != c
+        && w->engine.transition.next != c;
+}
+
+bool commitNullCurrentWorld(AudioEngine& e) noexcept
+{
+    convo::RuntimeBuilder builder(e);
+    auto w = builder.buildRuntimePublishWorld(
+        nullptr, nullptr, convo::TransitionPolicy::HardReset, 0.0, false);
+    if (w == nullptr)
+        return false;
+    const auto r = e.commitRuntimePublication(
+        std::move(w), AudioEngine::RegistrationContext::none(),
+        convo::isr::DSPHandle::null(), 0, false);
+    const auto* pub = e.observePublishedWorld();
+    return r.stage == convo::PublishStageResult::Success
+        && pub != nullptr && pub->engine.current == nullptr;
+}
+
+bool waitSettled(AudioEngine& e) noexcept
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    bool ready = false;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
+        const auto* w = e.observePublishedWorld();
+        if (w != nullptr && w->engine.current != nullptr && ! e.isFading()
+            && e.getLastCreatedEqHashForDebug() != 0)
+        {
+            ready = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (! ready)
+        return false;
+
+    // 初期 structural rebuild の完了を待つ（current / active handle の連続安定 + pending retire 0）。
+    auto* stableCurrent = e.observePublishedWorld()->engine.current;
+    auto stableHandle = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+    int stableTicks = 0;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const auto* w = e.observePublishedWorld();
+        const auto h = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+        const bool same = w != nullptr && w->engine.current != nullptr
+            && w->engine.current == stableCurrent && h == stableHandle
+            && ! e.isFading() && e.pendingDspRetireCountForTest() == 0
+            && e.getLastCreatedEqHashForDebug() != 0;
+        if (same)
+        {
+            if (++stableTicks >= 30) return true;
+        }
+        else
+        {
+            stableTicks = 0;
+            stableCurrent = (w != nullptr) ? w->engine.current : nullptr;
+            stableHandle = h;
+        }
+    }
+    return false;
+}
+
+// Stage 2 の EBR ポーリング上限（固定。結果に合わせて変更しない）。
+constexpr double kStage2PollLimitSec = 5.0;
+
+// Pin 残留による Deferred 記録は、destroy 経路の pin drain 待ち（50 ms）の後に確定する。
+// 背景の CoordinatorLoop が先に retire を取得して待機中の場合があるため、
+// 記録が観測できるまで固定上限で待つ（結果に合わせて上限を変えない）。
+constexpr double kP17BDeferredObservationLimitSec = 3.0;
+
+bool waitDeferredObserved(AudioEngine& e, std::uint32_t minDeferred) noexcept
+{
+    const auto deadline = std::chrono::steady_clock::now()
+                        + std::chrono::seconds(static_cast<int>(kP17BDeferredObservationLimitSec));
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        const auto s = convo::testobs::snapshot();
+        if (s.deferredAttempts >= minDeferred
+            && s.destroyedAttempts == 0
+            && ! s.freeCompleted
+            && DeferredPublicationTestAccess::deferredResidentAtomic(e) > 0)
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto s = convo::testobs::snapshot();
+    return s.deferredAttempts >= minDeferred
+        && s.destroyedAttempts == 0
+        && ! s.freeCompleted
+        && DeferredPublicationTestAccess::deferredResidentAtomic(e) > 0;
+}
+
+#if CONVOPEQ_ENABLE_TEST_HOOKS
+struct HookState
+{
+    std::atomic<int> path2 { 0 };
+    std::atomic<bool> entered { false };
+    std::atomic<bool> release { false };
+};
+
+void hook(void* ctx, int path)
+{
+    auto* s = static_cast<HookState*>(ctx);
+    if (path != 2)
+        return;
+    s->path2.fetch_add(1, std::memory_order_acq_rel);
+    s->entered.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (! s->release.load(std::memory_order_acquire)
+           && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+}
+#endif
+} // namespace p17b
+
+bool checkP17BReaderAndPinReclaimStages()
+{
+#if !CONVOPEQ_ENABLE_TEST_HOOKS
+    std::printf("[SKIP] P17-B reclaim stages (test hooks off)\n");
+    return true;
+#else
+    using namespace p17b;
+    AudioEngineHarness h;
+    if (! h.start(48000.0, 512))
+        return false;
+    AudioEngine& e = h.engine();
+    if (! waitSettled(e))
+    {
+        std::fprintf(stderr, "P17-B: precondition failed: no settled current world\n");
+        h.stop();
+        return false;
+    }
+
+    // ---- Stage 0: Reader 先行入場 ----
+    const auto* w0 = e.observePublishedWorld();
+    auto* const C = static_cast<AudioEngine::DSPCore*>(w0->engine.current);
+    const auto handleC = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+    if (C == nullptr || handleC.isNull())
+    {
+        std::fprintf(stderr, "P17-B: precondition failed: C/handle missing\n");
+        h.stop();
+        return false;
+    }
+    e.setEQFadeSamples(2048);
+    const std::uint64_t snapshotGeneration = w0->generation;
+
+    const std::uint64_t targetId = convo::testobs::setTarget(C);
+    if (targetId == 0)
+    {
+        std::fprintf(stderr, "P17-B: setTarget failed\n");
+        h.stop();
+        return false;
+    }
+
+    convo::RCUReader reader(e.getRetireRouter());
+    auto guard = std::make_unique<convo::RCUReaderGuard>(reader);
+    if (! guard->rootEnterSucceeded())
+    {
+        std::fprintf(stderr, "P17-B: invalid run: reader enter failed\n");
+        convo::testobs::clearTarget();
+        h.stop();
+        return false;
+    }
+    {
+        const auto* wUnder = e.observePublishedWorld();
+        if (wUnder == nullptr || wUnder->engine.current != C)
+        {
+            std::fprintf(stderr, "P17-B: precondition failed: reader did not observe C\n");
+            convo::testobs::clearTarget();
+            h.stop();
+            return false;
+        }
+    }
+    const std::uint64_t readerEpoch = e.getRetireRouter().currentEpoch();
+    e.advanceRetireEpoch();
+    const std::uint64_t epochAfterAdvance = e.getRetireRouter().currentEpoch();
+
+    // ★ Stage3 の Reject は Stage2 の待機中（inline enqueue の非同期処理）に成立し得る。
+    //   基準値は hook に入る前、このテストが Publication を発行する前に取る。
+    const auto mism0 = e.idleCurrentMismatchRejectCountForTest();
+    const auto stale0 = e.staleIdleBasisRejectCountForTest();
+    const auto pin0 = e.pendingPublishPinCountersForTest();
+
+    HookState st;
+    e.setIdlePublishBeforeBuildHookForTest(&p17b::hook, &st);
+
+    Stage1Result s1;
+    std::thread helper([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (! st.entered.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (! st.entered.load(std::memory_order_acquire))
+        {
+            st.release.store(true, std::memory_order_release);
+            return;
+        }
+
+        // ---- Stage 1: hook 停止中（fadeHandle の RCUReaderGuard が生存）----
+        s1.commitOk = commitNullCurrentWorld(e);
+        s1.refsNone = worldRefsNone(e, C);
+
+        DSPLifetimeManager lifetime(e);
+        lifetime.retire(C);
+        s1.retireEpoch = e.getRetireRouter().currentEpoch();
+        s1.currentEpoch = s1.retireEpoch;
+        s1.minReaderEpoch = e.getRetireRouter().getMinReaderEpoch();
+        s1.activeReaders = e.getRetireRouter().activeReaderCount();
+        s1.activeDepthReaders = e.getRetireRouter().activeDepthReaderCount();
+        s1.ebrHeld = (s1.retireEpoch >= s1.minReaderEpoch);
+
+        const auto before = convo::testobs::snapshot();
+        DeferredPublicationTestAccess::drainDeferredRetireQueuesForTest(e);
+        const auto after = convo::testobs::snapshot();
+
+        s1.deferred = after.deferredAttempts;
+        s1.destroyed = after.destroyedAttempts;
+        s1.released = after.released;
+        s1.freeCompleted = after.freeCompleted;
+        s1.deferredDeltaZero = (after.deferredAttempts == before.deferredAttempts);
+        s1.destroyedDeltaZero = (after.destroyedAttempts == before.destroyedAttempts);
+        s1.freeCompletedFalse = ! after.freeCompleted;
+        s1.attempts = after.attempts;
+
+        s1.ok = s1.commitOk && s1.refsNone && s1.ebrHeld
+            && s1.deferredDeltaZero && s1.destroyedDeltaZero && s1.freeCompletedFalse;
+        st.release.store(true, std::memory_order_release);
+    });
+
+    // GlobalSnapshot fade を開始する（Audio Thread が advanceFade し、Timer の
+    // tryCompleteFade が inline 経路へ入る）。
+    ShutdownHoldTestAccess::startSnapshotFade(e, snapshotGeneration);
+    if (! e.isFading())
+    {
+        std::fprintf(stderr, "P17-B: precondition failed: GlobalSnapshot fade did not start\n");
+        st.release.store(true, std::memory_order_release);
+        if (helper.joinable())
+            helper.join();
+        e.setIdlePublishBeforeBuildHookForTest(nullptr, nullptr);
+        convo::testobs::clearTarget();
+        h.stop();
+        return false;
+    }
+
+    // hook は fade 完了 tick の inline ブロック内で呼ばれ、helper の Stage 1 完了まで待つ。
+    bool hookFired = false;
+    const auto driveStart = std::chrono::steady_clock::now();
+    for (int i = 0; i < 400; ++i)
+    {
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
+        if (st.path2.load(std::memory_order_acquire) >= 1)
+        {
+            hookFired = true;
+            break;
+        }
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - driveStart).count() > 20.0)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (helper.joinable())
+        helper.join();
+    e.setIdlePublishBeforeBuildHookForTest(nullptr, nullptr);
+
+    if (! hookFired || st.path2.load() < 1)
+    {
+        std::fprintf(stderr, "P17-B: invalid run: inline hook path=2 not reached (path2=%d)\n",
+                     st.path2.load());
+        convo::testobs::clearTarget();
+        h.stop();
+        return false;
+    }
+    if (! s1.ok)
+    {
+        std::fprintf(stderr,
+                     "P17-B: Stage1 FAIL commit=%d refsNone=%d ebrHeld=%d retireEpoch=%llu "
+                     "minReader=%llu readers=%u depth=%u deferred=%u destroyed=%u released=%d freeCompleted=%d\n",
+                     s1.commitOk ? 1 : 0, s1.refsNone ? 1 : 0, s1.ebrHeld ? 1 : 0,
+                     (unsigned long long) s1.retireEpoch, (unsigned long long) s1.minReaderEpoch,
+                     (unsigned) s1.activeReaders, (unsigned) s1.activeDepthReaders,
+                     (unsigned) s1.deferred, (unsigned) s1.destroyed,
+                     s1.released ? 1 : 0, s1.freeCompleted ? 1 : 0);
+        convo::testobs::clearTarget();
+        h.stop();
+        return false;
+    }
+
+    // ---- Stage 2: tick 完了（fadeHandle 解放）後にテスト Reader Guard も解放 ----
+    guard.reset();
+
+    const auto pollStart = std::chrono::steady_clock::now();
+    int polls = 0;
+    std::uint64_t min2 = 0;
+    std::uint64_t cur2 = 0;
+    bool grace = false;
+    while (std::chrono::duration<double>(std::chrono::steady_clock::now() - pollStart).count()
+               < kStage2PollLimitSec)
+    {
+        e.advanceRetireEpoch();
+        cur2 = e.getRetireRouter().currentEpoch();
+        min2 = e.getRetireRouter().getMinReaderEpoch();
+        ++polls;
+        if (s1.retireEpoch < min2)
+        {
+            grace = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const double pollElapsed =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - pollStart).count();
+
+    const std::size_t pinCountStage2 = e.pendingPublishPinCountForTest();
+    if (! grace || pinCountStage2 < 1)
+    {
+        std::fprintf(stderr,
+                     "P17-B: Stage2 precondition failed grace=%d retireEpoch=%llu currentEpoch=%llu "
+                     "minReader=%llu readers=%u depth=%u pins=%zu polls=%d elapsed=%.3fs\n",
+                     grace ? 1 : 0, (unsigned long long) s1.retireEpoch,
+                     (unsigned long long) cur2, (unsigned long long) min2,
+                     (unsigned) e.getRetireRouter().activeReaderCount(),
+                     (unsigned) e.getRetireRouter().activeDepthReaderCount(),
+                     pinCountStage2, polls, pollElapsed);
+        convo::testobs::clearTarget();
+        h.stop();
+        return false;
+    }
+
+    const std::uint32_t residentBefore = DeferredPublicationTestAccess::deferredResidentAtomic(e);
+    DeferredPublicationTestAccess::drainDeferredRetireQueuesForTest(e);
+    const bool deferredObserved = waitDeferredObserved(e, 1);
+    const auto snap2 = convo::testobs::snapshot();
+    const std::uint32_t residentAfter = DeferredPublicationTestAccess::deferredResidentAtomic(e);
+    const std::size_t pinCountAfterDrain = e.pendingPublishPinCountForTest();
+
+    const bool stage2Ok = deferredObserved
+        && snap2.deferredAttempts >= 1
+        && snap2.destroyedAttempts == 0
+        && ! snap2.freeCompleted
+        && residentAfter > 0
+        && pinCountAfterDrain >= 1;
+
+    // ---- Stage 3: idleMirror Reject → Receipt → Pin 解放 → 最終 free ----
+    bool rejected = false;
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (e.idleCurrentMismatchRejectCountForTest() > mism0)
+            {
+                rejected = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+    const auto mism1 = e.idleCurrentMismatchRejectCountForTest();
+    const auto stale1 = e.staleIdleBasisRejectCountForTest();
+
+    bool releaseOk = false;
+    bool freeBeforeRelease = false;
+    int ticks3 = 0;
+    for (int i = 0; i < 500; ++i)
+    {
+        const auto cur = convo::testobs::snapshot();
+        if (cur.freeCompleted && e.pendingPublishPinCountForTest() > 0)
+            freeBeforeRelease = true;
+        const auto p = e.pendingPublishPinCountersForTest();
+        if (p.releasedByReceipt > pin0.releasedByReceipt
+            && e.pendingPublishPinCountForTest() == 0)
+        {
+            releaseOk = true;
+            break;
+        }
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
+        ++ticks3;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto pin1 = e.pendingPublishPinCountersForTest();
+
+    bool autoFreedBeforeManual = false;
+    std::size_t firstManualRet = 0;
+    bool manualInvoked = false;
+    int retries = 0;
+    for (int i = 0; i < 1000; ++i)
+    {
+        auto cur = convo::testobs::snapshot();
+        if (cur.freeCompleted)
+            break;
+        const std::size_t r = DeferredPublicationTestAccess::retryDeferredDestroys(e);
+        if (! manualInvoked)
+        {
+            manualInvoked = true;
+            firstManualRet = r;
+            autoFreedBeforeManual = false;
+        }
+        ++retries;
+        cur = convo::testobs::snapshot();
+        if (cur.freeCompleted)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto fin = convo::testobs::snapshot();
+    if (! manualInvoked)
+        autoFreedBeforeManual = true;
+    const bool refsStillNone = worldRefsNone(e, C);
+
+    const bool stage3Ok = rejected && releaseOk && ! freeBeforeRelease
+        && (pin1.releasedByReceipt - pin0.releasedByReceipt) >= 1
+        && (pin1.removedByEnqueueFailure - pin0.removedByEnqueueFailure) == 0
+        && e.pendingPublishPinCountForTest() == 0
+        && fin.destroyedAttempts == 1
+        && fin.released
+        && fin.freeCompleted
+        && fin.freeCompletedId == targetId
+        && fin.observationFailures == 0
+        && refsStillNone;
+
+    const bool ok = stage2Ok && stage3Ok;
+
+    std::printf("[%s] P17-B reclaim stages: readerEpoch=%llu afterAdvance=%llu retireEpoch=%llu "
+                "stage1MinReader=%llu stage1Readers=%u/%u | polls=%d pollElapsed=%.3fs "
+                "stage2MinReader=%llu stage2Current=%llu pinsStage2=%zu | "
+                "deferred=%u resident=%u->%u destroyed=%u released=%d freeCompleted=%d "
+                "freeCompletedId=%llu targetId=%llu | reject mismatchDelta=%llu staleDelta=%llu "
+                "releaseDelta=%llu removedByEnqueueDelta=%llu ticks3=%d retries=%d firstManualRet=%zu "
+                "autoFreedBeforeManual=%d freeBeforeRelease=%d observationFailures=%llu\n",
+                ok ? "PASS" : "FAIL",
+                (unsigned long long) readerEpoch, (unsigned long long) epochAfterAdvance,
+                (unsigned long long) s1.retireEpoch, (unsigned long long) s1.minReaderEpoch,
+                (unsigned) s1.activeReaders, (unsigned) s1.activeDepthReaders,
+                polls, pollElapsed, (unsigned long long) min2, (unsigned long long) cur2,
+                pinCountStage2,
+                (unsigned) snap2.deferredAttempts, (unsigned) residentBefore, (unsigned) residentAfter,
+                (unsigned) fin.destroyedAttempts, fin.released ? 1 : 0, fin.freeCompleted ? 1 : 0,
+                (unsigned long long) fin.freeCompletedId, (unsigned long long) targetId,
+                (unsigned long long) (mism1 - mism0), (unsigned long long) (stale1 - stale0),
+                (unsigned long long) (pin1.releasedByReceipt - pin0.releasedByReceipt),
+                (unsigned long long) (pin1.removedByEnqueueFailure - pin0.removedByEnqueueFailure),
+                ticks3, retries, firstManualRet, autoFreedBeforeManual ? 1 : 0,
+                freeBeforeRelease ? 1 : 0, (unsigned long long) fin.observationFailures);
+
+    if (! stage2Ok)
+    {
+        std::fprintf(stderr,
+                     "P17-B: Stage2 FAIL deferredObserved=%d deferred=%u destroyed=%u "
+                     "released=%d freeCompleted=%d resident=%u->%u pins=%zu\n",
+                     deferredObserved ? 1 : 0,
+                     (unsigned) snap2.deferredAttempts, (unsigned) snap2.destroyedAttempts,
+                     snap2.released ? 1 : 0, snap2.freeCompleted ? 1 : 0,
+                     (unsigned) residentBefore, (unsigned) residentAfter, pinCountAfterDrain);
+    }
+    convo::testobs::clearTarget();
+    h.stop();
+    return ok;
+#endif
+}
+
+bool checkP17BNoPinDirectFree()
+{
+#if !CONVOPEQ_ENABLE_TEST_HOOKS
+    std::printf("[SKIP] P17-B negative 1 (test hooks off)\n");
+    return true;
+#else
+    using namespace p17b;
+    AudioEngineHarness h;
+    if (! h.start(48000.0, 512))
+        return false;
+    AudioEngine& e = h.engine();
+    if (! waitSettled(e))
+    {
+        h.stop();
+        return false;
+    }
+    const auto* w0 = e.observePublishedWorld();
+    auto* const C = static_cast<AudioEngine::DSPCore*>(w0->engine.current);
+    const std::uint64_t targetId = convo::testobs::setTarget(C);
+    if (C == nullptr || targetId == 0)
+    {
+        h.stop();
+        return false;
+    }
+
+    bool ok = commitNullCurrentWorld(e) && worldRefsNone(e, C);
+    DSPLifetimeManager lifetime(e);
+    lifetime.retire(C);
+    const std::uint64_t retireEpoch = e.getRetireRouter().currentEpoch();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool grace = false;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        e.advanceRetireEpoch();
+        if (retireEpoch < e.getRetireRouter().getMinReaderEpoch())
+        {
+            grace = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ok = ok && grace;
+
+    for (int i = 0; i < 200; ++i)
+    {
+        DeferredPublicationTestAccess::drainDeferredRetireQueuesForTest(e);
+        const auto s = convo::testobs::snapshot();
+        if (s.freeCompleted)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto fin = convo::testobs::snapshot();
+    ok = ok && fin.attempts >= 1 && fin.deferredAttempts == 0
+        && fin.destroyedAttempts >= 1 && fin.released && fin.freeCompleted
+        && fin.freeCompletedId == targetId && fin.observationFailures == 0;
+    std::printf("[%s] P17-B negative1 (no pin): attempts=%u deferred=%u destroyed=%u "
+                "released=%d freeCompleted=%d freeCompletedId=%llu targetId=%llu\n",
+                ok ? "PASS" : "FAIL", (unsigned) fin.attempts, (unsigned) fin.deferredAttempts,
+                (unsigned) fin.destroyedAttempts, fin.released ? 1 : 0,
+                fin.freeCompleted ? 1 : 0, (unsigned long long) fin.freeCompletedId,
+                (unsigned long long) targetId);
+    convo::testobs::clearTarget();
+    h.stop();
+    return ok;
+#endif
+}
+
+bool checkP17BPinHeldRetryNoFree()
+{
+#if !CONVOPEQ_ENABLE_TEST_HOOKS
+    std::printf("[SKIP] P17-B negative 2 (test hooks off)\n");
+    return true;
+#else
+    using namespace p17b;
+    AudioEngineHarness h;
+    if (! h.start(48000.0, 512))
+        return false;
+    AudioEngine& e = h.engine();
+    if (! waitSettled(e))
+    {
+        h.stop();
+        return false;
+    }
+    const auto* w0 = e.observePublishedWorld();
+    auto* const C = static_cast<AudioEngine::DSPCore*>(w0->engine.current);
+    const auto handleC = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+    const std::uint64_t targetId = convo::testobs::setTarget(C);
+    if (C == nullptr || handleC.isNull() || targetId == 0)
+    {
+        std::fprintf(stderr, "P17-B negative2: precondition failed C=%p handleNull=%d targetId=%llu\n",
+                     static_cast<void*>(C), handleC.isNull() ? 1 : 0,
+                     (unsigned long long) targetId);
+        h.stop();
+        return false;
+    }
+    auto pin = e.tryPinDSPHandle(handleC);
+    const bool pinOk = static_cast<bool>(pin) && pin.get() == C;
+    bool ok = pinOk;
+
+    const bool commitOk = commitNullCurrentWorld(e) && worldRefsNone(e, C);
+    ok = ok && commitOk;
+    DSPLifetimeManager lifetime(e);
+    lifetime.retire(C);
+    const std::uint64_t retireEpoch = e.getRetireRouter().currentEpoch();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool grace = false;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        e.advanceRetireEpoch();
+        if (retireEpoch < e.getRetireRouter().getMinReaderEpoch())
+        {
+            grace = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ok = ok && grace;
+
+    const std::size_t pendingRetireBeforeDrain =
+        DeferredPublicationTestAccess::pendingRetireCountForTest(e);
+    DeferredPublicationTestAccess::drainDeferredRetireQueuesForTest(e);
+    const bool deferredObserved = waitDeferredObserved(e, 1);
+    const std::size_t retryResult = DeferredPublicationTestAccess::retryDeferredDestroys(e);
+    const auto after = convo::testobs::snapshot();
+
+    ok = ok && deferredObserved
+        && after.deferredAttempts >= 1
+        && retryResult == 0
+        && after.destroyedAttempts == 0
+        && ! after.released
+        && ! after.freeCompleted
+        && after.observationFailures == 0;
+    std::printf("[%s] P17-B negative2 (pin held): pinOk=%d commitOk=%d grace=%d "
+                "deferredObserved=%d pendingRetire=%zu attempts=%u deferred=%u retryResult=%zu "
+                "destroyed=%u released=%d freeCompleted=%d\n",
+                ok ? "PASS" : "FAIL", pinOk ? 1 : 0, commitOk ? 1 : 0, grace ? 1 : 0,
+                deferredObserved ? 1 : 0, pendingRetireBeforeDrain, (unsigned) after.attempts,
+                (unsigned) after.deferredAttempts, retryResult,
+                (unsigned) after.destroyedAttempts, after.released ? 1 : 0,
+                after.freeCompleted ? 1 : 0);
+
+    // 後始末: pin を解放し、破棄が完了することを確認してから終了する。
+    pin = convo::isr::DSPHandlePin{};
+    for (int i = 0; i < 200; ++i)
+    {
+        (void) DeferredPublicationTestAccess::retryDeferredDestroys(e);
+        if (convo::testobs::snapshot().freeCompleted)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    convo::testobs::clearTarget();
+    h.stop();
+    return ok;
+#endif
+}
+
 int runV11EngineRetireProtectionTests()
 {
     // U3: V11 のアロケーション計測はこの実行の間だけ有効化する（既定 OFF）。
@@ -169196,6 +173526,21 @@ int runV11EngineRetireProtectionTests()
     if (!checkDeferredCoreNotRetried())
     {
         std::fprintf(stderr, "FAIL: checkDeferredCoreNotRetried (DQ-V2)\n");
+        hdOk = false;
+    }
+    if (!checkP17BReaderAndPinReclaimStages())
+    {
+        std::fprintf(stderr, "FAIL: checkP17BReaderAndPinReclaimStages (Issue #317-B)\n");
+        hdOk = false;
+    }
+    if (!checkP17BNoPinDirectFree())
+    {
+        std::fprintf(stderr, "FAIL: checkP17BNoPinDirectFree (Issue #317-B negative 1)\n");
+        hdOk = false;
+    }
+    if (!checkP17BPinHeldRetryNoFree())
+    {
+        std::fprintf(stderr, "FAIL: checkP17BPinHeldRetryNoFree (Issue #317-B negative 2)\n");
         hdOk = false;
     }
     if (!checkProofUnavailableKeepsOwnership())
@@ -169755,10 +174100,15 @@ int runB2Stage1PositiveControls()
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <thread>
+#include <vector>
+
+#include <algorithm>
 
 #include "core/EpochDomain.h"
 #include "core/RCUReader.h"
@@ -169771,6 +174121,10 @@ constexpr uint64_t kV11FreedMagic = 0xDEADDEADULL;
 
 int   g_v11DeleterCalls = 0;
 void* g_v11LastDeleted  = nullptr;
+
+// ★ Issue #318: v11_14 の計測専用。quarantine drain が実際に payload deleter を
+//   呼んだ回数。物理 delete（V11Ledger::freeAll）とは別の観測量である。
+std::atomic<long long> g_v11PayloadFrees{0};
 
 void v11TestDeleter(void* p) noexcept
 {
@@ -169931,59 +174285,829 @@ bool checkV11ForeignReacquireRefused()
     return true;
 }
 
-struct V11ConcResult
-{
-    long long reads      = 0;
-    long long detections = 0;
-    long long enterFail  = 0;
-    long long reclaims   = 0;
-};
-
+// ★ PR #310 Task 4 (2026-12-12): magic は atomic。旧実装は素の uint64_t を
+//   reader が読み、deleter が同じフィールドへ書いていたため、テスト自身に
+//   data race（C++ の UB）があった。deleter は release、reader は acquire。
+//   seq は生成後に読み書きしないため持たない。
 struct V11Payload
 {
-    uint64_t magic = kV11ValidMagic;
-    uint64_t seq   = 0;
+    std::atomic<uint64_t> magic{kV11ValidMagic};
 };
 
 void v11PayloadDeleter(void* p) noexcept
 {
     if (p != nullptr)
-        static_cast<V11Payload*>(p)->magic = kV11FreedMagic;
+    {
+        static_cast<V11Payload*>(p)->magic.store(kV11FreedMagic, std::memory_order_release);
+        g_v11PayloadFrees.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
-// registeredBeforeClose == false models the pre-fix / unprotected reader (it can never
-// obtain a slot, so nothing pins the epoch); true exercises the re-acquire path.
-V11ConcResult v11RunConcurrency(bool registeredBeforeClose, long long iterations)
+// 有限時間の待機。固定 sleep ではなく条件成立を待ち、上限で false を返す。
+bool v11WaitFor(const std::atomic<bool>& flag, int timeoutMs = 3000)
+{
+    const auto deadline = std::chrono::steady_clock::now()
+                        + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (flag.load(std::memory_order_acquire))
+            return true;
+        std::this_thread::yield();
+    }
+    return flag.load(std::memory_order_acquire);
+}
+
+// 全 allocation を所有する台帳。物理 free は quarantine の drain 完了後だけ行う。
+class V11Ledger
+{
+public:
+    V11Payload* make()
+    {
+        auto* p = new V11Payload();
+        items_.push_back(p);
+        ++allocations_;
+        return p;
+    }
+
+    [[nodiscard]] std::size_t allocations() const noexcept { return allocations_; }
+    [[nodiscard]] std::size_t live() const noexcept { return items_.size(); }
+    [[nodiscard]] std::size_t freed() const noexcept { return freed_; }
+
+    // ちょうど 1 回ずつ delete する。返り値はこの呼出しで解放した数。
+    std::size_t freeAll() noexcept
+    {
+        std::size_t deleted = 0;
+        for (auto* p : items_)
+        {
+            delete p;
+            ++freed_;
+            ++deleted;
+        }
+        items_.clear();
+        return deleted;
+    }
+
+    // quarantine に entry が残ったまま物理 free すると deleter が UAF する。
+    // drain を確認できない場合だけ、意図的に leak して所有権を放棄する。
+    void abandon() noexcept { releaseOnDestruct_ = false; }
+
+    ~V11Ledger()
+    {
+        if (releaseOnDestruct_)
+            freeAll();
+    }
+
+private:
+    std::vector<V11Payload*> items_;
+    std::size_t allocations_ = 0;
+    std::size_t freed_ = 0;
+    bool releaseOnDestruct_ = true;
+};
+
+// 早期 return でも「join 済みの reader → quarantine drain → 物理 free」の順を守る。
+struct V11QuarantineCleanup
+{
+    convo::isr::RetireQuarantineStore& store;
+    V11Ledger& ledger;
+    bool done = false;
+
+    ~V11QuarantineCleanup()
+    {
+        if (done)
+            return;
+        store.drainAllUnsafe(convo::RetireDomainId::Unknown);
+        const std::size_t remaining = store.residentCount();
+        if (remaining != 0)
+        {
+            ledger.abandon();
+            std::fprintf(stderr,
+                         "  v11 cleanup: quarantine still holds %zu entries; allocations are not freed\n",
+                         remaining);
+            return;
+        }
+        const std::size_t before = ledger.freed();
+        ledger.freeAll();
+        const std::size_t deleted = ledger.freed() - before;
+        if (deleted != 0)
+            std::fprintf(stderr,
+                         "  v11 cleanup: freed %zu allocations after an early return\n",
+                         deleted);
+    }
+};
+
+struct V11WaveResult
+{
+    bool ok = false;
+    bool readerEntered = false;
+    bool readerSawRetired = false;
+    bool writerRetired = false;
+    bool reclaimedWhileProtected = false;
+    bool reclaimedAfterRelease = false;
+    bool handshakeTimeout = false;
+    long long detections = 0;
+    long long validMarkers = 0;
+    long long enterFail = 0;
+    long long reclaims = 0;
+};
+
+// 陽性ウェーブ: 保護の無い reader が P を取得した後、writer が P を retire/reclaim し、
+//   reader が FREED marker を観測する。物理 delete はしない（論理 marker のみ）。
+V11WaveResult v11RunPositiveWave(convo::EpochDomain& domain,
+                                 convo::isr::RetireQuarantineStore& store,
+                                 V11Ledger& ledger)
+{
+    V11WaveResult r;
+
+    // 保護の無い reader: 登録を閉じてから起動する（guard は必ず失敗する）。
+    domain.closeReaderRegistration();
+
+    auto* first = ledger.make();
+    std::atomic<V11Payload*> world{first};
+
+    std::atomic<V11Payload*> probe{nullptr};
+    std::atomic<bool> probeReady{false};
+    std::atomic<bool> writerDone{false};
+    std::atomic<bool> handshakeTimeout{false};
+
+    std::thread reader([&]
+    {
+        convo::RCUReader rcu(domain);
+        {
+            // 登録は閉じているため enter は失敗する。これが「保護なし」の証明である。
+            convo::RCUReaderGuard g(rcu);
+            if (!g.rootEnterSucceeded())
+                ++r.enterFail;
+        }
+
+        V11Payload* p = world.load(std::memory_order_acquire);
+        probe.store(p, std::memory_order_release);
+        probeReady.store(true, std::memory_order_release);
+
+        if (!v11WaitFor(writerDone))
+        {
+            handshakeTimeout.store(true, std::memory_order_release);
+            return;
+        }
+
+        if (p != nullptr)
+        {
+            const uint64_t m1 = p->magic.load(std::memory_order_acquire);
+            std::this_thread::yield();
+            const uint64_t m2 = p->magic.load(std::memory_order_acquire);
+            if (m1 != kV11ValidMagic || m2 != kV11ValidMagic)
+                ++r.detections;
+            else
+                ++r.validMarkers;
+        }
+    });
+
+    if (!v11WaitFor(probeReady))
+        handshakeTimeout.store(true, std::memory_order_release);
+    V11Payload* const retired = probe.load(std::memory_order_acquire);
+    r.readerEntered = (retired != nullptr);
+    r.readerSawRetired = (retired == first);
+
+    auto* second = ledger.make();
+    world.store(second, std::memory_order_release);
+
+    if (retired != nullptr)
+    {
+        const uint64_t retireEpoch = domain.currentEpoch();
+        if (store.quarantine(retired, v11PayloadDeleter, retireEpoch,
+                             DeletionEntryType::Generic, "v11-positive"))
+        {
+            r.writerRetired = true;
+        }
+        domain.publishEpoch();
+        const std::size_t before = store.residentCount();
+        store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
+                    convo::RetireDomainId::Unknown);
+        const std::size_t after = store.residentCount();
+        r.reclaims = static_cast<long long>(before - after);
+    }
+
+    writerDone.store(true, std::memory_order_release);
+    reader.join();
+    r.handshakeTimeout = handshakeTimeout.load(std::memory_order_acquire);
+    world.store(nullptr, std::memory_order_release);
+
+    r.ok = r.readerEntered && r.writerRetired && r.readerSawRetired
+        && r.detections >= 1 && r.reclaims >= 1 && r.enterFail >= 1
+        && !r.handshakeTimeout;
+    return r;
+}
+
+// 陰性ウェーブ: reader が guard を保持している間は reclaim されず、VALID を観測する。
+//   reader の退出後に同じ drain で reclaim される。
+V11WaveResult v11RunNegativeWave(convo::EpochDomain& domain,
+                                 convo::isr::RetireQuarantineStore& store,
+                                 V11Ledger& ledger)
+{
+    V11WaveResult r;
+
+    auto* first = ledger.make();
+    std::atomic<V11Payload*> world{first};
+
+    std::atomic<V11Payload*> probe{nullptr};
+    std::atomic<bool> probeReady{false};
+    std::atomic<bool> drained{false};
+    std::atomic<bool> readDone{false};
+    std::atomic<bool> allowExit{false};
+    std::atomic<bool> handshakeTimeout{false};
+
+    std::thread reader([&]
+    {
+        convo::RCUReader rcu(domain);
+        {
+            convo::RCUReaderGuard g(rcu);
+            if (!g.rootEnterSucceeded())
+            {
+                ++r.enterFail;
+                probeReady.store(true, std::memory_order_release);
+                readDone.store(true, std::memory_order_release);
+                return;
+            }
+
+            V11Payload* p = world.load(std::memory_order_acquire);
+            probe.store(p, std::memory_order_release);
+            probeReady.store(true, std::memory_order_release);
+
+            if (!v11WaitFor(drained))
+            {
+                handshakeTimeout.store(true, std::memory_order_release);
+                readDone.store(true, std::memory_order_release);
+                return;
+            }
+
+            if (p != nullptr)
+            {
+                const uint64_t m1 = p->magic.load(std::memory_order_acquire);
+                std::this_thread::yield();
+                const uint64_t m2 = p->magic.load(std::memory_order_acquire);
+                if (m1 != kV11ValidMagic || m2 != kV11ValidMagic)
+                    ++r.detections;
+                else
+                    ++r.validMarkers;
+            }
+            readDone.store(true, std::memory_order_release);
+            if (!v11WaitFor(allowExit))
+                handshakeTimeout.store(true, std::memory_order_release);
+        }
+    });
+
+    if (!v11WaitFor(probeReady))
+        handshakeTimeout.store(true, std::memory_order_release);
+    V11Payload* const retired = probe.load(std::memory_order_acquire);
+    r.readerEntered = (retired != nullptr);
+    r.readerSawRetired = (retired == first);
+
+    auto* second = ledger.make();
+    world.store(second, std::memory_order_release);
+
+    if (retired != nullptr)
+    {
+        const uint64_t retireEpoch = domain.currentEpoch();
+        if (store.quarantine(retired, v11PayloadDeleter, retireEpoch,
+                             DeletionEntryType::Generic, "v11-negative"))
+        {
+            r.writerRetired = true;
+        }
+        domain.publishEpoch();
+        const std::size_t before = store.residentCount();
+        store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
+                    convo::RetireDomainId::Unknown);
+        const std::size_t after = store.residentCount();
+        r.reclaimedWhileProtected = (after < before);
+    }
+
+    drained.store(true, std::memory_order_release);
+    if (!v11WaitFor(readDone))
+        handshakeTimeout.store(true, std::memory_order_release);
+    allowExit.store(true, std::memory_order_release);
+    reader.join();
+    r.handshakeTimeout = handshakeTimeout.load(std::memory_order_acquire);
+
+    // guard 解放後は同じ drain で回収できる。
+    const std::size_t before2 = store.residentCount();
+    store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
+                convo::RetireDomainId::Unknown);
+    const std::size_t after2 = store.residentCount();
+    r.reclaimedAfterRelease = (after2 < before2);
+
+    if (retired != nullptr)
+        r.reclaims = static_cast<long long>(before2 - after2);
+
+    world.store(nullptr, std::memory_order_release);
+
+    r.ok = r.readerEntered && r.writerRetired && r.readerSawRetired
+        && !r.reclaimedWhileProtected && r.reclaimedAfterRelease
+        && r.detections == 0 && r.validMarkers >= 1 && r.enterFail == 0
+        && !r.handshakeTimeout;
+    return r;
+}
+
+// v11_7/v11_8: 保護の無い reader は reclaim を観測し、保護された reader は観測しない。
+//   順序は handshake で固定する（確率・yield 頼みにしない）。
+bool checkV11Concurrency()
 {
     convo::EpochDomain domain(convo::RetireDomainId::Unknown);
     convo::isr::RetireQuarantineStore store;
-    std::atomic<V11Payload*> world{nullptr};
+    V11Ledger ledger;
+    V11QuarantineCleanup cleanup{store, ledger};
 
-    std::atomic<bool>      start{false};
-    std::atomic<bool>      readerReady{false};
+    // ★ 順序: 保護された reader（negative）を先に実行する。登録を閉じるのは
+    //   positive の役割であり、閉じた後に新しい reader の slot は取得できない。
+    const V11WaveResult negative = v11RunNegativeWave(domain, store, ledger);
+    const V11WaveResult positive = v11RunPositiveWave(domain, store, ledger);
+
+    // 残留 entry を全て回収してから、ledger の各 allocation をちょうど 1 回 delete する。
+    store.drainAllUnsafe(convo::RetireDomainId::Unknown);
+    const std::size_t remaining = store.residentCount();
+    const std::size_t allocations = ledger.allocations();
+    std::size_t freed = 0;
+    if (remaining == 0)
+    {
+        freed = ledger.freeAll();
+        cleanup.done = true;
+    }
+    else
+    {
+        ledger.abandon();
+    }
+
+    if (!positive.ok)
+    {
+        std::printf("  v11_7: positive wave failed"
+                    " (entered=%d retired=%d sawRetired=%d detections=%lld"
+                    " reclaims=%lld enterFail=%lld timeout=%d"
+                    " allocations=%zu freed=%zu quarantine=%zu)\n",
+                    positive.readerEntered ? 1 : 0,
+                    positive.writerRetired ? 1 : 0,
+                    positive.readerSawRetired ? 1 : 0,
+                    positive.detections, positive.reclaims, positive.enterFail,
+                    positive.handshakeTimeout ? 1 : 0,
+                    allocations, freed, remaining);
+        return false;
+    }
+    if (!negative.ok)
+    {
+        std::printf("  v11_8: negative wave failed"
+                    " (entered=%d retired=%d sawRetired=%d detections=%lld"
+                    " valid=%lld reclaimedWhileProtected=%d reclaimedAfterRelease=%d"
+                    " enterFail=%lld timeout=%d allocations=%zu freed=%zu quarantine=%zu)\n",
+                    negative.readerEntered ? 1 : 0,
+                    negative.writerRetired ? 1 : 0,
+                    negative.readerSawRetired ? 1 : 0,
+                    negative.detections, negative.validMarkers,
+                    negative.reclaimedWhileProtected ? 1 : 0,
+                    negative.reclaimedAfterRelease ? 1 : 0,
+                    negative.enterFail, negative.handshakeTimeout ? 1 : 0,
+                    allocations, freed, remaining);
+        return false;
+    }
+
+    if (remaining != 0)
+    {
+        std::printf("  v11_7/v11_8: quarantine still holds %zu entries\n", remaining);
+        return false;
+    }
+    if (freed != allocations || ledger.live() != 0)
+    {
+        std::printf("  v11_7/v11_8: allocation mismatch (allocations=%zu freed=%zu live=%zu)\n",
+                    allocations, freed, ledger.live());
+        return false;
+    }
+
+    std::printf("  v11_7/v11_8: positive detections=%lld reclaims=%lld,"
+                " protected detections=%lld reclaims=%lld,"
+                " allocations=%zu freed=%zu\n",
+                positive.detections, positive.reclaims,
+                negative.detections, negative.reclaims,
+                allocations, freed);
+    return true;
+}
+
+//------------------------------------------------------------------------------
+// v11_13: close 後の同一 reader / 同一 owner thread による再取得と、その guard を
+//   保持したままの並行 reclaim を、決定的な handshake で検証する。
+//------------------------------------------------------------------------------
+struct V11ReacquireResult
+{
+    bool ok = false;
+    bool initialEnterOk = false;
+    bool reacquireOk = false;
+    bool readerHasP = false;
+    bool writerClosed = false;
+    bool writerRetired = false;
+    bool reclaimedWhileProtected = false;
+    bool reclaimedAfterRelease = false;
+    bool validMarker = false;
+    bool detection = false;
+    bool markerFreedAfterRelease = false;
+    bool identity = false;
+    bool handshakeTimeout = false;
+    long long reclaims = 0;
+    std::size_t allocations = 0;
+    std::size_t freed = 0;
+    std::size_t quarantineResident = 0;
+};
+
+V11ReacquireResult v11RunReacquireAfterClose(
+    int timeoutMs = 3000, bool dropCloseSignal = false,
+    bool dropFirstRelease = false)
+{
+    convo::EpochDomain domain(convo::RetireDomainId::Unknown);
+    convo::isr::RetireQuarantineStore store;
+    V11Ledger ledger;
+    V11QuarantineCleanup cleanup{store, ledger};
+
+    V11ReacquireResult r;
+    std::atomic<bool> firstReleased{false};
+    std::atomic<bool> closeDone{false};
+    std::atomic<bool> reacquireHeld{false};
+    std::atomic<bool> probeReady{false};
+    std::atomic<bool> drained{false};
+    std::atomic<bool> readDone{false};
+    std::atomic<bool> allowExit{false};
+    std::atomic<bool> handshakeTimeout{false};
+    std::atomic<V11Payload*> probe{nullptr};
+
+    V11Payload* const first = ledger.make();
+    std::atomic<V11Payload*> world{first};
+
+    std::thread reader([&]
+    {
+        convo::RCUReader rcu(domain);
+
+        // 1〜4: RCUReader を作り、最初の guard で slot を登録して解放する。
+        {
+            convo::RCUReaderGuard g(rcu);
+            if (!g.rootEnterSucceeded())
+            {
+                firstReleased.store(true, std::memory_order_release);
+                readDone.store(true, std::memory_order_release);
+                return;
+            }
+            r.initialEnterOk = true;
+        }
+
+        if (dropFirstRelease)
+        {
+            // timeout 経路の検証: firstReleased を立てず、main の wait を
+            // 実際にタイムアウトさせる。main の allowExit で終了する。
+            if (!v11WaitFor(allowExit, timeoutMs))
+                handshakeTimeout.store(true, std::memory_order_release);
+            readDone.store(true, std::memory_order_release);
+            return;
+        }
+
+        firstReleased.store(true, std::memory_order_release);
+
+        // 5: writer が closeReaderRegistration() を終えるまで待つ。
+        if (!v11WaitFor(closeDone, timeoutMs))
+        {
+            handshakeTimeout.store(true, std::memory_order_release);
+            readDone.store(true, std::memory_order_release);
+            return;
+        }
+
+        // 6〜8: 同じ reader・同じ owner thread で 2 回目の guard を取得する。
+        {
+            convo::RCUReaderGuard g(rcu);
+            if (!g.rootEnterSucceeded())
+            {
+                r.reacquireOk = false;
+                reacquireHeld.store(true, std::memory_order_release);
+                readDone.store(true, std::memory_order_release);
+                return;
+            }
+            r.reacquireOk = true;
+            reacquireHeld.store(true, std::memory_order_release);
+
+            V11Payload* p = world.load(std::memory_order_acquire);
+            probe.store(p, std::memory_order_release);
+            r.readerHasP = (p != nullptr);
+            probeReady.store(true, std::memory_order_release);
+
+            // 9〜10: writer の quarantine + publish + drain を待つ。
+            if (!v11WaitFor(drained, timeoutMs))
+            {
+                handshakeTimeout.store(true, std::memory_order_release);
+                readDone.store(true, std::memory_order_release);
+                return;
+            }
+
+            if (p != nullptr)
+            {
+                const uint64_t m1 = p->magic.load(std::memory_order_acquire);
+                std::this_thread::yield();
+                const uint64_t m2 = p->magic.load(std::memory_order_acquire);
+                r.validMarker = (m1 == kV11ValidMagic && m2 == kV11ValidMagic);
+                r.detection = (m1 != kV11ValidMagic || m2 != kV11ValidMagic);
+            }
+            readDone.store(true, std::memory_order_release);
+
+            // 11: writer が guard 解放を観測するまで保持する。
+            if (!v11WaitFor(allowExit, timeoutMs))
+                handshakeTimeout.store(true, std::memory_order_release);
+        }
+    });
+
+    // A-2: firstReleased の wait が成功したときだけ initialEnterOk を読む。
+    const bool firstReleasedOk = v11WaitFor(firstReleased, timeoutMs);
+    if (!firstReleasedOk)
+        handshakeTimeout.store(true, std::memory_order_release);
+
+    bool initialEnterOk = false;
+    if (firstReleasedOk)
+        initialEnterOk = r.initialEnterOk;
+
+    // 5: 最初の guard 解放後に close する。firstReleased を観測できない場合は
+    // close の前提が崩れているため、close せずに reader の待機だけ解除する。
+    if (initialEnterOk)
+        domain.closeReaderRegistration();
+
+    // A-4: dropCloseSignal のときだけ closeDone を立てず、reader の close wait を
+    // 実際にタイムアウトさせる。それ以外は必ず解除する。
+    if (!initialEnterOk || !dropCloseSignal)
+        closeDone.store(true, std::memory_order_release);
+
+    // A-3: reacquireHeld の wait が成功したときだけ reacquireOk を読む。
+    bool reacquireOk = false;
+    if (initialEnterOk)
+    {
+        r.writerClosed = true;
+        const bool reacquireHeldOk = v11WaitFor(reacquireHeld, timeoutMs);
+        if (!reacquireHeldOk)
+            handshakeTimeout.store(true, std::memory_order_release);
+        if (reacquireHeldOk)
+            reacquireOk = r.reacquireOk;
+
+        if (reacquireOk)
+        {
+            const bool probeReadyOk = v11WaitFor(probeReady, timeoutMs);
+            if (!probeReadyOk)
+                handshakeTimeout.store(true, std::memory_order_release);
+
+            if (probeReadyOk)
+            {
+                V11Payload* const retired = probe.load(std::memory_order_acquire);
+                if (retired != nullptr)
+                {
+                    // 8〜10: guard 保持中に quarantine + publish + drain。
+                    const uint64_t retireEpoch = domain.currentEpoch();
+                    if (store.quarantine(retired, v11PayloadDeleter, retireEpoch,
+                                         DeletionEntryType::Generic,
+                                         "v11-close-reacquire"))
+                    {
+                        r.writerRetired = true;
+                    }
+                    domain.publishEpoch();
+                    const std::size_t before = store.residentCount();
+                    store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
+                                convo::RetireDomainId::Unknown);
+                    const std::size_t after = store.residentCount();
+                    r.reclaimedWhileProtected = (after < before);
+                }
+            }
+        }
+    }
+
+    // A-4: どの待機がタイムアウトしても reader を待機から解放し、join する。
+    drained.store(true, std::memory_order_release);
+    if (!v11WaitFor(readDone, timeoutMs))
+        handshakeTimeout.store(true, std::memory_order_release);
+    allowExit.store(true, std::memory_order_release);
+    reader.join();
+
+    // join 後は reader が書いた plain field を安全に読める。待機が成立しな
+    // かった場合は、main が観測した値（false）で集約する。
+    r.initialEnterOk = initialEnterOk;
+    r.reacquireOk = reacquireOk;
+    r.handshakeTimeout = handshakeTimeout.load(std::memory_order_acquire);
+
+    if (r.initialEnterOk && r.reacquireOk)
+    {
+        const std::size_t before2 = store.residentCount();
+        store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
+                    convo::RetireDomainId::Unknown);
+        const std::size_t after2 = store.residentCount();
+        r.reclaimedAfterRelease = (after2 < before2);
+        r.reclaims = static_cast<long long>(before2 - after2);
+
+        V11Payload* const retired = probe.load(std::memory_order_acquire);
+        if (retired != nullptr)
+            r.markerFreedAfterRelease =
+                (retired->magic.load(std::memory_order_acquire) == kV11FreedMagic);
+    }
+
+    r.identity = (probe.load(std::memory_order_acquire) == first);
+    world.store(nullptr, std::memory_order_release);
+
+    store.drainAllUnsafe(convo::RetireDomainId::Unknown);
+    r.quarantineResident = store.residentCount();
+    r.allocations = ledger.allocations();
+    if (r.quarantineResident == 0)
+    {
+        r.freed = ledger.freeAll();
+        cleanup.done = true;
+    }
+    else
+    {
+        ledger.abandon();
+        r.freed = ledger.freed();
+    }
+
+    r.ok = r.initialEnterOk && r.reacquireOk && r.readerHasP && r.writerClosed
+        && r.writerRetired && !r.reclaimedWhileProtected && r.reclaimedAfterRelease
+        && r.validMarker && !r.detection && r.markerFreedAfterRelease
+        && r.identity && !r.handshakeTimeout
+        && r.quarantineResident == 0 && r.freed == r.allocations
+        && ledger.live() == 0;
+    return r;
+}
+
+bool checkV11ReacquireAfterClose()
+{
+    const V11ReacquireResult r = v11RunReacquireAfterClose();
+    if (!r.ok)
+    {
+        std::printf("  v11_13: close/reacquire reclaim test failed"
+                    " (initialEnter=%d reacquire=%d hasP=%d closed=%d retired=%d"
+                    " reclaimedWhileProtected=%d reclaimedAfterRelease=%d valid=%d"
+                    " detection=%d markerFreed=%d identity=%d timeout=%d"
+                    " quarantine=%zu allocations=%zu freed=%zu)\n",
+                    r.initialEnterOk ? 1 : 0,
+                    r.reacquireOk ? 1 : 0,
+                    r.readerHasP ? 1 : 0,
+                    r.writerClosed ? 1 : 0,
+                    r.writerRetired ? 1 : 0,
+                    r.reclaimedWhileProtected ? 1 : 0,
+                    r.reclaimedAfterRelease ? 1 : 0,
+                    r.validMarker ? 1 : 0,
+                    r.detection ? 1 : 0,
+                    r.markerFreedAfterRelease ? 1 : 0,
+                    r.identity ? 1 : 0,
+                    r.handshakeTimeout ? 1 : 0,
+                    r.quarantineResident, r.allocations, r.freed);
+        return false;
+    }
+
+    std::printf("  v11_13: close/reacquire reclaim test: reacquire=ok,"
+                " protected reclaims=0, after-release reclaims=%lld,"
+                " allocations=%zu freed=%zu, quarantine=0\n",
+                r.reclaims, r.allocations, r.freed);
+    return true;
+}
+
+bool checkV11TimeoutCleanup()
+{
+    // A-4: 2 つの timeout 経路を実際に発生させる（100 ms）。
+    //   first: firstReleased の wait をタイムアウトさせる。
+    //   close: reader の closeDone wait をタイムアウトさせる。
+    const V11ReacquireResult first =
+        v11RunReacquireAfterClose(100, false, true);
+    const V11ReacquireResult close =
+        v11RunReacquireAfterClose(100, true, false);
+
+    const bool ok = ! first.ok && first.handshakeTimeout
+        && first.quarantineResident == 0
+        && first.freed == first.allocations
+        && ! close.ok && close.handshakeTimeout
+        && close.quarantineResident == 0
+        && close.freed == close.allocations;
+
+    if (! ok)
+    {
+        std::printf("  v11_15: timeout cleanup failed"
+                    " (first: ok=%d timeout=%d alloc=%zu free=%zu q=%zu;"
+                    " close: ok=%d timeout=%d alloc=%zu free=%zu q=%zu)\n",
+                    first.ok ? 1 : 0, first.handshakeTimeout ? 1 : 0,
+                    first.allocations, first.freed, first.quarantineResident,
+                    close.ok ? 1 : 0, close.handshakeTimeout ? 1 : 0,
+                    close.allocations, close.freed, close.quarantineResident);
+        return false;
+    }
+
+    std::printf("  v11_15: timeout cleanup: firstRelease timeout=%d, close timeout=%d,"
+                " allocations=%zu freed=%zu, quarantine=0\n",
+                first.handshakeTimeout ? 1 : 0,
+                close.handshakeTimeout ? 1 : 0,
+                first.allocations + close.allocations,
+                first.freed + close.freed);
+    return true;
+}
+
+//------------------------------------------------------------------------------
+// v11_14: 従来の反復ストレステスト。決定的 wave とは目的が異なるため、
+//   同じ 50,000 回・同じ合格条件（unprotected detections > 0、
+//   protected detections == 0、protected enterFail == 0、reclaims > 0）を維持する。
+//   Issue #318 では、unprotected の初回観測が bounded wait 内に成立したことも必須条件とする。
+//   magic は atomic 化し、payload は ledger で最後に物理解放する。
+//------------------------------------------------------------------------------
+struct V11StressResult
+{
+    long long reads = 0;
+    long long detections = 0;
+    long long enterFail = 0;
+    long long reclaims = 0;
+    bool handshakeTimeout = false;
+    std::size_t allocations = 0;
+    std::size_t freed = 0;
+    std::size_t quarantineResident = 0;
+
+    // ★ Issue #318: timing と進行状況の計測。合格条件には使わない。
+    //   us は run 開始（t0）からの経過。readsBefore/After は writer 完了フラグで分けた
+    //   read 回数、freedByDeleter は drain が deleter を呼んだ回数である。
+    long long readsBeforeWriterDone = 0;
+    long long readsAfterWriterDone = 0;
+    long long freedByDeleter = 0;
+    long long readerReadyWaitUs = 0;
+    long long startWaitUs = 0;
+    long long readerStartUs = -1;
+    long long readerEndUs = -1;
+    long long writerStartUs = -1;
+    long long writerEndUs = -1;
+    // ★ Issue #318: 最終 drainAllUnsafe の直前の quarantine resident（残留の有無）。
+    std::size_t quarantineResidentBeforeFinalDrain = 0;
+    // ★ Issue #318: 保護なし経路の初回観測（bounded wait）。-1 = 未実施。
+    long long armWaitUs = -1;
+    int armFreedObserved = 0;
+};
+
+V11StressResult v11RunStress(bool registeredBeforeClose, long long iterations)
+{
+    convo::EpochDomain domain(convo::RetireDomainId::Unknown);
+    convo::isr::RetireQuarantineStore store;
+    V11Ledger ledger;
+    V11QuarantineCleanup cleanup{store, ledger};
+
+    std::atomic<V11Payload*> world{nullptr};
+    std::atomic<bool> start{false};
+    std::atomic<bool> readerReady{false};
+    std::atomic<bool> handshakeTimeout{false};
     std::atomic<long long> reads{0};
     std::atomic<long long> detections{0};
     std::atomic<long long> enterFail{0};
     std::atomic<long long> reclaims{0};
+
+    // ★ Issue #318: 計測用。writerDone だけが reader の分岐に影響する（read の分類のみ）。
+    std::atomic<bool> writerDone{false};
+    std::atomic<long long> readsBeforeWriterDone{0};
+    std::atomic<long long> readsAfterWriterDone{0};
+    std::atomic<long long> startWaitUs{-1};
+    std::atomic<long long> readerStartUs{-1};
+    std::atomic<long long> readerEndUs{-1};
+    std::atomic<long long> writerStartUs{-1};
+    std::atomic<long long> writerEndUs{-1};
+    // ★ Issue #318: 保護なし経路の初回観測（bounded wait）の実測。-1 = 未実施。
+    std::atomic<long long> armWaitUs{-1};
+    std::atomic<int> armFreedObserved{0};
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto usSince = [&t0]() -> long long
+    {
+        return static_cast<long long>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+    };
+
+    g_v11PayloadFrees.store(0, std::memory_order_relaxed);
 
     if (!registeredBeforeClose)
         domain.closeReaderRegistration();
 
     std::thread reader([&]
     {
+        const auto threadBegin = std::chrono::steady_clock::now();
         convo::RCUReader rcu(domain);
 
         if (registeredBeforeClose)
         {
-            { convo::RCUReaderGuard g(rcu);
-              if (!g.rootEnterSucceeded())
-                  enterFail.fetch_add(1, std::memory_order_relaxed); }
+            convo::RCUReaderGuard g(rcu);
+            if (!g.rootEnterSucceeded())
+                enterFail.fetch_add(1, std::memory_order_relaxed);
         }
 
         readerReady.store(true, std::memory_order_release);
-        while (!start.load(std::memory_order_acquire))
-            std::this_thread::yield();
+        if (!v11WaitFor(start))
+        {
+            handshakeTimeout.store(true, std::memory_order_release);
+            startWaitUs.store(static_cast<long long>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - threadBegin).count()),
+                std::memory_order_relaxed);
+            readerEndUs.store(usSince(), std::memory_order_relaxed);
+            return;
+        }
 
+        startWaitUs.store(static_cast<long long>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - threadBegin).count()),
+            std::memory_order_relaxed);
+        readerStartUs.store(usSince(), std::memory_order_relaxed);
+
+        bool armedFirstObservation = false;
         for (long long i = 0; i < iterations; ++i)
         {
             convo::RCUReaderGuard g(rcu);
@@ -169994,78 +175118,204 @@ V11ConcResult v11RunConcurrency(bool registeredBeforeClose, long long iterations
             if (p != nullptr)
             {
                 reads.fetch_add(1, std::memory_order_relaxed);
-                const uint64_t m1 = p->magic;
+                if (writerDone.load(std::memory_order_acquire))
+                    readsAfterWriterDone.fetch_add(1, std::memory_order_relaxed);
+                else
+                    readsBeforeWriterDone.fetch_add(1, std::memory_order_relaxed);
+                const uint64_t m1 = p->magic.load(std::memory_order_acquire);
+                // ★ Issue #318: 保護なし経路の検出を確定的にする。この reader が
+                //   保持している payload が実際に retire/drain（deleter 実行）される
+                //   まで bounded wait し、その後の m2 で FREED marker を観測する。
+                //   50,000 回の反復数と合格条件は変えない。yield だけでは
+                //   SwitchToThread が別コアの writer に譲らないため、m1→m2 の窓が
+                //   実質 1〜2 サイクルしかなく、検出率が 1e-4 程度に留まっていた。
+                if (!armedFirstObservation && !registeredBeforeClose)
+                {
+                    const auto armBegin = std::chrono::steady_clock::now();
+                    const auto armDeadline = armBegin + std::chrono::milliseconds(1000);
+                    while (p->magic.load(std::memory_order_acquire) == kV11ValidMagic
+                           && std::chrono::steady_clock::now() < armDeadline)
+                    {
+                        std::this_thread::yield();
+                    }
+                    const bool freed = p->magic.load(std::memory_order_acquire) != kV11ValidMagic;
+                    armFreedObserved.store(freed ? 1 : 0, std::memory_order_relaxed);
+                    armWaitUs.store(static_cast<long long>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - armBegin).count()),
+                        std::memory_order_relaxed);
+                    armedFirstObservation = true;
+                }
                 std::this_thread::yield();     // widen the read window
-                const uint64_t m2 = p->magic;
+                const uint64_t m2 = p->magic.load(std::memory_order_acquire);
                 if (m1 != kV11ValidMagic || m2 != kV11ValidMagic)
                     detections.fetch_add(1, std::memory_order_relaxed);
             }
         }
+
+        readerEndUs.store(usSince(), std::memory_order_relaxed);
     });
 
-    while (!readerReady.load(std::memory_order_acquire))
-        std::this_thread::yield();
+    const auto readyWaitBegin = std::chrono::steady_clock::now();
+    if (!v11WaitFor(readerReady))
+        handshakeTimeout.store(true, std::memory_order_release);
+    const long long readerReadyWaitUs = static_cast<long long>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - readyWaitBegin).count());
 
     if (registeredBeforeClose)
         domain.closeReaderRegistration();
 
-    world.store(new V11Payload{kV11ValidMagic, 0}, std::memory_order_release);
+    world.store(ledger.make(), std::memory_order_release);
     start.store(true, std::memory_order_release);
+    writerStartUs.store(usSince(), std::memory_order_relaxed);
 
     for (long long i = 0; i < iterations; ++i)
     {
-        V11Payload* np = new V11Payload{kV11ValidMagic, static_cast<uint64_t>(i) + 1};
+        V11Payload* np = ledger.make();
         V11Payload* old = world.exchange(np, std::memory_order_acq_rel);
 
         const uint64_t retireEpoch = domain.currentEpoch();
         if (old != nullptr)
+        {
             store.quarantine(old, v11PayloadDeleter, retireEpoch,
-                             DeletionEntryType::Generic, "v11-harness-conc");
+                             DeletionEntryType::Generic, "v11-harness-stress");
+        }
 
         domain.publishEpoch();
 
         const std::size_t residentBefore = store.residentCount();
-        store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder, convo::RetireDomainId::Unknown);
+        store.drain(domain.getMinReaderEpoch(), convo::EpochDomain::isOlder,
+                    convo::RetireDomainId::Unknown);
         const std::size_t residentAfter = store.residentCount();
         if (residentAfter < residentBefore)
             reclaims.fetch_add(static_cast<long long>(residentBefore - residentAfter),
                                std::memory_order_relaxed);
     }
 
+    writerEndUs.store(usSince(), std::memory_order_relaxed);
+    writerDone.store(true, std::memory_order_release);
+
     reader.join();
 
-    V11ConcResult r;
-    r.reads      = reads.load();
+    const std::size_t residentBeforeFinalDrain = store.residentCount();
+    store.drainAllUnsafe(convo::RetireDomainId::Unknown);
+
+    V11StressResult r;
+    r.reads = reads.load();
     r.detections = detections.load();
-    r.enterFail  = enterFail.load();
-    r.reclaims   = reclaims.load();
+    r.enterFail = enterFail.load();
+    r.reclaims = reclaims.load();
+    r.handshakeTimeout = handshakeTimeout.load();
+    r.quarantineResident = store.residentCount();
+    r.allocations = ledger.allocations();
+    r.readsBeforeWriterDone = readsBeforeWriterDone.load();
+    r.readsAfterWriterDone = readsAfterWriterDone.load();
+    r.freedByDeleter = g_v11PayloadFrees.load();
+    r.readerReadyWaitUs = readerReadyWaitUs;
+    r.startWaitUs = startWaitUs.load();
+    r.readerStartUs = readerStartUs.load();
+    r.readerEndUs = readerEndUs.load();
+    r.writerStartUs = writerStartUs.load();
+    r.writerEndUs = writerEndUs.load();
+    r.quarantineResidentBeforeFinalDrain = residentBeforeFinalDrain;
+    r.armWaitUs = armWaitUs.load();
+    r.armFreedObserved = armFreedObserved.load();
+    if (r.quarantineResident == 0)
+    {
+        r.freed = ledger.freeAll();
+        cleanup.done = true;
+    }
+    else
+    {
+        ledger.abandon();
+        r.freed = ledger.freed();
+    }
     return r;
 }
 
-// v11_7/v11_8: under real thread contention the unprotected reader is caught reading a
-// reclaimed object, and the re-acquiring reader never is.
-bool checkV11Concurrency()
+// ★ Issue #318: v11_14 の計測結果。合格条件の判定とは独立に出力する。
+//   us は run 開始からの経過、span は各スレッドのループ区間、overlap は両区間の重なり。
+void v11PrintStressMetrics(const char* label, const V11StressResult& r)
 {
-    constexpr long long kIters = 50000;
+    const long long readerSpan = (r.readerStartUs >= 0 && r.readerEndUs >= 0)
+                                     ? r.readerEndUs - r.readerStartUs : -1;
+    const long long writerSpan = (r.writerStartUs >= 0 && r.writerEndUs >= 0)
+                                     ? r.writerEndUs - r.writerStartUs : -1;
+    const long long overlap = (readerSpan >= 0 && writerSpan >= 0)
+                                  ? std::min(r.readerEndUs, r.writerEndUs)
+                                        - std::max(r.readerStartUs, r.writerStartUs)
+                                  : -1;
+    const int writerFinishedFirst = (r.writerEndUs >= 0 && r.readerEndUs >= 0
+                                     && r.writerEndUs < r.readerEndUs) ? 1 : 0;
 
-    const V11ConcResult unprotected = v11RunConcurrency(false, kIters);
-    if (unprotected.detections <= 0)
+    std::printf("  [V11_METRIC] %s reads=%lld det=%lld enterFail=%lld reclaims=%lld"
+                " freedByDeleter=%lld qResident=%zu qBeforeFinalDrain=%zu alloc=%zu freed=%zu\n",
+                label, r.reads, r.detections, r.enterFail, r.reclaims,
+                r.freedByDeleter, r.quarantineResident,
+                r.quarantineResidentBeforeFinalDrain, r.allocations, r.freed);
+    std::printf("  [V11_METRIC] %s reader[start=%lld end=%lld span=%lld]"
+                " writer[start=%lld end=%lld span=%lld] overlap=%lld"
+                " readsBeforeWriterDone=%lld readsAfterWriterDone=%lld"
+                " readyWaitUs=%lld startWaitUs=%lld writerFinishedFirst=%d"
+                " armWaitUs=%lld armFreedObserved=%d\n",
+                label, r.readerStartUs, r.readerEndUs, readerSpan,
+                r.writerStartUs, r.writerEndUs, writerSpan, overlap,
+                r.readsBeforeWriterDone, r.readsAfterWriterDone,
+                r.readerReadyWaitUs, r.startWaitUs, writerFinishedFirst,
+                r.armWaitUs, r.armFreedObserved);
+}
+
+bool checkV11StressConcurrency()
+{
+    constexpr long long kIters = 50000;   // 従来の反復数から変更しない
+
+    const V11StressResult unprotected = v11RunStress(false, kIters);
+    v11PrintStressMetrics("unprotected", unprotected);
+    if (unprotected.detections <= 0 || unprotected.armFreedObserved != 1)
     {
-        std::printf("  v11_7: detector did not fire on the unprotected path (reads=%lld)\n",
-                    unprotected.reads);
+        std::printf("  v11_14: unprotected first observation failed"
+                    " (detections=%lld armFreedObserved=%d armWaitUs=%lld"
+                    " reads=%lld timeout=%d)\n",
+                    unprotected.detections,
+                    unprotected.armFreedObserved,
+                    unprotected.armWaitUs,
+                    unprotected.reads,
+                    unprotected.handshakeTimeout ? 1 : 0);
         return false;
     }
 
-    const V11ConcResult protectedRun = v11RunConcurrency(true, kIters);
-    if (protectedRun.detections != 0 || protectedRun.enterFail != 0 || protectedRun.reclaims <= 0)
+    const V11StressResult protectedRun = v11RunStress(true, kIters);
+    v11PrintStressMetrics("protected", protectedRun);
+    if (protectedRun.detections != 0 || protectedRun.enterFail != 0
+        || protectedRun.reclaims <= 0 || protectedRun.handshakeTimeout)
     {
-        std::printf("  v11_8: protected path detections=%lld enterFail=%lld reclaims=%lld\n",
-                    protectedRun.detections, protectedRun.enterFail, protectedRun.reclaims);
+        std::printf("  v11_14: protected path failed"
+                    " (detections=%lld enterFail=%lld reclaims=%lld timeout=%d)\n",
+                    protectedRun.detections, protectedRun.enterFail,
+                    protectedRun.reclaims, protectedRun.handshakeTimeout ? 1 : 0);
         return false;
     }
 
-    std::printf("  v11_7/v11_8: unprotected detections=%lld, protected detections=0 (reads=%lld)\n",
-                unprotected.detections, protectedRun.reads);
+    if (unprotected.quarantineResident != 0 || unprotected.freed != unprotected.allocations
+        || protectedRun.quarantineResident != 0
+        || protectedRun.freed != protectedRun.allocations)
+    {
+        std::printf("  v11_14: allocation cleanup mismatch"
+                    " (unprotected %zu/%zu q=%zu, protected %zu/%zu q=%zu)\n",
+                    unprotected.freed, unprotected.allocations,
+                    unprotected.quarantineResident,
+                    protectedRun.freed, protectedRun.allocations,
+                    protectedRun.quarantineResident);
+        return false;
+    }
+
+    std::printf("  v11_14: stress 50k: unprotected detections=%lld,"
+                " protected detections=0, protected reclaims=%lld,"
+                " allocations=%zu freed=%zu\n",
+                unprotected.detections, protectedRun.reclaims,
+                unprotected.allocations + protectedRun.allocations,
+                unprotected.freed + protectedRun.freed);
     return true;
 }
 
@@ -170314,6 +175564,21 @@ int runV11ReaderReacquireTests()
     if (!checkV11CapacityRefusalRecovers())
     {
         std::fprintf(stderr, "FAIL: checkV11CapacityRefusalRecovers\n");
+        ok = false;
+    }
+    if (!checkV11ReacquireAfterClose())
+    {
+        std::fprintf(stderr, "FAIL: checkV11ReacquireAfterClose\n");
+        ok = false;
+    }
+    if (!checkV11StressConcurrency())
+    {
+        std::fprintf(stderr, "FAIL: checkV11StressConcurrency\n");
+        ok = false;
+    }
+    if (!checkV11TimeoutCleanup())
+    {
+        std::fprintf(stderr, "FAIL: checkV11TimeoutCleanup\n");
         ok = false;
     }
 
@@ -172316,11 +177581,25 @@ void runMatchedCondition()
     }
 
     // B-4: 条件 3（候補の変化）。
+    //   ★ PR #310 Task 1A (2026-12-12): UnstableCapture の継続中は条件 3 を
+    //   評価しない（failedKey が無効値のままで、候補との比較が成立しないため）。
+    //   条件 3 自体の報告は、署名不一致の失敗状態で確認する。
+    {
+        SessionInitRetryState changed = armed;
+        changed.reason = convo::SessionInitFailureReason::InconsistentSignature;
+        const auto eval = convo::evaluateSessionInitRetry (
+            changed, makeInput (key (0, 48000, 24, kBank48000_24), 48000, 500, true, false));
+        check (eval.matchedCondition == SessionInitRetryCondition::CandidateChanged,
+               "B-4 a different candidate reports CandidateChanged");
+    }
+
+    // B-4b: Unstable の継続中は、候補が変わっても条件 3 を報告しない。
     {
         const auto eval = convo::evaluateSessionInitRetry (
             armed, makeInput (key (0, 48000, 24, kBank48000_24), 48000, 500, false, false));
-        check (eval.matchedCondition == SessionInitRetryCondition::CandidateChanged,
-               "B-4 a different candidate reports CandidateChanged");
+        check (eval.decision == convo::SessionInitRetryDecision::Wait
+                   && eval.matchedCondition == SessionInitRetryCondition::None,
+               "B-4b an unstable candidate change does not report CandidateChanged");
     }
 
     // B-5: 条件 4（外部レートの回復）。
@@ -173933,8 +179212,12 @@ static void runRb45 (const std::string& root)
            "RB-45 L1: the obligation-level bound is not 4");
 
     // saturation と終端の両方が同じ K を参照している（B 案の欠陥を構造で排除）。
+    // ★ Issue #309 C 案: the signal path is split into post → impl (index/fallback) →
+    //   signalMatchedSlot (the 1.c〜1.j sequence). All three bodies are inspected as a unit.
     const auto postBody =
-        bodyOf (coordinatorCpp, "void RuntimeIntentCoordinator::postRecoveryFailureSignal");
+        bodyOf (coordinatorCpp, "void RuntimeIntentCoordinator::postRecoveryFailureSignal")
+        + bodyOf (coordinatorCpp, "bool RuntimeIntentCoordinator::signalMatchedSlot")
+        + bodyOf (coordinatorCpp, "bool RuntimeIntentCoordinator::postRecoveryFailureSignalImpl");
     check (contains (postBody, "w.pending >= kMaxObligationConsecutiveFailures"),
            "RB-45 L1: saturation uses the shared K");
     const auto adjudicateBody =
@@ -174036,7 +179319,11 @@ static void runRb55 (const std::string& root)
         readFileUtf8 (root + "/src/audioengine/ISRRuntimePublicationCoordinator.cpp");
     check (! coordinatorCpp.empty(), "RB-55 the coordinator source is readable");
 
-    const auto post = bodyOf (coordinatorCpp, "void RuntimeIntentCoordinator::postRecoveryFailureSignal");
+    // ★ Issue #309 C 案: the matched-slot sequence now lives in signalMatchedSlot and the
+    //   route selection in postRecoveryFailureSignalImpl. Inspect all three bodies together.
+    const auto post = bodyOf (coordinatorCpp, "void RuntimeIntentCoordinator::postRecoveryFailureSignal")
+                    + bodyOf (coordinatorCpp, "bool RuntimeIntentCoordinator::signalMatchedSlot")
+                    + bodyOf (coordinatorCpp, "bool RuntimeIntentCoordinator::postRecoveryFailureSignalImpl");
     check (! post.empty(), "RB-55 postRecoveryFailureSignal is found");
 
     // C3: 終端済みには届かない（state != Live で droppedTerminal）。
@@ -175087,6 +180374,28 @@ void runRb42()
                "RB-42 #6c a bank change clears the wildcard");
     }
 
+    // #6d wildcard 中に active の ID へ戻る -> 解除して active の ID で drain。
+    //   ★ PR #310 Task 1B: 同一 active session への復帰。ID が一致しているため、
+    //   active の ID で drain しても同じ DSP のブロックを取りこぼさない。
+    {
+        const auto d = convo::advanceDrainSession (d1.nextState, active, true,
+                                                   makeKey (42, 44100, 24, kBank44100_24_mode0));
+        check (d.drainSessionId == 42,
+               "RB-42 #6d returning to the active id drains the active id");
+        check (! d.nextState.wildcard && d.nextState.lastObservedSessionId == 0,
+               "RB-42 #6d the wildcard is cleared");
+        check (d.nextState.hardResetGeneration == d1.nextState.hardResetGeneration,
+               "RB-42 #6d the generation is kept as history (not zeroed for the clear)");
+
+        // 解除後に別の新 DSP を観測すると、新しい HardReset として数える。
+        const auto e = convo::advanceDrainSession (d.nextState, active, true,
+                                                   makeKey (77, 44100, 24, kBank44100_24_mode0));
+        check (e.drainSessionId == 0 && e.nextState.wildcard,
+               "RB-42 #6e a new dsp after the clear starts a new wildcard");
+        check (e.nextState.hardResetGeneration == d1.nextState.hardResetGeneration + 1,
+               "RB-42 #6e the generation advances from the preserved history");
+    }
+
     // #8 候補の ID が 0 -> 解除しない。
     {
         const auto d = convo::advanceDrainSession (d1.nextState, active, true,
@@ -175185,6 +180494,165 @@ void runRb43()
     }
 }
 
+bool isZeroFailedKey (const RollbackSessionKey& key) noexcept
+{
+    return key.sessionId == 0 && key.sampleRateHz == 0
+        && key.bitDepth == 0 && key.adaptiveCoeffBankIndex == 0;
+}
+
+//==============================================================================
+// RB-44: reason 遷移と failedKey の不変条件（★ PR #310 Task 1A）
+//   state.reason == UnstableCapture なら failedKey は全 0。
+//   初期化・失敗記録・reason 遷移のすべてで維持する。
+//==============================================================================
+void runRb44FailedKeyInvariant()
+{
+    beginCase ("RB-44 failedKey invariant across reason transitions");
+
+    const auto valid = makeKey (42, 44100, 24, kBank44100_24_mode0);
+    const auto changed = makeKey (43, 48000, 24, kBank48000_24);
+
+    // #1 初期化: 最終 reason が Unstable なら capturedIsStable が true でも全 0。
+    {
+        const auto input = makeInput (valid, 44100, true, 1000);
+        const auto state = convo::makeInitialRetryState (
+            input, true, SessionInitFailureReason::UnstableCapture);
+        check (isZeroFailedKey (state.failedKey),
+               "RB-44 #1 initialization clears failedKey when the final reason is Unstable");
+        check (state.reason == SessionInitFailureReason::UnstableCapture,
+               "RB-44 #1 the final reason is UnstableCapture");
+        check (state.failedEngineRateHz == 44100,
+               "RB-44 #1 the engine rate is still recorded");
+    }
+
+    // #1b 初期化: Unstable 以外で安定していれば failedKey は有効。
+    {
+        const auto input = makeInput (valid, 44100, true, 1000);
+        const auto state = convo::makeInitialRetryState (
+            input, true, SessionInitFailureReason::InconsistentSignature);
+        check (! isZeroFailedKey (state.failedKey),
+               "RB-44 #1b a non-Unstable initial failure keeps a valid failedKey");
+        check (state.failedKey.sampleRateHz == 44100
+                   && state.failedKey.bitDepth == 24
+                   && state.failedKey.adaptiveCoeffBankIndex == kBank44100_24_mode0,
+               "RB-44 #1b the normalized candidate is recorded");
+    }
+
+    // #2 旧 Inconsistent（有効 failedKey） -> 新 Unstable。
+    {
+        SessionInitRetryState state = armedState (
+            SessionInitFailureReason::InconsistentSignature, valid, 44100, 1000);
+        state.backoffMs = 2000;
+        state.nextAttemptMs = 2000;
+        const auto input = makeInput (changed, 48000, false, 3000);
+        const auto evaluation = convo::evaluateSessionInitRetry (state, input);
+        const auto next = convo::advanceRetryAfterFailure (
+            state, input, evaluation.normalizedCandidate,
+            SessionInitFailureReason::UnstableCapture);
+        check (isZeroFailedKey (next.failedKey),
+               "RB-44 #2 a transition into UnstableCapture clears failedKey");
+        check (next.reason == SessionInitFailureReason::UnstableCapture,
+               "RB-44 #2 the new reason is UnstableCapture");
+        check (next.failedEngineRateHz == 48000,
+               "RB-44 #2 the new engine rate is recorded");
+        check (next.backoffMs == convo::kSessionInitRetryInitialDelayMs,
+               "RB-44 #2 the candidate-change reset is preserved for this transition");
+    }
+
+    // #3 旧 Unstable -> 新 Unstable。
+    {
+        SessionInitRetryState state = armedState (
+            SessionInitFailureReason::UnstableCapture, {}, 44100, 1250);
+        state.backoffMs = 250;
+        state.nextAttemptMs = 1250;
+        const auto input = makeInput (changed, 48000, false, 1250);
+        const auto evaluation = convo::evaluateSessionInitRetry (state, input);
+        check (evaluation.decision == SessionInitRetryDecision::Attempt,
+               "RB-44 #3 the deadline permits the retry");
+        const auto next = convo::advanceRetryAfterFailure (
+            state, input, evaluation.normalizedCandidate,
+            SessionInitFailureReason::UnstableCapture);
+        check (isZeroFailedKey (next.failedKey),
+               "RB-44 #3 consecutive Unstable failures keep failedKey zero");
+        check (next.backoffMs == 500,
+               "RB-44 #3 consecutive Unstable failures double the backoff");
+        check (next.nextAttemptMs == 1750,
+               "RB-44 #3 the next deadline uses the doubled backoff");
+    }
+
+    // #4 旧 Unstable -> 新 Inconsistent（条件 2 の安定回復）。
+    {
+        SessionInitRetryState state = armedState (
+            SessionInitFailureReason::UnstableCapture, {}, 44100, 1250);
+        state.backoffMs = 250;
+        state.nextAttemptMs = 1250;
+        const auto input = makeInput (valid, 44100, true, 1250);
+        const auto evaluation = convo::evaluateSessionInitRetry (state, input);
+        check (evaluation.decision == SessionInitRetryDecision::Attempt
+                   && evaluation.matchedCondition == SessionInitRetryCondition::UnstableRecovered,
+               "RB-44 #4 condition 2 still permits the retry");
+        const auto next = convo::advanceRetryAfterFailure (
+            state, input, evaluation.normalizedCandidate,
+            SessionInitFailureReason::InconsistentSignature);
+        check (! isZeroFailedKey (next.failedKey),
+               "RB-44 #4 a transition out of Unstable records a valid failedKey");
+        check (next.failedKey.sampleRateHz == evaluation.normalizedCandidate.sampleRateHz
+                   && next.failedKey.bitDepth == evaluation.normalizedCandidate.bitDepth
+                   && next.failedKey.adaptiveCoeffBankIndex
+                          == evaluation.normalizedCandidate.adaptiveCoeffBankIndex,
+               "RB-44 #4 the shared normalized candidate is recorded");
+        check (next.backoffMs == convo::kSessionInitRetryInitialDelayMs,
+               "RB-44 #4 condition 2 still resets the backoff");
+        check (next.reason == SessionInitFailureReason::InconsistentSignature,
+               "RB-44 #4 the new reason is applied after the recording");
+    }
+
+    // #5 旧 Inconsistent -> 新 Inconsistent（同一候補、条件 5 のみ）。
+    {
+        SessionInitRetryState state = armedState (
+            SessionInitFailureReason::InconsistentSignature, valid, 44100, 1000);
+        state.backoffMs = 1000;
+        state.nextAttemptMs = 1000;
+        const auto input = makeInput (valid, 44100, true, 1000);
+        const auto evaluation = convo::evaluateSessionInitRetry (state, input);
+        check (evaluation.decision == SessionInitRetryDecision::Attempt,
+               "RB-44 #5 the deadline permits the retry");
+        const auto next = convo::advanceRetryAfterFailure (
+            state, input, evaluation.normalizedCandidate,
+            SessionInitFailureReason::InconsistentSignature);
+        check (! isZeroFailedKey (next.failedKey)
+                   && next.failedKey.sampleRateHz == 44100,
+               "RB-44 #5 a non-Unstable failure keeps the comparable failedKey");
+        check (next.backoffMs == 2000,
+               "RB-44 #5 a condition-5-only retry still doubles the backoff");
+    }
+
+    // #6 3 引数の純粋関数でも Unstable の failedKey を残さない。
+    {
+        SessionInitRetryState state = armedState (
+            SessionInitFailureReason::UnstableCapture, {}, 44100, 1250);
+        state.backoffMs = 250;
+        state.nextAttemptMs = 1250;
+        const auto normalized = convo::normalizeForComparison (valid, 44100);
+        convo::recordSessionInitFailure (
+            state, makeInput (valid, 44100, true, 1250), normalized);
+        check (isZeroFailedKey (state.failedKey),
+               "RB-44 #6 the 3-argument pure function also enforces the invariant");
+        check (state.reason == SessionInitFailureReason::UnstableCapture,
+               "RB-44 #6 the pure function still leaves the reason unchanged");
+    }
+
+    // #7 成功時のクリアでも不変条件を維持する。
+    {
+        SessionInitRetryState state;
+        state.reason = SessionInitFailureReason::UnstableCapture;
+        state.failedKey = valid;   // 防御的に不正な状態を作る
+        convo::clearSessionInitRetry (state);
+        check (isZeroFailedKey (state.failedKey),
+               "RB-44 #7 clearing a state with an Unstable reason also clears failedKey");
+    }
+}
+
 } // namespace
 
 int main()
@@ -175203,6 +180671,7 @@ int main()
     runRb40();
     runRb42();
     runRb43();
+    runRb44FailedKeyInvariant();
 
     if (g_failures != 0)
     {
@@ -175232,9 +180701,11 @@ int main()
 //            条件2 / 条件4 で許可された試行の失敗時にバックオフが
 //            リセットされなかった。
 //
-//   純粋関数単体ではなく、workerThreadMain() → makeSessionInitRetryInput() →
-//   makeInitialRetryState() / advanceRetryAfterFailure() →
-//   recordSessionInitFailure() の呼び出し関係を写した経路で検証する。
+//   ★ PR #310 P1 (2026-12-11): 再試行入力・初期状態・失敗後遷移は
+//   SessionInitRetryPolicy.h の製品関数（convo::makeSessionInitRetryInput /
+//   makeInitialRetryState / advanceRetryAfterFailure）を直接呼ぶ。
+//   テスト側に製品規則の写しを置かない。workerThreadMain() から同じ関数へ
+//   至る呼び出し関係は製品側で維持される（本ファイルはその規則を検証する）。
 //
 //   実行: CMake ターゲット `C09S7RetryPathRegressionTests`。
 //==============================================================================
@@ -175286,55 +180757,37 @@ struct Capture
     RollbackSessionKey signature {};
 };
 
-SessionInitRetryInput makeInput (const Capture& capture, int engineRateHz,
+SessionInitRetryInput inputFromCapture (const Capture& capture, int engineRateHz,
                                  std::uint64_t nowMs, bool resume)
 {
-    SessionInitRetryInput input;
-    input.candidate = capture.signature;
-    input.engineRateHz = engineRateHz;
-    input.captureIsStable = capture.captured;
-    input.resume = resume;
-    input.nowMs = nowMs;
-    return input;
+    // 製品関数をそのまま呼ぶ（規則の写しを持たない）。
+    return convo::makeSessionInitRetryInput (capture.signature, engineRateHz,
+                                             capture.captured, nowMs, resume);
 }
 
 //------------------------------------------------------------------------------
-// 製品コードの makeInitialRetryState() と同じ規則（修正1 適用後）。
+// 製品コードの makeInitialRetryState() をそのまま呼ぶ（修正1 適用後）。
 //   Captured のときだけ failedKey を正規化する。
 //------------------------------------------------------------------------------
-SessionInitRetryState makeInitialRetryState (const SessionInitRetryInput& input,
+SessionInitRetryState initialRetryState (const SessionInitRetryInput& input,
                                              const Capture& capture,
                                              SessionInitFailureReason reason)
 {
-    SessionInitRetryState state;
-    state.armed = true;
-    state.resume = input.resume;
-    state.reason = reason;
-    state.failedEngineRateHz = input.engineRateHz;
-    state.backoffMs = convo::kSessionInitRetryInitialDelayMs;
-    state.nextAttemptMs = input.nowMs + convo::kSessionInitRetryInitialDelayMs;
-
-    if (capture.captured)
-        state.failedKey = convo::normalizeForComparison (input.candidate, input.engineRateHz);
-    else
-        state.failedKey = {};
-
-    return state;
+    // 製品関数をそのまま呼ぶ（規則の写しを持たない）。
+    return convo::makeInitialRetryState (input, capture.captured, reason);
 }
 
 //------------------------------------------------------------------------------
-// 製品コードの advanceRetryAfterFailure() と同じ規則（修正2 適用後）。
+// 製品コードの advanceRetryAfterFailure() をそのまま呼ぶ（修正2 適用後）。
 //   記録処理 → resume → reason の順。
 //------------------------------------------------------------------------------
-SessionInitRetryState advanceRetryAfterFailure (SessionInitRetryState state,
+SessionInitRetryState advanceAfterFailure (SessionInitRetryState state,
                                                 const SessionInitRetryInput& input,
                                                 const RollbackSessionKey& normalizedCandidate,
                                                 SessionInitFailureReason reason)
 {
-    convo::recordSessionInitFailure (state, input, normalizedCandidate);
-    state.resume = input.resume;
-    state.reason = reason;
-    return state;
+    // 製品関数をそのまま呼ぶ（規則の写しを持たない）。
+    return convo::advanceRetryAfterFailure (state, input, normalizedCandidate, reason);
 }
 
 //------------------------------------------------------------------------------
@@ -175350,7 +180803,7 @@ void runInitialUnstable()
     const bool initialResume = true;
 
     const SessionInitRetryInput input =
-        makeInput (unstable, engineRateHz, firstNowMs, initialResume);
+        inputFromCapture (unstable, engineRateHz, firstNowMs, initialResume);
 
     // resume / nowMs / engineRateHz が実入力で埋まること。
     check (input.resume == initialResume, "A-1 resume is carried from the first attempt");
@@ -175359,7 +180812,7 @@ void runInitialUnstable()
     check (! input.captureIsStable, "A-4 capture is marked unstable");
 
     const SessionInitRetryState state =
-        makeInitialRetryState (input, unstable, SessionInitFailureReason::UnstableCapture);
+        initialRetryState (input, unstable, SessionInitFailureReason::UnstableCapture);
 
     check (state.armed, "A-5 the gate is armed after the initial failure");
     check (state.reason == SessionInitFailureReason::UnstableCapture, "A-6 reason is UnstableCapture");
@@ -175381,7 +180834,7 @@ void runInitialUnstable()
     // 初回 Unstable の後、条件2（取得回復）で再試行できること。
     const Capture recovered { true, key (2, 48000, 24, kBank48000_24) };
     const SessionInitRetryInput retryInput =
-        makeInput (recovered, engineRateHz, firstNowMs + 10, false);
+        inputFromCapture (recovered, engineRateHz, firstNowMs + 10, false);
     const auto evaluation = convo::evaluateSessionInitRetry (state, retryInput);
     check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
            "A-13 recovery from the initial Unstable is allowed by condition 2");
@@ -175405,14 +180858,14 @@ void runNoValidRateRecovery()
 
     // 条件4: engine rate が 0 -> 48000 に回復。
     const SessionInitRetryInput retryInput =
-        makeInput (Capture { true, key (0, 0, 24, 180) }, 48000, 5000, false);
+        inputFromCapture (Capture { true, key (0, 0, 24, 180) }, 48000, 5000, false);
     const auto evaluation = convo::evaluateSessionInitRetry (state, retryInput);
     check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
            "B-1 condition 4 allows the retry after engine rate recovery");
 
     // その再試行が失敗した場合、バックオフは初期値へ戻る。
     const SessionInitRetryState next =
-        advanceRetryAfterFailure (state, retryInput, evaluation.normalizedCandidate,
+        advanceAfterFailure (state, retryInput, evaluation.normalizedCandidate,
                                   SessionInitFailureReason::InconsistentSignature);
     check (next.backoffMs == convo::kSessionInitRetryInitialDelayMs,
            "B-2 the backoff resets after a condition-4 permitted retry fails");
@@ -175433,10 +180886,10 @@ void runNoValidRateRecovery()
     same.failedKey = key (0, 48000, 24, 180);
     same.failedEngineRateHz = 48000;
     const SessionInitRetryInput sameInput =
-        makeInput (Capture { true, key (0, 0, 24, 180) }, 48000, 5000, false);
+        inputFromCapture (Capture { true, key (0, 0, 24, 180) }, 48000, 5000, false);
     const auto sameEvaluation = convo::evaluateSessionInitRetry (same, sameInput);
     const SessionInitRetryState doubled =
-        advanceRetryAfterFailure (same, sameInput, sameEvaluation.normalizedCandidate,
+        advanceAfterFailure (same, sameInput, sameEvaluation.normalizedCandidate,
                                   SessionInitFailureReason::NoValidSampleRate);
     check (doubled.backoffMs == convo::kSessionInitRetryMaxDelayMs,
            "B-7 an unchanged failed condition doubles the backoff up to the cap");
@@ -175462,11 +180915,11 @@ void runConditionPaths()
         auto state = base;
         state.reason = SessionInitFailureReason::InconsistentSignature;
         const SessionInitRetryInput input =
-            makeInput (Capture { true, key (0, 44100, 24, kBank44100_24 + 1) }, 44100, 3000, false);
+            inputFromCapture (Capture { true, key (0, 44100, 24, kBank44100_24 + 1) }, 44100, 3000, false);
         const auto evaluation = convo::evaluateSessionInitRetry (state, input);
         check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
                "C-1 condition 3 allows the retry after a signature change");
-        const auto next = advanceRetryAfterFailure (state, input, evaluation.normalizedCandidate,
+        const auto next = advanceAfterFailure (state, input, evaluation.normalizedCandidate,
                                                     SessionInitFailureReason::InconsistentSignature);
         check (next.backoffMs == convo::kSessionInitRetryInitialDelayMs,
                "C-2 the backoff resets after a condition-3 permitted retry fails");
@@ -175477,11 +180930,11 @@ void runConditionPaths()
         auto state = base;
         state.reason = SessionInitFailureReason::UnstableCapture;
         const SessionInitRetryInput input =
-            makeInput (Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100, 3000, false);
+            inputFromCapture (Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100, 3000, false);
         const auto evaluation = convo::evaluateSessionInitRetry (state, input);
         check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
                "C-3 condition 2 allows the retry after a stable capture");
-        const auto next = advanceRetryAfterFailure (state, input, evaluation.normalizedCandidate,
+        const auto next = advanceAfterFailure (state, input, evaluation.normalizedCandidate,
                                                     SessionInitFailureReason::InconsistentSignature);
         check (next.backoffMs == convo::kSessionInitRetryInitialDelayMs,
                "C-4 the backoff resets after a condition-2 permitted retry fails");
@@ -175496,11 +180949,11 @@ void runConditionPaths()
         state.failedKey = key (0, 0, 24, 180);
         state.failedEngineRateHz = 0;
         const SessionInitRetryInput input =
-            makeInput (Capture { true, key (0, 0, 24, 180) }, 48000, 3000, false);
+            inputFromCapture (Capture { true, key (0, 0, 24, 180) }, 48000, 3000, false);
         const auto evaluation = convo::evaluateSessionInitRetry (state, input);
         check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
                "C-6 condition 4 allows the retry after engine rate recovery");
-        const auto next = advanceRetryAfterFailure (state, input, evaluation.normalizedCandidate,
+        const auto next = advanceAfterFailure (state, input, evaluation.normalizedCandidate,
                                                     SessionInitFailureReason::NoValidSampleRate);
         check (next.backoffMs == convo::kSessionInitRetryInitialDelayMs,
                "C-7 the backoff resets after a condition-4 permitted retry fails");
@@ -175511,11 +180964,11 @@ void runConditionPaths()
         auto state = base;
         state.reason = SessionInitFailureReason::InconsistentSignature;
         const SessionInitRetryInput input =
-            makeInput (Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100, 3000, false);
+            inputFromCapture (Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100, 3000, false);
         const auto evaluation = convo::evaluateSessionInitRetry (state, input);
         check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
                "C-8 condition 5 allows the retry at the deadline");
-        const auto next = advanceRetryAfterFailure (state, input, evaluation.normalizedCandidate,
+        const auto next = advanceAfterFailure (state, input, evaluation.normalizedCandidate,
                                                     SessionInitFailureReason::InconsistentSignature);
         check (next.backoffMs == 4000,
                "C-9 a condition-5-only retry doubles the backoff");
@@ -175530,7 +180983,7 @@ void runConditionPaths()
         state.failedKey = key (0, 44100, 24, kBank44100_24);
         state.failedEngineRateHz = 0;
         const SessionInitRetryInput input =
-            makeInput (Capture { true, key (0, 44100, 24, kBank44100_24) }, 48000, 3000, false);
+            inputFromCapture (Capture { true, key (0, 44100, 24, kBank44100_24) }, 48000, 3000, false);
         const auto evaluation = convo::evaluateSessionInitRetry (state, input);
 
         // 旧順序: reason を先に上書きしてから記録する。
@@ -175540,7 +180993,7 @@ void runConditionPaths()
         convo::recordSessionInitFailure (oldOrder, input, evaluation.normalizedCandidate);
 
         // 新順序: 記録してから reason を上書きする。
-        const auto newOrder = advanceRetryAfterFailure (state, input,
+        const auto newOrder = advanceAfterFailure (state, input,
                                                         evaluation.normalizedCandidate,
                                                         SessionInitFailureReason::InconsistentSignature);
 
@@ -175562,8 +181015,8 @@ void runFabricatedKeyGuard()
 
     // 初回 Unstable（failedKey は全 0）。
     const Capture unstable { false, {} };
-    const auto state = makeInitialRetryState (
-        makeInput (unstable, 44100, 1000, false), unstable,
+    const auto state = initialRetryState (
+        inputFromCapture (unstable, 44100, 1000, false), unstable,
         SessionInitFailureReason::UnstableCapture);
 
     // その後 Captured で同じ 3 要素が得られた場合、条件3（署名変化）で
@@ -175576,10 +181029,168 @@ void runFabricatedKeyGuard()
 
     // 同じ state に対して、正規化後 44100/24/bank6 の候補は条件3 で Attempt。
     const SessionInitRetryInput input =
-        makeInput (Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100, 1010, false);
+        inputFromCapture (Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100, 1010, false);
     const auto evaluation = convo::evaluateSessionInitRetry (state, input);
     check (evaluation.decision == convo::SessionInitRetryDecision::Attempt,
            "D-2 condition 3 allows the retry for a newly captured candidate");
+}
+
+//------------------------------------------------------------------------------
+// E. ★ PR #310 Task 1A: UnstableCapture が継続している間、候補値が毎回変わっても
+//    条件 3（候補値の変化）で再試行せず、backoff もリセットしない。
+//    候補は毎回変える（単一値の繰り返しでは不具合を検出できない）。
+//------------------------------------------------------------------------------
+void runUnstableContinuousBackoff()
+{
+    std::printf ("E. unstable backoff is not bypassed by changing candidates\n");
+
+    const Capture unstable { false, {} };
+    SessionInitRetryState state =
+        initialRetryState (inputFromCapture (unstable, 44100, 1000, true), unstable,
+                           SessionInitFailureReason::UnstableCapture);
+
+    check (state.backoffMs == convo::kSessionInitRetryInitialDelayMs,
+           "E-1 the initial backoff is 250 ms");
+    check (state.nextAttemptMs == 1250, "E-1 the deadline is now + 250 ms");
+    check (state.failedKey.sampleRateHz == 0 && state.failedKey.bitDepth == 0
+               && state.failedKey.adaptiveCoeffBankIndex == 0,
+           "E-2 the initial Unstable failure keeps failedKey invalid");
+
+    // 期限前: 候補値が変わっていても Attempt にならない（条件 3 の抑止）。
+    const SessionInitRetryInput early = inputFromCapture (
+        Capture { false, key (7, 0, 24, kBank48000_24) }, 44100,
+        state.nextAttemptMs - 10, true);
+    const auto earlyEval = convo::evaluateSessionInitRetry (state, early);
+    check (earlyEval.decision == convo::SessionInitRetryDecision::Wait,
+           "E-3 a changed unstable candidate does not bypass the backoff");
+    check (earlyEval.matchedCondition == convo::SessionInitRetryCondition::None,
+           "E-3 the early evaluation matches no condition");
+
+    // 期限ごとに候補を変えながら失敗させる。backoff は 250 -> 500 -> 1000 -> ...
+    const long long expected[] = { 500, 1000, 2000, 4000 };
+    for (int i = 0; i < 4; ++i)
+    {
+        const auto bank = (i % 2 == 0) ? kBank44100_24 : kBank48000_24;
+        const SessionInitRetryInput in = inputFromCapture (
+            Capture { false, key (10 + static_cast<std::uint64_t> (i), 0, 24, bank) },
+            44100, state.nextAttemptMs, true);
+        const auto eval = convo::evaluateSessionInitRetry (state, in);
+        check (eval.decision == convo::SessionInitRetryDecision::Attempt
+                   && eval.matchedCondition == convo::SessionInitRetryCondition::BackoffElapsed,
+               "E-4 the retry is allowed only by the elapsed backoff");
+        state = advanceAfterFailure (state, in, eval.normalizedCandidate,
+                                     SessionInitFailureReason::UnstableCapture);
+        check (state.backoffMs == expected[i], "E-5 the backoff doubles on each unstable failure");
+        check (state.failedKey.sampleRateHz == 0,
+               "E-6 an unstable failure does not overwrite failedKey with a candidate");
+    }
+
+    // 上限 5000 ms で頭打ち。
+    {
+        const SessionInitRetryInput in = inputFromCapture (
+            Capture { false, key (21, 0, 24, kBank44100_24) }, 44100,
+            state.nextAttemptMs, true);
+        const auto eval = convo::evaluateSessionInitRetry (state, in);
+        check (eval.decision == convo::SessionInitRetryDecision::Attempt,
+               "E-7 the retry at the cap is allowed");
+        state = advanceAfterFailure (state, in, eval.normalizedCandidate,
+                                     SessionInitFailureReason::UnstableCapture);
+        check (state.backoffMs == convo::kSessionInitRetryMaxDelayMs,
+               "E-7 the backoff is capped at 5000 ms");
+    }
+
+    // 安定回復: 条件 2 は維持され、backoff は初期値へ戻る。
+    {
+        const SessionInitRetryInput healed = inputFromCapture (
+            Capture { true, key (0, 44100, 24, kBank44100_24) }, 44100,
+            state.nextAttemptMs, true);
+        const auto eval = convo::evaluateSessionInitRetry (state, healed);
+        check (eval.decision == convo::SessionInitRetryDecision::Attempt
+                   && eval.matchedCondition == convo::SessionInitRetryCondition::UnstableRecovered,
+               "E-8 a stable capture still recovers through condition 2");
+        state = advanceAfterFailure (state, healed, eval.normalizedCandidate,
+                                     SessionInitFailureReason::InconsistentSignature);
+        check (state.backoffMs == convo::kSessionInitRetryInitialDelayMs,
+               "E-9 the backoff resets after the condition-2 permitted retry fails");
+        check (state.failedKey.sampleRateHz > 0,
+               "E-9 the recovered failure records a comparable failedKey");
+    }
+
+    // 安定回復後は通常の候補値変化（条件 3）が再び効く。
+    {
+        const SessionInitRetryInput changed = inputFromCapture (
+            Capture { true, key (0, 48000, 24, kBank48000_24) }, 44100,
+            state.nextAttemptMs - 1, true);
+        const auto eval = convo::evaluateSessionInitRetry (state, changed);
+        check (eval.decision == convo::SessionInitRetryDecision::Attempt
+                   && eval.matchedCondition == convo::SessionInitRetryCondition::CandidateChanged,
+               "E-10 a candidate change after recovery still allows the retry");
+    }
+}
+
+//------------------------------------------------------------------------------
+// F. ★ PR #310 Task 1B: drain wildcard の解除（製品関数 advanceDrainSession）。
+//    Pure Policy 側の RB-42 と同じ遷移を、Retry/Drain 経路の回帰スイートからも
+//    実際の製品関数を通して確認する。
+//------------------------------------------------------------------------------
+void runDrainWildcardReturnsToActive()
+{
+    std::printf ("F. drain wildcard returns to the active session\n");
+
+    const RollbackSessionKey active = key (42, 44100, 24, kBank44100_24);
+    const RollbackSessionKey newDsp = key (99, 44100, 24, kBank44100_24);
+
+    // 1. 通常状態 -> wildcard 開始。
+    const auto d1 = convo::advanceDrainSession ({}, active, true, newDsp);
+    check (d1.drainSessionId == 0 && d1.nextState.wildcard,
+           "F-1 a new dsp starts the wildcard");
+    check (d1.nextState.lastObservedSessionId == 99
+               && d1.nextState.hardResetGeneration == 1,
+           "F-1 the new id and the first generation are recorded");
+
+    // 2. 同じ新 DSP を継続観測 -> 維持（世代は進めない）。
+    const auto d2 = convo::advanceDrainSession (d1.nextState, active, true, newDsp);
+    check (d2.drainSessionId == 0 && d2.nextState.lastObservedSessionId == 99
+               && d2.nextState.hardResetGeneration == 1,
+           "F-2 the same new dsp keeps the wildcard and the generation");
+
+    // 3. 別の新 DSP -> 次の HardReset（世代 +1）。
+    const auto d3 = convo::advanceDrainSession (d2.nextState, active, true,
+                                                key (123, 44100, 24, kBank44100_24));
+    check (d3.drainSessionId == 0 && d3.nextState.lastObservedSessionId == 123
+               && d3.nextState.hardResetGeneration == 2,
+           "F-3 a different new dsp advances the generation");
+
+    // 4. active の ID へ戻る -> wildcard 解除、active の ID で drain。
+    const auto d4 = convo::advanceDrainSession (d3.nextState, active, true,
+                                                key (42, 44100, 24, kBank44100_24));
+    check (d4.drainSessionId == 42 && ! d4.nextState.wildcard,
+           "F-4 returning to the active id clears the wildcard");
+    check (d4.nextState.lastObservedSessionId == 0
+               && d4.nextState.hardResetGeneration == 2,
+           "F-4 the generation is kept as history when the wildcard is cleared");
+
+    // 5. 解除後の新しい DSP は、保持した履歴から次の世代になる。
+    const auto d5 = convo::advanceDrainSession (d4.nextState, active, true,
+                                                key (77, 44100, 24, kBank44100_24));
+    check (d5.drainSessionId == 0 && d5.nextState.wildcard
+               && d5.nextState.hardResetGeneration == 3,
+           "F-5 a new dsp after the clear advances from the preserved history");
+
+    // 6. Unstable は状態を保持する。
+    const auto d6 = convo::advanceDrainSession (d5.nextState, active, false,
+                                                key (88, 44100, 24, kBank44100_24));
+    check (d6.drainSessionId == 0 && d6.nextState.wildcard
+               && d6.nextState.lastObservedSessionId == 77
+               && d6.nextState.hardResetGeneration == 3,
+           "F-6 an unstable capture keeps the wildcard state");
+
+    // 7. 論理セッションの変更は既存どおり全解除。
+    const auto d7 = convo::advanceDrainSession (d6.nextState, active, true,
+                                                key (99, 48000, 24, kBank48000_24));
+    check (d7.drainSessionId == 42 && ! d7.nextState.wildcard
+               && d7.nextState.hardResetGeneration == 0,
+           "F-7 a logical session change still clears the wildcard");
 }
 
 } // namespace
@@ -175592,6 +181203,8 @@ int main()
     runNoValidRateRecovery();
     runConditionPaths();
     runFabricatedKeyGuard();
+    runUnstableContinuousBackoff();
+    runDrainWildcardReturnsToActive();
 
     if (g_failures != 0)
     {
@@ -176265,9 +181878,13 @@ int main()
                "RB-32 B-10 the raw signature is not compared with the active session");
 
         // B-11 / B-12: 入力の型。
-        check (contains (cpp, "input.candidate = toKey(captured.signature);"),
+        //   ★ PR #310 P1: 入力の組み立ては SessionInitRetryPolicy.h の製品関数へ移した。
+        //   .cpp は toKey() と engineRateHz() を渡し、ヘッダが型を固定する。
+        check (contains (cpp, "convo::makeSessionInitRetryInput(")
+                   && contains (cpp, "toKey(captured.signature)"),
                "RB-32 B-11 the candidate is a RollbackSessionKey");
-        check (contains (cpp, "input.engineRateHz = engineRateHz(engineRef);"),
+        check (contains (readFile (root + "/src/audioengine/SessionInitRetryPolicy.h"),
+                         "input.engineRateHz = engineRateHz;"),
                "RB-32 B-12 the engine rate is an int");
 
         // B-15 / B-17: drain は評価結果を使い、ワーカーは正規化しない。
@@ -176320,8 +181937,8 @@ int main()
             readFile (root + "/src/audioengine/SessionInitRetryPolicy.h");
         check (contains (policyHeader, "kSessionInitRetryMaxDelayMs"),
                "RB-32 C-2 the max delay constant is applied by the policy header");
-        check (contains (cpp, "convo::kSessionInitRetryInitialDelayMs"),
-               "RB-32 C-2 the learner uses the initial delay constant");
+        check (contains (policyHeader, "state.backoffMs = kSessionInitRetryInitialDelayMs;"),
+               "RB-32 C-2 the initial delay constant is applied by the policy header");
 
         // C-3: 停止要求の 2 経路を見る。
         check (contains (waitBody, "stopRequested"),
@@ -176336,10 +181953,14 @@ int main()
         // C-4: 規範（段階7 で同期）も実装と同じ順序を要求する。
         //   recordSessionInitFailure() は呼び出し前の state で条件 2〜4 の
         //   回復を判定するため、reason を先に上書きしてはならない。
+        // ★ PR #310 P1: 実装は純粋ヘッダの 1 か所。.cpp は委譲するだけである。
         const auto advanceBody =
-            bodyOf (cpp, "convo::SessionInitRetryState NoiseShaperLearner::advanceRetryAfterFailure");
-        check (! advanceBody.empty(), "RB-32 C-4 the failure helper is found");
-        const auto recordPos = positionOf (advanceBody, "convo::recordSessionInitFailure");
+            bodyOf (policyHeader, "SessionInitRetryState advanceRetryAfterFailure(");
+        check (! advanceBody.empty(), "RB-32 C-4 the failure helper is found in the policy header");
+        check (contains (cpp, "return convo::advanceRetryAfterFailure(state, input, normalizedCandidate, reason);"),
+               "RB-32 C-4 the learner delegates to the policy header");
+        // 純粋ヘッダは namespace convo の内側なので修飾なしで呼ぶ。
+        const auto recordPos = positionOf (advanceBody, "recordSessionInitFailure(");
         const auto reasonPos = positionOf (advanceBody, "state.reason =");
         const auto resumePos = positionOf (advanceBody, "state.resume =");
         check (recordPos != std::string::npos,
@@ -176508,6 +182129,45 @@ int main()
                "RB-42 S-7 the worker never normalizes");
         check (! contains (worker, "activeSession.sessionId ="),
                "RB-42 S-8 the worker never rewrites the session id");
+    }
+
+    endCase();
+
+    //==========================================================================
+    // C09S-7 段階5 是正: stop_req_ms の初期化所有（起動と停止要求の競合）
+    //==========================================================================
+    beginCase ("stop_req_ms initialization is owned by startLearning");
+
+    // 停止要求時刻の初期化が Worker 起動処理の中にあると、起動直後に届いた停止要求の
+    // 時刻を 0 で上書きしてしまう（E9 stop_req_ms の消失）。初期化は「前回 Worker の
+    // join 完了後・新しい Worker の起動前」＝ startLearning() にだけ置く。
+    // この検査は実行時の競合そのものではなく、競合を排除した順序を固定する。
+    {
+        const auto worker = bodyOf (cpp, "void NoiseShaperLearner::workerThreadMain");
+        check (! worker.empty(), "S-1 the worker body is found");
+        check (! contains (worker, "publishAtomic(stopRequestedAtMs_")
+                   && ! contains (worker, "stopRequestedAtMs_ ="),
+               "S-1 the worker startup never writes stop_req_ms");
+
+        const auto start = bodyOf (cpp, "void NoiseShaperLearner::startLearning");
+        check (! start.empty(), "S-2 the startLearning body is found");
+        check (countOf (start, "convo::publishAtomic(stopRequestedAtMs_") == 1,
+               "S-2 startLearning resets stop_req_ms exactly once");
+
+        const auto resetPos = positionOf (start, "convo::publishAtomic(stopRequestedAtMs_");
+        const auto joinPos = positionOf (start, "stopLearning();");
+        const auto spawnPos = positionOf (start, "workerThread = std::jthread");
+        check (resetPos != std::string::npos && joinPos != std::string::npos
+                   && resetPos > joinPos,
+               "S-2 the reset follows the previous-worker join");
+        check (resetPos != std::string::npos && spawnPos != std::string::npos
+                   && resetPos < spawnPos,
+               "S-2 the reset precedes the new worker spawn");
+
+        const auto shutdown =
+            bodyOf (cpp, "void NoiseShaperLearner::shutdownWorkerThread");
+        check (contains (shutdown, "stopRequestedAtMs_"),
+               "S-3 shutdownWorkerThread still records the stop request time");
     }
 
     endCase();
@@ -192052,10 +197712,323 @@ namespace {
     return coordinator.getState() == convo::isr::RuntimeIntentCoordinator::CoordinatorState::Faulted;
 }
 
+// =============================================================================
+// ★ Issue #309 C 案: advisory obligation index (T-C1〜T-C8)
+//   The index is advisory; the lifecycle word stays the only authority.
+// =============================================================================
+namespace {
+
+using CPlanCoordinator = convo::isr::RuntimeIntentCoordinator;
+using CPlanSignalPath = convo::isr::RuntimeIntentCoordinator::SignalPath;
+
+constexpr std::uint64_t kCPlanIndexMask = 63ull;
+
+[[nodiscard]] bool cplanPeekPending(CPlanCoordinator& c, std::uint64_t id, std::uint8_t& out)
+{
+    const auto w = c.peekLifecycleForTest(id);
+    if (!w)
+        return false;
+    out = w->pending;
+    return true;
+}
+
+// T-C1: an inserted obligation is published to the advisory index and a matching signal
+// takes the index path (full-ID re-verified) and increments pending.
+[[nodiscard]] bool testTC1_indexHit()
+{
+    // 8B index atomic: runtime probe (independent of the 16B lifecycle probe).
+    if (!CPlanCoordinator::indexAtomicLockFreeForTest())
+        return false;
+
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9001);
+    if (!id)
+        return false;
+
+    const auto raw = c->indexRawForTest(*id);
+    if (raw == 0)
+        return false;
+    if ((raw & kCPlanIndexMask) != 1ull)   // first insert lands at slot 0 → slot + 1 == 1
+        return false;
+    if ((raw & ~kCPlanIndexMask) != (*id & ~kCPlanIndexMask))
+        return false;
+
+    CPlanSignalPath path = CPlanSignalPath::Fallback;
+    if (!c->postRecoveryFailureSignalForTest(*id, path))
+        return false;
+    if (path != CPlanSignalPath::IndexHit)
+        return false;
+
+    std::uint8_t pending = 0;
+    return cplanPeekPending(*c, *id, pending) && pending == 1;
+}
+
+// T-C2: two live ids that alias to the same index entry. The older one misses the full-ID
+// check and falls back; both signals reach the right obligation (no misdelivery).
+[[nodiscard]] bool testTC2_aliasAndFallback()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto older = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9100);
+    if (!older)
+        return false;
+
+    std::optional<std::uint64_t> newer;
+    for (std::uint64_t k = 2; k <= 65; ++k)
+    {
+        auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9100 + k);
+        if (!id)
+            return false;
+        if (k < 65)
+        {
+            if (!c->resolveRecoveryObligation(*id, CPlanCoordinator::RecoveryOutcome::Published))
+                return false;
+        }
+        else
+        {
+            newer = id;
+        }
+    }
+    if (!newer)
+        return false;
+    if (((*older) & kCPlanIndexMask) != ((*newer) & kCPlanIndexMask))
+        return false;   // both must alias to the same entry
+    if (c->liveLogicalRecoveryObligationCount() != 2)
+        return false;
+
+    CPlanSignalPath path = CPlanSignalPath::IndexHit;
+    if (!c->postRecoveryFailureSignalForTest(*older, path))
+        return false;
+    if (path != CPlanSignalPath::Fallback)   // entry now describes `newer` → tag mismatch
+        return false;
+
+    path = CPlanSignalPath::Fallback;
+    if (!c->postRecoveryFailureSignalForTest(*newer, path))
+        return false;
+    if (path != CPlanSignalPath::IndexHit)
+        return false;
+
+    std::uint8_t pOlder = 0;
+    std::uint8_t pNewer = 0;
+    if (!cplanPeekPending(*c, *older, pOlder) || pOlder != 1)
+        return false;
+    if (!cplanPeekPending(*c, *newer, pNewer) || pNewer != 1)
+        return false;
+    return true;
+}
+
+// T-C3: after resolve the entry still exists; a matching signal goes straight to the
+// existing droppedTerminal path (no linear fallback) and pending stays 0.
+[[nodiscard]] bool testTC3_terminalAfterResolve()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9200);
+    if (!id)
+        return false;
+    if (!c->resolveRecoveryObligation(*id, CPlanCoordinator::RecoveryOutcome::Published))
+        return false;
+
+    const auto before = c->recoveryFailureSignalDroppedTerminalCount();
+    CPlanSignalPath path = CPlanSignalPath::Fallback;
+    if (c->postRecoveryFailureSignalForTest(*id, path))
+        return false;   // nothing posted
+    if (path != CPlanSignalPath::IndexHit)
+        return false;   // id still matches the entry → direct terminal path
+    if (c->recoveryFailureSignalDroppedTerminalCount() != before + 1)
+        return false;
+
+    std::uint8_t pending = 0;
+    return cplanPeekPending(*c, *id, pending) && pending == 0;
+}
+
+// T-C4: slot reuse leaves a stale entry. The old id falls back, is classified stale, and
+// NEVER touches the new obligation's pending.
+[[nodiscard]] bool testTC4_reuseAndStaleId()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto oldId = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9300);
+    if (!oldId)
+        return false;
+    if (!c->resolveRecoveryObligation(*oldId, CPlanCoordinator::RecoveryOutcome::Published))
+        return false;
+
+    auto newId = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9301);
+    if (!newId)
+        return false;
+    if (c->liveLogicalRecoveryObligationCount() != 1)
+        return false;
+
+    const auto before = c->recoveryFailureSignalDroppedStaleCount();
+    CPlanSignalPath path = CPlanSignalPath::IndexHit;
+    if (c->postRecoveryFailureSignalForTest(*oldId, path))
+        return false;
+    if (path != CPlanSignalPath::Fallback)
+        return false;
+    if (c->recoveryFailureSignalDroppedStaleCount() != before + 1)
+        return false;
+
+    std::uint8_t pendingNew = 0;
+    return cplanPeekPending(*c, *newId, pendingNew) && pendingNew == 0;
+}
+
+// T-C5: corrupt / out-of-range / wrong-slot entries never cause a wrong write; every case
+// falls back and still posts to the right obligation.
+[[nodiscard]] bool testTC5_corruptIndex()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9400);
+    if (!id)
+        return false;
+
+    const std::uint64_t tag = (*id & ~kCPlanIndexMask);
+
+    // (a) out of range slot (40 > capacity 32)
+    c->setIndexRawForTest(*id, tag | 40ull);
+    CPlanSignalPath path = CPlanSignalPath::IndexHit;
+    if (!c->postRecoveryFailureSignalForTest(*id, path))
+        return false;
+    if (path != CPlanSignalPath::Fallback)
+        return false;
+
+    // (b) tag mismatch (a different 64-block)
+    c->setIndexRawForTest(*id, ((*id + 64ull) & ~kCPlanIndexMask) | 1ull);
+    path = CPlanSignalPath::IndexHit;
+    if (!c->postRecoveryFailureSignalForTest(*id, path))
+        return false;
+    if (path != CPlanSignalPath::Fallback)
+        return false;
+
+    // (c) correct tag, wrong slot (slot 5 does not carry this id)
+    c->setIndexRawForTest(*id, tag | 6ull);
+    path = CPlanSignalPath::IndexHit;
+    if (!c->postRecoveryFailureSignalForTest(*id, path))
+        return false;
+    if (path != CPlanSignalPath::Fallback)
+        return false;
+
+    std::uint8_t pending = 0;
+    return cplanPeekPending(*c, *id, pending) && pending == 3;
+}
+
+// T-C6: concurrent post while the target is resolved and its slot reused. Old signals must
+// never reach the new obligation.
+[[nodiscard]] bool testTC6_postVsResolveReuse()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto oldId = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9500);
+    if (!oldId)
+        return false;
+
+    std::atomic<bool> stop{false};
+    std::thread poster([&c, id = *oldId, &stop] {
+        int guard = 0;
+        while (!stop.load(std::memory_order_acquire) && guard < 200000)
+        {
+            c->postRecoveryFailureSignal(id);
+            ++guard;
+        }
+    });
+
+    // Give the poster a moment, then terminalise and reuse the slot.
+    for (volatile int spin = 0; spin < 20000; ++spin) {}
+    if (!c->resolveRecoveryObligation(*oldId, CPlanCoordinator::RecoveryOutcome::Published))
+    {
+        stop.store(true, std::memory_order_release);
+        poster.join();
+        return false;
+    }
+    auto newId = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9501);
+    for (volatile int spin = 0; spin < 20000; ++spin) {}
+    stop.store(true, std::memory_order_release);
+    poster.join();
+
+    if (!newId)
+        return false;
+    if (c->liveLogicalRecoveryObligationCount() != 1)
+        return false;
+    std::uint8_t pendingNew = 0;
+    return cplanPeekPending(*c, *newId, pendingNew) && pendingNew == 0;
+}
+
+// T-C7: the index is published before tryInsert returns, so an immediate signal hits it.
+[[nodiscard]] bool testTC7_publishOrdering()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9600);
+    if (!id)
+        return false;
+    CPlanSignalPath path = CPlanSignalPath::Fallback;
+    if (!c->postRecoveryFailureSignalForTest(*id, path))
+        return false;
+    return path == CPlanSignalPath::IndexHit;
+}
+
+// T-C8: the CAS budget is read ONCE per call and is not a shared token that depletes
+// across calls. With budget = 1: an index hit posts, a second index hit posts, and a
+// fallback post posts — and the exhaustion counter stays 0 (one attempt each).
+[[nodiscard]] bool testTC8_budgetSingleConsumption()
+{
+    auto c = std::make_unique<CPlanCoordinator>();
+    auto id = submitAndGetId(*c, convo::isr::DSPHandle::null(), 9700);
+    if (!id)
+        return false;
+
+    c->setRecoverySignalCasBudgetForTest(1);
+    const auto exhaustedBefore = c->recoveryFailureSignalCasExhaustedCount();
+
+    // (a) index hit, first call
+    CPlanSignalPath path = CPlanSignalPath::Fallback;
+    if (!c->postRecoveryFailureSignalForTest(*id, path) || path != CPlanSignalPath::IndexHit)
+        return false;
+
+    // (b) index hit, second call — would exhaust if the budget were a depleted token
+    path = CPlanSignalPath::Fallback;
+    if (!c->postRecoveryFailureSignalForTest(*id, path) || path != CPlanSignalPath::IndexHit)
+        return false;
+
+    // (c) fallback path — same single-read semantics (the budget is not read twice)
+    c->setIndexRawForTest(*id, ((*id + 64ull) & ~kCPlanIndexMask) | 1ull);
+    path = CPlanSignalPath::IndexHit;
+    if (!c->postRecoveryFailureSignalForTest(*id, path) || path != CPlanSignalPath::Fallback)
+        return false;
+
+    if (c->recoveryFailureSignalCasExhaustedCount() != exhaustedBefore)
+        return false;   // budget=1 must allow exactly one attempt per call
+
+    std::uint8_t pending = 0;
+    if (!cplanPeekPending(*c, *id, pending) || pending != 3)
+        return false;   // one increment per call, no double consumption
+
+    c->setRecoverySignalCasBudgetForTest(0);   // restore the default
+    return true;
+}
+
+} // namespace
+
 int main()
 {
     try
     {
+    // --- ★ Issue #309 C 案: advisory index (T-C1〜T-C8) ---
+    std::printf("[C-PLAN] 8B index atomic is_lock_free=%d ; 16B lifecycle atomic is_lock_free=%d\n",
+                static_cast<int>(CPlanCoordinator::indexAtomicLockFreeForTest()),
+                static_cast<int>(std::atomic<convo::isr::RecoveryLifecycleWord>{}.is_lock_free()));
+    if (!testTC1_indexHit())
+        throw std::runtime_error("C plan T-C1: index hit path failed");
+    if (!testTC2_aliasAndFallback())
+        throw std::runtime_error("C plan T-C2: alias fallback failed");
+    if (!testTC3_terminalAfterResolve())
+        throw std::runtime_error("C plan T-C3: terminal signal path failed");
+    if (!testTC4_reuseAndStaleId())
+        throw std::runtime_error("C plan T-C4: stale id after reuse failed");
+    if (!testTC5_corruptIndex())
+        throw std::runtime_error("C plan T-C5: corrupt index handling failed");
+    if (!testTC6_postVsResolveReuse())
+        throw std::runtime_error("C plan T-C6: concurrent post vs reuse failed");
+    if (!testTC7_publishOrdering())
+        throw std::runtime_error("C plan T-C7: index publish ordering failed");
+    if (!testTC8_budgetSingleConsumption())
+        throw std::runtime_error("C plan T-C8: CAS budget double consumption detected");
+
     if (!testInvalidClosureRejected())
         throw std::runtime_error("invalid closure must be rejected");
 
@@ -192183,13 +198156,6 @@ int main()
         throw std::runtime_error("D105-R5-10 C16: deferred + same-key resubmit must coalesce (no new id, single representation)");
     if (!testRLOE_C17_twoResolverRaceSingleWinner())
         throw std::runtime_error("D105-R5-9 C17: two concurrent resolvers must yield exactly one winner (no double count, winner owns the terminal state)");
-    // Positive runtime evidence that the completion-authority block above actually executed
-    // (this program prints nothing on success, so exit==0 alone is not observable proof).
-    std::printf("ISRSemanticValidationTests: PASS (D105-R5-9 completion authority:"
-                " C7 duplicate resolve, C8 shutdown race, C9 ABA stale resolve,"
-                " C17 two-resolver concurrent CAS)\n");
-    std::fflush(stdout);
-
     // --- G-4.3 Phase-I Coalesce Admission regression (D105-R23 / D27.2) ---
     if (!testG43_T1_sameIdentityCoalesces())
         throw std::runtime_error("G-4.3 T1: same {handle,target} must COALESCE (ΔL=0) and reuse existing id");
@@ -192322,10 +198288,6 @@ int main()
     if (!testKB5_postAdjudicateRaceNoDoubleCount())
         throw std::runtime_error("KB-5: post/adjudicate race must not double-count (single terminal, liveCount 0, exhausted==1)");
 
-    // --- 段階10 計1 (§2.8.5): postRecoveryFailureSignal の実行時間（100 標本） ---
-    if (!testM1_signalPostLatency())
-        throw std::runtime_error("M1: postRecoveryFailureSignal max latency must be <= 20 us");
-
     // --- 段階10 RB-55 C1/C4/C2/C7: 複数 Producer 競合の観測可能な振る舞い ---
     if (!testRB55_C1_concurrentPostBothCounted())
         throw std::runtime_error("RB-55 C1: two concurrent posts must both be counted (pending==2)");
@@ -192349,6 +198311,20 @@ int main()
         throw std::runtime_error("C9-A: retireBacklog must not block drain (Bootstrapping side)");
     if (!testC9A_faultedWhenOtherConditionSet())
         throw std::runtime_error("C9-A: other non-zero condition must still yield Faulted");
+
+    // ★ 2026-12-11 Owner 指示: 意味論テスト群がすべて成功したことを、M1 の結果とは
+    //   独立に記録する。M1 はこの後に測定し、失敗しても意味論 PASS を取り消さない。
+    std::printf("ISRSemanticValidationTests: PASS (all semantic tests completed; M1 measured separately)\n");
+    std::fflush(stdout);
+
+    // --- 段階10 計1 (§2.8.5): postRecoveryFailureSignal の実行時間（100 標本） ---
+    //   M1 は意味論テスト群の最後に測定する。失敗しても throw せず、意味論 PASS の
+    //   後に TEST FAILED を出して終了コード 1 を返す（後続テストを打ち切らない）。
+    if (!testM1_signalPostLatency())
+    {
+        std::fprintf(stderr, "TEST FAILED: M1: postRecoveryFailureSignal max latency must be <= 20 us\n");
+        return 1;
+    }
 
     return 0;
     }
@@ -213702,6 +219678,125 @@ int main()
 
     return 0;
 }
+
+```
+
+### 📄 `src\tests\tsan\stubs\ipp.h`
+
+```
+#pragma once
+// Test-only IPP stub for the Linux TSan build. The test target does not compile
+// IPP implementation units; this provides only the types/constants used by headers.
+#include <cstdint>
+
+using Ipp8u = unsigned char;
+using Ipp16u = unsigned short;
+using Ipp32u = unsigned int;
+using Ipp64u = unsigned long long;
+using Ipp8s = signed char;
+using Ipp16s = short;
+using Ipp32s = int;
+using Ipp64s = long long;
+using Ipp32f = float;
+using Ipp64f = double;
+using IppStatus = int;
+
+constexpr IppStatus ippStsNoErr = 0;
+constexpr IppStatus ippStsNullPtrErr = -1;
+constexpr IppStatus ippStsSizeErr = -2;
+constexpr IppStatus ippStsBadArgErr = -3;
+constexpr IppStatus ippStsMemAllocErr = -4;
+
+struct IppsFFTSpec_R_64f;
+
+```
+
+### 📄 `src\tests\tsan\stubs\mkl.h`
+
+```
+#pragma once
+// Test-only MKL stub for the Linux TSan build. The test target does not compile
+// MKL implementation units; this provides only the declarations used by headers.
+#include <cstddef>
+
+using MKL_LONG = long long;
+using MKL_INT = int;
+
+void* mkl_malloc(std::size_t size, int alignment);
+void mkl_free(void* ptr);
+
+```
+
+### 📄 `src\tests\tsan\stubs\mkl_dfti.h`
+
+```
+#pragma once
+// Test-only DFTI stub for the Linux TSan build.
+using DFTI_DESCRIPTOR_HANDLE = void*;
+
+void DftiFreeDescriptor(DFTI_DESCRIPTOR_HANDLE* handle);
+
+```
+
+### 📄 `src\tests\tsan\stubs\mkl_vml.h`
+
+```
+#pragma once
+#include "mkl.h"
+
+void vdAdd(const double* a, const double* b, double* y, MKL_INT n);
+void vdMul(const double* a, const double* b, double* y, MKL_INT n);
+
+```
+
+### 📄 `src\tests\tsan\stubs\mkl_vsl.h`
+
+```
+#pragma once
+// Test-only VSL stub for the Linux TSan build.
+#include "mkl.h"
+
+using VSLStreamStatePtr = void*;
+
+constexpr MKL_INT VSL_BRNG_SFMT19937 = 0;
+constexpr MKL_INT VSL_STATUS_OK = 0;
+constexpr MKL_INT VSL_RNG_METHOD_UNIFORM_STD = 0;
+
+MKL_INT vslNewStream(VSLStreamStatePtr* stream, MKL_INT brng, unsigned int seed);
+MKL_INT vslDeleteStream(VSLStreamStatePtr* stream);
+MKL_INT vdRngUniform(MKL_INT method, VSLStreamStatePtr stream, MKL_INT n,
+                     double* r, double a, double b);
+
+```
+
+### 📄 `src\tests\tsan\WindowsCompatShim.h`
+
+```
+#pragma once
+// Test-only compatibility shim for the Linux TSan build of ISRSemanticValidationTests.
+// Force-included before AudioEngine.h / ISRDSPHandle.h. Never used on Windows.
+// C translation units do not need it; keep the header C-compatible.
+#ifndef __cplusplus
+/* C TU: no compatibility definitions required. */
+#else
+#include <cstdint>
+#include <cstddef>
+#include <thread>
+
+using DWORD_PTR = std::uintptr_t;
+using BYTE = unsigned char;
+using DWORD = std::uint32_t;
+
+#ifndef HIGH_PRIORITY_CLASS
+#define HIGH_PRIORITY_CLASS 0x00000080u
+#endif
+
+inline DWORD GetCurrentProcessorNumber() { return 0u; }
+
+namespace convo { namespace isr { class DSPHandleRuntime; } }
+
+#define CONVOPEQ_TSAN_PORTABILITY 1
+#endif
 
 ```
 
