@@ -3,7 +3,7 @@
     "owner": "runtime-governance",
     "issue": "BRIDGE-8_1-CLOSE-POLICY",
     "rationale": "8.1 close evidence collection and enforcement parameters must be policy-driven and fail-closed.",
-    "expiry": "2026-12-31",
+    "expiry": "2027-03-31",
     "expiryGuardDaysByTier": {
         "standard": 14,
         "exhaustive": 30
