@@ -149,7 +149,9 @@ def scan_file_for_publication_authority(filepath, registry_entries=None):
 
             # Skip declarations/definitions (with optional [[attributes]])
             # ★ X4-B: RuntimeState* publish(...) 定義もスキップ（RuntimeWorldAuthority::publish）
-            if re.match(r'.*(\[\[\w+\]\]\s+)?\b(void|bool|int|uint|RetireEnqueueResult|uint64_t|PublishResult|RuntimeState\*)\s+publish', stripped):
+            # ★ Issue #328 4a/C2: PublicationExecutor::publish は PublishExecutionOutcome を返す宣言。
+            #   戻り値型の宣言行は実呼び出しではないためスキップする（呼び出し検出は維持）。
+            if re.match(r'.*(\[\[\w+\]\]\s+)?\b(void|bool|int|uint|RetireEnqueueResult|uint64_t|PublishResult|PublishExecutionOutcome|RuntimeState\*)\s+publish', stripped):
                 is_allowed = True
 
             if not is_allowed:

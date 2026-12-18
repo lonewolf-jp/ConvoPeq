@@ -85,12 +85,20 @@ AI は以下を遵守すること。
 | 1.1.3 | Runtime→Blueprint feedback 禁止 | G/A | 検出されない             |
 | 1.1.4 | Runtime→UI direct callback 禁止 | G/C | 検出されない             |
 | 1.1.5 | UI→Runtime direct mutate 禁止   | G/C | command queue 経由のみ |
+| 1.1.6 | Publish 所有権移転・freeze/seal 責務境界 | G/A/C | 経路別の凍結・所有権・Lease 束縛契約を満たす |
 
 注記 (1.1.5 運用明確化):
 
 * `AudioEngine` が保持する **UI staging オブジェクト** (`uiConvolverProcessor` / `uiEqEditor`) への Message Thread setter は許可。
 * ただし、Audio Thread が参照する RuntimeWorld への反映は **必ず** `requestRebuild(...)` / snapshot publish / command queue のいずれかの非RT経路を通すこと。
 * Audio Thread から UI staging setter を直接呼ぶことは引き続き禁止。
+
+注記 (1.1.6 所有者移転・freeze/seal 責務境界):
+
+* **共通（LeasedPublishWorld）**: すべての RuntimeWorld 生成は Producer Lease に束縛され、生 World ではなく `LeasedPublishWorld` を介して World の所有権と対応する Lease state を保持したまま呼び出し元へ返す。copy は禁止し、move は World と Lease state の双方を移転する。Enqueue 側は World と Lease の対応（有効な同一 Lease・Engine・所有者）を検証してから消費し、生 World を受け取る公開 Enqueue 経路を設けない。
+* **Bootstrap 経路**: RuntimeBuilder の `createBootstrapWorld()` は World を `freeze()` してから、World の所有権を move し Lease state を保持した `LeasedPublishWorld` を返す。Builder 内の freeze は返却より前に完了していなければならない。
+* **通常 Publish 経路**: RuntimeBuilder の `buildRuntimePublishWorld()` は World を freeze / seal せず、所有権と Lease state を保持した `LeasedPublishWorld` を返す。実際に World を公開する PublishExecutor の経路（`hasOwner` かつ `!staleIdleBasis` の分岐）において、`authority.publish()` より前に `sealRecursively()` を実行する。`staleIdleBasis`（前回公開 sequence の不一致・`idleCurrentMismatch` を含む）で棄却される World は公開してはならない。
+* したがって 1.1.6 は特定の return 文の文字列形式ではなく、経路ごとの freeze/seal の実行順序、World と Lease の対応を保つ所有権移転、および Builder と PublishExecutor の責務境界を満たすことを検査する。
 
 ---
 
