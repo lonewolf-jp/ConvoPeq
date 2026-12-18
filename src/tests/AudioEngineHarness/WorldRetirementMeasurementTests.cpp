@@ -23,12 +23,13 @@ namespace {
 // publish を 1 回発生させる（buildRuntimePublishWorld + commitRuntimePublication・facade 直呼び出し）。
 bool publishOnce(AudioEngine& e, convo::RuntimeBuilder& builder)
 {
-    auto world = builder.buildRuntimePublishWorld(nullptr, nullptr,
+    auto lease = e.acquirePublishProducerLease();
+    auto world = builder.buildRuntimePublishWorld(lease, nullptr, nullptr,
                                                   convo::TransitionPolicy::SmoothOnly,
                                                   0.0, false);
     if (!world)
         return false;
-    const auto result = e.commitRuntimePublication(std::move(world),
+    const auto result = e.commitRuntimePublication(std::move(lease), std::move(world),
                                                    AudioEngine::RegistrationContext::none(),
                                                    convo::isr::DSPHandle::null());
     return result.stage == convo::PublishStageResult::Success;

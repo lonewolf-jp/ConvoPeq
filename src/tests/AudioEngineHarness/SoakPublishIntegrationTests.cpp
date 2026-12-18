@@ -121,13 +121,15 @@ bool waitForStoreAtLeast(AudioEngine& e, std::uint64_t targetSeq, double timeout
 bool publishOne(AudioEngine& e, std::uint64_t& outSeq)
 {
     convo::RuntimeBuilder builder(e);
-    auto world = builder.buildRuntimePublishWorld(nullptr, nullptr,
+    auto lease = e.acquirePublishProducerLease();
+    auto world = builder.buildRuntimePublishWorld(lease, nullptr, nullptr,
                                                   convo::TransitionPolicy::SmoothOnly,
                                                   0.0, false);
     if (!world)
         return false;
     outSeq = static_cast<std::uint64_t>(world->publication.sequenceId);
     const auto result = e.commitRuntimePublication(
+        std::move(lease),
         std::move(world),
         AudioEngine::RegistrationContext::none(),
         convo::isr::DSPHandle::null());

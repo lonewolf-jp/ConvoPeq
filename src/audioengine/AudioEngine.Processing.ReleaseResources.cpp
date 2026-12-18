@@ -224,15 +224,20 @@ void AudioEngine::releaseResources()
 
         // Migrated to publishWorld() with pre-built RuntimePublishWorld (Sprint-2 P1-A)
         {
+            // ★ Issue #328 候補1A: Lease 内で build/Enqueue を行い、Receipt 待機は
+            //   Lease 解放後。terminal pass は closeAdmission 済みのため通常は Enqueue 失敗。
+            auto lease = acquirePublishProducerLease();
             auto worldBuilder = convo::RuntimeBuilder(*this);
-            auto worldOwner = worldBuilder.buildRuntimePublishWorld(nullptr,
+            auto worldOwner = worldBuilder.buildRuntimePublishWorld(lease,
+                                                                     nullptr,
                                                                      nullptr,
                                                                      convo::TransitionPolicy::HardReset,
                                                                      0.0,
                                                                      false);
             // ★ B4: idle publish (#4) — 登録なし・oldHandle は null 固定
             //   ★ WORK113 (D167 freeze): shutdown clear 経路のため idleMirror ガード対象外。
-            const auto pubResult = commitRuntimePublication(std::move(worldOwner),
+            const auto pubResult = commitRuntimePublication(std::move(lease),
+                                     std::move(worldOwner),
                                      RegistrationContext::none(),
                                      convo::isr::DSPHandle::null());
             juce::ignoreUnused(pubResult);

@@ -1835,7 +1835,8 @@ bool checkP13StaleIdleWorldRejected()
 
     // (1) 古い current を pin したまま、新しい World が commit される。
     convo::RuntimeBuilder builder(e);
-    auto newer = builder.buildRuntimePublishWorld(nullptr, nullptr,
+    auto newerLease = e.acquirePublishProducerLease();
+    auto newer = builder.buildRuntimePublishWorld(newerLease, nullptr, nullptr,
                                                   convo::TransitionPolicy::SmoothOnly, 0.0, false);
     if (! newer)
     {
@@ -1844,7 +1845,7 @@ bool checkP13StaleIdleWorldRejected()
         return false;
     }
     const auto newerResult = e.commitRuntimePublication(
-        std::move(newer), AudioEngine::RegistrationContext::none(),
+        std::move(newerLease), std::move(newer), AudioEngine::RegistrationContext::none(),
         convo::isr::DSPHandle::null());
     if (newerResult.stage != convo::PublishStageResult::Success)
     {
@@ -1864,7 +1865,8 @@ bool checkP13StaleIdleWorldRejected()
     }
 
     // (2) 古い current + 古い basis の idle World を enqueue する（idleMirror=true）。
-    auto stale = builder.buildRuntimePublishWorld(staleCurrent, nullptr,
+    auto staleLease = e.acquirePublishProducerLease();
+    auto stale = builder.buildRuntimePublishWorld(staleLease, staleCurrent, nullptr,
                                                   convo::TransitionPolicy::SmoothOnly, 0.0, false);
     if (! stale)
     {
@@ -1876,7 +1878,7 @@ bool checkP13StaleIdleWorldRejected()
 
     const auto beforeSeq = e.getLastCommittedPublicationSequence();
     const auto result = e.commitRuntimePublication(
-        std::move(stale), AudioEngine::RegistrationContext::alreadyRegistered(handle),
+        std::move(staleLease), std::move(stale), AudioEngine::RegistrationContext::alreadyRegistered(handle),
         convo::isr::DSPHandle::null(), 0, true);
 
     // Executor に到達したことを確認する。Pin registry の解放はこのテストでは主張しない
@@ -1919,7 +1921,8 @@ bool checkP13StaleIdleWorldRejected()
     }
 
     // (4) 後続 publish が正常に進む。
-    auto next = builder.buildRuntimePublishWorld(nullptr, nullptr,
+    auto nextLease = e.acquirePublishProducerLease();
+    auto next = builder.buildRuntimePublishWorld(nextLease, nullptr, nullptr,
                                                  convo::TransitionPolicy::SmoothOnly, 0.0, false);
     if (! next)
     {
@@ -1928,7 +1931,7 @@ bool checkP13StaleIdleWorldRejected()
         return false;
     }
     const auto nextResult = e.commitRuntimePublication(
-        std::move(next), AudioEngine::RegistrationContext::none(),
+        std::move(nextLease), std::move(next), AudioEngine::RegistrationContext::none(),
         convo::isr::DSPHandle::null());
     if (nextResult.stage != convo::PublishStageResult::Success
         || e.getLastCommittedPublicationSequence() <= afterSeq)
@@ -2057,12 +2060,14 @@ bool checkP13DeferredRetryAfterReject()
         // fading を保持したまま current を再 publish し、sequence だけを進める。
         // idleMirror=true で既存の二重ガードを通す（current は一致する）。
         convo::RuntimeBuilder builder(e);
+        auto helperLease = e.acquirePublishProducerLease();
         auto newer = builder.buildRuntimePublishWorld(
-            current, fading, convo::TransitionPolicy::SmoothOnly, 0.0, true);
+            helperLease, current, fading, convo::TransitionPolicy::SmoothOnly, 0.0, true);
         bool ok = false;
         if (newer != nullptr)
         {
             const auto result = e.commitRuntimePublication(
+                std::move(helperLease),
                 std::move(newer),
                 AudioEngine::RegistrationContext::alreadyRegistered(currentHandle),
                 convo::isr::DSPHandle::null(),
@@ -2387,11 +2392,13 @@ bool checkP17InlineGlobalSnapshotFade(bool inject)
             if (hookCurrent != nullptr && ! hookHandle.isNull())
             {
                 convo::RuntimeBuilder builder(e);
+                auto hookLease = e.acquirePublishProducerLease();
                 auto newer = builder.buildRuntimePublishWorld(
-                    hookCurrent, nullptr, convo::TransitionPolicy::SmoothOnly, 0.0, false);
+                    hookLease, hookCurrent, nullptr, convo::TransitionPolicy::SmoothOnly, 0.0, false);
                 if (newer != nullptr)
                 {
                     const auto r = e.commitRuntimePublication(
+                        std::move(hookLease),
                         std::move(newer),
                         AudioEngine::RegistrationContext::alreadyRegistered(hookHandle),
                         convo::isr::DSPHandle::null(), 0, true);
@@ -2599,9 +2606,12 @@ bool checkTimerIdleBasisOrdering()
             return false;
         }
         const auto call = compact(block.substr(enqueuePos, callEnd + 2 - enqueuePos));
-        if (call.find("DSPHandle::null(),0,true)") == std::string::npos)
+        // ★ Issue #328 候補1A: Lease + LeasedPublishWorld を消費し、失敗時 Pin remove
+        //   callback を Lease 内で実行する。idleMirror=true の契約は維持する。
+        if (call.find("std::move(lease),std::move(worldOwner)") == std::string::npos
+            || call.find("DSPHandle::null(),0,true,cleanupFn,&cleanupCtx)") == std::string::npos)
         {
-            std::fprintf(stderr, "P13: %s enqueue must pass idleMirror=true as the fifth argument\n", label);
+            std::fprintf(stderr, "P13: %s enqueue must pass Lease-bound world and idleMirror=true with cleanup\n", label);
             return false;
         }
         return true;

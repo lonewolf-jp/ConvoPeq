@@ -18,11 +18,23 @@ bool AudioEngine::publishIdleWorldOnly(
         return false;
 
     // Idle world 発行 — 呼び出し側ですべての前準備を完了している前提
+    // ★ Issue #328 候補1A: Lease 取得 → build → Lease 内 Enqueue → Lease 解放後 Wait。
+    auto lease = acquirePublishProducerLease();
     auto worldBuilder = convo::RuntimeBuilder(*this);
-    auto worldOwner = worldBuilder.buildRuntimePublishWorld(
-        currentAfterFade, nullptr, idlePolicy, 0.0, false);
+    auto worldOwner = worldBuilder.buildRuntimePublishWorld(lease,
+                                                             currentAfterFade,
+                                                             nullptr,
+                                                             idlePolicy,
+                                                             0.0,
+                                                             false);
+    if (!worldOwner)
+    {
+        lease.release();
+        return false;
+    }
     // ★ B4: idle publish (#6) — oldHandle は null 固定
-    const auto pubResult = commitRuntimePublication(std::move(worldOwner),
+    const auto pubResult = commitRuntimePublication(std::move(lease),
+                             std::move(worldOwner),
                              RegistrationContext::needsRegistration(currentAfterFade),
                              convo::isr::DSPHandle::null(),
                              0,

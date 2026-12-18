@@ -1383,6 +1383,23 @@ public:
         convo::publishAtomic(idlePublishBeforeBuildHookCtx, ctx, std::memory_order_release);
         convo::publishAtomic(idlePublishBeforeBuildHook, fn, std::memory_order_release);
     }
+
+    // ★ Issue #328 候補1A: Producer Lease 境界の test-only hook。
+    //   phase 0 = mutex wait 前、1 = mutex 取得後（Lease active）、2 = release 直前。
+    using PublishProducerLeaseHookFn = void (*)(void*, int);
+    void setPublishProducerLeaseHookForTest(PublishProducerLeaseHookFn fn, void* ctx) noexcept
+    {
+        convo::publishAtomic(publishProducerLeaseHookCtxForTest, ctx, std::memory_order_release);
+        convo::publishAtomic(publishProducerLeaseHookForTest, fn, std::memory_order_release);
+    }
+
+    // ★ Issue #328 候補1A: CoordinatorLoop の Receipt 完了通知順を観測する test-only observer。
+    using PublishReceiptObserverFn = void (*)(void*, convo::isr::PublicationSequenceId);
+    void setPublishReceiptObserverForTest(PublishReceiptObserverFn fn, void* ctx) noexcept
+    {
+        convo::publishAtomic(publishReceiptObserverCtxForTest, ctx, std::memory_order_release);
+        convo::publishAtomic(publishReceiptObserverForTest, fn, std::memory_order_release);
+    }
     void noteStaleIdleBasisRejectForTest() noexcept
     {
         convo::fetchAddAtomic(staleIdleBasisRejectCount_, std::uint64_t{1},
@@ -3293,6 +3310,91 @@ public:
     //   (ASSERT_NON_RT_THREAD at its entry), the consumer take() stays lock-free,
     //   and shutdown drain runs with producers quiescent.
     std::mutex ownerChannelProducerMutex_;
+    // ★ Issue #328 候補1A: Non-RT Producer 直列化 (PublishProducerLease)。
+    //   Identity 採番 (build) から Enqueue 完了/失敗時 rollback までを保護する。
+    //   Receipt 待機前に解放する。Audio/RT スレッドは取得しない。
+    //   Declaration order: dspHandleRuntime_ / pendingPublishPins_ / worldAuthority_ /
+    //   runtimeOrchestrator_ より前に置き、逆順破棄で本 mutex が後に残るようにする。
+    //   ★ 暫定受容する順序と残存制約: Timer は Pin 取得後に Producer Lease を待ち、
+    //     別 Producer は Lease 保持中に TX 取得を待ち、TX 保持者が Pin drain を待つ
+    //     有界な順序逆転は依然として起こり得る（今回の Lease では解消しない）。
+    //     kPinDrainTimeoutMs = 50 は待機期限の設定値であり、処理全体の実時間最大
+    //     ブロック時間が 50ms である保証ではない。
+    std::mutex publicationProducerMutex_;
+    std::atomic<std::uint64_t> publicationProducerLeaseCounter_ { 0 };
+    // ★ Issue #328 候補1A 是正 (LINT-AE-011): TLS を使わない Producer Lease 所有者管理。
+    //   - publicationProducerLeaseOwnerThread_: この Engine の Lease を保持するスレッド ID。
+    //     acquire では mutex 保持下で設定、release では owner clear → mutex unlock の順。
+    //   - 再入防止レジストリ: 従来の TLS 方式は「同一スレッドで任意の Engine の Lease を
+    //     ネスト取得できない」契約だった。この契約を変えないため、プロセス共有レジストリで
+    //     任意 Engine の Lease を保持中のスレッド ID を管理する（1 スレッド最大 1 Lease）。
+    std::atomic<std::thread::id> publicationProducerLeaseOwnerThread_ { std::thread::id{} };
+
+    struct PublishProducerLeaseThreadRegistry
+    {
+        std::mutex mutex;
+        std::vector<std::thread::id> activeThreads;
+    };
+
+    [[nodiscard]] static PublishProducerLeaseThreadRegistry& publishProducerLeaseThreadRegistry() noexcept
+    {
+        static PublishProducerLeaseThreadRegistry registry;
+        return registry;
+    }
+
+    [[nodiscard]] static bool registerPublishProducerLeaseThread(const std::thread::id& tid) noexcept
+    {
+        try
+        {
+            auto& registry = publishProducerLeaseThreadRegistry();
+            std::lock_guard<std::mutex> lock(registry.mutex);
+            for (const auto& active : registry.activeThreads)
+                if (active == tid)
+                    return false;
+            registry.activeThreads.push_back(tid);
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    static void unregisterPublishProducerLeaseThread(const std::thread::id& tid) noexcept
+    {
+        try
+        {
+            auto& registry = publishProducerLeaseThreadRegistry();
+            std::lock_guard<std::mutex> lock(registry.mutex);
+            for (auto it = registry.activeThreads.begin(); it != registry.activeThreads.end(); ++it)
+            {
+                if (*it == tid)
+                {
+                    registry.activeThreads.erase(it);
+                    return;
+                }
+            }
+        }
+        catch (...)
+        {
+        }
+    }
+
+    [[nodiscard]] static bool isPublishProducerLeaseThreadRegistered(const std::thread::id& tid) noexcept
+    {
+        try
+        {
+            auto& registry = publishProducerLeaseThreadRegistry();
+            std::lock_guard<std::mutex> lock(registry.mutex);
+            for (const auto& active : registry.activeThreads)
+                if (active == tid)
+                    return true;
+        }
+        catch (...)
+        {
+        }
+        return false;
+    }
     std::condition_variable rebuildCV;
     std::atomic<bool> rebuildThreadShouldExit { false };
     std::atomic<bool> rebuildThreadIsRunning { false };
@@ -3900,9 +4002,29 @@ public:
     using IdlePublishBeforeBuildHookFn = void (*)(void*, int);
     std::atomic<IdlePublishBeforeBuildHookFn> idlePublishBeforeBuildHook { nullptr };
     std::atomic<void*> idlePublishBeforeBuildHookCtx { nullptr };
+    using PublishProducerLeaseHookFn = void (*)(void*, int);
+    std::atomic<PublishProducerLeaseHookFn> publishProducerLeaseHookForTest { nullptr };
+    std::atomic<void*> publishProducerLeaseHookCtxForTest { nullptr };
+    std::atomic<PublishReceiptObserverFn> publishReceiptObserverForTest { nullptr };
+    std::atomic<void*> publishReceiptObserverCtxForTest { nullptr };
     std::atomic<std::uint64_t> staleIdleBasisRejectCount_ { 0 };
     std::atomic<std::uint64_t> idleCurrentMismatchRejectCount_ { 0 };
 #endif
+
+    inline void invokePublishProducerLeaseHookForTest(int phase) noexcept
+    {
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+        if (auto* fn = convo::consumeAtomic(publishProducerLeaseHookForTest,
+                                            std::memory_order_acquire))
+        {
+            void* const ctx = convo::consumeAtomic(publishProducerLeaseHookCtxForTest,
+                                                   std::memory_order_acquire);
+            fn(ctx, phase);
+        }
+#else
+        juce::ignoreUnused(phase);
+#endif
+    }
     [[nodiscard]] convo::IReaderEpochProvider& getRetireRouter() noexcept
     {
         jassert(m_retireRouter != nullptr);
@@ -4241,6 +4363,14 @@ public:
 
     [[nodiscard]] inline RuntimePublicationIdentity reserveRuntimePublicationIdentity() noexcept
     {
+        // ★ Issue #328 候補1A (PL-1): 採番は有効な Producer Lease 保持下でのみ実行できる。
+        //   Lease 未取得・別 Engine の Lease 保持のままの採番経路を構造的に拒否する。
+        if (convo::consumeAtomic(publicationProducerLeaseOwnerThread_, std::memory_order_acquire)
+            != std::this_thread::get_id())
+        {
+            jassertfalse;
+            return {};
+        }
         RuntimePublicationIdentity identity {};
         identity.generation = reserveNextRuntimeGraphGeneration();
         identity.worldId = runtimeWorldIdGenerator_.next();
@@ -4762,6 +4892,18 @@ public:
         Transferred,
         CallerDestroy
     };
+
+    // ★ Issue #328 候補1A: Enqueue 失敗時に facade が DSP handle 登録をどう処分したか。
+    //   NotApplicable      : 登録対象が無い / 未登録のまま（tryAdmit 前など）
+    //   RolledBackByFacade : facade が rollbackDSPHandleRegistration() を完了した
+    //   RetainedRegistered : 呼び出し側が事前登録した handle 等が登録状態のまま残る
+    //   Orchestrator は Lease 解放後の最終処分をこの値で分岐する（二重処分防止）。
+    enum class HandleRegistrationDisposition : uint8_t {
+        NotApplicable,
+        RolledBackByFacade,
+        RetainedRegistered
+    };
+
     struct PublishCommitResult {
         convo::PublishStageResult stage;        // enqueue の結果（既存の意味を変えない）
         OwnershipDisposition ownership = OwnershipDisposition::None;
@@ -4770,6 +4912,7 @@ public:
         //   receipt の到着で埋めない（receipt は「intent を処理し終えた」である）。
         //   orchestrator が観測した commit の事実だけを入れる。
         bool commitConfirmed = false;
+        HandleRegistrationDisposition handleRegistration = HandleRegistrationDisposition::NotApplicable;
     };
 
     // ★ work70: commit point 判定 — Coordinator 実装から分離
@@ -4777,6 +4920,243 @@ public:
         [[nodiscard]] static bool isCommitted(convo::PublishStageResult stage) noexcept {
             return stage == convo::PublishStageResult::Success;
         }
+    };
+
+    // ★ Issue #328 候補1A (C2): Producer Lease の共有状態。
+    //   Lease 本体が unique_lock を所有し、World は shared state を束縛して
+    //   Enqueue 時に「同じ有効 Lease」かを照合する。Lease 解放後は active=false に
+    //   なるため、旧 World を別 Lease で Enqueue することはできない（PL-2/PL-3）。
+    struct PublishProducerLeaseState {
+        AudioEngine* engine = nullptr;
+        std::thread::id owner {};
+        std::uint64_t id = 0;
+        std::atomic<bool> active { false };
+    };
+
+    // ★ Issue #328 候補1A (C2): Non-RT Producer 間の直列化 Lease。
+    //   取得は AudioEngine::acquirePublishProducerLease() のみ。
+    //   release() は active=false → mutex unlock の順（待機側が旧 token を拒否できる）。
+    // ★ Issue #328 4a: copy/move を全削除し、通常の Lease オブジェクト移送を型で禁止する。
+    //   本 prvalue 直接構築のため、acquire 成功経路は C++20 の guaranteed copy elision に依存する。
+    //   ただし生ポインタ・参照を介したスレッド越境誤用までは防止しない。
+    //   非所有者 release の jassertfalse + fail-closed 分岐は現行どおり維持する。
+    class PublishProducerLease {
+    public:
+        PublishProducerLease() noexcept = default;
+        PublishProducerLease(const PublishProducerLease&) = delete;
+        PublishProducerLease& operator=(const PublishProducerLease&) = delete;
+        PublishProducerLease(PublishProducerLease&&) = delete;
+        PublishProducerLease& operator=(PublishProducerLease&&) = delete;
+
+        ~PublishProducerLease() noexcept { release(); }
+
+        // Producer Lease を明示的に解放する（Receipt 待機前に必ず呼ばれる）。
+        // ★ 非所有者からの release は fail-closed: 状態・所有者 ID・レジストリ・ロックを
+        //   変更せず、所有権を移さない（不正な unlock を避けるため lock_ は detach して残す）。
+        void release() noexcept
+        {
+            if (!state_)
+                return;
+            const auto tid = std::this_thread::get_id();
+            if (state_->owner != tid)
+            {
+                jassertfalse;
+                if (lock_.owns_lock())
+                    (void)lock_.release();
+                return;
+            }
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+            if (state_->engine != nullptr)
+                state_->engine->invokePublishProducerLeaseHookForTest(2);
+#endif
+            convo::publishAtomic(state_->active, false, std::memory_order_release);
+            if (state_->engine != nullptr)
+            {
+                auto expected = tid;
+                const bool cleared = convo::compareExchangeAtomic(
+                    state_->engine->publicationProducerLeaseOwnerThread_,
+                    expected,
+                    std::thread::id{},
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire);
+                if (!cleared)
+                    jassertfalse;
+                AudioEngine::unregisterPublishProducerLeaseThread(tid);
+            }
+            if (lock_.owns_lock())
+                lock_.unlock();
+            state_.reset();
+        }
+
+        [[nodiscard]] bool active() const noexcept
+        {
+            return state_ != nullptr && lock_.owns_lock()
+                && convo::consumeAtomic(state_->active, std::memory_order_acquire);
+        }
+
+        [[nodiscard]] bool isActiveFor(const AudioEngine& engine) const noexcept
+        {
+            return active() && state_->engine == &engine
+                && state_->owner == std::this_thread::get_id()
+                && convo::consumeAtomic(engine.publicationProducerLeaseOwnerThread_,
+                                        std::memory_order_acquire) == state_->owner;
+        }
+
+    private:
+        friend class ::AudioEngine;
+        friend class ::convo::RuntimeBuilder;
+
+        PublishProducerLease(std::shared_ptr<PublishProducerLeaseState> state,
+                             std::unique_lock<std::mutex>&& lock) noexcept
+            : state_(std::move(state)), lock_(std::move(lock))
+        {
+            // ★ Issue #328 4a: acquire 成功経路は本コンストラクタの prvalue を直接返す。
+            //   Lease active（mutex 所有・Registry 登録・owner atomic・active=true）は
+            //   acquire 側で確立済み。テスト hook phase 1 は従来どおり active 後に呼ぶ。
+            if (state_ != nullptr && state_->engine != nullptr)
+                state_->engine->invokePublishProducerLeaseHookForTest(1);
+        }
+
+        std::shared_ptr<PublishProducerLeaseState> state_;
+        std::unique_lock<std::mutex> lock_;
+    };
+
+    // ★ Issue #328 候補1A (C2): Lease に束縛された World。
+    //   Builder のみが生成できる move-only 型。生の aligned_unique_ptr を Enqueue API に
+    //   渡す公開経路は廃止した。World の所有権は Enqueue 成功時に OwnerChannel へ移る。
+    class LeasedPublishWorld {
+    public:
+        LeasedPublishWorld() noexcept = default;
+        LeasedPublishWorld(const LeasedPublishWorld&) = delete;
+        LeasedPublishWorld& operator=(const LeasedPublishWorld&) = delete;
+        LeasedPublishWorld(LeasedPublishWorld&& other) noexcept
+            : world_(std::move(other.world_)), leaseState_(std::move(other.leaseState_)) {}
+        LeasedPublishWorld& operator=(LeasedPublishWorld&& other) noexcept
+        {
+            if (this != &other)
+            {
+                world_ = std::move(other.world_);
+                leaseState_ = std::move(other.leaseState_);
+            }
+            return *this;
+        }
+        ~LeasedPublishWorld() noexcept = default;
+
+        [[nodiscard]] explicit operator bool() const noexcept { return world_ != nullptr; }
+        [[nodiscard]] RuntimePublishWorld* operator->() noexcept { return world_.get(); }
+        [[nodiscard]] const RuntimePublishWorld* operator->() const noexcept { return world_.get(); }
+        [[nodiscard]] RuntimePublishWorld& operator*() noexcept { return *world_; }
+        [[nodiscard]] const RuntimePublishWorld& operator*() const noexcept { return *world_; }
+        [[nodiscard]] RuntimePublishWorld* get() noexcept { return world_.get(); }
+        [[nodiscard]] const RuntimePublishWorld* get() const noexcept { return world_.get(); }
+
+        [[nodiscard]] convo::isr::PublicationSequenceId sequenceId() const noexcept
+        {
+            return (world_ != nullptr) ? world_->publication.sequenceId : 0;
+        }
+
+        friend bool operator==(const LeasedPublishWorld& world, std::nullptr_t) noexcept
+        {
+            return !world.world_;
+        }
+        friend bool operator!=(const LeasedPublishWorld& world, std::nullptr_t) noexcept
+        {
+            return world.world_ != nullptr;
+        }
+
+    private:
+        friend class ::AudioEngine;
+        friend class ::convo::RuntimeBuilder;
+
+        LeasedPublishWorld(convo::aligned_unique_ptr<RuntimePublishWorld> world,
+                           std::shared_ptr<PublishProducerLeaseState> leaseState) noexcept
+            : world_(std::move(world)), leaseState_(std::move(leaseState)) {}
+
+        [[nodiscard]] bool boundToLease(const PublishProducerLease& lease,
+                                        const AudioEngine& engine) const noexcept
+        {
+            return world_ != nullptr && leaseState_ != nullptr
+                && lease.state_ == leaseState_
+                && lease.isActiveFor(engine)
+                && convo::consumeAtomic(leaseState_->active, std::memory_order_acquire)
+                && leaseState_->engine == &engine
+                && leaseState_->owner == std::this_thread::get_id();
+        }
+
+        convo::aligned_unique_ptr<RuntimePublishWorld> world_;
+        std::shared_ptr<PublishProducerLeaseState> leaseState_;
+    };
+
+    // ★ Issue #328 候補1A (C2): Enqueue 完了と Receipt 待機を分離する。
+    //   Enqueue API は LeasedPublishWorld と PublishProducerLease を消費し、
+    //   Lease を解放してからこの PublishAttempt を返す。Wait 側には Lease が存在しない。
+    class PublishAttempt {
+    public:
+        PublishAttempt() noexcept = default;
+        PublishAttempt(const PublishAttempt&) = delete;
+        PublishAttempt& operator=(const PublishAttempt&) = delete;
+        PublishAttempt(PublishAttempt&&) noexcept = default;
+        PublishAttempt& operator=(PublishAttempt&&) noexcept = default;
+        ~PublishAttempt() noexcept = default;
+
+        [[nodiscard]] convo::PublishStageResult stage() const noexcept { return result_.stage; }
+        [[nodiscard]] OwnershipDisposition ownership() const noexcept { return result_.ownership; }
+        [[nodiscard]] HandleRegistrationDisposition handleRegistration() const noexcept
+        {
+            return result_.handleRegistration;
+        }
+        [[nodiscard]] convo::isr::PublicationSequenceId sequenceId() const noexcept
+        {
+            return sequenceId_;
+        }
+        [[nodiscard]] bool enqueued() const noexcept
+        {
+            return PublishStageResultTraits::isCommitted(result_.stage)
+                && result_.ownership == OwnershipDisposition::Transferred
+                && sequenceId_ != 0;
+        }
+
+        // Phase B: Receipt 待機。Lease を保持した状態で呼ばれた場合は fail-closed で
+        //   待機せず commitConfirmed=false のまま返す（PL-4 違反を検出）。
+        [[nodiscard]] PublishCommitResult waitForReceipt(int timeoutMs = 250) const noexcept
+        {
+            if (engine_ == nullptr || sequenceId_ == 0
+                || !PublishStageResultTraits::isCommitted(result_.stage))
+                return result_;
+
+            if (engine_->isPublishProducerLeaseHeldByCurrentThread())
+            {
+                jassertfalse;  // PL-4: Receipt 待機中は Producer Lease を保持しない
+                return result_;
+            }
+
+            if (!engine_->waitForPublishReceipt(sequenceId_, timeoutMs))
+            {
+                juce::Logger::writeToLog("[DIAG] commitRuntimePublication: receipt timeout seq="
+                    + juce::String(static_cast<juce::int64>(sequenceId_)));
+            }
+
+            // ★ C09S-7 段階10 (設計 §3.4.2 (a)): commit の成否は receipt ではなく、
+            //   onPublishCommitted が記録した commit の事実から読む。対象は World 移譲前に
+            //   保持した正確な sequenceId_（グローバル最新 sequence を代用しない）。
+            PublishCommitResult result = result_;
+            result.commitConfirmed =
+                convo::consumeAtomic(engine_->lastCommitObservedSequence_, std::memory_order_acquire)
+                == sequenceId_;
+            return result;
+        }
+
+    private:
+        friend class ::AudioEngine;
+
+        PublishAttempt(AudioEngine* engine,
+                       PublishCommitResult result,
+                       convo::isr::PublicationSequenceId sequenceId) noexcept
+            : engine_(engine), result_(result), sequenceId_(sequenceId) {}
+
+        AudioEngine* engine_ = nullptr;
+        PublishCommitResult result_ { convo::PublishStageResult::Failed };
+        convo::isr::PublicationSequenceId sequenceId_ = 0;
     };
 
     iso::audio_engine::RuntimePublicationValidator runtimePublicationValidator_;
@@ -4801,6 +5181,21 @@ public:
 private:
     // ★ P0-2/3: Coordinator生成は friend 宣言されたクラスに限定
     friend class convo::isr::RuntimePublicationOrchestrator;
+
+    // ★ Issue #328 候補1A (Bootstrap B1): Lease 内で生成した Bootstrap World を
+    //   通常 Enqueue を迂回して直接 publish するための private 消費 API。
+    //   一般公開せず、validate / reject / retire / publish は initialize() が
+    //   同一 Bootstrap Lease 保持中に完了する。
+    [[nodiscard]] inline convo::aligned_unique_ptr<RuntimePublishWorld> consumeLeasedWorldForBootstrap(
+        const PublishProducerLease& lease, LeasedPublishWorld&& world) noexcept
+    {
+        if (!world.boundToLease(lease, *this))
+        {
+            jassertfalse;
+            return {};
+        }
+        return std::move(world.world_);
+    }
     // ODR (2026-10-25): unconditional on purpose. This block used to be gated by
     // `#if defined(CONVOPEQ_UNIT_TESTS)` and contained a DATA MEMBER, so translation
     // units compiled with and without the macro disagreed about sizeof(AudioEngine)
@@ -5293,7 +5688,19 @@ public:
 private:
     PublishReceiptWaiter publishReceiptWaiter_;
 
-    void notifyPublishReceipt(convo::isr::PublicationSequenceId seqId) noexcept { publishReceiptWaiter_.complete(seqId); }
+    void notifyPublishReceipt(convo::isr::PublicationSequenceId seqId) noexcept
+    {
+        publishReceiptWaiter_.complete(seqId);
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+        if (auto* fn = convo::consumeAtomic(publishReceiptObserverForTest,
+                                            std::memory_order_acquire))
+        {
+            void* const ctx = convo::consumeAtomic(publishReceiptObserverCtxForTest,
+                                                   std::memory_order_acquire);
+            fn(ctx, seqId);
+        }
+#endif
+    }
 
     [[nodiscard]] bool waitForPublishReceipt(convo::isr::PublicationSequenceId seqId, int timeoutMs) noexcept
     {
@@ -6634,208 +7041,287 @@ inline bool rollbackDSPHandleRegistration(convo::isr::DSPHandle handle) noexcept
 //   → enqueue で所有権は既に移譲済みであり、次 tick で executePublish が commit するので、
 //     ここでは wait しない。成功時 { Success, Transferred }（共有ロジックを
 //     commitRuntimePublication と共通化）。
-[[nodiscard]] inline PublishCommitResult enqueueRuntimePublicationFireAndForget(
-    convo::aligned_unique_ptr<const RuntimePublishWorld> world,
-    const RegistrationContext& regCtx,
-    const convo::isr::DSPHandle& oldHandle,
-    std::uint64_t recoveryObligationId = 0,
-    bool idleMirror = false) noexcept
-{
-    // ★ STG-11-D15-1: NonRT-only の明示。Audio / ISR スレッドは本 facade を呼ばない
-    //   （audio-thread trySubmit は排除済み。呼び出し元は Message / Rebuild /
-    //   CoordinatorLoop の NonRT 3 スレッドのみ）。ownerChannelProducerMutex_ の
-    //   取得が RT に波及しないことの保証である（debug 時のみ検出）。
-    ASSERT_NON_RT_THREAD();
-    // ★ D101-33-C (D101-33-B A′ design): Admission-first token.
-    //   tryAdmit(1) is THE linearization point vs closeAdmission() — both CAS on the same
-    //   packedState_ word, so either admit precedes close (reservation observable via
-    //   outstanding()>0; joinProducers waits for durable release) or close precedes admit
-    //   (reject). No third interleaving → No-Resurrection Case C structurally excluded.
-    //
-    //   tryAdmit failure = side-effect zero:
-    //     - no DSP handle registration
-    //     - no registry entry
-    //     - no ownerChannel transfer
-    //     - no X5 residency reservation
-    //     - world ownership stays with caller (CallerDestroy semantics)
-    if (!shutdownRuntime_.tryAdmit(1))
-        return { convo::PublishStageResult::Failed, OwnershipDisposition::CallerDestroy };
-
-    // ★ D101-33-C: RAII TokenGuard (Path A ReservationGuard と同型・Orchestrator.cpp:70-76).
-    //   唯一の正常系 release point = enqueuePublicationIntent()==true の直後
-    //   （obligation durable 点）。それ以外の全失敗経路は guard デストラクタで release される
-    //   （release 漏れ禁止 / 二重 release は active フラグで防止）。
-    struct AdmissionTokenGuard {
-        convo::isr::ShutdownRuntime& rt;
-        bool active = true;
-        ~AdmissionTokenGuard() { if (active) rt.release(1); }
-    } admissionTokenGuard{ shutdownRuntime_ };
-
-    convo::isr::DSPHandle rollbackHandle;
-    ScopeExit guard { [&]() noexcept {
-        if (!rollbackHandle.isNull())
-            rollbackDSPHandleRegistration(rollbackHandle);
-    }};
-    if (regCtx.dsp != nullptr)
+    // ★ Issue #328 候補1A (C2): Producer Lease 取得 (Non-RT only)。
+    //   同一スレッドでのネスト取得は禁止（別 Producer を待つ間に待たせるため fail-closed）。
+    [[nodiscard]] inline PublishProducerLease acquirePublishProducerLease() noexcept
     {
-        rollbackHandle = registerDSPHandleForRuntime(regCtx.dsp);
-        if (rollbackHandle.isNull())
+        ASSERT_NON_RT_THREAD();
+        const auto tid = std::this_thread::get_id();
+        // ★ Issue #328 候補1A 是正: 従来 TLS 方式の再入拒否仕様を維持する。
+        //   同一スレッドは Engine を問わず最大 1 Lease のみ保持できる。
+        //   (同一 Engine の再入は mutex 取得前に、別 Engine のネストも登録前に拒否する)
+        if (isPublishProducerLeaseThreadRegistered(tid))
         {
             jassertfalse;
-            return { convo::PublishStageResult::Failed };
+            return {};
         }
-    }
-    else if (!regCtx.handle.isNull())
-    {
-        rollbackHandle = regCtx.handle;
-    }
-
-    const auto* newWorld = world.get();
-    if (newWorld == nullptr)
-        return { convo::PublishStageResult::Failed };
-
-    const auto seqId = newWorld->publication.sequenceId;
-    if (seqId == 0)
-        return { convo::PublishStageResult::Failed };
-    const auto epoch = static_cast<std::uint32_t>(newWorld->publication.epoch);
-    const auto mappedGen = static_cast<std::uint64_t>(newWorld->publication.mappedRuntimeGeneration);
-
-    // B4: Decision + Handle を Producer 共通ヘルパーで生成（oldHandle = Producer ごとの retire 意図）
-    const auto decision = makePublishDecisionSnapshot(newWorld, rollbackHandle, oldHandle, idleMirror);
-
-    // 1. async enqueue→commit gap を PendingPublishRegistry で埋める（lookup の fallback）
-    worldAuthority_.registry().registerPublish(seqId, static_cast<const void*>(newWorld));
-
-    // 2. immutable world の所有権を OwnerChannel へ移譲（key = seq/epoch/mappedGen）。
-    //    enqueue 成功時点で所有権は移譲済み — 以降 executePublish が take→commit する。
-    //    ★ STG-11-D15-1: producer-side OwnerChannel access の直列化。
-    //      OwnerChannel は SPSC 設計だが、本 facade には Message thread /
-    //      RebuildThread / CoordinatorLoop worker の 3 producer が到達する。
-    //      同一 free slot への concurrent enqueue は Slot::key（non-atomic）の
-    //      data race と owner 喪失（leak）/ key-owner 食い違い（誤 world publish）を
-    //      招くため、channel 操作を ownerChannelProducerMutex_ で直列化し、
-    //      channel から見える producer を 1 論理 producer にする。
-    //      保護範囲は channel 操作のみ（lock-free のため nested lock なし・
-    //      deadlock なし）。consumer 側 take() は lock しない（RT lock-free 維持）。
-    //      seqId は world ごとに一意のため、take-back が他 producer / consumer と
-    //      同一 key で競合することはない。
-    {
-        std::lock_guard<std::mutex> ownerChannelProducerLock(ownerChannelProducerMutex_);
-        if (!worldAuthority_.ownerChannel().enqueue(
-                convo::isr::OwnerChannelKey{ seqId, epoch, mappedGen }, std::move(world)))
+        try
         {
-            worldAuthority_.registry().unregister(seqId);
-            return { convo::PublishStageResult::Failed, OwnershipDisposition::CallerDestroy };
+            invokePublishProducerLeaseHookForTest(0);
+            if (!registerPublishProducerLeaseThread(tid))
+            {
+                jassertfalse;
+                return {};
+            }
+            try
+            {
+                std::unique_lock<std::mutex> lock(publicationProducerMutex_);
+                if (convo::consumeAtomic(publicationProducerLeaseOwnerThread_,
+                                         std::memory_order_acquire) != std::thread::id{})
+                {
+                    jassertfalse;
+                    unregisterPublishProducerLeaseThread(tid);
+                    return {};
+                }
+                auto state = std::make_shared<PublishProducerLeaseState>();
+                state->engine = this;
+                state->owner = tid;
+                state->id = convo::fetchAddAtomic(publicationProducerLeaseCounter_,
+                                                   std::uint64_t{1},
+                                                   std::memory_order_acq_rel) + 1;
+                convo::publishAtomic(publicationProducerLeaseOwnerThread_, tid,
+                                     std::memory_order_release);
+                convo::publishAtomic(state->active, true, std::memory_order_release);
+                // ★ Issue #328 4a: Lease は非移動（copy/move 削除）のため、prvalue 直接構築で返す。
+                //   C++20 guaranteed copy elision により copy/move は要求されない。
+                //   hook phase 1 は Lease コンストラクタ内（active 確立後）で呼ばれる。
+                return PublishProducerLease(std::move(state), std::move(lock));
+            }
+            catch (...)
+            {
+                unregisterPublishProducerLeaseThread(tid);
+                return {};
+            }
         }
-
-        // ★ Item2: commit（所有者移譲の完了）を記録する。D1 とは別系統。
-        convo::isr::WorldLifetimeRecorder::instance().recordCommit(
-            newWorld,
-            static_cast<std::uint64_t>(newWorld->worldId),
-            shutdownRuntime_.isShutdownInProgress()
-                ? convo::isr::WorldLifetimeRecorder::Path::Shutdown
-                : convo::isr::WorldLifetimeRecorder::Path::Publish);
+        catch (...)
+        {
+            return {};
+        }
     }
 
-    // 3. ISR 共通 Intent Queue へ enqueue（Producer = enqueue, Consumer = CoordinatorLoop）
-    convo::isr::RuntimeIntentCoordinator::Intent intent;
-    intent.type = convo::isr::RuntimeIntentCoordinator::IntentType::Publish;
-    intent.sequenceId = seqId;
-    intent.payload.publish.handle = rollbackHandle;
-    intent.payload.publish.newWorld = static_cast<const void*>(newWorld);
-    intent.payload.publish.version = static_cast<std::uint64_t>(seqId);
-    intent.payload.publish.epoch = newWorld->publication.epoch;
-    intent.payload.publish.mappedGeneration = mappedGen;
-    intent.payload.publish.boundary = convo::isr::RuntimeBoundary::NonRTWorld;
-    intent.payload.publish.decision = decision;
-    // ★ P3-5-R27: origin plumbing — trySubmitImpl の req.recoveryObligationId を搬送する
-    //   （0 = Main／!=0 = Recovery・D105 の既存意味のまま。新 field なし）。
-    //   deferred resubmit 時も元 req が move-out されるため起源保存される。
-    //   旧コメント「Route B (non-recovery) ⇒ no obligation」は本変更により無効：
-    //   Route B intent も obligation を搬送し、onPublishCommitted が async 解決し得る。
-    //   sync 側（Orchestrator.cpp:321）は後続で no-op になる（CAS single-winner・D105-R5-9）。
-    intent.payload.publish.recoveryObligationId = recoveryObligationId;
-    if (!runtimePublicationBridge_.enqueuePublicationIntent(intent))
+    [[nodiscard]] inline bool isPublishProducerLeaseHeldByCurrentThread() const noexcept
     {
-        // キュー full: 移譲した Owner を取り戻し、registry をクリアして rollback に委ねる。
-        // ★ D101-33-C: token は AdmissionTokenGuard デストラクタで release（X5 rollback は
-        //   enqueuePublicationIntent 内部で完了済み — token/residency/owner/registry の
-        //   partial state なし）。
-        // ★ STG-11-D15-1: producer-side take-back も同一 mutex で直列化する。
-        //   同一 ownership serialization contract の一部であり、enqueue と対になる
-        //   producer 操作である。consumer 側の通常 take() は対象外（RT lock-free 維持）。
+        return isPublishProducerLeaseThreadRegistered(std::this_thread::get_id());
+    }
+
+    using PublishEnqueueFailureCleanupFn = void (*)(void*) noexcept;
+
+    // ★ Issue #328 候補1A (C2): Phase A (Lease 内 Enqueue)。
+    //   Lease と Lease 束縛 World を消費し、Enqueue 完了または失敗時 rollback
+    //   (OwnerChannel take-back / registry unregister / facade handle rollback /
+    //    Timer Pin remove callback) を Lease 内で完了してから Lease を解放する。
+    //   Receipt 待機は行わない（戻り値 PublishAttempt::waitForReceipt は Lease 解放後）。
+    [[nodiscard]] inline PublishAttempt enqueueRuntimePublicationFireAndForget(
+        PublishProducerLease&& lease,
+        LeasedPublishWorld&& leasedWorld,
+        const RegistrationContext& regCtx,
+        const convo::isr::DSPHandle& oldHandle,
+        std::uint64_t recoveryObligationId = 0,
+        bool idleMirror = false,
+        PublishEnqueueFailureCleanupFn onFailureCleanup = nullptr,
+        void* onFailureCleanupCtx = nullptr) noexcept
+    {
+        // ★ STG-11-D15-1: NonRT-only の明示。
+        ASSERT_NON_RT_THREAD();
+
+        const auto seqIdPre = leasedWorld.sequenceId();
+
+        auto finalizeFailure = [&](PublishCommitResult result) noexcept -> PublishAttempt
+        {
+            if (onFailureCleanup != nullptr)
+                onFailureCleanup(onFailureCleanupCtx);
+            lease.release();
+            return PublishAttempt(this, result, seqIdPre);
+        };
+
+        auto finalizeSuccess = [&](convo::isr::PublicationSequenceId seqId) noexcept -> PublishAttempt
+        {
+            PublishCommitResult result { convo::PublishStageResult::Success,
+                                         OwnershipDisposition::Transferred };
+            result.handleRegistration = HandleRegistrationDisposition::NotApplicable;
+            lease.release();
+            return PublishAttempt(this, result, seqId);
+        };
+
+        // PL-2 / PL-3: World がこの Lease に束縛され、同一 Engine / 同一スレッドで
+        //   Lease が active であることを検証する。旧 Lease の World を新 Lease で
+        //   Enqueue することはできない。
+        if (!lease.isActiveFor(*this) || !leasedWorld.boundToLease(lease, *this))
+        {
+            jassertfalse;
+            PublishCommitResult result { convo::PublishStageResult::Failed,
+                                         OwnershipDisposition::CallerDestroy };
+            result.handleRegistration =
+                (regCtx.dsp == nullptr && !regCtx.handle.isNull())
+                    ? HandleRegistrationDisposition::RetainedRegistered
+                    : HandleRegistrationDisposition::NotApplicable;
+            return finalizeFailure(result);
+        }
+
+        // ★ D101-33-C (D101-33-B A′ design): Admission-first token.
+        if (!shutdownRuntime_.tryAdmit(1))
+        {
+            PublishCommitResult result { convo::PublishStageResult::Failed,
+                                         OwnershipDisposition::CallerDestroy };
+            result.handleRegistration =
+                (regCtx.dsp == nullptr && !regCtx.handle.isNull())
+                    ? HandleRegistrationDisposition::RetainedRegistered
+                    : HandleRegistrationDisposition::NotApplicable;
+            return finalizeFailure(result);
+        }
+
+        // ★ D101-33-C: RAII TokenGuard.
+        struct AdmissionTokenGuard {
+            convo::isr::ShutdownRuntime& rt;
+            bool active = true;
+            ~AdmissionTokenGuard() { if (active) rt.release(1); }
+        } admissionTokenGuard{ shutdownRuntime_ };
+
+        convo::isr::DSPHandle rollbackHandle;
+        bool rollbackResolved = false;
+        HandleRegistrationDisposition rollbackDisposition = HandleRegistrationDisposition::NotApplicable;
+
+        auto rollbackIfNeeded = [&]() noexcept -> HandleRegistrationDisposition
+        {
+            if (rollbackResolved)
+                return rollbackDisposition;
+            rollbackResolved = true;
+
+            if (rollbackHandle.isNull())
+            {
+                rollbackDisposition =
+                    (regCtx.dsp == nullptr && !regCtx.handle.isNull())
+                        ? HandleRegistrationDisposition::RetainedRegistered
+                        : HandleRegistrationDisposition::NotApplicable;
+                return rollbackDisposition;
+            }
+
+            const auto handleToRollback = rollbackHandle;
+            rollbackHandle = convo::isr::DSPHandle::null();
+            rollbackDisposition = rollbackDSPHandleRegistration(handleToRollback)
+                ? HandleRegistrationDisposition::RolledBackByFacade
+                : HandleRegistrationDisposition::RetainedRegistered;
+            return rollbackDisposition;
+        };
+
+        // 例外は noexcept 契約上ないが、return 経路を取りこぼしても rollback を残さない。
+        ScopeExit rollbackGuard { [&]() noexcept {
+            if (!rollbackHandle.isNull())
+                (void)rollbackIfNeeded();
+        }};
+
+        auto fail = [&](OwnershipDisposition ownership) noexcept -> PublishAttempt
+        {
+            PublishCommitResult result { convo::PublishStageResult::Failed, ownership };
+            result.handleRegistration = rollbackIfNeeded();
+            return finalizeFailure(result);
+        };
+
+        if (regCtx.dsp != nullptr)
+        {
+            rollbackHandle = registerDSPHandleForRuntime(regCtx.dsp);
+            if (rollbackHandle.isNull())
+            {
+                jassertfalse;
+                return fail(OwnershipDisposition::None);
+            }
+        }
+        else if (!regCtx.handle.isNull())
+        {
+            rollbackHandle = regCtx.handle;
+        }
+
+        // Lease 束縛を検証済みの World を所有権型へ移す（旧 World 生渡し API は廃止）。
+        convo::aligned_unique_ptr<const RuntimePublishWorld> world(std::move(leasedWorld.world_));
+
+        const auto* newWorld = world.get();
+        if (newWorld == nullptr)
+            return fail(OwnershipDisposition::None);
+
+        const auto seqId = newWorld->publication.sequenceId;
+        if (seqId == 0)
+            return fail(OwnershipDisposition::None);
+        const auto epoch = static_cast<std::uint32_t>(newWorld->publication.epoch);
+        const auto mappedGen = static_cast<std::uint64_t>(newWorld->publication.mappedRuntimeGeneration);
+
+        // B4: Decision + Handle を Producer 共通ヘルパーで生成（oldHandle = Producer ごとの retire 意図）
+        const auto decision = makePublishDecisionSnapshot(newWorld, rollbackHandle, oldHandle, idleMirror);
+
+        // 1. async enqueue→commit gap を PendingPublishRegistry で埋める（lookup の fallback）
+        worldAuthority_.registry().registerPublish(seqId, static_cast<const void*>(newWorld));
+
+        // 2. immutable world の所有権を OwnerChannel へ移譲（key = seq/epoch/mappedGen）。
+        //    ★ STG-11-D15-1: producer-side OwnerChannel access の直列化。
         {
             std::lock_guard<std::mutex> ownerChannelProducerLock(ownerChannelProducerMutex_);
-            (void)worldAuthority_.ownerChannel().take(
-                convo::isr::OwnerChannelKey{ seqId, epoch, mappedGen });
+            if (!worldAuthority_.ownerChannel().enqueue(
+                    convo::isr::OwnerChannelKey{ seqId, epoch, mappedGen }, std::move(world)))
+            {
+                worldAuthority_.registry().unregister(seqId);
+                return fail(OwnershipDisposition::CallerDestroy);
+            }
+
+            // ★ Item2: commit（所有者移譲の完了）を記録する。D1 とは別系統。
+            convo::isr::WorldLifetimeRecorder::instance().recordCommit(
+                newWorld,
+                static_cast<std::uint64_t>(newWorld->worldId),
+                shutdownRuntime_.isShutdownInProgress()
+                    ? convo::isr::WorldLifetimeRecorder::Path::Shutdown
+                    : convo::isr::WorldLifetimeRecorder::Path::Publish);
         }
-        worldAuthority_.registry().unregister(seqId);
-        return { convo::PublishStageResult::Failed, OwnershipDisposition::CallerDestroy };
-    }
 
-    // fire-and-forget: wait しない。所有権は移譲済み（executePublish が後続で commit する）。
-    // rollback 義務は消滅（rollbackHandle を無効化して ScopeExit による rollback を防止）。
-    // ★ D101-33-C: obligation durable 点 — ここで token を release する
-    //   （Path A 前例 Orchestrator.cpp:330-333「intent is enqueued, obligation now survives
-    //     in durable state」と同一契約。以降は outstanding()==0 でも obligation は
-    //     ISR intent queue / residency として観測可能）。
-    admissionTokenGuard.active = false;
-    shutdownRuntime_.release(1);
-    rollbackHandle = convo::isr::DSPHandle::null();
-    return { convo::PublishStageResult::Success, OwnershipDisposition::Transferred };
-}
-
-    // ★ 同期ラッパ: enqueueRuntimePublicationFireAndForget を実行した上で receipt を待つ。
-    //   非-Coordinator スレッド（RebuildThread 等）からの Producer 呼び出し用。
-    //   コア呼び出しは fire-and-forget で return するため、ここで wait するだけ。
-[[nodiscard]] inline PublishCommitResult commitRuntimePublication(
-    convo::aligned_unique_ptr<const RuntimePublishWorld> world,
-    const RegistrationContext& regCtx,
-    const convo::isr::DSPHandle& oldHandle,
-    std::uint64_t recoveryObligationId = 0,
-    bool idleMirror = false) noexcept
-{
-    static constexpr int kPublishReceiptWaitTimeoutMs = 250;  // CoordinatorLoop 1ms 周期 ≫ 十分
-
-    // コア（fire-and-forget）で enqueue まで実行。成功時は seqId を receipt wait に使用する。
-    //   world はコアへの std::move 前に sequenceId を先読みする。
-    const auto* preWorld = world.get();
-    const auto seqId = (preWorld != nullptr) ? preWorld->publication.sequenceId : 0;
-
-    auto result = enqueueRuntimePublicationFireAndForget(std::move(world), regCtx, oldHandle,
-                                                          recoveryObligationId, idleMirror);
-
-    // 4. 完了通知を待つ（executePublish → orchestrator.onPublishCommitted → notifyPublishReceipt）。
-    //    タイムアウトしても所有権は移譲済み（executePublish が後続で commit する）ため
-    //    Transferred 扱い — 呼び出し元は world/DSP を破棄してはならない。
-    //    ★ work88 (X2 §6.2 — 二十三次レビュー timeout semantics): timeout ≠ publish failure。
-    //      所有権は enqueue 時点で Transferred（Allocated → Transferred → Committed → Completed）。
-    //      timeout を failure と誤解して rollback すると double ownership / double publish を生む。
-    //     shutdown 中は CoordinatorLoop が停止し complete() が来ないため、waitFor は timeout で
-    //     終了する（既存設計が正しい — X2 §6.2）。
-    if (PublishStageResultTraits::isCommitted(result.stage) && seqId != 0)
-    {
-        if (!waitForPublishReceipt(seqId, kPublishReceiptWaitTimeoutMs))
+        // 3. ISR 共通 Intent Queue へ enqueue（Producer = enqueue, Consumer = CoordinatorLoop）
+        convo::isr::RuntimeIntentCoordinator::Intent intent;
+        intent.type = convo::isr::RuntimeIntentCoordinator::IntentType::Publish;
+        intent.sequenceId = seqId;
+        intent.payload.publish.handle = rollbackHandle;
+        intent.payload.publish.newWorld = static_cast<const void*>(newWorld);
+        intent.payload.publish.version = static_cast<std::uint64_t>(seqId);
+        intent.payload.publish.epoch = newWorld->publication.epoch;
+        intent.payload.publish.mappedGeneration = mappedGen;
+        intent.payload.publish.boundary = convo::isr::RuntimeBoundary::NonRTWorld;
+        intent.payload.publish.decision = decision;
+        intent.payload.publish.recoveryObligationId = recoveryObligationId;
+        if (!runtimePublicationBridge_.enqueuePublicationIntent(intent))
         {
-            juce::Logger::writeToLog("[DIAG] commitRuntimePublication: receipt timeout seq="
-                + juce::String(static_cast<juce::int64>(seqId)));
+            // キュー full: 移譲した Owner を取り戻し、registry をクリアして rollback に委ねる。
+            {
+                std::lock_guard<std::mutex> ownerChannelProducerLock(ownerChannelProducerMutex_);
+                (void)worldAuthority_.ownerChannel().take(
+                    convo::isr::OwnerChannelKey{ seqId, epoch, mappedGen });
+            }
+            worldAuthority_.registry().unregister(seqId);
+            return fail(OwnershipDisposition::CallerDestroy);
         }
 
-        // ★ C09S-7 段階10 (設計 §3.4.2 (a)): commit の成否は receipt ではなく、
-        //   onPublishCommitted が記録した commit の事実から読む。
-        //   receipt が来ても commit が成立したとは限らない（K2・K3）。
-        //   ★ 比較は等値である。watermark 比較（>= seqId）にすると、
-        //     「より新しい publish が commit 済み」のときに、後退した seqId の
-        //     publish まで commit 済みと誤判定する（RB-57 A が検出した）。
-        //   ★ timeout でも「commit していない」と断定しない。timeout は
-        //     「receipt が来なかった」であり、commit の成否とは別である（設計 §3.4.3）。
-        //   ★ この値を別スレッドが上書きすると false（未確認）に倒れる。安全側である。
-        result.commitConfirmed =
-            convo::consumeAtomic(lastCommitObservedSequence_, std::memory_order_acquire) == seqId;
+        // fire-and-forget: wait しない。所有権は移譲済み（executePublish が後続で commit する）。
+        // rollback 義務は消滅（rollbackHandle を無効化して guard による rollback を防止）。
+        // ★ D101-33-C: obligation durable 点 — ここで token を release する。
+        admissionTokenGuard.active = false;
+        shutdownRuntime_.release(1);
+        rollbackHandle = convo::isr::DSPHandle::null();
+        rollbackResolved = true;
+        rollbackDisposition = HandleRegistrationDisposition::NotApplicable;
+        return finalizeSuccess(seqId);
     }
 
-    return result;
-}
+    // ★ Issue #328 候補1A (C2): Enqueue + Receipt 待機の互換 wrapper。
+    //   Lease は Enqueue 完了時に解放され、waitForReceipt は Lease 外で実行される。
+    //   待機対象は World 移譲前に取得した正確な sequence のみ（グローバル最新値を代用しない）。
+    [[nodiscard]] inline PublishCommitResult commitRuntimePublication(
+        PublishProducerLease&& lease,
+        LeasedPublishWorld&& world,
+        const RegistrationContext& regCtx,
+        const convo::isr::DSPHandle& oldHandle,
+        std::uint64_t recoveryObligationId = 0,
+        bool idleMirror = false) noexcept
+    {
+        static constexpr int kPublishReceiptWaitTimeoutMs = 250;
+        auto attempt = enqueueRuntimePublicationFireAndForget(
+            std::move(lease), std::move(world), regCtx, oldHandle,
+            recoveryObligationId, idleMirror);
+        return attempt.waitForReceipt(kPublishReceiptWaitTimeoutMs);
+    }
 
 //==============================================================================
 // RAII ガードクラス（例外安全性確保＋commit() 最適化）

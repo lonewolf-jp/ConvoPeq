@@ -3204,6 +3204,7 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         # ★ C09S-7 (2026-12-06): rollback 経路の RB テスト。
         #   この TU が convo::c09s7test::* フックの定義を持つ唯一の TU である。
         src/tests/AudioEngineHarness/C09S7RollbackTests.cpp
+        src/tests/AudioEngineHarness/Issue328ReceiptOrderTests.cpp
         src/tests/AudioEngineHarness/RuntimeParameterGuardTests.cpp
         src/tests/AudioEngineHarness/WorldRetirementMeasurementTests.cpp
         src/tests/AudioEngineHarness/T1Measurement.cpp

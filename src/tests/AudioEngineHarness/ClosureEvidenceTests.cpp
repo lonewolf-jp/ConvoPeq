@@ -1097,22 +1097,29 @@ void testT3b (const std::filesystem::path& base)
     // (b) sequenceId = 0 の publish は、admission が開いていても意味検証で拒否される。
     //     admission を閉じる前に実行する（拒否の理由を admission と混同しないため）。
     {
-        // intent の元になる World を直接組み、sequenceId だけ 0 にする。
-        auto raw = RuntimeState::createForBuilder (RuntimeState::BuilderToken{});
-        raw->generation = 152u;
-        raw->generationSemantic.runtimeGeneration = 152u;
-        raw->publication.sequenceId = 0u;
-        raw->publication.epoch = 1u;
-        raw->publication.mappedRuntimeGeneration = 152u;
-        raw->metadata.publicationSequence = 0u;
-
-        convo::aligned_unique_ptr<const RuntimeState> zeroSequence (std::move (raw));
-
-        const auto result = engine.commitRuntimePublication (std::move (zeroSequence),
-                                                             AudioEngine::RegistrationContext::none(),
-                                                             convo::isr::DSPHandle::null());
-        check (result.stage != convo::PublishStageResult::Success,
-               "T3b (b) sequenceId 0 rejected");
+        // intent の元になる World を実 Builder + Lease で作り、sequenceId だけ 0 にする。
+        convo::RuntimeBuilder builder (engine);
+        auto lease = engine.acquirePublishProducerLease ();
+        auto zeroSequence = builder.buildRuntimePublishWorld (lease,
+                                                              nullptr, nullptr,
+                                                              convo::TransitionPolicy::SmoothOnly,
+                                                              0.0, false);
+        check (zeroSequence != nullptr, "T3b (b) zero-sequence world built");
+        if (zeroSequence != nullptr)
+        {
+            zeroSequence->publication.sequenceId = 0u;
+            zeroSequence->metadata.publicationSequence = 0u;
+            const auto result = engine.commitRuntimePublication (std::move (lease),
+                                                                 std::move (zeroSequence),
+                                                                 AudioEngine::RegistrationContext::none(),
+                                                                 convo::isr::DSPHandle::null());
+            check (result.stage != convo::PublishStageResult::Success,
+                   "T3b (b) sequenceId 0 rejected");
+        }
+        else
+        {
+            lease.release ();
+        }
         check (! engine.hasPendingForTest(), "T3b (b) no pending");
         check (std::filesystem::exists (pathBefore) == artifactBefore,
                "T3b (b) artifact unchanged");
@@ -1122,17 +1129,23 @@ void testT3b (const std::filesystem::path& base)
     engine.isrShutdownRuntime().closeAdmission();
 
     convo::RuntimeBuilder builder (engine);
-    auto world = builder.buildRuntimePublishWorld (nullptr, nullptr,
+    auto lease = engine.acquirePublishProducerLease ();
+    auto world = builder.buildRuntimePublishWorld (lease,
+                                                   nullptr, nullptr,
                                                    convo::TransitionPolicy::SmoothOnly,
                                                    0.0, false);
 
     bool accepted = false;
     if (world)
     {
-        const auto result = engine.commitRuntimePublication (std::move (world),
+        const auto result = engine.commitRuntimePublication (std::move (lease), std::move (world),
                                                              AudioEngine::RegistrationContext::none(),
                                                              convo::isr::DSPHandle::null());
         accepted = (result.stage == convo::PublishStageResult::Success);
+    }
+    else
+    {
+        lease.release ();
     }
 
     check (! accepted, "T3b (a) publish rejected while admission is closed");

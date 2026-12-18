@@ -187,7 +187,9 @@ bool testIdlePublishViaFacade()
     AudioEngine& e = h.engine();
 
     convo::RuntimeBuilder builder(e);
-    auto world = builder.buildRuntimePublishWorld(nullptr,
+    auto lease = e.acquirePublishProducerLease();
+    auto world = builder.buildRuntimePublishWorld(lease,
+                                                  nullptr,
                                                   nullptr,
                                                   convo::TransitionPolicy::SmoothOnly,
                                                   0.0,
@@ -199,7 +201,7 @@ bool testIdlePublishViaFacade()
     }
     const auto seqId = world->publication.sequenceId;
 
-    const auto result = e.commitRuntimePublication(std::move(world),
+    const auto result = e.commitRuntimePublication(std::move(lease), std::move(world),
                                                    AudioEngine::RegistrationContext::none(),
                                                    convo::isr::DSPHandle::null());
     if (result.stage != convo::PublishStageResult::Success)
@@ -430,8 +432,11 @@ bool testRegisteredDSPFailurePreservesRegistration()
     // world==nullptr で {Failed, None}（h:4646-4647）。ScopeExit の rollback は
     // Active 状態の slot に失敗するため registration は温存される。
     {
-        convo::aligned_unique_ptr<const RuntimePublishWorld> nullWorld{};
-        const auto result = e.commitRuntimePublication(std::move(nullWorld),
+        // ★ Issue #328: Lease 束縛 API では「空の LeasedPublishWorld」を渡しても
+        //   登録済み DSP の registration は変更されない（null world 失敗契約）。
+        auto nullLease = e.acquirePublishProducerLease();
+        const auto result = e.commitRuntimePublication(std::move(nullLease),
+                                 AudioEngine::LeasedPublishWorld{},
                                  AudioEngine::RegistrationContext::needsRegistration(publishedDSP),
                                  convo::isr::DSPHandle::null());
         if (result.stage != convo::PublishStageResult::Failed)
@@ -578,7 +583,8 @@ bool testPublishCompletionMonotonicity()
     constexpr int kPublishes = 8;
     for (int i = 0; i < kPublishes; ++i)
     {
-        auto world = builder.buildRuntimePublishWorld(nullptr, nullptr,
+        auto lease = e.acquirePublishProducerLease();
+        auto world = builder.buildRuntimePublishWorld(lease, nullptr, nullptr,
                                                       convo::TransitionPolicy::SmoothOnly,
                                                       0.0, false);
         if (!world)
@@ -597,7 +603,7 @@ bool testPublishCompletionMonotonicity()
         }
         lastObserved = seqId;
 
-        const auto result = e.commitRuntimePublication(std::move(world),
+        const auto result = e.commitRuntimePublication(std::move(lease), std::move(world),
                                                        AudioEngine::RegistrationContext::none(),
                                                        convo::isr::DSPHandle::null());
         if (result.stage != convo::PublishStageResult::Success)
@@ -1522,6 +1528,10 @@ int runC09S7RollbackTests();
 int runC09S7RollbackAuxiliaryTests();
 #endif
 
+// ★ Issue #328 No.2 (2026-12-17 Owner 承認): 決定論的再現テスト（opt-in）。
+//   環境変数 CONVOPEQ_ISSUE328_ONLY 指定時のみ実行する。
+int runIssue328ReceiptOrderTests();
+
 //=== U3 (R-107 Stage 3): RT 経路の新規確保プローブ測定 ======================
 //   CONVOPEQ_RT_ALLOC_PROBE=1（プローブ有効）と
 //   CONVOPEQ_RT_ALLOC_PROBE_RUN=<ms>（このモードの実行）で起動する。
@@ -1812,6 +1822,11 @@ int main(int argc, char* argv[])
     if (std::getenv("CONVOPEQ_C09S7_ROLLBACK_TEST") != nullptr)
         return runC09S7RollbackTests();
 #endif
+
+    // ★ Issue #328 No.2 (2026-12-17 Owner 承認): 決定論的再現テスト（opt-in）。
+    //   既定スイートには含めない（CONVOPEQ_ISSUE328_ONLY 指定時のみ）。
+    if (std::getenv("CONVOPEQ_ISSUE328_ONLY") != nullptr)
+        return runIssue328ReceiptOrderTests();
 
     // ★ Phase 3A′: uiEqEditor の coordinator 回収だけを実行する限定入口（opt-in）。
     if (std::getenv("CONVOPEQ_UIEQ_RECLAIM_ONLY") != nullptr)

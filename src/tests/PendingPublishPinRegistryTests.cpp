@@ -492,8 +492,11 @@ void checkTimerSourceContract()
     check (insertAt != std::string::npos && enqueueAt != std::string::npos && insertAt < enqueueAt,
            "T-2 registry insertion precedes Enqueue");
 
-    check (body.find ("pendingPublishPins_.remove(seq)") != std::string::npos,
-           "T-2 an Enqueue failure removes the registry entry");
+    // ★ Issue #328 候補1A: Enqueue 失敗時の registry remove は facade が Lease 内で
+    //   実行する cleanup callback に移った（タイマー本体の直接 remove ではない）。
+    check (body.find ("cleanupFn") != std::string::npos
+                && body.find ("registry->remove(c->seq)") != std::string::npos,
+           "T-2 an Enqueue failure removes the registry entry inside Lease");
     check (body.find ("const bool identityOk = view.worldPresent") != std::string::npos,
            "T-2 identityOk includes view.worldPresent");
     check (body.find ("mtTimerFadeTagId_") != std::string::npos

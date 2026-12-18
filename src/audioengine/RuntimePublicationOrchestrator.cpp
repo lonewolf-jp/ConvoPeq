@@ -64,6 +64,38 @@ PublicationAdmission::Decision RuntimePublicationOrchestrator::trySubmitImpl(
         return decision;
     }
 
+    // ★ Issue #328 候補1A: Producer Lease を Identity 採番・World build より前に取得する
+    //   (PL-1/PL-2)。初期 Admission 評価は早期拒否用。Lease 待ちの間に他 Producer の
+    //   publish が成立し得るため、Lease 取得後に Admission を再評価する。
+    auto lease = engine_.acquirePublishProducerLease();
+    if (!lease.active())
+    {
+        jassertfalse;
+        return PublicationAdmission::Decision::RejectedNotFinalized;
+    }
+
+    // ★ Issue #328 候補1A: Lease 取得後の再評価（generation / shutdown / fading /
+    //   pressure / finalized を現在状態で再確認）。初期評価結果を最終許可として使わない。
+    decision = admission_.evaluate(req, engine_, pubCtx);
+    if (decision != PublicationAdmission::Decision::Accepted)
+    {
+        // Lease は RAII で解放。Admission reservation はまだ取得していない。
+        // recovery obligation の処理は submitPublishRequest の Decision switch が担う。
+        return decision;
+    }
+
+    // D101-31-B B-8: Admission reservation for Publication path.
+    // tryAdmit(1) after evaluate()→Accepted, release(1) after enqueue (or on failure).
+    // ★ Issue #328 候補1A: Admission reservation は Producer Lease と別責務。
+    //   Lease 解放後の DSP 最終処分が完了するまで guard を保持する。
+    if (!engine_.isrShutdownRuntime().tryAdmit(1))
+        return PublicationAdmission::Decision::RejectedShutdown;
+    struct ReservationGuard {
+        convo::isr::ShutdownRuntime& rt;
+        bool active = true;
+        ~ReservationGuard() { if (active) rt.release(1); }
+    } reservationGuard{ engine_.isrShutdownRuntime() };
+
     // ★ v19: StateOwner 記録 (State+Ledgerのみ)
     const auto correlationId = nextCorrelationId();
     stateOwner_.onSubmitted(correlationId.shortValue());
@@ -77,22 +109,12 @@ PublicationAdmission::Decision RuntimePublicationOrchestrator::trySubmitImpl(
         static_cast<uint64_t>(req.generation), 0,
         PublishStage::Submitted, nowUs);
 
-    // D101-31-B B-8: Admission reservation for Publication path.
-    // tryAdmit(1) after evaluate()→Accepted, release(1) after enqueue (or on failure).
-    // RAII guard ensures release on any early return / exception-free exit.
-    if (!engine_.isrShutdownRuntime().tryAdmit(1))
-        return PublicationAdmission::Decision::RejectedShutdown;
-    struct ReservationGuard {
-        convo::isr::ShutdownRuntime& rt;
-        bool active = true;
-        ~ReservationGuard() { if (active) rt.release(1); }
-    } reservationGuard{ engine_.isrShutdownRuntime() };
-
     // ---- Phase 2: Build + Publish (activate 前) ----
     // ★ activate はまだ行わない。まず world を build して publish する。
     // ★ Phase2: DSPHandle → DSPCore* 解決 (Execution Path Handle Normalization)
-    // ★ F1' (2026-10-25): pin で寿命を確保してから逆参照する。lease はこの関数の
-    //   world build 完了まで保持する（規約 R2: 最後のアクセスまで）。
+    // ★ F1' (2026-10-25): pin で寿命を確保してから逆参照する。
+    //   ★ Issue #328 候補1A: pin 取得も Lease 内で行い、成功時は Receipt 待機まで
+    //   維持する。失敗時の DSP 最終処分は Lease 解放後に実行する（3.2）。
     auto newPin = engine_.tryPinDSPHandle(req.newDSP);
     auto* newDSPResolved = static_cast<AudioEngine::DSPCore*>(newPin.get());
     // ★ [PR-4A] S-A2排除: Decision層の DSPCore* 直接参照を Handle 経由に変更
@@ -190,19 +212,14 @@ PublicationAdmission::Decision RuntimePublicationOrchestrator::trySubmitImpl(
         + " spec.fadingRuntimeUuid=" + juce::String(static_cast<juce::int64>(spec.topology.fadingDSP ? spec.topology.fadingDSP->runtimeUuid : 0)));
 #endif
 
-    auto worldOwner = worldBuilder.buildRuntimePublishWorld(&req.sealedSnapshot, spec);
+    auto worldOwner = worldBuilder.buildRuntimePublishWorld(lease, &req.sealedSnapshot, spec);
 
     if (!worldOwner) {
-        // Build failed: retire new DSP, keep old world
-        if (!req.newDSP.isNull())
-        {
-            // ★ F1' (2026-10-25): retire は enqueueWithRetry 経由で destroyDSPCoreNode を
-            //   同一スレッドで同期実行しうる。pin を持ったままだと破棄側が待ちタイムアウト
-            //   するため、**先に lease を返す**（以後 newDSPResolved を逆参照しない）。
-            newPin = convo::isr::DSPHandlePin{};
-            oldPin = convo::isr::DSPHandlePin{};
-            lifetime_.retire(newDSPResolved);
-        }
+        // Build failed: DSP 最終処分は Lease 解放後に submitPublishRequest の
+        // RejectedNotFinalized 経路（retireRegisteredDSP）へ引き継ぐ。
+        // newPin / oldPin は return 時の RAII で解放され、生ポインタは参照しない。
+        newPin = convo::isr::DSPHandlePin{};
+        oldPin = convo::isr::DSPHandlePin{};
         stateOwner_.onExecutorFailed(correlationId.shortValue());
         telemetryRecorder_.recordProgress(correlationId,
             static_cast<uint64_t>(req.generation), 0,
@@ -267,15 +284,12 @@ PublicationAdmission::Decision RuntimePublicationOrchestrator::trySubmitImpl(
     // ★ work70-v8.3: Rebuild world from finalized Specification (single build)
     if (cfDecision.needsCrossfade && oldDSP != nullptr)
     {
-        worldOwner = worldBuilder.buildRuntimePublishWorld(&req.sealedSnapshot, spec);
+        worldOwner = worldBuilder.buildRuntimePublishWorld(lease, &req.sealedSnapshot, spec);
         if (!worldOwner) {
-            if (!req.newDSP.isNull())
-            {
-                // ★ F1' : retire 前に lease を返す（上と同じ理由）。
-                newPin = convo::isr::DSPHandlePin{};
-                oldPin = convo::isr::DSPHandlePin{};
-                lifetime_.retire(newDSPResolved);
-            }
+            // ★ Issue #328 候補1A: DSP 最終処分は Lease 解放後に outer RejectedNotFinalized
+            //   経路へ引き継ぐ。生ポインタは参照しない。
+            newPin = convo::isr::DSPHandlePin{};
+            oldPin = convo::isr::DSPHandlePin{};
             stateOwner_.onExecutorFailed(correlationId.shortValue());
             telemetryRecorder_.recordProgress(correlationId,
                 static_cast<uint64_t>(req.generation), 0,
@@ -295,36 +309,39 @@ PublicationAdmission::Decision RuntimePublicationOrchestrator::trySubmitImpl(
         static_cast<uint64_t>(req.generation), 0,
         PublishStage::Validated, nowUs);
 
-    // ★ Phase4: worldOwner → FrozenRuntimeWorld wrap → publish
-    // ★ v8.3: Builder は const World を返すが、FrozenRuntimeWorld の releaseState() が
-    //   非 const を要求するため const_cast を使用。seal 後は Coordinator 内で immutable。
-    auto frozen = convo::aligned_make_unique<convo::FrozenRuntimeWorld>(
-        convo::aligned_unique_ptr<RuntimeState>(
-            const_cast<RuntimeState*>(worldOwner.release())));
-    // ★ B4: oldHandle = current active DSP handle を渡し、Rebuild (#7) の retire 意図を伝搬する。
-    // ★ CoordinatorLoop 上の deferred resubmit（waitForReceipt=false）では fire-and-forget
-    //   publish を使用: receipt は同スレッドの processIntent でしか配送されないため、
-    //   同期 wait は自己待ち（最大250msストール）になる。enqueue 済み + 所有権移譲済みなので
-    //   次 tick で executePublish が commit する。
-    // ★ P3-5-R27: origin plumbing — req の obligation を intent まで搬送する。
-    //   deferred resubmit 時も consume() が元 req を move-out するため起源保存される。
-    auto result = executor_.publish(engine_, std::move(frozen), req.newDSP, oldHandle,
-                                    req.recoveryObligationId);
-    if (result != PublishResult::Success) {
+    // ★ Issue #328 候補1A (C2): LeasedPublishWorld をそのまま PublicationExecutor へ渡す。
+    //   PublicationExecutor 内の Enqueue が Lease を解放し、その後の Receipt 待機は
+    //   Lease 外で行われる（PL-4）。World の生ポインタ / FrozenRuntimeWorld wrap は行わない。
+    auto execOutcome = executor_.publish(engine_, std::move(lease), std::move(worldOwner),
+                                         req.newDSP, oldHandle, req.recoveryObligationId);
+    if (execOutcome.result != PublishResult::Success) {
         juce::Logger::writeToLog("[DIAG] trySubmit: executor_.publish FAILED gen="
             + juce::String(req.generation)
-            + " result=" + juce::String(static_cast<int>(result)));
-        // publish 失敗: activate/crossfade/retire は一切行わない
-        // ★ work70 Phase2: commitRuntimePublication の ScopeExit が Handle を
-        //   rollback 済み（Reclaimed）。したがって retireDSPHandleForRuntime は
-        //   false を返すため lifetime_.retire() は無効。
-        //   代わりに destroyRolledBackDSP() で未公開 DSPCore を直接破棄する。
+            + " result=" + juce::String(static_cast<int>(execOutcome.result)));
+        // ★ Issue #328 候補1A: Enqueue 失敗時は Lease が既に解放されている。
+        //   pipeline rollback の結果（HandleRegistrationDisposition）に従い、DSP の
+        //   最終処分を Lease 外で行う。Admission reservation (reservationGuard) は
+        //   この関数の return まで保持されるため、cleanup 完了前に Shutdown は進めない。
         if (newDSPResolved != nullptr)
         {
-            // ★ F1' : destroyRolledBackDSP は直接 destroy するため、lease を先に返す。
+            // F1': cleanup は pin を保持しない状態で行う。handle rollback 完了時のみ
+            //   生ポインタを直接破棄できる（rollback 済み = 他経路から到達不能）。
+            //   登録が残っている場合は handle ベース retire に委ね、生ポインタを参照しない。
             newPin = convo::isr::DSPHandlePin{};
             oldPin = convo::isr::DSPHandlePin{};
-            lifetime_.destroyRolledBackDSP(newDSPResolved);
+            if (execOutcome.handleRegistration == AudioEngine::HandleRegistrationDisposition::RolledBackByFacade)
+            {
+                lifetime_.destroyRolledBackDSP(newDSPResolved);
+            }
+            else
+            {
+                retireRegisteredDSP(req, "trySubmit:publish-cleanup");
+            }
+        }
+        else
+        {
+            newPin = convo::isr::DSPHandlePin{};
+            oldPin = convo::isr::DSPHandlePin{};
         }
         // ★ v19: StateOwner + TelemetryRecorder 記録
         stateOwner_.onExecutorFailed(correlationId.shortValue());
@@ -335,16 +352,7 @@ PublicationAdmission::Decision RuntimePublicationOrchestrator::trySubmitImpl(
             static_cast<uint64_t>(req.generation), 0,
             PublishStage::Published, nowUs);
         // ★ 15-P-6: publish 失敗を genuine shutdown と区別する。
-        //   admission（evaluate）は isShutdownInProgress() をチェック済みだが、
-        //   admission と publish の間に shutdown が開始される race が理論上存在する。
-        //   publish 失敗時点で shutdown 中なら RejectedShutdown、それ以外は
-        //   RejectedPublishFailure（内部失敗）を返す。ownership はどちらでも
-        //   destroyRolledBackDSP() により回収済み（decision 分類から独立）。
-        // ★ D105-R18: transient publish failure → markTransientFailure (ΔL=0, same id,
-        //   delivery=None — repairs stranded Transport after Builder pop, retry counter
-        //   incremented). ResolvedFailed only at retry exhaustion. The shutdown check
-        //   below still routes to RejectedShutdown; obligation disposition is independent
-        //   of the return decision.
+        //   ownership は上の disposition 分岐で回収済み（decision 分類から独立）。
         engine_.runtimePublicationBridge_.postRecoveryFailureSignal(req.recoveryObligationId);
         if (engine_.isShutdownInProgress())
             return PublicationAdmission::Decision::RejectedShutdown;

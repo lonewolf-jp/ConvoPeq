@@ -3037,7 +3037,9 @@ bool runPublishBurst (AudioEngine& engine, int publishCount, int spacingMs,
     for (int i = 0; i < publishCount; ++i)
     {
         convo::RuntimeBuilder builder (engine);
-        auto world = builder.buildRuntimePublishWorld (nullptr, nullptr,
+        auto lease = engine.acquirePublishProducerLease ();
+        auto world = builder.buildRuntimePublishWorld (lease,
+                                                       nullptr, nullptr,
                                                        convo::TransitionPolicy::SmoothOnly,
                                                        0.0, false);
         if (! world)
@@ -3059,6 +3061,7 @@ bool runPublishBurst (AudioEngine& engine, int publishCount, int spacingMs,
         }
 
         const auto result = engine.commitRuntimePublication (
+            std::move (lease),
             std::move (world),
             AudioEngine::RegistrationContext::none(),
             convo::isr::DSPHandle::null());
@@ -3472,7 +3475,9 @@ void runProducerFaultedRecovery()
         // 1 回目の publish（正しい）。committed を確認する。
         {
             convo::RuntimeBuilder builder (engine);
-            auto world = builder.buildRuntimePublishWorld (nullptr, nullptr,
+            auto lease = engine.acquirePublishProducerLease ();
+            auto world = builder.buildRuntimePublishWorld (lease,
+                                                           nullptr, nullptr,
                                                            convo::TransitionPolicy::SmoothOnly,
                                                            0.0, false);
             check (world != nullptr, "RB-57 A preconditions: a world is built");
@@ -3480,7 +3485,7 @@ void runProducerFaultedRecovery()
                 return;
 
             const auto result = engine.commitRuntimePublication (
-                std::move (world), AudioEngine::RegistrationContext::none(),
+                std::move (lease), std::move (world), AudioEngine::RegistrationContext::none(),
                 convo::isr::DSPHandle::null());
             check (result.stage == convo::PublishStageResult::Success
                        && result.commitConfirmed,
@@ -3490,7 +3495,9 @@ void runProducerFaultedRecovery()
         // 2 回目: 後退した sequenceId を持つ publish。commit は成立しない。
         {
             convo::RuntimeBuilder builder (engine);
-            auto world = builder.buildRuntimePublishWorld (nullptr, nullptr,
+            auto lease = engine.acquirePublishProducerLease ();
+            auto world = builder.buildRuntimePublishWorld (lease,
+                                                           nullptr, nullptr,
                                                            convo::TransitionPolicy::SmoothOnly,
                                                            0.0, false);
             check (world != nullptr, "RB-57 A preconditions: a second world is built");
@@ -3507,7 +3514,7 @@ void runProducerFaultedRecovery()
             mutableWorld->publication.sequenceId = 1;
 
             const auto result = engine.commitRuntimePublication (
-                std::move (world), AudioEngine::RegistrationContext::none(),
+                std::move (lease), std::move (world), AudioEngine::RegistrationContext::none(),
                 convo::isr::DSPHandle::null());
             // ★ commit は成立しない（単調性違反）。Receipt は K2 で必ず来る。
             check (! result.commitConfirmed,
@@ -3517,7 +3524,9 @@ void runProducerFaultedRecovery()
         // 3 回目: 正しい（直前より大きい）sequenceId で commit が成立する。
         {
             convo::RuntimeBuilder builder (engine);
-            auto world = builder.buildRuntimePublishWorld (nullptr, nullptr,
+            auto lease = engine.acquirePublishProducerLease ();
+            auto world = builder.buildRuntimePublishWorld (lease,
+                                                           nullptr, nullptr,
                                                            convo::TransitionPolicy::SmoothOnly,
                                                            0.0, false);
             check (world != nullptr, "RB-57 A preconditions: a third world is built");
@@ -3525,7 +3534,7 @@ void runProducerFaultedRecovery()
                 return;
 
             const auto result = engine.commitRuntimePublication (
-                std::move (world), AudioEngine::RegistrationContext::none(),
+                std::move (lease), std::move (world), AudioEngine::RegistrationContext::none(),
                 convo::isr::DSPHandle::null());
             check (result.stage == convo::PublishStageResult::Success,
                    "RB-57 A the third publish is accepted");

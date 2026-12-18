@@ -129,18 +129,18 @@ class RuntimeBuilder {
 public:
     explicit RuntimeBuilder(AudioEngine& owner) noexcept : engine(owner) {}
 
-    // ★ v8.3: const RuntimePublishWorld を返す — INV-11 のコンパイル時保証
-    //   buildRuntimePublishWorld() 完了後は World を変更してはならない。
-    //   内部で Coordinator が sealRecursively() を呼ぶ必要があるため、
-    //   RuntimeIntentCoordinator が const_unique_ptr を受け入れる。
-    [[nodiscard]] convo::aligned_unique_ptr<const RuntimePublishWorld>
+    // ★ Issue #328 候補1A (C2): すべての World build は Producer Lease 必須。
+    //   Lease 束縛の LeasedPublishWorld のみを返し、生 World の Enqueue 経路を作らない。
+    [[nodiscard]] AudioEngine::LeasedPublishWorld
     buildRuntimePublishWorld(
+        const AudioEngine::PublishProducerLease& lease,
         const convo::RuntimeBuildSnapshot* sealedSnapshot,
         const RuntimePublishSpecification& spec = RuntimePublishSpecification{}) noexcept;
 
     // Old signature (bootstrap backward compat — non-const for Coordinator compatibility)
-    [[nodiscard]] convo::aligned_unique_ptr<RuntimePublishWorld>
-    buildRuntimePublishWorld(AudioEngine::DSPCore* current,
+    [[nodiscard]] AudioEngine::LeasedPublishWorld
+    buildRuntimePublishWorld(const AudioEngine::PublishProducerLease& lease,
+                             AudioEngine::DSPCore* current,
                              AudioEngine::DSPCore* next,
                              convo::TransitionPolicy policy,
                              double fadeTimeSec,
@@ -148,15 +148,16 @@ public:
                              const convo::RuntimeBuildSnapshot* sealedSnapshot = nullptr) noexcept
     {
         // 既存呼び出し元の互換: 従来どおり engine の published World を観測して委譲する。
-        return buildLegacyWorld(current, next, policy, fadeTimeSec, active, sealedSnapshot,
+        return buildLegacyWorld(lease, current, next, policy, fadeTimeSec, active, sealedSnapshot,
                                 engine.observePublishedWorld());
     }
 
     // ★ Phase 5 Gate 2B: 観測済み Runtime World を明示的に受け取るオーバーロード。
     //   Guard B が保持する RuntimeReadHandle をそのまま渡す。生ポインタを公開面に出さない。
     //   契約: observedHandle は呼び出しの間、生存していること（Builder は保持しない）。
-    [[nodiscard]] convo::aligned_unique_ptr<RuntimePublishWorld>
-    buildRuntimePublishWorld(AudioEngine::DSPCore* current,
+    [[nodiscard]] AudioEngine::LeasedPublishWorld
+    buildRuntimePublishWorld(const AudioEngine::PublishProducerLease& lease,
+                             AudioEngine::DSPCore* current,
                              AudioEngine::DSPCore* next,
                              convo::TransitionPolicy policy,
                              double fadeTimeSec,
@@ -164,17 +165,15 @@ public:
                              const convo::RuntimeBuildSnapshot* sealedSnapshot,
                              const AudioEngine::RuntimeReadHandle& observedHandle) noexcept
     {
-        return buildLegacyWorld(current, next, policy, fadeTimeSec, active, sealedSnapshot,
+        return buildLegacyWorld(lease, current, next, policy, fadeTimeSec, active, sealedSnapshot,
                                 observedHandle.runtimeWorldPtr());
     }
 
     // Bootstrap World: 初期化時に初回 publish する最小限の RuntimePublishWorld を生成する。
-    // 全てのデフォルト値で初期化され、AudioEngine::initialize() 実行直後に
-    // RuntimeIntentCoordinator::publishWorld() で公開される。
-    // これにより publishRuntimeStateNonRt が初回コール時に world==nullptr の
-    // fallback を必要としなくなる。
-    [[nodiscard]] convo::aligned_unique_ptr<RuntimePublishWorld>
-    createBootstrapWorld() noexcept;
+    // 全てのデフォルト値で初期化され、AudioEngine::initialize() が Bootstrap Lease を
+    // 保持したまま private 経路で直接 publish する。
+    [[nodiscard]] AudioEngine::LeasedPublishWorld
+    createBootstrapWorld(const AudioEngine::PublishProducerLease& lease) noexcept;
 
     BuildResult build(const BuildInput& in,
                       const ConvolverProcessor::BuildSnapshot& convolverBuildSnapshot) noexcept;
@@ -185,8 +184,10 @@ private:
     // ★ Phase 5 Gate 2B: 旧シグネチャの spec 組み立てを 1 箇所に閉じる。
     //   currentWorld は呼び出し側が Reader 保護下で観測したポインタ。
     //   Builder は保持しない（buildRuntimePublishWorld(spec) の中で値だけを写す）。
-    [[nodiscard]] convo::aligned_unique_ptr<RuntimePublishWorld>
-    buildLegacyWorld(AudioEngine::DSPCore* current,
+    // ★ Issue #328 候補1A: lease は内部 overload へそのまま転送し、転送漏れを防ぐ。
+    [[nodiscard]] AudioEngine::LeasedPublishWorld
+    buildLegacyWorld(const AudioEngine::PublishProducerLease& lease,
+                     AudioEngine::DSPCore* current,
                      AudioEngine::DSPCore* next,
                      convo::TransitionPolicy policy,
                      double fadeTimeSec,
@@ -241,12 +242,7 @@ private:
             }
         }
         spec.currentRuntimeWorld = currentWorld;
-        // const 版に委譲 → unique_ptr<const T> から unique_ptr<T> へは
-        // ムーブ不可のため、内部実装呼び出し
-        auto constWorld = buildRuntimePublishWorld(sealedSnapshot, spec);
-        // const_cast: FrozenRuntimeWorld/Coordinator 経路では seal 後に immutable 化される
-        return convo::aligned_unique_ptr<RuntimePublishWorld>(
-            const_cast<RuntimePublishWorld*>(constWorld.release()));
+        return buildRuntimePublishWorld(lease, sealedSnapshot, spec);
     }
 
     AudioEngine& engine;

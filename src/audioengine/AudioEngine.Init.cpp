@@ -36,6 +36,18 @@ void AudioEngine::initialize()
     //      deferred reclaim は EpochDomain 配下で初期化済み。
     // readerEpochs と globalEpoch は静的初期化で 0
 
+    // ★ Issue #328 候補1A (Bootstrap B1): Bootstrap 用 Producer Lease を
+    //   RebuildThread 起動前に取得し、Bootstrap World の採番・build・validate /
+    //   reject / retire / 直接 publish が完了するまで保持する。これにより
+    //   Bootstrap 完了前に別 Producer が Identity 採番・Enqueue を開始できない。
+    //   例外・早期 return 時も RAII で解放される。
+    auto bootstrapLease = acquirePublishProducerLease();
+    if (!bootstrapLease.active())
+    {
+        diagLog("[DIAG] initialize: failed to acquire bootstrap publish producer lease");
+        return;
+    }
+
     // Start worker thread
     // ★ R8 (P1): a fresh thread is not "stopped"; clear the C1 predicate before it runs.
     convo::publishAtomic(rebuildThreadStopped, false, std::memory_order_release);
@@ -59,45 +71,58 @@ void AudioEngine::initialize()
     //   （X4-B 後は RuntimeWorldAuthority が sole physical publish gateway — INV-X4-2）。
     {
         convo::RuntimeBuilder bootstrapBuilder(*this);
-        auto bootstrapWorld = bootstrapBuilder.createBootstrapWorld();
-        // ★ work88 (X4-B §6.4 / X4-B-6): Bootstrap publish を RuntimeWorldAuthority 経由に一本化
-        //   （sole physical publish gateway — INV-X4-2）。一時生成 makeRuntimePublishAuthority() は
-        //   X4-B-8 で廃止。createBootstrapWorld は自前 freeze 済みのため seal は冪等。
-        //   validate / didPublish / willRetire / retire は Bridge（従来 publishWorld 内部）で実行。
-        const_cast<RuntimePublishWorld*>(bootstrapWorld.get())->sealRecursively();
-        RuntimePublicationBridge bootstrapBridge{ *this, runtimePublicationValidator_ };
-        if (!bootstrapBridge.validatePublicationNonRt(*bootstrapWorld))
+        auto bootstrapWorldLeased = bootstrapBuilder.createBootstrapWorld(bootstrapLease);
+        auto bootstrapWorld = consumeLeasedWorldForBootstrap(bootstrapLease,
+                                                              std::move(bootstrapWorldLeased));
+        if (bootstrapWorld != nullptr)
         {
-            // ★ work88 (§4.5 / R5): bootstrap world が Rejected の場合の Debug 早期診断。
-            //   旧 publishWorld は PublishStageResult::Rejected/Failed を返した（dash §4.5）。
-            //   X4-B 後は validate 失敗（Rejected 相当）でこの分岐に入る — Debug のみ検出。
-            jassertfalse;
-            auto* rejectedWorld = const_cast<RuntimePublishWorld*>(bootstrapWorld.release());
-            bootstrapBridge.retireRejectedRuntimeWorldNonRt(rejectedWorld);
+            // ★ work88 (X4-B §6.4 / X4-B-6): Bootstrap publish を RuntimeWorldAuthority 経由に一本化
+            //   （sole physical publish gateway — INV-X4-2）。一時生成 makeRuntimePublishAuthority() は
+            //   X4-B-8 で廃止。createBootstrapWorld は自前 freeze 済みのため seal は冪等。
+            //   validate / didPublish / willRetire / retire は Bridge（従来 publishWorld 内部）で実行。
+            bootstrapWorld->sealRecursively();
+            RuntimePublicationBridge bootstrapBridge{ *this, runtimePublicationValidator_ };
+            if (!bootstrapBridge.validatePublicationNonRt(*bootstrapWorld))
+            {
+                // ★ work88 (§4.5 / R5): bootstrap world が Rejected の場合の Debug 早期診断。
+                //   旧 publishWorld は PublishStageResult::Rejected/Failed を返した（dash §4.5）。
+                //   X4-B 後は validate 失敗（Rejected 相当）でこの分岐に入る — Debug のみ検出。
+                jassertfalse;
+                auto* rejectedWorld = bootstrapWorld.release();
+                bootstrapBridge.retireRejectedRuntimeWorldNonRt(rejectedWorld);
+            }
+            else
+            {
+                const auto* bootstrapWorldPtr = bootstrapWorld.get();
+                bool committed = false;
+                auto* oldWorld = worldAuthority_.publish(std::move(bootstrapWorld),
+                    convo::isr::RuntimeWorldAuthority::PublishMetadata{
+                        convo::isr::RuntimeBoundary::NonRTWorld,
+                        bootstrapWorldPtr->generation,
+                        bootstrapWorldPtr->publication.sequenceId,
+                        bootstrapWorldPtr->publication.epoch,
+                        bootstrapWorldPtr->publication.mappedRuntimeGeneration },
+                    &committed);
+                // ★ work88（監査軽微指摘2）: publish() 成功時のみ didPublish/willRetire/retire。
+                //   Bootstrap は validate 済みのため通常失敗しないが、失敗時は world が publish() 内で
+                //   破棄されるため *bootstrapWorldPtr を deref しない（dangling deref 防止）。
+                if (committed)
+                {
+                    bootstrapBridge.didPublishRuntimeNonRt(*bootstrapWorldPtr);
+                    bootstrapBridge.willRetireRuntimeNonRt(oldWorld);
+                    bootstrapBridge.retirePublishedRuntimeWorldNonRt(oldWorld, false);
+                }
+            }
         }
         else
         {
-            const auto* bootstrapWorldPtr = bootstrapWorld.get();
-            bool committed = false;
-            auto* oldWorld = worldAuthority_.publish(std::move(bootstrapWorld),
-                convo::isr::RuntimeWorldAuthority::PublishMetadata{
-                    convo::isr::RuntimeBoundary::NonRTWorld,
-                    bootstrapWorldPtr->generation,
-                    bootstrapWorldPtr->publication.sequenceId,
-                    bootstrapWorldPtr->publication.epoch,
-                    bootstrapWorldPtr->publication.mappedRuntimeGeneration },
-                &committed);
-            // ★ work88（監査軽微指摘2）: publish() 成功時のみ didPublish/willRetire/retire。
-            //   Bootstrap は validate 済みのため通常失敗しないが、失敗時は world が publish() 内で
-            //   破棄されるため *bootstrapWorldPtr を deref しない（dangling deref 防止）。
-            if (committed)
-            {
-                bootstrapBridge.didPublishRuntimeNonRt(*bootstrapWorldPtr);
-                bootstrapBridge.willRetireRuntimeNonRt(oldWorld);
-                bootstrapBridge.retirePublishedRuntimeWorldNonRt(oldWorld, false);
-            }
+            jassertfalse;
         }
     }
+
+    // ★ Issue #328 候補1A (Bootstrap B1): 直接 publish と後処理の完了後に Lease を解放し、
+    //   その後に submitRebuildIntent()（rebuildMutex 取得）へ進む。
+    bootstrapLease.release();
 
     // Now submit rebuild intent — the worker will find a valid Bootstrap World.
     submitRebuildIntent(convo::RebuildKind::Structural,

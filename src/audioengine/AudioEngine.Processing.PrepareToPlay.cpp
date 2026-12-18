@@ -186,21 +186,32 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
                 const bool transitionActive = hasFadingRuntimeInWorld(runtimeReadHandle);
 
                 // Migrated to publishWorld() with pre-built RuntimePublishWorld (Sprint-2 P1-A)
+                // ★ Issue #328 候補1A: Lease 取得 → build → Lease 内 Enqueue → Lease 解放後 Wait。
+                auto lease = acquirePublishProducerLease();
                 auto worldBuilder = convo::RuntimeBuilder(*this);
-                auto worldOwner = worldBuilder.buildRuntimePublishWorld(currentForPublish,
+                auto worldOwner = worldBuilder.buildRuntimePublishWorld(lease,
+                                                                         currentForPublish,
                                                                          fadingForPublish,
                                                                          policy,
                                                                          fadeTimeSec,
                                                                          transitionActive);
-                // ★ WORK113 (D167 freeze): pointer 解決前の basis を明示的に焼き込む。
-                worldOwner->publication.previousSequenceId = idleBasisSequence;
-                // ★ B4: idle publish (#2) — oldHandle は null 固定（old DSP retire 意図なし）
-                const auto pubResult1 = commitRuntimePublication(std::move(worldOwner),
-                                         RegistrationContext::needsRegistration(currentForPublish),
-                                         convo::isr::DSPHandle::null(),
-                                         0,
-                                         /*idleMirror=*/true);
-                juce::ignoreUnused(pubResult1);
+                if (worldOwner)
+                {
+                    // ★ WORK113 (D167 freeze): pointer 解決前の basis を明示的に焼き込む。
+                    worldOwner->publication.previousSequenceId = idleBasisSequence;
+                    // ★ B4: idle publish (#2) — oldHandle は null 固定（old DSP retire 意図なし）
+                    const auto pubResult1 = commitRuntimePublication(std::move(lease),
+                                             std::move(worldOwner),
+                                             RegistrationContext::needsRegistration(currentForPublish),
+                                             convo::isr::DSPHandle::null(),
+                                             0,
+                                             /*idleMirror=*/true);
+                    juce::ignoreUnused(pubResult1);
+                }
+                else
+                {
+                    lease.release();
+                }
             }
         }
     }   // ← ここで Reader 解放。以降は World 由来ポインタを使わない。
@@ -327,32 +338,47 @@ void AudioEngine::prepareToPlay (int samplesPerBlockExpected, double sampleRate)
 
         // Migrated to publishWorld() with pre-built RuntimePublishWorld (Sprint-2 P1-A)
         {
+            // ★ Issue #328 候補1A: Lease 取得 → build → Lease 内 Enqueue。
+            //   Enqueue 失敗時の DSP 最終処分 (destroyRolledBackDSP) は Lease 解放後。
+            auto lease = acquirePublishProducerLease();
             auto worldBuilder = convo::RuntimeBuilder(*this);
-            auto worldOwner = worldBuilder.buildRuntimePublishWorld(placeholderRaw,
+            auto worldOwner = worldBuilder.buildRuntimePublishWorld(lease,
+                                                                     placeholderRaw,
                                                                      nullptr,
                                                                      convo::TransitionPolicy::HardReset,
                                                                      0.0,
                                                                      false);
-            // ★ B4: idle publish (#3) — oldHandle は null 固定
-            //   ★ WORK113 (D167 freeze): 本 publish は新規 placeholder の所有権を運ぶため
-            //   idleMirror ガードの対象外（commit 拒否時は CallerDestroy の履行が別途必要）。
-            //   対象は既存 current の再掲のみ（#2/#6）。
-            const auto pubResult2 = commitRuntimePublication(std::move(worldOwner),
-                                     RegistrationContext::needsRegistration(placeholderRaw),
-                                     convo::isr::DSPHandle::null());
-            // ★ D162-2-I2: CallerDestroy 契約（h:3632-3641「rollback 完了、呼び出し元が
-            //   物理解放すべき（destroyRolledBackDSP 経由）」）の履行。tryAdmit 失敗
-            //   （admission Closed = INV-LIFE-9）では registration に到達せず未登録のまま
-            //   帰るため、本 caller が唯一の owner — 破壊しないと ~108MB が
-            //   terminal disposition なしで process-exit 回収になる（Profile D 実測 6/6）。
-            //   registration 済みで帰る失敗点（OwnerChannel / queue full）は ScopeExit の
-            //   rollback 完了後に CallerDestroy となるため同一履行で正しい（Orchestrator
-            //   :291-292 前例と同型）。Transferred（成功）では破壊しない。
-            //   ※ reconfigure 後も admission Closed のまま publication が復活しない
-            //     （Active=0・bypass 継続）問題は I2 の scope 外（D162-2-I1-D-R0 §5/§7-C/D）。
-            if (!PublishStageResultTraits::isCommitted(pubResult2.stage)
-                && pubResult2.ownership == OwnershipDisposition::CallerDestroy)
+            if (worldOwner)
             {
+                // ★ B4: idle publish (#3) — oldHandle は null 固定
+                //   ★ WORK113 (D167 freeze): 本 publish は新規 placeholder の所有権を運ぶため
+                //   idleMirror ガードの対象外（commit 拒否時は CallerDestroy の履行が別途必要）。
+                //   対象は既存 current の再掲のみ（#2/#6）。
+                const auto pubResult2 = commitRuntimePublication(std::move(lease),
+                                         std::move(worldOwner),
+                                         RegistrationContext::needsRegistration(placeholderRaw),
+                                         convo::isr::DSPHandle::null());
+                // ★ D162-2-I2: CallerDestroy 契約（h:3632-3641「rollback 完了、呼び出し元が
+                //   物理解放すべき（destroyRolledBackDSP 経由）」）の履行。tryAdmit 失敗
+                //   （admission Closed = INV-LIFE-9）では registration に到達せず未登録のまま
+                //   帰るため、本 caller が唯一の owner — 破壊しないと ~108MB が
+                //   terminal disposition なしで process-exit 回収になる（Profile D 実測 6/6）。
+                //   registration 済みで帰る失敗点（OwnerChannel / queue full）は ScopeExit の
+                //   rollback 完了後に CallerDestroy となるため同一履行で正しい（Orchestrator
+                //   :291-292 前例と同型）。Transferred（成功）では破壊しない。
+                //   ※ reconfigure 後も admission Closed のまま publication が復活しない
+                //     （Active=0・bypass 継続）問題は I2 の scope 外（D162-2-I1-D-R0 §5/§7-C/D）。
+                if (!PublishStageResultTraits::isCommitted(pubResult2.stage)
+                    && pubResult2.ownership == OwnershipDisposition::CallerDestroy)
+                {
+                    DSPLifetimeManager lifetimeMgr(*this);
+                    lifetimeMgr.destroyRolledBackDSP(placeholderRaw);
+                    setActiveRuntimeDSP(nullptr);
+                }
+            }
+            else
+            {
+                lease.release();
                 DSPLifetimeManager lifetimeMgr(*this);
                 lifetimeMgr.destroyRolledBackDSP(placeholderRaw);
                 setActiveRuntimeDSP(nullptr);
