@@ -658,9 +658,9 @@ static void runRb58 (const std::string& root)
     {
         // ★ bodyOf はシグネチャ文字列をそのまま探すため、戻り値型を含む形で探す。
         auto facade = bodyOf (engineHdr,
-                              "[[nodiscard]] inline PublishCommitResult enqueueRuntimePublicationFireAndForget");
+                              "[[nodiscard]] inline PublishAttempt enqueueRuntimePublicationFireAndForget");
         if (facade.empty())
-            facade = bodyOf (engineHdr, "inline PublishCommitResult enqueueRuntimePublicationFireAndForget");
+            facade = bodyOf (engineHdr, "inline PublishAttempt enqueueRuntimePublicationFireAndForget");
         check (! facade.empty(), "RB-58 D: the facade body is found");
         const auto enqueueFail = facade.find ("worldAuthority_.ownerChannel().enqueue");
         check (enqueueFail != std::string::npos, "RB-58 D: the enqueue call is found");

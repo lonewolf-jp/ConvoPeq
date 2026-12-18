@@ -700,4 +700,42 @@ public:
     {
         return AudioEngine::destroyDSPCoreNodeRetryable(core);
     }
+
+    // ★ Issue #328 候補1A: Producer Lease / Enqueue cleanup の決定論的検証用アクセサ。
+    [[nodiscard]] static std::uint64_t publicationSequenceCounterForTest(AudioEngine& e) noexcept
+    {
+        return convo::consumeAtomic(e.publicationSequenceCounter_, std::memory_order_acquire);
+    }
+
+    [[nodiscard]] static std::size_t ownerChannelSizeForTest(AudioEngine& e) noexcept
+    {
+        return e.worldAuthority_.ownerChannel().size();
+    }
+
+    [[nodiscard]] static bool pendingPublishRegistryHasForTest(
+        AudioEngine& e, convo::isr::PublicationSequenceId seq) noexcept
+    {
+        return e.worldAuthority_.registry().lookup(seq) != nullptr;
+    }
+
+    // 実 Timer helper 経路（tryPublishIdleWorldFireAndForget）を 1 回駆動する。
+    [[nodiscard]] static convo::isr::PublicationSequenceId runTimerIdleHelperForTest(AudioEngine& e) noexcept
+    {
+        const auto view = e.sampleTimerWorldViewNonRt();
+        return e.tryPublishIdleWorldFireAndForget(
+            view, convo::ObserveChannel::Message, e.mtTimerFadeTagId_);
+    }
+
+    // ★ Issue #328 候補1A 是正 (LINT-AE-011): TLS 置換後の所有者管理の検証用アクセサ。
+    [[nodiscard]] static std::thread::id publicationProducerLeaseOwnerThreadForTest(
+        const AudioEngine& e) noexcept
+    {
+        return convo::consumeAtomic(e.publicationProducerLeaseOwnerThread_, std::memory_order_acquire);
+    }
+
+    [[nodiscard]] static bool publicationProducerLeaseThreadRegisteredForTest(
+        const std::thread::id& tid) noexcept
+    {
+        return AudioEngine::isPublishProducerLeaseThreadRegistered(tid);
+    }
 };

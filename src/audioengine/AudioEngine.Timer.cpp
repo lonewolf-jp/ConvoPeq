@@ -1085,9 +1085,23 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
 
 #if CONVOPEQ_ENABLE_TEST_HOOKS
     // ★ Issue #314: 検証ビルド専用。pin 取得後・build 直前に競合 commit を注入する。
+    //   ★ Issue #328 候補1A: Hook は Producer Lease 取得より前に実行する。
+    //   Hook 内の競合 Producer が Lease 取得待ちにならない（実 Producer 経路で競合を注入）。
     if (auto* hook = convo::consumeAtomic(idlePublishBeforeBuildHook, std::memory_order_acquire))
         hook(convo::consumeAtomic(idlePublishBeforeBuildHookCtx, std::memory_order_acquire), 1);
 #endif
+
+    // ★ Issue #328 候補1A: Pin 取得 → Hook → Producer Lease → 採番 → build →
+    //   Pin Registry 登録 → Enqueue の順。Lease は Enqueue 完了/失敗後始末まで保持し、
+    //   失敗時は登録済み Pin を Lease 内で remove する。
+    auto lease = acquirePublishProducerLease();
+    if (!lease.active())
+    {
+        pin = convo::isr::DSPHandlePin{};
+        convo::fetchAddAtomic(idlePublishEnqueueFailureCount_, std::uint64_t{1},
+                              std::memory_order_acq_rel);
+        return 0;
+    }
 
     auto worldBuilder = convo::RuntimeBuilder(*this);
     // ★ P0-A (F1): idle World の dspProjection は active DSP を正本とする。
@@ -1095,13 +1109,15 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
     //   sealedSnapshot を渡すと Builder が active DSP を読まず、deferred 中の IR-B が
     //   IR-A の idle World に投影される。publishIdleWorldOnly() と同じ null 経路に統一する。
     auto worldOwner = worldBuilder.buildRuntimePublishWorld(
+        lease,
         currentAfterFade, nullptr,
         convo::TransitionPolicy::SmoothOnly, 0.0, false,
         nullptr,
         fadeHandle);
 
-    if (worldOwner == nullptr)
+    if (!worldOwner)
     {
+        pin = convo::isr::DSPHandlePin{};
         convo::fetchAddAtomic(idlePublishBuildFailureCount_, std::uint64_t{1}, std::memory_order_acq_rel);
         return 0;
     }
@@ -1111,8 +1127,9 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
     worldOwner->publication.previousSequenceId = idleBasisSequence;
     const auto seq = worldOwner->publication.sequenceId;
 
-    if (! pendingPublishPins_.tryInsert(seq, pin))
+    if (!pendingPublishPins_.tryInsert(seq, pin))
     {
+        pin = convo::isr::DSPHandlePin{};
         convo::fetchAddAtomic(idlePublishPinRegistryRejectedCount_, std::uint64_t{1},
                               std::memory_order_acq_rel);
         return 0;
@@ -1120,17 +1137,29 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
 
     // 登録後は registry が Pin を所有する。Enqueue は handle 値だけを使い、
     // insert 後に DSP を dereference しない（Shutdown の drain と競合しても安全）。
+    // ★ Issue #328 候補1A: Enqueue 失敗時の Registry remove は Enqueue API 内で
+    //   Producer Lease 解放前に実行される（PL-2 失敗後始末）。
+    struct PinRegistryCleanup {
+        PendingPublishPinRegistry* registry = nullptr;
+        convo::isr::PublicationSequenceId seq = 0;
+    } cleanupCtx { &pendingPublishPins_, seq };
+    auto cleanupFn = [](void* ctx) noexcept {
+        auto* c = static_cast<PinRegistryCleanup*>(ctx);
+        if (c != nullptr && c->registry != nullptr)
+            c->registry->remove(c->seq);
+    };
     auto result = enqueueRuntimePublicationFireAndForget(
+        std::move(lease),
         std::move(worldOwner),
         RegistrationContext::alreadyRegistered(activeHandle),
         convo::isr::DSPHandle::null(),
         0,
-        true);
+        true,
+        cleanupFn,
+        &cleanupCtx);
 
-    if (! PublishStageResultTraits::isCommitted(result.stage)
-        || result.ownership != OwnershipDisposition::Transferred)
+    if (!result.enqueued())
     {
-        pendingPublishPins_.remove(seq);
         convo::fetchAddAtomic(idlePublishEnqueueFailureCount_, std::uint64_t{1},
                               std::memory_order_acq_rel);
         return 0;
@@ -1783,47 +1812,74 @@ void AudioEngine::timerCallback()
                         hook(convo::consumeAtomic(idlePublishBeforeBuildHookCtx,
                                                   std::memory_order_acquire), 2);
 #endif
-                    auto worldBuilder = convo::RuntimeBuilder(*this);
-                    // ★ P0-A (F1): 自然完了の idle World も active DSP を正本とする
-                    //   （currentBuildSnapshot_ は最新の build 要求であり commit 済み DSP ではない）。
-                    auto worldOwner = worldBuilder.buildRuntimePublishWorld(
-                        currentAfterFade, nullptr,
-                        convo::TransitionPolicy::SmoothOnly, 0.0, false,
-                        nullptr,
-                        fadeHandle);
-
-                    if (worldOwner == nullptr)
+                    // ★ Issue #328 候補1A: Pin 取得 → Hook → Producer Lease → 採番 →
+                    //   build → Pin Registry 登録 → Enqueue。Hook は Lease 取得より前。
+                    auto lease = acquirePublishProducerLease();
+                    if (!lease.active())
                     {
-                        convo::fetchAddAtomic(idlePublishBuildFailureCount_, std::uint64_t{1}, std::memory_order_acq_rel);
+                        pin = convo::isr::DSPHandlePin{};
+                        convo::fetchAddAtomic(idlePublishEnqueueFailureCount_, std::uint64_t{1},
+                                              std::memory_order_acq_rel);
                     }
                     else
                     {
-                        // ★ Timer residual UAF (Issue #313): Reader 取得前の basis を固定する。
-                        worldOwner->publication.previousSequenceId = idleBasisSequence;
-                        const auto seq = worldOwner->publication.sequenceId;
+                        auto worldBuilder = convo::RuntimeBuilder(*this);
+                        // ★ P0-A (F1): 自然完了の idle World も active DSP を正本とする
+                        //   （currentBuildSnapshot_ は最新の build 要求であり commit 済み DSP ではない）。
+                        auto worldOwner = worldBuilder.buildRuntimePublishWorld(
+                            lease,
+                            currentAfterFade, nullptr,
+                            convo::TransitionPolicy::SmoothOnly, 0.0, false,
+                            nullptr,
+                            fadeHandle);
 
-                        if (! pendingPublishPins_.tryInsert(seq, pin))
+                        if (!worldOwner)
                         {
-                            convo::fetchAddAtomic(idlePublishPinRegistryRejectedCount_, std::uint64_t{1},
-                                                  std::memory_order_acq_rel);
+                            pin = convo::isr::DSPHandlePin{};
+                            convo::fetchAddAtomic(idlePublishBuildFailureCount_, std::uint64_t{1}, std::memory_order_acq_rel);
                         }
                         else
                         {
-                            // 登録後は registry が Pin を所有する。Enqueue は handle 値だけを使い、
-                            // insert 後に DSP を dereference しない（Shutdown の drain と競合しても安全）。
-                            auto result = enqueueRuntimePublicationFireAndForget(
-                                std::move(worldOwner),
-                                RegistrationContext::alreadyRegistered(activeHandle),
-                                convo::isr::DSPHandle::null(),
-                                0,
-                                true);
+                            // ★ Timer residual UAF (Issue #313): Reader 取得前の basis を固定する。
+                            worldOwner->publication.previousSequenceId = idleBasisSequence;
+                            const auto seq = worldOwner->publication.sequenceId;
 
-                            if (! PublishStageResultTraits::isCommitted(result.stage)
-                                || result.ownership != OwnershipDisposition::Transferred)
+                            if (!pendingPublishPins_.tryInsert(seq, pin))
                             {
-                                pendingPublishPins_.remove(seq);
-                                convo::fetchAddAtomic(idlePublishEnqueueFailureCount_, std::uint64_t{1},
+                                pin = convo::isr::DSPHandlePin{};
+                                convo::fetchAddAtomic(idlePublishPinRegistryRejectedCount_, std::uint64_t{1},
                                                       std::memory_order_acq_rel);
+                            }
+                            else
+                            {
+                                // ★ Issue #328 候補1A: Enqueue 失敗時の Registry remove は
+                                //   Producer Lease  liberation 前に Enqueue API 内で実行される。
+                                struct PinRegistryCleanup {
+                                    PendingPublishPinRegistry* registry = nullptr;
+                                    convo::isr::PublicationSequenceId seq = 0;
+                                } cleanupCtx { &pendingPublishPins_, seq };
+                                auto cleanupFn = [](void* ctx) noexcept {
+                                    auto* c = static_cast<PinRegistryCleanup*>(ctx);
+                                    if (c != nullptr && c->registry != nullptr)
+                                        c->registry->remove(c->seq);
+                                };
+                                // 登録後は registry が Pin を所有する。Enqueue は handle 値だけを使い、
+                                // insert 後に DSP を dereference しない（Shutdown の drain と競合しても安全）。
+                                auto result = enqueueRuntimePublicationFireAndForget(
+                                    std::move(lease),
+                                    std::move(worldOwner),
+                                    RegistrationContext::alreadyRegistered(activeHandle),
+                                    convo::isr::DSPHandle::null(),
+                                    0,
+                                    true,
+                                    cleanupFn,
+                                    &cleanupCtx);
+
+                                if (!result.enqueued())
+                                {
+                                    convo::fetchAddAtomic(idlePublishEnqueueFailureCount_, std::uint64_t{1},
+                                                          std::memory_order_acq_rel);
+                                }
                             }
                         }
                     }

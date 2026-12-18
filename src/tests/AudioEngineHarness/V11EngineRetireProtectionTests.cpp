@@ -5701,12 +5701,13 @@ bool worldRefsNone(AudioEngine& e, AudioEngine::DSPCore* c) noexcept
 bool commitNullCurrentWorld(AudioEngine& e) noexcept
 {
     convo::RuntimeBuilder builder(e);
-    auto w = builder.buildRuntimePublishWorld(
+    auto lease = e.acquirePublishProducerLease();
+    auto w = builder.buildRuntimePublishWorld(lease,
         nullptr, nullptr, convo::TransitionPolicy::HardReset, 0.0, false);
     if (w == nullptr)
         return false;
     const auto r = e.commitRuntimePublication(
-        std::move(w), AudioEngine::RegistrationContext::none(),
+        std::move(lease), std::move(w), AudioEngine::RegistrationContext::none(),
         convo::isr::DSPHandle::null(), 0, false);
     const auto* pub = e.observePublishedWorld();
     return r.stage == convo::PublishStageResult::Success

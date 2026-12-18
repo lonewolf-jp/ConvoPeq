@@ -58,9 +58,14 @@ const char* toString(BuildError error) noexcept
     return classifyBuildErrorToString(error);
 }
 
-convo::aligned_unique_ptr<RuntimePublishWorld>
-RuntimeBuilder::createBootstrapWorld() noexcept
+AudioEngine::LeasedPublishWorld
+RuntimeBuilder::createBootstrapWorld(const AudioEngine::PublishProducerLease& lease) noexcept
 {
+    if (!lease.isActiveFor(engine))
+    {
+        jassertfalse;  // PL-1: Bootstrap World の採番は有効な Producer Lease 下でのみ
+        return {};
+    }
     const auto publicationIdentity = engine.reserveRuntimePublicationIdentity();
     const auto bootstrapGeneration = publicationIdentity.generation;
     const auto bootstrapWorldId = publicationIdentity.worldId;
@@ -155,14 +160,20 @@ RuntimeBuilder::createBootstrapWorld() noexcept
     worldOwner->projectionFreshness.maxStalenessWindows = 1u;
 
     worldOwner->freeze();
-    return worldOwner;
+    return AudioEngine::LeasedPublishWorld(std::move(worldOwner), lease.state_);
 }
 
-convo::aligned_unique_ptr<const RuntimePublishWorld>
+AudioEngine::LeasedPublishWorld
 RuntimeBuilder::buildRuntimePublishWorld(
+    const AudioEngine::PublishProducerLease& lease,
     const convo::RuntimeBuildSnapshot* sealedSnapshot,
     const RuntimePublishSpecification& spec) noexcept
 {
+    if (!lease.isActiveFor(engine))
+    {
+        jassertfalse;  // PL-1: Identity 採番は有効な Producer Lease 下でのみ
+        return {};
+    }
     const auto publicationIdentity = engine.reserveRuntimePublicationIdentity();
     const auto nextGraphGeneration = publicationIdentity.generation;
     const auto nextWorldId = publicationIdentity.worldId;
@@ -454,7 +465,7 @@ RuntimeBuilder::buildRuntimePublishWorld(
         + " transitionActive=" + juce::String(static_cast<int>(worldOwner->execution.transitionActive)));
 #endif
 
-    return worldOwner;
+    return AudioEngine::LeasedPublishWorld(std::move(worldOwner), lease.state_);
 }
 
 BuildResult RuntimeBuilder::build(const BuildInput& in,
