@@ -46,6 +46,14 @@
                 "issue": "BRIDGE-ISR-AI-GOV-001",
                 "rationale": "P0-A/B/C crossfade harness drives the engine rebuild path (requestRebuild -> rebuild dispatch) for idle-World publish and deferred wake checks",
                 "expiry": "2027-12-31"
+            },
+            {
+                "pathRegex": "^src/tests/AudioEngineHarness/Issue328ReceiptOrderTests\\.cpp$",
+                "lineRegex": "requestRebuild\\s*\\(",
+                "owner": "audio-runtime",
+                "issue": "BRIDGE-ISR-AI-GOV-001",
+                "rationale": "Issue #328 T7 integration test requires driving the real requestRebuild -> rebuild dispatch path to verify admission re-evaluation while waiting for the Producer Lease",
+                "expiry": "2027-12-31"
             }
         ],
         "requiredAdmissionGatePatterns": [
