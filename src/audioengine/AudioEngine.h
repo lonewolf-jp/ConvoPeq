@@ -5548,15 +5548,107 @@ public:
         bool forceRegistrationFailureForTest_ = false;
     };
 
-    // ★ Phase 5 Gate 2B (2026-11-28): Pending Publish Pin Registry（方式B）。
+    // ★ PR-1 (R5R2_43): PinToken の値型。プロセス内 anchor、Registry epoch、
+    //   entry generation の 3 フィールドを値で保持する。token 全体の atomic CAS は行わない。
+    struct PinToken
+    {
+        std::uint64_t processAnchorId = 0;
+        std::uint64_t registryEpoch = 0;
+        std::uint64_t generation = 0;
+
+        [[nodiscard]] bool operator== (const PinToken&) const noexcept = default;
+    };
+
+    static_assert(sizeof(PinToken) == 24,
+                  "PinToken must be exactly 24 bytes (three uint64_t fields)");
+    static_assert(std::is_trivially_copyable_v<PinToken>,
+                  "PinToken must be trivially copyable");
+
+    enum class ReleaseByTokenOutcome : std::uint8_t
+    {
+        Released,
+        StaleToken,
+        InvalidToken,
+        CrossRegistryToken,
+        UnissuedGeneration,
+        RetentionPending
+    };
+
+    enum class TryInsertOutcome : std::uint8_t
+    {
+        Inserted,
+        InvalidArgument,
+        RejectedAdmissionClosed,
+        RejectedFull,
+        RejectedGenerationExhausted,
+        RejectedEpochUnavailable
+    };
+
+    enum class ReleaseReason : std::uint8_t
+    {
+        EnqueueFailure,
+        ReceiptCompleted,
+        ShutdownDrain
+    };
+
+private:
+    // プロセス内 anchor は C++20 inline 関数内 local static で 1 個だけ生成する。
+    // OS handle、file、共有 mapping は使わない。
+    // Standards 例外の承認状態: static mutable 例外は Owner 判断待ち（未承認）。
+    // 範囲・条件・承認状態は R5R2_43 §10.3 を参照。
+    struct PinRegistryAnchor
+    {
+        std::mutex mutex;
+        std::uint64_t anchorId = 0;
+        std::uint64_t nextEpoch = 1;
+        std::uint64_t highestIssuedEpoch = 0;
+
+        PinRegistryAnchor() noexcept
+            : anchorId (static_cast<std::uint64_t> (
+                  reinterpret_cast<std::uintptr_t> (this)))
+        {
+            if (anchorId == 0)
+                anchorId = 1;
+        }
+
+        PinRegistryAnchor (const PinRegistryAnchor&) = delete;
+        PinRegistryAnchor& operator= (const PinRegistryAnchor&) = delete;
+    };
+
+    static PinRegistryAnchor& processPinRegistryAnchor() noexcept
+    {
+        static PinRegistryAnchor anchor;
+        return anchor;
+    }
+
+    static bool processAnchorEpochWasIssued (std::uint64_t epoch) noexcept
+    {
+        auto& anchor = processPinRegistryAnchor();
+        const std::lock_guard<std::mutex> lock (anchor.mutex);
+        return epoch != 0 && epoch <= anchor.highestIssuedEpoch;
+    }
+
+public:
+    // ★ PR-1 (R5R2_43): Pending Publish Pin Registry。
     //   idle World の enqueue から commit（Receipt watermark 到達）まで DSPCore の寿命を保持する。
-    //   Receipt timeout は解放条件にしない（timeout 後にも commit が起こり得るため）。
-    //   解放条件は (1) watermark 到達、(2) shutdownCoordinatorLoop の join 成功後の全件回収、の 2 つだけ。
+    //   Receipt timeout は解放条件にしない。解放は token の active entry 一致と
+    //   admissionClosed_ / shutdownDrained_ / joinFailurePinsRetained_ の分離で管理する。
     //   Non-RT 専用（Timer と shutdown が競合するため mutex で排他する）。
     //   ★ メンバ宣言は dspHandleRuntime_ より後（PIN-4: 破棄順で registry が先）。
     class PendingPublishPinRegistry
     {
+    private:
+        struct PinRegistryEpochProbe
+        {
+            bool (*wasIssued)(std::uint64_t) noexcept = nullptr;
+        };
+
     public:
+        using PinToken = AudioEngine::PinToken;
+        using ReleaseByTokenOutcome = AudioEngine::ReleaseByTokenOutcome;
+        using TryInsertOutcome = AudioEngine::TryInsertOutcome;
+        using ReleaseReason = AudioEngine::ReleaseReason;
+
         static constexpr std::size_t kCapacity = 8;
 
         struct Counters
@@ -5570,118 +5662,342 @@ public:
             std::uint64_t maxPending = 0;
         };
 
-        // 成功時だけ pin を move する。失敗時は pin を変更しない（呼び出し側が所有権を保つ）。
-        [[nodiscard]] bool tryInsert(convo::isr::PublicationSequenceId seqId,
-                                     convo::isr::DSPHandlePin& pin) noexcept
+        PendingPublishPinRegistry() noexcept
         {
+            auto& anchor = processPinRegistryAnchor();
+            const std::lock_guard<std::mutex> lock (anchor.mutex);
+
+            processAnchorId_ = anchor.anchorId;
+
+            if (anchor.nextEpoch == 0)
+            {
+                registryEpoch_ = 0;
+                epochAvailable_ = false;
+            }
+            else
+            {
+                registryEpoch_ = anchor.nextEpoch;
+                epochAvailable_ = true;
+                anchor.highestIssuedEpoch = registryEpoch_;
+
+                if (registryEpoch_ == std::numeric_limits<std::uint64_t>::max())
+                    anchor.nextEpoch = 0;
+                else
+                    anchor.nextEpoch = registryEpoch_ + 1;
+            }
+
+            epochProbe_.wasIssued = &AudioEngine::processAnchorEpochWasIssued;
+        }
+
+#if defined(CONVOPEQ_PENDING_PUBLISH_PIN_REGISTRY_TEST_ACCESS) && CONVOPEQ_PENDING_PUBLISH_PIN_REGISTRY_TEST_ACCESS
+        friend struct PendingPublishPinRegistryTestAccess;
+#endif
+
+    private:
+#if defined(CONVOPEQ_PENDING_PUBLISH_PIN_REGISTRY_TEST_ACCESS) && CONVOPEQ_PENDING_PUBLISH_PIN_REGISTRY_TEST_ACCESS
+        struct PinRegistryIdentity
+        {
+            std::uint64_t anchorId = 0;
+            std::uint64_t registryEpoch = 0;
+        };
+
+        PendingPublishPinRegistry (PinRegistryIdentity identity,
+                                   PinRegistryEpochProbe epochProbe,
+                                   bool epochAvailable,
+                                   std::uint64_t nextGeneration,
+                                   std::uint64_t highestIssuedGeneration,
+                                   bool generationExhausted,
+                                   bool shutdownDrained,
+                                   bool admissionClosed,
+                                   bool joinFailurePinsRetained) noexcept
+            : processAnchorId_ (identity.anchorId)
+            , registryEpoch_ (identity.registryEpoch)
+            , epochProbe_ (epochProbe)
+            , epochAvailable_ (epochAvailable)
+            , nextGeneration_ (nextGeneration)
+            , highestIssuedGeneration_ (highestIssuedGeneration)
+            , generationExhausted_ (generationExhausted)
+            , admissionClosed_ (admissionClosed || joinFailurePinsRetained)
+            , shutdownDrained_ (shutdownDrained)
+            , joinFailurePinsRetained_ (joinFailurePinsRetained)
+        {
+        }
+#endif
+
+    public:
+
+        // 成功時だけ pin を entry へ move し、有効 token を outToken へ書く。
+        // 失敗時は outToken = PinToken{}、pin 非 move、generation 未消費。
+        [[nodiscard]] TryInsertOutcome tryInsert (convo::isr::PublicationSequenceId seqId,
+                                                  convo::isr::DSPHandlePin& pin,
+                                                  PinToken& outToken) noexcept
+        {
+            outToken = PinToken {};
+
             if (seqId == 0 || ! pin)
-                return false;
+                return TryInsertOutcome::InvalidArgument;
 
-            std::lock_guard<std::mutex> lock(mutex_);
+            const std::lock_guard<std::mutex> lock (mutex_);
 
-            if (shutdownDrained_)
+            if (admissionClosed_)
             {
                 ++counters_.rejectedShutdown;
-                return false;
+                return TryInsertOutcome::RejectedAdmissionClosed;
             }
 
             if (count_ >= kCapacity)
             {
                 ++counters_.rejectedFull;
-                return false;
+                return TryInsertOutcome::RejectedFull;
             }
 
+            if (generationExhausted_ || nextGeneration_ == 0)
+                return TryInsertOutcome::RejectedGenerationExhausted;
+
+            if (! epochAvailable_ || registryEpoch_ == 0 || processAnchorId_ == 0)
+                return TryInsertOutcome::RejectedEpochUnavailable;
+
+            const std::uint64_t generation = nextGeneration_;
+            const PinToken token { processAnchorId_, registryEpoch_, generation };
+
             entries_[count_].seqId = seqId;
-            entries_[count_].pin = std::move(pin);
+            entries_[count_].token = token;
+            entries_[count_].pin = std::move (pin);
             ++count_;
+
+            nextGeneration_ = (generation == std::numeric_limits<std::uint64_t>::max())
+                                  ? 0
+                                  : generation + 1;
+            generationExhausted_ =
+                (generation == std::numeric_limits<std::uint64_t>::max());
+            if (generation > highestIssuedGeneration_)
+                highestIssuedGeneration_ = generation;
+
+            outToken = token;
             ++counters_.inserted;
             if (count_ > counters_.maxPending)
                 counters_.maxPending = count_;
-            return true;
+
+            return TryInsertOutcome::Inserted;
         }
 
-        void remove(convo::isr::PublicationSequenceId seqId) noexcept
+        [[nodiscard]] ReleaseByTokenOutcome releaseByToken (const PinToken& token,
+                                                            ReleaseReason reason) noexcept
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (std::size_t i = 0; i < count_; ++i)
-            {
-                if (entries_[i].seqId != seqId)
-                    continue;
-
-                entries_[i].pin = convo::isr::DSPHandlePin{};
-                if (i != count_ - 1)
-                    entries_[i] = std::move(entries_[count_ - 1]);
-                entries_[count_ - 1].seqId = 0;
-                --count_;
-                ++counters_.removedByEnqueueFailure;
-                return;
-            }
+            const std::lock_guard<std::mutex> lock (mutex_);
+            return releaseEntryByTokenLocked (token, reason);
         }
 
-        // 完了済み（isCompleted(seqId) == true）の Pin だけを解放する。
+        // Transition:
+        // Open -> AdmissionClosed
+        // AdmissionClosed -> AdmissionClosed (idempotent)
+        // JoinFailedRetained -> JoinFailedRetained (admissionClosed_ already true)
+        // ShutdownDrained -> ShutdownDrained (terminal; admissionClosed_ already true)
+        void closeNewEntryAdmission() noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+            admissionClosed_ = true;
+        }
+
+        // Transition:
+        // AdmissionOpen -> JoinFailedRetained
+        // AdmissionClosed -> JoinFailedRetained
+        // Precondition: shutdownDrained_ == false.
+        // ShutdownDrained -> JoinFailedRetained is forbidden.
+        // AdmissionOpen and AdmissionClosed may transition to JoinFailedRetained;
+        // this function closes admission (if still open) and sets retention within
+        // the same mutex. ShutdownDrained is terminal and must not transition here
+        // (forbidden shutdownDrained_ && joinFailurePinsRetained_ state).
+        // Release-build runtime defense for violating calls is PR-4 / NR-02 scope.
+        void markJoinFailurePinsRetained() noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+            // PR-1 invariant: joinFailurePinsRetained_ == true implies admissionClosed_ == true.
+            // Retry-join confirmation, retention release (before final drain), and the
+            // final drain transition remain the PR-4 / NR-02 handoff; this Registry
+            // does not complete that transition.
+            admissionClosed_ = true;
+            joinFailurePinsRetained_ = true;
+        }
+
+        // 完了済み（isCompleted(seqId) == true）の entry だけを token helper で解放する。
         // isCompleted は Non-RT の述語（Timer から waitForPublishReceipt(seq, 0) を渡す）。
-        // ロック順: registry mutex → Receipt waiter mutex の一方向のみ。
+        // ロック順: registry mutex -> Receipt waiter mutex の一方向のみ。
         template <typename IsCompleted>
-        std::size_t drainCompletedNonRt(IsCompleted&& isCompleted) noexcept
+        std::size_t drainCompletedNonRt (IsCompleted&& isCompleted) noexcept
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            const std::lock_guard<std::mutex> lock (mutex_);
+
+            if (joinFailurePinsRetained_)
+                return 0;
+
             std::size_t removed = 0;
+
             for (std::size_t i = 0; i < count_; )
             {
-                if (! isCompleted(entries_[i].seqId))
+                if (! isCompleted (entries_[i].seqId))
                 {
                     ++i;
                     continue;
                 }
 
-                entries_[i].pin = convo::isr::DSPHandlePin{};
-                if (i != count_ - 1)
-                    entries_[i] = std::move(entries_[count_ - 1]);
-                entries_[count_ - 1].seqId = 0;
-                --count_;
-                ++counters_.releasedByReceipt;
-                ++removed;
+                const PinToken token = entries_[i].token;
+                const auto outcome =
+                    releaseEntryByTokenLocked (token, ReleaseReason::ReceiptCompleted);
+
+                if (outcome == ReleaseByTokenOutcome::Released)
+                    ++removed;
+                else
+                    ++i;
             }
+
             return removed;
         }
 
-        // Shutdown 専用。全件解放し、以後の登録を拒否する（冪等）。
+        // Shutdown 専用。全件を同じ token helper で解放し、drain 完了後にだけ
+        // shutdownDrained_ = true とする。joinFailurePinsRetained_ 中は解放しない。
+        // Transition:
+        // Open -> ShutdownDrained (after all active entries are released and count_ == 0)
+        // AdmissionClosed -> ShutdownDrained (same; requires count_ == 0)
+        // JoinFailedRetained -> JoinFailedRetained (returns without release; shutdownDrained_ stays false)
+        // ShutdownDrained -> ShutdownDrained (idempotent no-op)
         void drainAllForShutdown() noexcept
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            shutdownDrained_ = true;
-            counters_.releasedByShutdown += count_;
-            for (std::size_t i = 0; i < count_; ++i)
+            const std::lock_guard<std::mutex> lock (mutex_);
+
+            admissionClosed_ = true;
+
+            if (shutdownDrained_ || joinFailurePinsRetained_)
+                return;
+
+            while (count_ > 0)
             {
-                entries_[i].pin = convo::isr::DSPHandlePin{};
-                entries_[i].seqId = 0;
+                const PinToken token = entries_[0].token;
+                const auto outcome =
+                    releaseEntryByTokenLocked (token, ReleaseReason::ShutdownDrain);
+
+                if (outcome != ReleaseByTokenOutcome::Released)
+                    return;
             }
-            count_ = 0;
+
+            shutdownDrained_ = true;
         }
 
         [[nodiscard]] std::size_t pendingCount() const noexcept
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            const std::lock_guard<std::mutex> lock (mutex_);
             return count_;
         }
 
         [[nodiscard]] Counters counters() const noexcept
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            const std::lock_guard<std::mutex> lock (mutex_);
             return counters_;
+        }
+
+        [[nodiscard]] bool admissionClosed() const noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+            return admissionClosed_;
+        }
+
+        [[nodiscard]] bool shutdownDrained() const noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+            return shutdownDrained_;
+        }
+
+        [[nodiscard]] bool joinFailurePinsRetained() const noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+            return joinFailurePinsRetained_;
         }
 
     private:
         struct Entry
         {
             convo::isr::PublicationSequenceId seqId = 0;
+            PinToken token {};
+
             convo::isr::DSPHandlePin pin;
         };
+
+        // 呼出し側が Registry mutex を保持している前提の共通 helper。
+        [[nodiscard]] ReleaseByTokenOutcome releaseEntryByTokenLocked (
+            const PinToken& token, ReleaseReason reason) noexcept
+        {
+            if (token.processAnchorId == 0
+                || token.registryEpoch == 0
+                || token.generation == 0
+                || token.processAnchorId != processAnchorId_)
+            {
+                return ReleaseByTokenOutcome::InvalidToken;
+            }
+
+            if (token.registryEpoch != registryEpoch_)
+            {
+                const bool issued = epochProbe_.wasIssued != nullptr
+                                 && epochProbe_.wasIssued (token.registryEpoch);
+                return issued ? ReleaseByTokenOutcome::CrossRegistryToken
+                              : ReleaseByTokenOutcome::InvalidToken;
+            }
+
+            for (std::size_t i = 0; i < count_; ++i)
+            {
+                if (! (entries_[i].token == token))
+                    continue;
+
+                if (joinFailurePinsRetained_)
+                    return ReleaseByTokenOutcome::RetentionPending;
+
+                entries_[i].pin = convo::isr::DSPHandlePin {};
+                entries_[i].token = PinToken {};
+                entries_[i].seqId = 0;
+
+                if (i != count_ - 1)
+                    entries_[i] = std::move (entries_[count_ - 1]);
+
+                entries_[count_ - 1] = Entry {};
+                --count_;
+
+                switch (reason)
+                {
+                    case ReleaseReason::EnqueueFailure:
+                        ++counters_.removedByEnqueueFailure;
+                        break;
+                    case ReleaseReason::ReceiptCompleted:
+                        ++counters_.releasedByReceipt;
+                        break;
+                    case ReleaseReason::ShutdownDrain:
+                        ++counters_.releasedByShutdown;
+                        break;
+                    default:
+                        break;
+                }
+
+                return ReleaseByTokenOutcome::Released;
+            }
+
+            if (token.generation > highestIssuedGeneration_)
+                return ReleaseByTokenOutcome::UnissuedGeneration;
+
+            return ReleaseByTokenOutcome::StaleToken;
+        }
+
+        std::uint64_t processAnchorId_ = 0;
+        std::uint64_t registryEpoch_ = 0;
+        PinRegistryEpochProbe epochProbe_ {};
+        bool epochAvailable_ = false;
+        std::uint64_t nextGeneration_ = 1;
+        std::uint64_t highestIssuedGeneration_ = 0;
+        bool generationExhausted_ = false;
+        bool admissionClosed_ = false;
+        bool shutdownDrained_ = false;
+        bool joinFailurePinsRetained_ = false;
 
         mutable std::mutex mutex_;
         std::array<Entry, kCapacity> entries_ {};
         std::size_t count_ = 0;
-        bool shutdownDrained_ = false;
         Counters counters_ {};
     };
 
