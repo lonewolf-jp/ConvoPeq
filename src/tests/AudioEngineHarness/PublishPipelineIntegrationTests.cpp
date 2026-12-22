@@ -82,6 +82,7 @@ int runSTG11D18CrossfadeTests();
 // Phase5Gate3CrossfadeTests.cpp (★ Phase 5 Gate 3: completion authority + pending retire)
 int runPhase5Gate3CrossfadeTests();
 int runPhase5IRFixRTests();
+int runIdlePublishAttemptHarnessTests();
 // EngineInstanceCountTests.cpp (2026-10-30: live AudioEngine instance diagnostic)
 int runEngineInstanceCountTests();
 // RtMeasureRingTests.cpp (R-06 U1: fixed-length RT measurement ring, mechanics only)
@@ -1841,6 +1842,10 @@ int main(int argc, char* argv[])
     if (std::getenv("CONVOPEQ_PHASE5_IRFIXR_ONLY") != nullptr)
         return runPhase5IRFixRTests();
 
+    // ★ PR-2: IdlePublishAttemptTable harness regression only (opt-in).
+    if (std::getenv("CONVOPEQ_IDLE_PUBLISH_ATTEMPT_ONLY") != nullptr)
+        return runIdlePublishAttemptHarnessTests();
+
     // ★ 2026-11-08: D12（FrozenRuntimeWorld の release 順序を含む）だけを実行する。
     //   既定スイートが環境依存の測定区間で停止する場合の限定実行用（opt-in）。
     if (std::getenv("CONVOPEQ_STG11D12_ONLY") != nullptr)
@@ -2176,6 +2181,10 @@ int runFpmM2();
 
     // ★ Phase 5 Gate 3: DSP crossfade completion authority / pending retire.
     if (runPhase5Gate3CrossfadeTests() != 0)
+        return 1;
+
+    // ★ PR-2: IdlePublishAttemptTable / Gate / owner harness regression.
+    if (runIdlePublishAttemptHarnessTests() != 0)
         return 1;
 
     // ★ STG-11-D1 / Candidate B: EQ-owned router lifetime 終端回帰（新規 CTest target なし）。

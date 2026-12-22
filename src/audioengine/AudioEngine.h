@@ -141,10 +141,18 @@ class RetryScheduler; // ★ D101-24 Step 1: forward-declared (unique_ptr owners
 #include "RuntimePublicationValidator.h"
 #include "WorldLifecycleAudit.h"
 
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+// ★ PR-2 test-only seam hooks (PRIVATE header; not compiled into production target).
+#include "../tests/AudioEngineHarness/IdlePublishAttemptTestSeam.h"
+#endif
+
 class NoiseShaperLearner;
 class AudioEngine;
 // ★ C09S-7 (2026-12-06): rollback 検証用のテストアクセス（定義はテスト TU のみ）。
 struct C09S7EngineTestAccess;
+// ★ PR-2: IdlePublishAttemptTable のテスト専用アクセス（定義はテスト TU のみ）。
+class DeferredPublicationTestAccess;
+struct IdlePublishAttemptTestAccess;
 namespace convo { class RuntimeBuilder; }
 
 // デバッグビルド時のみログを出力するマクロ
@@ -5204,6 +5212,7 @@ private:
 
     // テスト専用 Friend Test Access（本番 API は増やさない。Authority 境界を汚染しない）
     friend class DeferredPublicationTestAccess;
+    friend struct IdlePublishAttemptTestAccess;
 #if CONVOPEQ_ENABLE_TEST_HOOKS
     // ★ Issue #317-A: GlobalSnapshot fade を実 startFade 経路で開始し、Timer の
     //   inline idle publish 経路を E2E で駆動するためのテスト専用アクセス
@@ -5548,6 +5557,457 @@ public:
         bool forceRegistrationFailureForTest_ = false;
     };
 
+    // ★ PR-2: IdlePublishAttemptTable — idle publish attempt の metadata 所有権。
+    //   key/状態/sequence/reservation token だけを保持し、Pin/World/Lease/Receipt は所有しない。
+    //   NonRT 専用。全遷移はリーフロック mutex_ で保護し、mutex_ 内から外部呼出しをしない。
+    // IR-2: idle publish attempt の identity/Reserved/Pending/terminal latch はこの table の
+    //   mutex 下でのみ遷移し、Pin・World・Receipt の所有権境界を越えない。
+    enum class IdlePublishAttemptState : std::uint8_t
+    {
+        Free,
+        Reserved,
+        Pending,
+    };
+
+    enum class IdlePublishAttemptKeyKind : std::uint8_t
+    {
+        ActiveBaseline,
+        InactiveWorld,
+    };
+
+    struct IdlePublishAttemptKey
+    {
+        IdlePublishAttemptKeyKind kind = IdlePublishAttemptKeyKind::InactiveWorld;
+        std::uint64_t value = 0;
+
+        [[nodiscard]] bool operator== (const IdlePublishAttemptKey& other) const noexcept
+        {
+            return kind == other.kind && value == other.value;
+        }
+    };
+
+    enum class IdlePublishAttemptOutcome : std::uint8_t
+    {
+        EnqueuedNew,
+        EnqueuedNewBindRejected,
+        AlreadyPendingBaseline,
+        AlreadyPendingInactiveWorld,
+        RejectedReentrantInProgress,
+        RejectedIdentityConflict,
+        RejectedSequenceConflict,
+        RejectedBaselineIdentityExhausted,
+        RejectedShutdown,
+        RejectedNoDeferredRequest,
+        RejectedDeferredStale,
+        RejectedInvalidWorldSequence,
+        RejectedCapacityFull,
+        RejectedIdentityMismatch,
+        RejectedPinUnavailable,
+        RejectedLeaseUnavailable,
+        RejectedBuildFailed,
+        RejectedInvalidPin,
+        RejectedPinRegistryFull,
+        RejectedPinRegistryClosed,
+        RejectedPinRegistryExhausted,
+        RejectedEnqueueFailed,
+    };
+
+    struct IdlePublishAttemptResult
+    {
+        IdlePublishAttemptOutcome outcome = IdlePublishAttemptOutcome::RejectedShutdown;
+        convo::isr::PublicationSequenceId sequenceId = 0;
+    };
+
+    struct IdlePublishAttemptEntry
+    {
+        IdlePublishAttemptState state = IdlePublishAttemptState::Free;
+        IdlePublishAttemptKey key {};
+        convo::isr::PublicationSequenceId publishSequence = 0;
+        std::uint64_t reservationGeneration = 0;
+    };
+
+    struct IdlePublishAttemptReservation
+    {
+        std::size_t slot = 0;
+        std::uint64_t generation = 0;
+        IdlePublishAttemptKey key {};
+    };
+
+    struct IdlePublishAttemptBaseline
+    {
+        bool active = false;
+        std::uint64_t baselineId = 0;
+    };
+
+    struct IdlePublishWakeBaseline
+    {
+        bool active = false;
+        std::uint64_t fadingRuntimeUuid = 0;
+        std::uintptr_t fadingDspAddress = 0;
+        convo::isr::PublicationSequenceId fadingWorldSequence = 0;
+        std::uint64_t attachedBaselineId = 0;
+    };
+
+    // ★ PR-2: C7 採番結果。UINT64_MAX は有効な最終 ID として一度だけ割り当てる。
+    struct IdlePublishBaselineAllocation
+    {
+        bool allocated = false;
+        std::uint64_t id = 0;
+    };
+
+    class IdlePublishAttemptTable
+    {
+    public:
+        static constexpr std::size_t kCapacity = 8;
+
+        enum class BindOutcome : std::uint8_t
+        {
+            Bound,
+            RejectedTerminal,
+            StaleReservation,
+            InvalidSequence,
+            SequenceConflict,
+        };
+
+        enum class CompletionOutcome : std::uint8_t
+        {
+            Completed,
+            NoMatch,
+        };
+
+        struct ReserveResult
+        {
+            IdlePublishAttemptResult result {};
+            IdlePublishAttemptReservation reservation {};
+            bool reservedFlag = false;
+
+            [[nodiscard]] bool reserved() const noexcept { return reservedFlag; }
+        };
+
+        struct Snapshot
+        {
+            bool terminalShutdown = false;
+            std::array<IdlePublishAttemptEntry, kCapacity> entries {};
+            std::size_t reservedCount = 0;
+            std::size_t pendingCount = 0;
+            std::size_t occupiedCount = 0;
+        };
+
+        // 判定順: terminal → Reserved 存在 → key 有効性 → 同一 key Pending duplicate
+        //        → baseline 凍結ラッチ → 容量。eviction は行わない。
+        [[nodiscard]] ReserveResult tryReserve (const IdlePublishAttemptKey& key,
+                                                bool baselineFrozen) noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+            ReserveResult out {};
+
+            if (terminalShutdown_)
+            {
+                out.result = { IdlePublishAttemptOutcome::RejectedShutdown, 0 };
+                return out;
+            }
+
+            for (const auto& entry : entries_)
+            {
+                if (entry.state == IdlePublishAttemptState::Reserved)
+                {
+                    out.result = { IdlePublishAttemptOutcome::RejectedReentrantInProgress, 0 };
+                    return out;
+                }
+            }
+
+            IdlePublishAttemptOutcome keyRejection = IdlePublishAttemptOutcome::RejectedIdentityConflict;
+
+            if (! keyIsValid (key, keyRejection))
+            {
+                out.result = { keyRejection, 0 };
+                return out;
+            }
+
+            std::size_t duplicateCount = 0;
+            convo::isr::PublicationSequenceId duplicateSeq = 0;
+
+            for (const auto& entry : entries_)
+            {
+                if (entry.state == IdlePublishAttemptState::Pending && entry.key == key)
+                {
+                    ++duplicateCount;
+                    duplicateSeq = entry.publishSequence;
+                }
+            }
+
+            if (duplicateCount > 1)
+            {
+                out.result = { IdlePublishAttemptOutcome::RejectedIdentityConflict, 0 };
+                return out;
+            }
+
+            if (duplicateCount == 1)
+            {
+                const auto outcome = (key.kind == IdlePublishAttemptKeyKind::ActiveBaseline)
+                    ? IdlePublishAttemptOutcome::AlreadyPendingBaseline
+                    : IdlePublishAttemptOutcome::AlreadyPendingInactiveWorld;
+                out.result = { outcome, duplicateSeq };
+                return out;
+            }
+
+            if (baselineFrozen)
+            {
+                out.result = { IdlePublishAttemptOutcome::RejectedBaselineIdentityExhausted, 0 };
+                return out;
+            }
+
+            std::size_t freeSlot = kCapacity;
+            std::size_t occupied = 0;
+
+            for (std::size_t i = 0; i < kCapacity; ++i)
+            {
+                if (entries_[i].state != IdlePublishAttemptState::Free)
+                    ++occupied;
+                else if (freeSlot == kCapacity)
+                    freeSlot = i;
+            }
+
+            if (occupied >= kCapacity || freeSlot == kCapacity)
+            {
+                out.result = { IdlePublishAttemptOutcome::RejectedCapacityFull, 0 };
+                return out;
+            }
+
+            if (nextReservationGeneration_ == 0)
+            {
+                out.result = { IdlePublishAttemptOutcome::RejectedIdentityConflict, 0 };
+                return out;
+            }
+
+            const std::uint64_t generation = nextReservationGeneration_;
+            nextReservationGeneration_ = (generation == std::numeric_limits<std::uint64_t>::max())
+                ? 0
+                : generation + 1;
+
+            auto& slot = entries_[freeSlot];
+            slot = IdlePublishAttemptEntry {};
+            slot.state = IdlePublishAttemptState::Reserved;
+            slot.key = key;
+            slot.publishSequence = 0;
+            slot.reservationGeneration = generation;
+
+            out.reservation = { freeSlot, generation, key };
+            out.result = { IdlePublishAttemptOutcome::EnqueuedNew, 0 };
+            out.reservedFlag = true;
+            return out;
+        }
+
+        [[nodiscard]] BindOutcome bindPending (const IdlePublishAttemptReservation& token,
+                                               convo::isr::PublicationSequenceId seq) noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+
+            if (terminalShutdown_)
+                return BindOutcome::RejectedTerminal;
+
+            if (seq == 0)
+                return BindOutcome::InvalidSequence;
+
+            if (token.slot >= kCapacity)
+                return BindOutcome::StaleReservation;
+
+            auto& slot = entries_[token.slot];
+
+            if (slot.state != IdlePublishAttemptState::Reserved
+                || slot.reservationGeneration != token.generation
+                || ! (slot.key == token.key))
+                return BindOutcome::StaleReservation;
+
+            for (const auto& entry : entries_)
+            {
+                if (entry.state == IdlePublishAttemptState::Pending
+                    && entry.publishSequence == seq)
+                    return BindOutcome::SequenceConflict;
+            }
+
+            slot.state = IdlePublishAttemptState::Pending;
+            slot.publishSequence = seq;
+            return BindOutcome::Bound;
+        }
+
+        void cancelReservation (const IdlePublishAttemptReservation& token) noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+
+            if (token.slot >= kCapacity)
+                return;
+
+            auto& slot = entries_[token.slot];
+
+            if (slot.state == IdlePublishAttemptState::Reserved
+                && slot.reservationGeneration == token.generation
+                && slot.key == token.key)
+                slot = IdlePublishAttemptEntry {};
+        }
+
+        [[nodiscard]] CompletionOutcome completeOnReceipt (
+            convo::isr::PublicationSequenceId seq) noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+
+            if (terminalShutdown_ || seq == 0)
+                return CompletionOutcome::NoMatch;
+
+            std::size_t matchCount = 0;
+            std::size_t matchIndex = 0;
+
+            for (std::size_t i = 0; i < kCapacity; ++i)
+            {
+                if (entries_[i].state == IdlePublishAttemptState::Pending
+                    && entries_[i].publishSequence == seq)
+                {
+                    ++matchCount;
+                    matchIndex = i;
+                }
+            }
+
+            if (matchCount != 1)
+                return CompletionOutcome::NoMatch;
+
+            entries_[matchIndex] = IdlePublishAttemptEntry {};
+            return CompletionOutcome::Completed;
+        }
+
+        void terminalDiscardForShutdown() noexcept
+        {
+            // Transition:
+            // Open -> TerminalShutdown (idempotent, irreversible)
+            const std::lock_guard<std::mutex> lock (mutex_);
+            terminalShutdown_ = true;
+
+            for (auto& entry : entries_)
+                entry = IdlePublishAttemptEntry {};
+        }
+
+        [[nodiscard]] bool hasReservedEntry() const noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+
+            for (const auto& entry : entries_)
+                if (entry.state == IdlePublishAttemptState::Reserved)
+                    return true;
+
+            return false;
+        }
+
+        // PR2_J §1: 統一 API 名 hasSequenceConflict(candidateSeq)。table を変更せず、
+        //   Pending の publishSequence が候補 seq と衝突するかをリーフロックで照会する。
+        [[nodiscard]] bool hasSequenceConflict (
+            convo::isr::PublicationSequenceId candidateSeq) const noexcept
+        {
+            if (candidateSeq == 0)
+                return false;
+
+            const std::lock_guard<std::mutex> lock (mutex_);
+
+            for (const auto& entry : entries_)
+                if (entry.state == IdlePublishAttemptState::Pending
+                    && entry.publishSequence == candidateSeq)
+                    return true;
+
+            return false;
+        }
+
+        [[nodiscard]] Snapshot snapshot() const noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+            Snapshot out {};
+            out.terminalShutdown = terminalShutdown_;
+            out.entries = entries_;
+
+            for (const auto& entry : entries_)
+            {
+                if (entry.state == IdlePublishAttemptState::Reserved)
+                    ++out.reservedCount;
+                else if (entry.state == IdlePublishAttemptState::Pending)
+                    ++out.pendingCount;
+                if (entry.state != IdlePublishAttemptState::Free)
+                    ++out.occupiedCount;
+            }
+
+            return out;
+        }
+
+    private:
+        friend class ::DeferredPublicationTestAccess;
+        friend struct ::IdlePublishAttemptTestAccess;
+
+        [[nodiscard]] static bool keyIsValid (
+            const IdlePublishAttemptKey& key,
+            IdlePublishAttemptOutcome& rejection) noexcept
+        {
+            if (key.kind == IdlePublishAttemptKeyKind::ActiveBaseline)
+            {
+                if (key.value == 0)
+                {
+                    rejection = IdlePublishAttemptOutcome::RejectedIdentityConflict;
+                    return false;
+                }
+                return true;
+            }
+
+            if (key.kind == IdlePublishAttemptKeyKind::InactiveWorld)
+            {
+                if (key.value == 0)
+                {
+                    rejection = IdlePublishAttemptOutcome::RejectedInvalidWorldSequence;
+                    return false;
+                }
+                return true;
+            }
+
+            rejection = IdlePublishAttemptOutcome::RejectedIdentityConflict;
+            return false;
+        }
+
+        mutable std::mutex mutex_;
+        std::array<IdlePublishAttemptEntry, kCapacity> entries_ {};
+        bool terminalShutdown_ = false;
+        std::uint64_t nextReservationGeneration_ = 1;
+    };
+
+    // ★ PR-2: 予約後の Reserved を全終了経路で確実に返却する RAII ガード。
+    //   bind 成功時は commit()。G/T は保持しない（外部呼出しとデッドロックしない）。
+    // IR-2: Reserved は bind 成功で Pending へ確定するまでこの guard が所有し、
+    //   失敗時の cancel は自分の token に一致する Reserved だけを Free にする。
+    class IdlePublishReservationGuard
+    {
+    public:
+        IdlePublishReservationGuard (IdlePublishAttemptTable& table,
+                                     const IdlePublishAttemptReservation& token) noexcept
+            : table_ (&table), token_ (token), active_ (true) {}
+
+        IdlePublishReservationGuard (const IdlePublishReservationGuard&) = delete;
+        IdlePublishReservationGuard& operator= (const IdlePublishReservationGuard&) = delete;
+
+        void commit() noexcept { active_ = false; }
+
+        ~IdlePublishReservationGuard() noexcept
+        {
+            if (active_ && table_ != nullptr)
+                table_->cancelReservation (token_);
+        }
+
+    private:
+        IdlePublishAttemptTable* table_ = nullptr;
+        IdlePublishAttemptReservation token_ {};
+        bool active_ = false;
+    };
+
+    // ★ PR-2: enqueue 成功 Outcome 判定（wrapper の伝播はこの 2 値だけ）。
+    [[nodiscard]] static constexpr bool isIdlePublishEnqueuedOutcome (
+        IdlePublishAttemptOutcome outcome) noexcept
+    {
+        return outcome == IdlePublishAttemptOutcome::EnqueuedNew
+            || outcome == IdlePublishAttemptOutcome::EnqueuedNewBindRejected;
+    }
+
     // ★ PR-1 (R5R2_43): PinToken の値型。プロセス内 anchor、Registry epoch、
     //   entry generation の 3 フィールドを値で保持する。token 全体の atomic CAS は行わない。
     struct PinToken
@@ -5590,6 +6050,28 @@ public:
         ReceiptCompleted,
         ShutdownDrain
     };
+
+    // ★ PR-2: Pin Registry 拒否戻り値の一意な Outcome 写像。
+    [[nodiscard]] static constexpr IdlePublishAttemptOutcome idlePublishOutcomeForPinInsertOutcome (
+        TryInsertOutcome outcome) noexcept
+    {
+        switch (outcome)
+        {
+            case TryInsertOutcome::Inserted:
+                return IdlePublishAttemptOutcome::EnqueuedNew;
+            case TryInsertOutcome::InvalidArgument:
+                return IdlePublishAttemptOutcome::RejectedInvalidPin;
+            case TryInsertOutcome::RejectedFull:
+                return IdlePublishAttemptOutcome::RejectedPinRegistryFull;
+            case TryInsertOutcome::RejectedAdmissionClosed:
+                return IdlePublishAttemptOutcome::RejectedPinRegistryClosed;
+            case TryInsertOutcome::RejectedGenerationExhausted:
+            case TryInsertOutcome::RejectedEpochUnavailable:
+                return IdlePublishAttemptOutcome::RejectedPinRegistryExhausted;
+        }
+
+        return IdlePublishAttemptOutcome::RejectedInvalidPin;
+    }
 
 private:
     // プロセス内 anchor は C++20 inline 関数内 local static で 1 個だけ生成する。
@@ -6006,6 +6488,11 @@ private:
 
     void notifyPublishReceipt(convo::isr::PublicationSequenceId seqId) noexcept
     {
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+        // PRIVATE test-only barrier before completion; null in production/test default.
+        convo::IdlePublishAttemptTestSeam::invokeBeforePublishReceiptComplete(
+            static_cast<std::uint64_t>(seqId));
+#endif
         publishReceiptWaiter_.complete(seqId);
 #if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
         if (auto* fn = convo::consumeAtomic(publishReceiptObserverForTest,
@@ -6066,19 +6553,11 @@ private:
         convo::isr::PublicationSequenceId requiredSequence = 0;
     };
 
-    // ★ Phase 5 IRFix-R: 完了時に観測した fading World の identity。
-    //   deferred wake は「この World より新しい World が公開され、対象の fading 参照が
-    //   消えている」ことを確認してから発火する（enqueue だけでは wake しない）。
-    struct DspCrossfadeIdlePublishBaseline
-    {
-        bool active = false;
-        std::uint64_t fadingRuntimeUuid = 0;
-        std::uintptr_t fadingDspAddress = 0;
-        convo::isr::PublicationSequenceId fadingWorldSequence = 0;
-        // ★ Phase 5 IRFix-R: この fading World に対して enqueue した idle World の sequence。
-        //   0 の間は「まだ deferred 解消のための publish を出していない」。
-        convo::isr::PublicationSequenceId idlePublishSequence = 0;
-    };
+    // ★ PR-2: 完了時に attempt baseline と wake baseline を分離して更新する。
+    [[nodiscard]] IdlePublishBaselineAllocation allocateIdlePublishBaselineId() noexcept;
+    void noteIdlePublishCompletionBaseline(convo::isr::PublicationSequenceId viewSequence,
+                                           std::uint64_t fadingRuntimeUuid,
+                                           std::uintptr_t fadingDspAddress) noexcept;
 
     // ★ Phase 5 Gate 3: DSP クロスフェード完了と退役保留（Message Thread 専用）。
     //   完了権威は CrossfadeRuntime の AudioThread ack（ramp 完了 / 安全中断）。
@@ -6089,21 +6568,22 @@ private:
     void finalizePendingDspRetiresNonRt(const TimerWorldView& view) noexcept;
     void retryPendingDspCompletionRegisterNonRt() noexcept;
     void maybeWakeDeferredAfterIdleWorldNonRt() noexcept;
-    // ★ Phase 5 IRFix-R: deferred rebuild が実際に存在するときだけ idle World を publish する。
-    //   完了単独では publish しない（失敗した IR ロード中に publication sequence を進めると
-    //   STG-6-D1 の「失敗ロードは publish しない」契約を破るため）。戻り値は sequence（0 = 未実施）。
-    [[nodiscard]] convo::isr::PublicationSequenceId publishIdleWorldForDeferredNonRt(
+    // ★ PR-2: deferred rebuild が実際に存在するときだけ idle World を publish する。
+    //   Outcome と enqueue 済み sequence を返す（旧 scalar による duplicate 判定は table に移管）。
+    [[nodiscard]] IdlePublishAttemptResult publishIdleWorldForDeferredNonRt(
         const TimerWorldView& view) noexcept;
-    // ★ Issue #314 follow-up: idle publish attempt の終端（Receipt 観測後）に baseline を
-    //   解放し、Reject 後に同じ World へ再試行できるようにする。Message Thread 専用。
+    // ★ PR-2: Pending の Receipt 完了通知（table-only、任意 NonRT スレッド呼出し可）。
     void noteIdlePublishAttemptCompleted(convo::isr::PublicationSequenceId seq) noexcept;
+    // ★ PR-2: Timer 本番・テスト共通の drain ガード。
+    //   owner 再入判定 → G try_lock → owner 登録 → Reserved 確認 → 必要時のみ Pin drain。
+    [[nodiscard]] std::size_t drainCompletedPinsGuardedNonRt() noexcept;
     // ★ Phase 5 IRFix-R: Timer 1 tick 分をテストから駆動する（Harness には message loop が無く
     //   JUCE Timer が発火しないため。呼出し内容は timerCallback の該当区間と同一）。
     void driveDspCrossfadeTickForTestNonRt() noexcept;
 
-    // ★ Phase 5 Gate 3: idle World を fire-and-forget で publish する（Gate 2B の Pin 経路）。
-    //   Reader を保持したまま receipt を待たない。戻り値は enqueue した sequence（0 = skip/fail）。
-    [[nodiscard]] convo::isr::PublicationSequenceId tryPublishIdleWorldFireAndForget(
+    // ★ Phase 5 Gate 3 / PR-2: idle World を fire-and-forget で publish する（Gate 2B の Pin 経路）。
+    //   Reader を保持したまま receipt を待たない。Outcome と enqueue 済み sequence を返す。
+    [[nodiscard]] IdlePublishAttemptResult tryPublishIdleWorldFireAndForget(
         const TimerWorldView& view,
         convo::ObserveChannel channel,
         std::uint32_t tagId) noexcept;
@@ -8250,10 +8730,17 @@ public:
         PendingDSPRetireRegistry pendingDspRetires_;
         // ★ Phase 5 IRFix-R: Registry 登録失敗時の再試行ラッチ（MessageThread 専用）。
         PendingDspCompletionRetire pendingDspCompletionRetire_;
-        // ★ Phase 5 IRFix-R: idle World publish の完了観測ベースライン（MessageThread 専用）。
-        DspCrossfadeIdlePublishBaseline dspCrossfadeIdlePublishBaseline_;
-        // ★ Phase 5 IRFix-R: baseline が無い経路でも、同一 World に対して二重 publish しないための印。
-        std::uint64_t idlePublishForDeferredAtWorldSequence_ = 0;
+        // ★ PR-2: idle publish attempt table と baseline / wake 分離状態。
+        IdlePublishAttemptTable idlePublishAttempts_;
+        IdlePublishAttemptBaseline idlePublishAttemptBaseline_;
+        IdlePublishWakeBaseline idlePublishWakeBaseline_;
+        std::uint64_t nextIdlePublishBaselineId_ = 1;
+        bool idlePublishBaselineFrozen_ = false;
+        // ★ PR-2: helper の予約区間と drain が共有する NonRT 専用 Gate（G）。
+        //   全構成で同一レイアウト（テスト用マクロで出し分けない）。
+        std::mutex idlePublishAttemptGateMutex_;
+        // ★ PR-2: drain 実行中スレッド ID（O）。再入判定専用で、排他は G が担保する。
+        std::atomic<std::thread::id> idlePublishDrainOwnerThread_ { std::thread::id{} };
         // ★ Phase 5 IRFix-R: 観測専用カウンタ（Crossfade 完了判定・退役判定・Admission 判定には使わない）。
         std::atomic<std::uint64_t> dspCrossfadeCompletedCount_ { 0 };
         std::atomic<std::uint64_t> idlePublishOnCompletionCount_ { 0 };

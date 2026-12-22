@@ -1283,6 +1283,39 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
     target_compile_options(PendingPublishPinRegistryTests PRIVATE /EHsc /utf-8)
     add_test(NAME PendingPublishPinRegistryTests COMMAND PendingPublishPinRegistryTests)
 
+    # ★ PR-2: IdlePublishAttemptTable 単体契約（hook 非依存）。
+    add_executable(IdlePublishAttemptTests
+        src/tests/IdlePublishAttemptTests.cpp
+    )
+    target_include_directories(IdlePublishAttemptTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/audioengine
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/eqprocessor
+        ${CMAKE_CURRENT_SOURCE_DIR}/r8brain-free-src
+        ${CMAKE_BINARY_DIR}/ConvoPeq_artefacts/JuceLibraryCode
+        ${CMAKE_CURRENT_SOURCE_DIR}/JUCE/modules
+    )
+    target_link_libraries(IdlePublishAttemptTests PRIVATE juce::juce_core juce::juce_gui_extra juce::juce_gui_basics r8brain)
+    add_dependencies(IdlePublishAttemptTests ConvoPeq)
+    target_compile_definitions(IdlePublishAttemptTests PRIVATE
+        JUCE_DSP_USE_INTEL_MKL=1
+        CONVOPEQ_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+        NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
+        _UNICODE UNICODE
+    )
+    target_include_directories(IdlePublishAttemptTests SYSTEM PRIVATE "$ENV{MKLROOT}/include")
+    if(DEFINED ENV{IPPROOT})
+        target_include_directories(IdlePublishAttemptTests SYSTEM PRIVATE "$ENV{IPPROOT}/include")
+    endif()
+    if(TARGET IPP::ippcore)
+        target_link_libraries(IdlePublishAttemptTests PRIVATE IPP::ippcore IPP::ipps)
+    endif()
+    target_compile_features(IdlePublishAttemptTests PRIVATE cxx_std_20)
+    target_compile_options(IdlePublishAttemptTests PRIVATE /EHsc /utf-8)
+    add_test(NAME IdlePublishAttemptTests COMMAND IdlePublishAttemptTests)
+
     # ★ Week2: boundExcessDb 分布測定ベンチマーク
     #   JUCE/MKL に依存しない純粋数学ベンチマーク。
     add_executable(EQBoundExcessBenchmark
@@ -3206,6 +3239,7 @@ if(CONVOPEQ_ENABLE_ISR_TESTS)
         #   この TU が convo::c09s7test::* フックの定義を持つ唯一の TU である。
         src/tests/AudioEngineHarness/C09S7RollbackTests.cpp
         src/tests/AudioEngineHarness/Issue328ReceiptOrderTests.cpp
+        src/tests/AudioEngineHarness/IdlePublishAttemptHarnessTests.cpp
         src/tests/AudioEngineHarness/RuntimeParameterGuardTests.cpp
         src/tests/AudioEngineHarness/WorldRetirementMeasurementTests.cpp
         src/tests/AudioEngineHarness/T1Measurement.cpp
