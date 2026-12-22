@@ -503,6 +503,8 @@ void AudioEngine::startCoordinatorLoop() noexcept
 
 void AudioEngine::shutdownCoordinatorLoop() noexcept
 {
+    pendingPublishPins_.closeNewEntryAdmission();
+
     if (coordinatorLoop_)
     {
         // ★ Q2: join の成否を観測可能にする（Q2 は join 成功のみを producer 不在とみなす）。

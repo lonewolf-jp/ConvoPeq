@@ -1127,7 +1127,9 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
     worldOwner->publication.previousSequenceId = idleBasisSequence;
     const auto seq = worldOwner->publication.sequenceId;
 
-    if (!pendingPublishPins_.tryInsert(seq, pin))
+    PinToken pinToken {};
+    const auto insertOutcome = pendingPublishPins_.tryInsert (seq, pin, pinToken);
+    if (insertOutcome != TryInsertOutcome::Inserted)
     {
         pin = convo::isr::DSPHandlePin{};
         convo::fetchAddAtomic(idlePublishPinRegistryRejectedCount_, std::uint64_t{1},
@@ -1137,16 +1139,16 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
 
     // 登録後は registry が Pin を所有する。Enqueue は handle 値だけを使い、
     // insert 後に DSP を dereference しない（Shutdown の drain と競合しても安全）。
-    // ★ Issue #328 候補1A: Enqueue 失敗時の Registry remove は Enqueue API 内で
-    //   Producer Lease 解放前に実行される（PL-2 失敗後始末）。
+    // ★ PR-1 (R5R2_43): Enqueue 失敗時の Registry 解放は token を cleanup context に
+    //   値コピーし、Producer Lease 解放前に releaseByToken で実行する。
     struct PinRegistryCleanup {
         PendingPublishPinRegistry* registry = nullptr;
-        convo::isr::PublicationSequenceId seq = 0;
-    } cleanupCtx { &pendingPublishPins_, seq };
+        PinToken token {};
+    } cleanupCtx { &pendingPublishPins_, pinToken };
     auto cleanupFn = [](void* ctx) noexcept {
         auto* c = static_cast<PinRegistryCleanup*>(ctx);
         if (c != nullptr && c->registry != nullptr)
-            c->registry->remove(c->seq);
+            (void) c->registry->releaseByToken (c->token, ReleaseReason::EnqueueFailure);
     };
     auto result = enqueueRuntimePublicationFireAndForget(
         std::move(lease),
@@ -1844,7 +1846,10 @@ void AudioEngine::timerCallback()
                             worldOwner->publication.previousSequenceId = idleBasisSequence;
                             const auto seq = worldOwner->publication.sequenceId;
 
-                            if (!pendingPublishPins_.tryInsert(seq, pin))
+                            PinToken pinToken {};
+                            const auto insertOutcome =
+                                pendingPublishPins_.tryInsert (seq, pin, pinToken);
+                            if (insertOutcome != TryInsertOutcome::Inserted)
                             {
                                 pin = convo::isr::DSPHandlePin{};
                                 convo::fetchAddAtomic(idlePublishPinRegistryRejectedCount_, std::uint64_t{1},
@@ -1852,16 +1857,16 @@ void AudioEngine::timerCallback()
                             }
                             else
                             {
-                                // ★ Issue #328 候補1A: Enqueue 失敗時の Registry remove は
-                                //   Producer Lease  liberation 前に Enqueue API 内で実行される。
+                                // ★ PR-1 (R5R2_43): Enqueue 失敗時の Registry 解放は token を
+                                //   cleanup context に値コピーし、Producer Lease 解放前に実行する。
                                 struct PinRegistryCleanup {
                                     PendingPublishPinRegistry* registry = nullptr;
-                                    convo::isr::PublicationSequenceId seq = 0;
-                                } cleanupCtx { &pendingPublishPins_, seq };
+                                    PinToken token {};
+                                } cleanupCtx { &pendingPublishPins_, pinToken };
                                 auto cleanupFn = [](void* ctx) noexcept {
                                     auto* c = static_cast<PinRegistryCleanup*>(ctx);
                                     if (c != nullptr && c->registry != nullptr)
-                                        c->registry->remove(c->seq);
+                                        (void) c->registry->releaseByToken (c->token, ReleaseReason::EnqueueFailure);
                                 };
                                 // 登録後は registry が Pin を所有する。Enqueue は handle 値だけを使い、
                                 // insert 後に DSP を dereference しない（Shutdown の drain と競合しても安全）。
