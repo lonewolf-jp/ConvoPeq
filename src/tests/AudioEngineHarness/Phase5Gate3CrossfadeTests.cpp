@@ -774,8 +774,10 @@ bool checkP7SourceContracts()
         return false;
 
     const auto registerPos = timerSrc.find("pendingDspRetires_.tryRegister(fadingDsp, fadingHandle");
-    const auto baselinePos = timerSrc.find("dspCrossfadeIdlePublishBaseline_.fadingWorldSequence = view.publicationSequenceId;");
-    const auto publishPos = timerSrc.find("const auto requiredSeq = publishIdleWorldForDeferredNonRt(view);");
+    const auto baselinePos = timerSrc.find(
+        "noteIdlePublishCompletionBaseline(view.publicationSequenceId, fadingUuid, fadingAddress);");
+    const auto publishPos = timerSrc.find(
+        "const auto idlePublishResult = publishIdleWorldForDeferredNonRt(view);");
     if (registerPos == std::string::npos || baselinePos == std::string::npos || publishPos == std::string::npos)
     {
         std::fprintf(stderr, "P7: completion register/baseline/publish contract missing\n");
@@ -831,9 +833,30 @@ bool checkP7SourceContracts()
         std::fprintf(stderr, "P7: wake path must publish the idle World before waiting\n");
         return false;
     }
-    if (timerSrc.find("world->publication.sequenceId > baseline.fadingWorldSequence") == std::string::npos)
+    if (timerSrc.find("world->publication.sequenceId > wake.fadingWorldSequence") == std::string::npos)
     {
         std::fprintf(stderr, "P7: wake must confirm a newer published World\n");
+        return false;
+    }
+    if (timerSrc.find("world->topology.fadingRuntimeUuid != wake.fadingRuntimeUuid") == std::string::npos)
+    {
+        std::fprintf(stderr, "P7: wake must confirm the fading runtime identity\n");
+        return false;
+    }
+    if (timerSrc.find("idlePublishWakeBaseline_") == std::string::npos
+        || timerSrc.find("attachedBaselineId != 0") == std::string::npos
+        || timerSrc.find("idlePublishAttemptBaseline_.baselineId == attachedBaselineId")
+               == std::string::npos
+        || timerSrc.find("idlePublishAttemptBaseline_ = IdlePublishAttemptBaseline {};")
+               == std::string::npos)
+    {
+        std::fprintf(stderr, "P7: wake must release only the matching attempt baseline generation\n");
+        return false;
+    }
+    if (timerSrc.find("idlePublishForDeferredAtWorldSequence_") != std::string::npos
+        || timerSrc.find("dspCrossfadeIdlePublishBaseline_") != std::string::npos)
+    {
+        std::fprintf(stderr, "P7: legacy idle publish baseline symbols must be removed\n");
         return false;
     }
     if (timerSrc.find("runtimeOrchestrator_->resetRedriveBudget();") == std::string::npos)
@@ -2626,6 +2649,49 @@ bool checkTimerIdleBasisOrdering()
     }
     if (! checkBlock("helper", src.substr(helperPos, helperEnd - helperPos)))
         return false;
+
+    // ★ PR-2: helper の予約 → hook → Pin 登録 → bind の順序とロールバック境界。
+    {
+        const auto helperBlock = src.substr(helperPos, helperEnd - helperPos);
+        const auto gatePos = helperBlock.find("idlePublishAttemptGateMutex_");
+        const auto guardPos = helperBlock.find("IdlePublishReservationGuard reservationGuard");
+        const auto pinPos = helperBlock.find("auto pin = tryPinDSPHandle(");
+        const auto hookPos = helperBlock.find("idlePublishBeforeBuildHook");
+        const auto insertPos = helperBlock.find("pendingPublishPins_.tryInsert (seq, pin, pinToken)");
+        const auto bindPos = helperBlock.find("idlePublishAttempts_.bindPending(");
+        const auto commitPos = helperBlock.find("reservationGuard.commit()");
+        const auto bindRejectPos = helperBlock.find("EnqueuedNewBindRejected");
+        if (gatePos == std::string::npos || guardPos == std::string::npos
+            || pinPos == std::string::npos
+            || hookPos == std::string::npos || insertPos == std::string::npos
+            || bindPos == std::string::npos || commitPos == std::string::npos
+            || bindRejectPos == std::string::npos)
+        {
+            std::fprintf(stderr, "P13: helper PR-2 reservation/hook/insert/bind markers missing\n");
+            return false;
+        }
+        if (! (gatePos < guardPos && guardPos < pinPos && guardPos < hookPos))
+        {
+            std::fprintf(stderr, "P13: helper must reserve under Gate before pin/hook/Lease\n");
+            return false;
+        }
+        if (! (insertPos < bindPos))
+        {
+            std::fprintf(stderr, "P13: helper must tryInsert Pin before bindPending\n");
+            return false;
+        }
+        if (! (bindPos < commitPos && commitPos < bindRejectPos))
+        {
+            std::fprintf(stderr, "P13: helper commits reservation only on bound success path\n");
+            return false;
+        }
+        if (helperBlock.find("releaseByToken") == std::string::npos
+            || helperBlock.find("hasSequenceConflict(seq)") == std::string::npos)
+        {
+            std::fprintf(stderr, "P13: helper must keep token cleanup and sequence conflict check\n");
+            return false;
+        }
+    }
 
     const auto inlinePos = src.find("// Phase4: フェード完了時の RuntimeGraph を idle 状態へ同期する。");
     const auto inlineEnd = src.find("// Guard B 解放", inlinePos);

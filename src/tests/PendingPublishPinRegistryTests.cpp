@@ -1118,10 +1118,17 @@ void checkRejectionPrecedence()
     }
 }
 
+// Placed after F-01-A fixed line numbers (626..765) to keep those lines unchanged.
+#include <cstdlib>
+
 // ---- Source contract helpers ----
 std::string readSource (const char* relativePath)
 {
-    const std::string path = std::string (CONVOPEQ_REPO_ROOT) + "/" + relativePath;
+    const char* overrideRoot = std::getenv ("CONVOPEQ_CONTRACT_SOURCE_ROOT");
+    const std::string root = (overrideRoot != nullptr && *overrideRoot != '\0')
+        ? std::string (overrideRoot)
+        : std::string (CONVOPEQ_REPO_ROOT);
+    const std::string path = root + "/" + relativePath;
     std::FILE* file = std::fopen (path.c_str(), "rb");
 
     if (file == nullptr)
@@ -1138,92 +1145,256 @@ std::string readSource (const char* relativePath)
     return text;
 }
 
-// コメントと文字列を空白へ潰す（brace 対応付けをコメント内の記号で壊さないため）。
+static bool isContractIdentChar (char ch) noexcept
+{
+    const unsigned char c = static_cast<unsigned char> (ch);
+    return std::isalnum (c) != 0 || ch == '_';
+}
+
+// コメント・通常文字列・文字リテラル・raw string literal を空白へ潰す（長さと改行は保持）。
 std::string stripCommentsAndStrings (const std::string& text)
 {
     std::string out = text;
+    const auto blankRange = [&out] (std::size_t start, std::size_t end)
+    {
+        for (std::size_t k = start; k < end && k < out.size(); ++k)
+        {
+            if (out[k] != '\n' && out[k] != '\r')
+                out[k] = ' ';
+        }
+    };
+    const auto isDigitSeparator = [&out] (std::size_t at) -> bool
+    {
+        if (at == 0)
+            return false;
+
+        std::size_t start = at;
+        while (start > 0)
+        {
+            const char prev = out[start - 1];
+            const unsigned char p = static_cast<unsigned char> (prev);
+            if (std::isalnum (p) == 0 && prev != '_' && prev != '\'')
+                break;
+            --start;
+        }
+
+        return start < at && std::isdigit (static_cast<unsigned char> (out[start])) != 0;
+    };
+
     std::size_t i = 0;
 
     while (i < out.size())
     {
         if (out[i] == '/' && i + 1 < out.size() && out[i + 1] == '/')
         {
+            const std::size_t start = i;
             while (i < out.size() && out[i] != '\n')
-                out[i++] = ' ';
+                ++i;
+            blankRange (start, i);
+            continue;
         }
-        else if (out[i] == '/' && i + 1 < out.size() && out[i + 1] == '*')
+
+        if (out[i] == '/' && i + 1 < out.size() && out[i + 1] == '*')
         {
-            out[i++] = ' ';
-            out[i++] = ' ';
-
+            const std::size_t start = i;
+            i += 2;
             while (i + 1 < out.size() && ! (out[i] == '*' && out[i + 1] == '/'))
-                out[i++] = ' ';
+                ++i;
+            i = (i + 1 < out.size()) ? i + 2 : out.size();
+            blankRange (start, i);
+            continue;
+        }
 
-            if (i + 1 < out.size())
+        // C++ raw string literal R"delim(...)delim"（カスタム delimiter を含む）。
+        if (out[i] == 'R' && i + 1 < out.size() && out[i + 1] == '"')
+        {
+            const std::size_t start = i;
+            const std::size_t paren = out.find ('(', i + 2);
+            if (paren != std::string::npos)
             {
-                out[i++] = ' ';
-                out[i++] = ' ';
+                const std::string delim = out.substr (i + 2, paren - (i + 2));
+                const std::string terminator = ")" + delim + "\"";
+                const std::size_t found = out.find (terminator, paren + 1);
+                const std::size_t stop = (found == std::string::npos)
+                    ? out.size()
+                    : found + terminator.size();
+                blankRange (start, stop);
+                i = stop;
+                continue;
             }
         }
-        else if (out[i] == '"' || out[i] == '\'')
+
+        if (out[i] == '\'' && isDigitSeparator (i))
+        {
+            ++i;
+            continue;
+        }
+
+        if (out[i] == '"' || out[i] == '\'')
         {
             const char quote = out[i];
-            out[i++] = ' ';
+            const std::size_t start = i;
+            ++i;
 
             while (i < out.size())
             {
                 if (out[i] == '\\' && i + 1 < out.size())
                 {
-                    out[i++] = ' ';
-                    out[i++] = ' ';
+                    i += 2;
                     continue;
                 }
 
-                const bool done = (out[i] == quote);
-                out[i++] = ' ';
-
-                if (done)
+                if (out[i] == quote)
+                {
+                    ++i;
                     break;
+                }
+
+                if (out[i] == '\n')
+                    break;
+
+                ++i;
             }
+
+            blankRange (start, i);
+            continue;
         }
-        else
-        {
-            ++i;
-        }
+
+        ++i;
     }
 
     return out;
 }
 
+// 完全修飾名/シグネチャの定義候補をトークン境界で一意に特定し、brace 対応で本体を返す。
+// 宣言のみ・呼出し・コメント・文字列・二重定義・未閉じ brace は空を返す。
 std::string extractFunctionBody (const std::string& rawSource, const char* signature)
 {
+    if (signature == nullptr || *signature == '\0')
+        return {};
+
     const std::string source = stripCommentsAndStrings (rawSource);
-    const std::size_t signatureAt = source.find (signature);
+    const std::string sig (signature);
+    const std::size_t sigLen = sig.size();
+    std::size_t searchFrom = 0;
+    std::size_t candidates = 0;
+    std::string body;
 
-    if (signatureAt == std::string::npos)
-        return {};
-
-    const std::size_t open = source.find ('{', signatureAt);
-
-    if (open == std::string::npos)
-        return {};
-
-    int depth = 0;
-
-    for (std::size_t i = open; i < source.size(); ++i)
+    while (searchFrom < source.size())
     {
-        if (source[i] == '{')
-            ++depth;
-        else if (source[i] == '}')
-        {
-            --depth;
+        const std::size_t at = source.find (sig, searchFrom);
+        if (at == std::string::npos)
+            break;
+        searchFrom = at + 1;
 
-            if (depth == 0)
-                return source.substr (open, i - open + 1);
+        if (isContractIdentChar (sig.front()) && at > 0
+            && isContractIdentChar (source[at - 1]))
+            continue;
+        const std::size_t sigEnd = at + sigLen;
+        if (isContractIdentChar (sig.back()) && sigEnd < source.size()
+            && isContractIdentChar (source[sigEnd]))
+            continue;
+
+        std::size_t j = sigEnd;
+        const auto skipSpace = [&source] (std::size_t p)
+        {
+            while (p < source.size()
+                   && (source[p] == ' ' || source[p] == '\t'
+                       || source[p] == '\r' || source[p] == '\n'))
+                ++p;
+            return p;
+        };
+
+        j = skipSpace (j);
+
+        // シグネチャがパラメータ括弧を含まない場合は、直後の (...) を読み飛ばす。
+        if (j < source.size() && source[j] == '(')
+        {
+            int depth = 0;
+            bool closed = false;
+            for (; j < source.size(); ++j)
+            {
+                if (source[j] == '(')
+                    ++depth;
+                else if (source[j] == ')')
+                {
+                    --depth;
+                    if (depth == 0)
+                    {
+                        ++j;
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            if (! closed)
+                continue;
         }
+
+        bool isDefinition = false;
+        int parenDepth = 0;
+
+        for (; j < source.size(); ++j)
+        {
+            const char ch = source[j];
+
+            if (ch == '(')
+            {
+                ++parenDepth;
+                continue;
+            }
+            if (ch == ')')
+            {
+                if (parenDepth == 0)
+                    break;
+                --parenDepth;
+                continue;
+            }
+            if (parenDepth > 0)
+                continue;
+
+            if (ch == ';' || ch == '=' || ch == ',')
+                break;
+
+            if (ch == '{')
+            {
+                isDefinition = true;
+                break;
+            }
+        }
+
+        if (! isDefinition)
+            continue;
+
+        int depth = 0;
+        std::size_t end = std::string::npos;
+
+        for (std::size_t k = j; k < source.size(); ++k)
+        {
+            if (source[k] == '{')
+                ++depth;
+            else if (source[k] == '}')
+            {
+                --depth;
+                if (depth == 0)
+                {
+                    end = k;
+                    break;
+                }
+            }
+        }
+
+        if (end == std::string::npos)
+            return {};
+
+        ++candidates;
+        if (candidates > 1)
+            return {};
+
+        body = source.substr (j, end - j + 1);
     }
 
-    return {};
+    return candidates == 1 ? body : std::string {};
 }
 
 std::size_t position (const std::string& text, const char* needle)
@@ -3283,19 +3454,495 @@ void checkSourceContracts()
                && countOccurrences (timerStripped, "tryInsert (seq, pin, pinToken)") == 2u,
            "T-03 both path1/path2 call tryInsert with token output");
 
-    // T-04: normal timerCallback receipt drain and test tick both use drainCompletedNonRt.
+    // ==================================================================
+    // T-04 (PR-2): source contract checks 16 items (PR2_M §8.2 / PR2_N).
+    // ==================================================================
+    const std::string headerStripped = stripCommentsAndStrings (header);
+    const std::string threadingStripped = stripCommentsAndStrings (threading);
+    const std::string cmakeStripped = stripCommentsAndStrings (cmake);
+
+    const auto noteBody =
+        extractFunctionBody (timer, "AudioEngine::noteIdlePublishAttemptCompleted");
+    const auto guardBody =
+        extractFunctionBody (timer, "AudioEngine::drainCompletedPinsGuardedNonRt");
     const auto testTickBody =
         extractFunctionBody (timer, "void AudioEngine::driveDspCrossfadeTickForTestNonRt()");
-    check (! testTickBody.empty(), "T-04 test tick body is found");
-    check (timerBody.find ("drainCompletedNonRt") != std::string::npos
-               && timerBody.find ("waitForPublishReceipt(seq, 0)") != std::string::npos,
-           "T-04 timerCallback uses normal receipt drain predicate");
-    check (testTickBody.find ("drainCompletedNonRt") != std::string::npos,
-           "T-04 test tick uses drainCompletedNonRt");
-    check (countOccurrences (timerStripped, "drainCompletedNonRt") == 2u,
-           "T-04 Timer has normal receipt drain in timerCallback and test tick");
-    check (timerBody.find ("commitRuntimePublication") == std::string::npos,
-           "T-04 timerCallback body does not reintroduce commitRuntimePublication");
+
+    const auto classChunk = [&timerStripped] (const char* marker) -> std::string
+    {
+        const auto start = timerStripped.find (marker);
+        if (start == std::string::npos)
+            return {};
+        const auto end = timerStripped.find ("};", start);
+        if (end == std::string::npos)
+            return {};
+        return timerStripped.substr (start, end + 2 - start);
+    };
+
+    const auto matchesBrace = [&] (const std::string& text, std::size_t open,
+                                   std::size_t& closeOut) -> bool
+    {
+        if (open >= text.size() || text[open] != '{')
+            return false;
+        int depth = 0;
+        for (std::size_t i = open; i < text.size(); ++i)
+        {
+            if (text[i] == '{')
+                ++depth;
+            else if (text[i] == '}')
+            {
+                --depth;
+                if (depth == 0)
+                {
+                    closeOut = i;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    const auto isInsideTestHookIf = [&] (const std::string& source,
+                                         std::size_t pos) -> bool
+    {
+        const std::size_t lineEnd = source.find ('\n', pos) == std::string::npos
+            ? source.size()
+            : source.find ('\n', pos);
+        (void) lineEnd;
+        std::vector<bool> stack;
+        std::size_t lineStart = 0;
+        while (lineStart < source.size() && lineStart <= pos)
+        {
+            const std::size_t nl = source.find ('\n', lineStart);
+            const std::size_t lineStop = (nl == std::string::npos) ? source.size() : nl;
+            std::string line = source.substr (lineStart, lineStop - lineStart);
+            std::size_t p = 0;
+            while (p < line.size() && (line[p] == ' ' || line[p] == '\t' || line[p] == '\r'))
+                ++p;
+            if (p < line.size() && line[p] == '#')
+            {
+                const bool isIf = line.compare (p, 3, "#if") == 0
+                    && (p + 3 >= line.size() || ! std::isalpha (
+                        static_cast<unsigned char> (line[p + 3])));
+                if (isIf)
+                {
+                    stack.push_back (line.find ("CONVOPEQ_ENABLE_TEST_HOOKS") != std::string::npos);
+                }
+                else if (line.compare (p, 5, "#else") == 0)
+                {
+                    if (! stack.empty())
+                        stack.back() = false;
+                }
+                else if (line.compare (p, 6, "#endif") == 0)
+                {
+                    if (! stack.empty())
+                        stack.pop_back();
+                }
+            }
+            if (pos >= lineStart && pos <= lineStop)
+                break;
+            lineStart = (nl == std::string::npos) ? source.size() : nl + 1;
+        }
+        for (const bool active : stack)
+            if (active)
+                return true;
+        return false;
+    };
+
+    // T04-01: production tryReserve 一意性と G 複合文・shutdown 再確認順序。
+    const std::size_t prodTryReserveCount =
+        countOccurrences (timerStripped, "idlePublishAttempts_.tryReserve")
+        + countOccurrences (headerStripped, "idlePublishAttempts_.tryReserve")
+        + countOccurrences (threadingStripped, "idlePublishAttempts_.tryReserve");
+    check (prodTryReserveCount == 1u,
+           "T04-01 production idlePublishAttempts_.tryReserve call is unique");
+    {
+        const auto path1 = extractFunctionBody (timer, "AudioEngine::tryPublishIdleWorldFireAndForget");
+        const auto lockPos = path1.find ("std::lock_guard<std::mutex> gate(idlePublishAttemptGateMutex_);");
+        const auto tryPos = path1.find ("idlePublishAttempts_.tryReserve");
+        const auto shutdownPos = lockPos == std::string::npos
+            ? std::string::npos
+            : path1.find ("isShutdownInProgress()", lockPos);
+        const auto blockOpen = lockPos == std::string::npos ? std::string::npos
+            : path1.rfind ('{', lockPos);
+        std::size_t blockClose = std::string::npos;
+        const bool blockClosed = blockOpen != std::string::npos
+            && matchesBrace (path1, blockOpen, blockClose);
+        check (lockPos != std::string::npos && tryPos != std::string::npos
+                   && shutdownPos != std::string::npos
+                   && blockOpen != std::string::npos && blockClosed
+                   && blockOpen < lockPos && lockPos < shutdownPos
+                   && shutdownPos < tryPos && tryPos < blockClose,
+               "T04-01 tryReserve is inside Gate brace after shutdown recheck");
+        check (timerStripped.find ("&idlePublishAttempts_") == std::string::npos,
+               "T04-01 no pointer/alias escape of idlePublishAttempts_");
+    }
+
+    // T04-02: owner member non-conditional declaration in AudioEngine.h.
+    const std::string ownerDecl = "std::atomic<std::thread::id> idlePublishDrainOwnerThread_";
+    const auto ownerDeclPos = header.find (ownerDecl);
+    check (ownerDeclPos != std::string::npos
+               && header.find ("std::atomic<std::thread::id> idlePublishDrainOwnerThread_ { std::thread::id{} };") != std::string::npos,
+           "T04-02 idlePublishDrainOwnerThread_ is a member with thread::id{} init");
+    check (ownerDeclPos != std::string::npos && ! isInsideTestHookIf (header, ownerDeclPos),
+           "T04-02 owner member is outside CONVOPEQ_ENABLE_TEST_HOOKS conditional");
+    check (header.find ("tIdlePublishDrainOwner") == std::string::npos
+               && header.find ("IdlePublishDrainReentryGuard") == std::string::npos
+               && header.find ("IdlePublishDrainGateGuard") == std::string::npos
+               && header.find ("IdlePublishDrainOwnerGuard") == std::string::npos
+               && header.find ("IdlePublishDrainTestSeam") == std::string::npos,
+           "T04-02 AudioEngine.h has no TLS/guard/seam member or type injection");
+
+    // T04-03: atomic wrapper usage for owner member.
+    check (timerStripped.find ("convo::consumeAtomic(idlePublishDrainOwnerThread_, std::memory_order_acquire)")
+               != std::string::npos,
+           "T04-03 owner is read via convo::consumeAtomic acquire");
+    const std::vector<std::string> forbiddenOwnerOps = {
+        "idlePublishDrainOwnerThread_.load", "idlePublishDrainOwnerThread_.store",
+        "idlePublishDrainOwnerThread_.exchange", "idlePublishDrainOwnerThread_.compare_exchange",
+        "idlePublishDrainOwnerThread_ =" };
+    bool ownerDirectOp = false;
+    for (const auto& op : forbiddenOwnerOps)
+        if (timerStripped.find (op) != std::string::npos
+            || headerStripped.find (op) != std::string::npos)
+            ownerDirectOp = true;
+    check (! ownerDirectOp, "T04-03 owner has no direct dot-call/assignment");
+    {
+        const auto ownerGuard = classChunk ("class IdlePublishDrainOwnerGuard");
+        check (ownerGuard.find ("convo::publishAtomic(*owner_, tid_, std::memory_order_release)")
+                   != std::string::npos
+                   && ownerGuard.find ("convo::compareExchangeAtomic") != std::string::npos,
+               "T04-03 owner guard uses publish/compareExchange wrappers");
+    }
+
+    // T04-04..T04-08: guard body / guard classes ordering and behavior.
+    check (! guardBody.empty(), "T04-04 drainCompletedPinsGuardedNonRt body is found");
+    {
+        const auto consumePos = guardBody.find ("convo::consumeAtomic(idlePublishDrainOwnerThread_, std::memory_order_acquire)");
+        const auto tidPos = consumePos == std::string::npos ? std::string::npos
+            : guardBody.find ("std::this_thread::get_id()", consumePos);
+        const auto earlyReturnPos = tidPos == std::string::npos ? std::string::npos
+            : guardBody.find ("return 0;", tidPos);
+        const auto gateDeclPos = guardBody.find ("IdlePublishDrainGateGuard gate(idlePublishAttemptGateMutex_)");
+        check (consumePos != std::string::npos && tidPos != std::string::npos
+                   && earlyReturnPos != std::string::npos && gateDeclPos != std::string::npos
+                   && consumePos < tidPos && tidPos < earlyReturnPos
+                   && earlyReturnPos < gateDeclPos,
+               "T04-04 drain entry owner comparison returns 0 before Gate");
+    }
+    {
+        const auto gateDeclPos = guardBody.find ("IdlePublishDrainGateGuard gate(idlePublishAttemptGateMutex_)");
+        const auto ownsCheckPos = guardBody.find ("if (! gate.ownsLock())");
+        const auto ownFailReturnPos = ownsCheckPos == std::string::npos ? std::string::npos
+            : guardBody.find ("return 0;", ownsCheckPos);
+        const auto gateClass = classChunk ("class IdlePublishDrainGateGuard");
+        check (gateDeclPos != std::string::npos && ownsCheckPos != std::string::npos
+                   && ownFailReturnPos != std::string::npos
+                   && gateDeclPos < ownsCheckPos && ownsCheckPos < ownFailReturnPos,
+               "T04-05 Gate uses try_lock guard and returns 0 on failure");
+        check (gateClass.find ("std::unique_lock<std::mutex> lock_") != std::string::npos
+                   && gateClass.find ("std::try_to_lock") != std::string::npos,
+               "T04-05 Gate guard owns unique_lock with try_to_lock");
+        check (guardBody.find ("std::lock_guard") == std::string::npos
+                   && guardBody.find (".unlock()") == std::string::npos
+                   && guardBody.find ("lock_.lock()") == std::string::npos,
+               "T04-05 drain body has no blocking lock/manual unlock");
+    }
+    {
+        const auto ownsCheckPos = guardBody.find ("if (! gate.ownsLock())");
+        const auto ownerDeclPos = guardBody.find ("IdlePublishDrainOwnerGuard owner(");
+        const auto ownerClass = classChunk ("class IdlePublishDrainOwnerGuard");
+        const auto assertPos = ownerClass.find ("jassert(gate.ownsLock())");
+        const auto publishPos = ownerClass.find ("convo::publishAtomic(*owner_, tid_, std::memory_order_release)");
+        check (ownsCheckPos != std::string::npos && ownerDeclPos != std::string::npos
+                   && ownsCheckPos < ownerDeclPos,
+               "T04-06 owner guard declared after Gate ownership check");
+        check (assertPos != std::string::npos && publishPos != std::string::npos
+                   && assertPos < publishPos,
+               "T04-06 owner guard asserts Gate ownership before release publish");
+    }
+    {
+        const auto gateDeclPos = guardBody.find ("IdlePublishDrainGateGuard gate(");
+        const auto ownerDeclPos = guardBody.find ("IdlePublishDrainOwnerGuard owner(");
+        const auto ownerClass = classChunk ("class IdlePublishDrainOwnerGuard");
+        check (gateDeclPos != std::string::npos && ownerDeclPos != std::string::npos
+                   && gateDeclPos < ownerDeclPos,
+               "T04-07 Gate guard declared before owner guard (reverse destruction)");
+        check (ownerClass.find ("~IdlePublishDrainOwnerGuard") != std::string::npos
+                   && ownerClass.find ("convo::compareExchangeAtomic") != std::string::npos
+                   && ownerClass.find ("std::thread::id{}") != std::string::npos
+                   && ownerClass.find ("jassertfalse") != std::string::npos
+                   && ownerClass.find ("convo::publishAtomic(*owner_, std::thread::id{}, std::memory_order_release)")
+                          != std::string::npos,
+               "T04-07 owner guard clears with CAS and release fallback");
+        check (guardBody.find (".unlock()") == std::string::npos
+                   && guardBody.find ("publishAtomic(idlePublishDrainOwnerThread_") == std::string::npos,
+               "T04-07 drain body has no manual unlock/owner clear before Gate");
+    }
+    {
+        const auto ownerDeclPos = guardBody.find ("IdlePublishDrainOwnerGuard owner(");
+        const auto reservedPos = guardBody.find ("idlePublishAttempts_.hasReservedEntry()");
+        const auto drainPos = guardBody.find ("pendingPublishPins_.drainCompletedNonRt");
+        check (ownerDeclPos != std::string::npos && reservedPos != std::string::npos
+                   && drainPos != std::string::npos
+                   && ownerDeclPos < reservedPos && reservedPos < drainPos,
+               "T04-08 hasReservedEntry evaluated after owner guard and before Pin drain");
+        const auto trueBranchReturnPos = reservedPos == std::string::npos ? std::string::npos
+            : guardBody.find ("return 0;", reservedPos);
+        check (trueBranchReturnPos != std::string::npos && trueBranchReturnPos < drainPos,
+               "T04-08 Reserved true branch returns 0 without Pin drain");
+        check (countOccurrences (guardBody, "pendingPublishPins_.drainCompletedNonRt") == 1u
+                   && countOccurrences (timerStripped, "pendingPublishPins_.drainCompletedNonRt") == 1u,
+               "T04-08 Pin drain direct call exists only once inside guard body");
+        check (guardBody.find ("waitForPublishReceipt(seq, 0)") != std::string::npos
+                   && guardBody.find ("noteIdlePublishAttemptCompleted(seq)") != std::string::npos,
+               "T04-08 guard callback keeps receipt timeout 0 and completion notify");
+    }
+
+    // T04-09: timer/test tick delegate to guard.
+    check (timerBody.find ("drainCompletedPinsGuardedNonRt()") != std::string::npos
+               && timerBody.find ("pendingPublishPins_.drainCompletedNonRt") == std::string::npos,
+           "T04-09 timerCallback calls guard and not direct Pin drain");
+    check (testTickBody.find ("drainCompletedPinsGuardedNonRt()") != std::string::npos
+               && testTickBody.find ("pendingPublishPins_.drainCompletedNonRt") == std::string::npos,
+           "T04-09 test tick calls guard and not direct Pin drain");
+
+    // T04-10: commitRuntimePublication non-reintroduction across 5 bodies + whole file.
+    check (! path1Body.empty() && path1Body.find ("commitRuntimePublication") == std::string::npos
+               && ! testTickBody.empty() && testTickBody.find ("commitRuntimePublication") == std::string::npos
+               && ! timerBody.empty() && timerBody.find ("commitRuntimePublication") == std::string::npos
+               && ! guardBody.empty() && guardBody.find ("commitRuntimePublication") == std::string::npos
+               && ! noteBody.empty() && noteBody.find ("commitRuntimePublication") == std::string::npos
+               && timerStripped.find ("commitRuntimePublication") == std::string::npos,
+           "T04-10 commitRuntimePublication absent from 5 bodies and whole Timer.cpp");
+
+    // T04-11: noteIdlePublishAttemptCompleted table-only.
+    check (! noteBody.empty()
+               && noteBody.find ("MessageManager::existsAndIsCurrentThread") == std::string::npos
+               && noteBody.find ("dspCrossfadeIdlePublishBaseline_") == std::string::npos
+               && noteBody.find ("idlePublishForDeferredAtWorldSequence_") == std::string::npos
+               && noteBody.find ("idlePublishAttempts_.completeOnReceipt(seq)") != std::string::npos
+               && noteBody.find ("idlePublishAttemptCompletedCount_") != std::string::npos,
+           "T04-11 noteIdlePublishAttemptCompleted is table-only without MT assert/legacy scalar");
+
+    // T04-12: waitForPublishReceipt(seq, 0) contract in guard callback.
+    {
+        const auto waitPos = guardBody.find ("const bool completed = waitForPublishReceipt(seq, 0);");
+        const auto ifPos = waitPos == std::string::npos ? std::string::npos
+            : guardBody.find ("if (completed)", waitPos);
+        const auto notePos = ifPos == std::string::npos ? std::string::npos
+            : guardBody.find ("noteIdlePublishAttemptCompleted(seq)", ifPos);
+        check (waitPos != std::string::npos && ifPos != std::string::npos
+                   && notePos != std::string::npos
+                   && waitPos < ifPos && ifPos < notePos,
+               "T04-12 guard callback uses waitForPublishReceipt(seq, 0) and notifies only when completed");
+    }
+
+    // T04-13: no thread_local in drain control; exactly 2 legacy NOLINT lines in Timer.cpp.
+    check (countOccurrences (timer, "thread_local") == 2u
+               && countOccurrences (timer, "NOLINT(thread-local)") == 2u
+               && timer.find ("NOLINT(thread-local) RT-SAFE:") != std::string::npos
+               && timer.find ("s_tickIndex") != std::string::npos
+               && timer.find ("s_prevTickTs") != std::string::npos,
+           "T04-13 only two legacy thread_local NOLINT lines remain in Timer.cpp");
+    check (guardBody.find ("thread_local") == std::string::npos
+               && timerStripped.find ("tIdlePublishDrainOwner") == std::string::npos
+               && timerStripped.find ("IdlePublishDrainReentryGuard") == std::string::npos
+               && headerStripped.find ("tIdlePublishDrainOwner") == std::string::npos
+               && headerStripped.find ("IdlePublishDrainReentryGuard") == std::string::npos,
+           "T04-13 no drain thread_local/TLS guard/TLS owner names remain");
+    {
+        const auto tickThreadLocals = countOccurrences (timer, "static thread_local");
+        check (tickThreadLocals == 2u, "T04-13 Timer.cpp has exactly two static thread_local declarations");
+    }
+
+    // T04-14: new drain-gate seam is PRIVATE test-only and placed correctly.
+    check (timerStripped.find ("#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS\n    convo::IdlePublishDrainTestSeam::invoke();\n#endif")
+               != std::string::npos,
+           "T04-14 drain seam invoke is inside CONVOPEQ_ENABLE_TEST_HOOKS #if");
+    {
+        const auto seamPos = guardBody.find ("IdlePublishDrainTestSeam::invoke()");
+        const auto reservedPos = guardBody.find ("idlePublishAttempts_.hasReservedEntry()");
+        const auto drainPos = guardBody.find ("pendingPublishPins_.drainCompletedNonRt");
+        check (seamPos != std::string::npos && reservedPos != std::string::npos
+                   && drainPos != std::string::npos
+                   && reservedPos < seamPos && seamPos < drainPos,
+               "T04-14 drain seam is after Reserved check and before Pin drain");
+        const auto seamHeader = readSource ("src/tests/AudioEngineHarness/IdlePublishDrainTestSeam.h");
+        check (! seamHeader.empty()
+                   && seamHeader.find ("#if defined(CONVOPEQ_ENABLE_TEST_HOOKS)") != std::string::npos
+                   && seamHeader.find ("CONVOPEQ_ENABLE_TEST_HOOKS") != std::string::npos,
+               "T04-14 drain seam header exists under AudioEngineHarness and is test-hook gated");
+        check (cmakeStripped.find ("$<$<BOOL:${CONVOPEQ_ENABLE_TEST_HOOKS}>:CONVOPEQ_ENABLE_TEST_HOOKS=1>")
+                   != std::string::npos
+                   && cmakeStripped.find ("target_compile_definitions(AudioEngineHarness PRIVATE")
+                          != std::string::npos
+                   && countOccurrences (cmakeStripped, "CONVOPEQ_ENABLE_TEST_HOOKS=1") == 1u,
+               "T04-14 CMake keeps CONVOPEQ_ENABLE_TEST_HOOKS target-scoped to AudioEngineHarness only");
+        check (header.find ("IdlePublishDrainTestSeam") == std::string::npos,
+               "T04-14 AudioEngine.h does not contain drain seam member/type");
+    }
+
+    // T04-15: F-01-A 12 lines and Pin Registry API unchanged.
+    {
+        const auto selfSource = readSource ("src/tests/PendingPublishPinRegistryTests.cpp");
+        std::vector<std::string> lines;
+        std::size_t start = 0;
+        while (start <= selfSource.size())
+        {
+            const auto nl = selfSource.find ('\n', start);
+            lines.push_back (selfSource.substr (start, nl == std::string::npos
+                                                          ? std::string::npos
+                                                          : nl - start));
+            if (nl == std::string::npos)
+                break;
+            start = nl + 1;
+        }
+        const auto lineAt = [&lines] (std::size_t oneBased) -> std::string
+        {
+            return oneBased >= 1 && oneBased <= lines.size()
+                ? lines[oneBased - 1]
+                : std::string {};
+        };
+        const bool f01aOk =
+            lineAt (626).find ("go.load (std::memory_order_acquire)") != std::string::npos
+            && lineAt (630).find ("released.fetch_add (1, std::memory_order_release)") != std::string::npos
+            && lineAt (632).find ("stale.fetch_add (1, std::memory_order_release)") != std::string::npos
+            && lineAt (637).find ("go.load (std::memory_order_acquire)") != std::string::npos
+            && lineAt (642).find ("released.fetch_add (1, std::memory_order_release)") != std::string::npos
+            && lineAt (644).find ("stale.fetch_add (1, std::memory_order_release)") != std::string::npos
+            && lineAt (647).find ("go.store (true, std::memory_order_release)") != std::string::npos
+            && lineAt (651).find ("released.load (std::memory_order_acquire) == 1") != std::string::npos
+            && lineAt (653).find ("stale.load (std::memory_order_acquire) == 1") != std::string::npos
+            && lineAt (753).find ("go.load (std::memory_order_acquire)") != std::string::npos
+            && lineAt (760).find ("go.load (std::memory_order_acquire)") != std::string::npos
+            && lineAt (765).find ("go.store (true, std::memory_order_release)") != std::string::npos;
+        check (f01aOk, "T04-15 F-01-A 12 direct atomic dot-call lines are unchanged");
+        check (headerStripped.find ("TryInsertOutcome tryInsert (convo::isr::PublicationSequenceId") != std::string::npos
+                   && headerStripped.find ("releaseByToken (const PinToken& token") != std::string::npos
+                   && headerStripped.find ("static_assert(sizeof(PinToken) == 24") != std::string::npos
+                   && headerStripped.find ("PinOrigin") == std::string::npos
+                   && timerStripped.find ("PinOrigin") == std::string::npos,
+               "T04-15 Pin Registry 3-arg tryInsert/PinToken API unchanged and no PinOrigin");
+    }
+
+    // T04-16: test-access reservation helper holds G and contains the only test-side tryReserve.
+    {
+        const auto accessSource = readSource ("src/tests/AudioEngineHarness/DeferredPublicationTestAccess.h");
+        const auto accessStripped = stripCommentsAndStrings (accessSource);
+        const auto helperPos = accessStripped.find ("reserveIdlePublishAttemptForTest");
+        const auto lockPos = helperPos == std::string::npos ? std::string::npos
+            : accessStripped.find ("std::lock_guard<std::mutex> gate(e.idlePublishAttemptGateMutex_)", helperPos);
+        const auto tryPos = helperPos == std::string::npos ? std::string::npos
+            : accessStripped.find ("e.idlePublishAttempts_.tryReserve", helperPos);
+        const auto blockOpen = lockPos == std::string::npos ? std::string::npos
+            : accessStripped.rfind ('{', lockPos);
+        std::size_t blockClose = std::string::npos;
+        const bool blockClosed = blockOpen != std::string::npos
+            && matchesBrace (accessStripped, blockOpen, blockClose);
+        check (! accessStripped.empty() && helperPos != std::string::npos
+                   && lockPos != std::string::npos && tryPos != std::string::npos
+                   && blockClosed && blockOpen < lockPos && lockPos < tryPos
+                   && tryPos < blockClose
+                   && countOccurrences (accessStripped, "idlePublishAttempts_.tryReserve") == 1u,
+               "T04-16 test-access reserve helper calls tryReserve inside G lock scope only once");
+        for (const char* rel : { "src/tests/Issue328ReceiptOrderTests.cpp",
+                                 "src/tests/AudioEngineHarness/Issue328ReceiptOrderTests.cpp",
+                                 "src/tests/AudioEngineHarness/Phase5Gate3CrossfadeTests.cpp",
+                                 "src/tests/AudioEngineHarness/IdlePublishAttemptHarnessTests.cpp",
+                                 "src/tests/IdlePublishAttemptTests.cpp" })
+        {
+            const auto source = readSource (rel);
+            if (source.empty())
+                continue;
+            const auto stripped = stripCommentsAndStrings (source);
+            check (stripped.find ("idlePublishAttempts_.tryReserve") == std::string::npos,
+                   "T04-16 test body has no direct engine table tryReserve");
+        }
+    }
+
+    // T04 extraction self-tests (negative synthetic inputs; extractor must reject/limit).
+    {
+        const std::string nested =
+            "void synth::f() { if (x) { y(); } auto l = [&] { return 1; }; }";
+        const auto nestedBody = extractFunctionBody (nested, "void synth::f()");
+        check (nestedBody.find ("auto l") != std::string::npos
+                   && nestedBody.back() == '}', "T04-extract nested braces are matched");
+
+        const std::string rawString =
+            "void synth::f() { const char* s = R\"tag( } { )tag\"; int z = 1; }";
+        const auto rawBody = extractFunctionBody (rawString, "void synth::f()");
+        check (rawBody.find ("int z = 1;") != std::string::npos
+                   && rawBody.back() == '}', "T04-extract raw string braces are masked");
+
+        const std::string commented =
+            "// void synth::f() { }\nconst char* s = \"void synth::f() { }\";\n"
+            "void synth::f() { int z = 2; }";
+        const auto commentedBody = extractFunctionBody (commented, "void synth::f()");
+        check (commentedBody.find ("int z = 2;") != std::string::npos,
+               "T04-extract comment/string signatures are ignored");
+
+        const std::string digits =
+            "void synth::f() { int n = 1'000'000; int m = 10'000; }";
+        const auto digitsBody = extractFunctionBody (digits, "void synth::f()");
+        check (digitsBody.find ("int m = 10'000;") != std::string::npos,
+               "T04-extract digit separators do not open char literals");
+        check (stripCommentsAndStrings ("1'000'000").find ("1'000'000") != std::string::npos,
+               "T04-extract mask preserves digit separator pp-number");
+        check (stripCommentsAndStrings ("R\"tag(abc)tag\"").find ("abc") == std::string::npos,
+               "T04-extract mask blanks raw string content");
+
+        check (extractFunctionBody ("void synth::f();", "void synth::f()").empty(),
+               "T04-extract declaration-only is rejected");
+        check (extractFunctionBody ("void synth::f() { }\nvoid synth::f() { }", "void synth::f()").empty(),
+               "T04-extract duplicate definitions are rejected");
+        check (extractFunctionBody ("void synth::f() { if (x) { }", "void synth::f()").empty(),
+               "T04-extract unclosed braces are rejected");
+        check (extractFunctionBody ("void g() { synth::f(); } auto* p = &synth::f;", "void synth::f()").empty(),
+               "T04-extract call/pointer mention is rejected");
+        check (extractFunctionBody ("void synth::f() { int a[] = {1, {2}}; }", "void synth::f()").find ("int a[]")
+                   != std::string::npos,
+               "T04-extract brace initializer is included in body");
+    }
+
+    // PR2-T50/T51/T53/T54: RT non-reach, bounded table, lock boundary, legacy symbols removed.
+    {
+        const auto audioBlock = stripCommentsAndStrings(
+            readSource ("src/audioengine/AudioEngine.Processing.AudioBlock.cpp"));
+        check (! audioBlock.empty()
+                   && audioBlock.find ("idlePublishAttempts_") == std::string::npos
+                   && audioBlock.find ("drainCompletedPinsGuardedNonRt") == std::string::npos
+                   && audioBlock.find ("tryPublishIdleWorldFireAndForget") == std::string::npos
+                   && audioBlock.find ("noteIdlePublishAttemptCompleted") == std::string::npos,
+               "PR2-T50 AudioThread processing path has no idle attempt/table/drain references");
+        const auto tablePos = headerStripped.find ("class IdlePublishAttemptTable");
+        const auto tableEnd = headerStripped.find ("class IdlePublishReservationGuard", tablePos);
+        const std::string tableSrc = (tablePos != std::string::npos && tableEnd != std::string::npos
+                                          && tableEnd > tablePos)
+            ? headerStripped.substr (tablePos, tableEnd - tablePos)
+            : std::string {};
+        check (! tableSrc.empty()
+                   && tableSrc.find ("static constexpr std::size_t kCapacity = 8;") != std::string::npos
+                   && tableSrc.find ("std::array<IdlePublishAttemptEntry, kCapacity> entries_")
+                          != std::string::npos
+                   && tableSrc.find ("std::vector") == std::string::npos
+                   && tableSrc.find ("new ") == std::string::npos
+                   && tableSrc.find ("malloc") == std::string::npos,
+               "PR2-T51 IdlePublishAttemptTable uses fixed array and no allocation");
+        check (! tableSrc.empty()
+                   && tableSrc.find ("pendingPublishPins_") == std::string::npos
+                   && tableSrc.find ("publishReceiptWaiter_") == std::string::npos
+                   && tableSrc.find ("PublishProducerLease") == std::string::npos
+                   && tableSrc.find ("Logger") == std::string::npos
+                   && tableSrc.find (".waitFor(") == std::string::npos,
+               "PR2-T53 table leaf methods do not call Pin/Receipt/Lease/logging/hooks");
+        check (timerStripped.find ("dspCrossfadeIdlePublishBaseline_") == std::string::npos
+                   && timerStripped.find ("idlePublishForDeferredAtWorldSequence_") == std::string::npos
+                   && headerStripped.find ("dspCrossfadeIdlePublishBaseline_") == std::string::npos
+                   && headerStripped.find ("idlePublishForDeferredAtWorldSequence_") == std::string::npos
+                   && headerStripped.find ("DspCrossfadeIdlePublishBaseline") == std::string::npos,
+               "PR2-T54 legacy idle publish baseline/sequence symbols removed from production source");
+    }
 
     // T-05: shutdown entry closes admission, joined branch drains with same helper, false branch retains.
     const auto shutdownBody =

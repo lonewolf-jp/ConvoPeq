@@ -12,6 +12,12 @@
 #include <string>
 #include <mutex>
 
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+// ★ PR-2: PRIVATE test-only seams（AudioEngine のレイアウトには影響しない）。
+#include "../tests/AudioEngineHarness/IdlePublishDrainTestSeam.h"
+#include "../tests/AudioEngineHarness/IdlePublishAttemptTestSeam.h"
+#endif
+
 // windows.h: SetThreadAffinityMask, SetPriorityClass, SetThreadPriority 用
 #include <windows.h>
 
@@ -222,6 +228,63 @@ static juce::String formatDiagEvent(const DiagEvent& event, uint64_t gen) {
 static_assert(static_cast<int>(DiagCategory::Count) == 11,
     "DiagCategory enum changed: update formatDiagEvent() switch accordingly");
 #endif
+
+// ★ PR-2: Gate G の RAII 取得（try_to_lock、待機しない）。
+//   所有時のみ unlock。所有していない場合は unlock しない。
+class IdlePublishDrainGateGuard
+{
+public:
+    explicit IdlePublishDrainGateGuard (std::mutex& gate) noexcept
+        : lock_ (gate, std::try_to_lock) {}
+
+    IdlePublishDrainGateGuard (const IdlePublishDrainGateGuard&) = delete;
+    IdlePublishDrainGateGuard& operator= (const IdlePublishDrainGateGuard&) = delete;
+
+    [[nodiscard]] bool ownsLock() const noexcept { return lock_.owns_lock(); }
+
+private:
+    std::unique_lock<std::mutex> lock_;
+};
+
+// ★ PR-2: drain owner ID の登録・解除。Gate 取得成功後のみ構築する。
+//   破棄順は「owner 解除 → Gate 解放」をローカル宣言順で保証する。
+class IdlePublishDrainOwnerGuard
+{
+public:
+    IdlePublishDrainOwnerGuard (std::atomic<std::thread::id>& owner,
+                                std::thread::id tid,
+                                const IdlePublishDrainGateGuard& gate) noexcept
+        : owner_ (&owner), tid_ (tid)
+    {
+        jassert(gate.ownsLock());
+        // HB: owner 登録は release。入口の consumeAtomic(acquire) で同一 Engine の
+        //   再入・競合スレッドに可視化する（PR2_M §5.1 / §5.3 の owner 管理）。
+        convo::publishAtomic(*owner_, tid_, std::memory_order_release);
+    }
+
+    IdlePublishDrainOwnerGuard (const IdlePublishDrainOwnerGuard&) = delete;
+    IdlePublishDrainOwnerGuard& operator= (const IdlePublishDrainOwnerGuard&) = delete;
+
+    ~IdlePublishDrainOwnerGuard() noexcept
+    {
+        auto expected = tid_;
+        // HB: 解除は compareExchange(acq_rel, acquire)。成功・失敗を問わず
+        //   Gate 解放前に空の thread::id へ戻す（PR2_M §5.3 の RAII 順序）。
+        const bool cleared = convo::compareExchangeAtomic(
+            *owner_, expected, std::thread::id{},
+            std::memory_order_acq_rel, std::memory_order_acquire);
+
+        if (! cleared)
+        {
+            jassertfalse;
+            convo::publishAtomic(*owner_, std::thread::id{}, std::memory_order_release);
+        }
+    }
+
+private:
+    std::atomic<std::thread::id>* owner_ = nullptr;
+    std::thread::id tid_ {};
+};
 
 } // anonymous namespace
 
@@ -699,6 +762,58 @@ void AudioEngine::pollDspCrossfadeCompletionNonRt(const TimerWorldView& view) no
     maybeWakeDeferredAfterIdleWorldNonRt();
 }
 
+AudioEngine::IdlePublishBaselineAllocation AudioEngine::allocateIdlePublishBaselineId() noexcept
+{
+    if (idlePublishBaselineFrozen_)
+        return {};
+
+    if (nextIdlePublishBaselineId_ == 0)
+    {
+        // Transition:
+        // BaselineAllocationOpen -> BaselineFrozen (first request after UINT64_MAX exhaustion)
+        idlePublishBaselineFrozen_ = true;
+        return {};
+    }
+
+    const auto id = nextIdlePublishBaselineId_;
+    nextIdlePublishBaselineId_ = (id == std::numeric_limits<std::uint64_t>::max()) ? 0 : id + 1;
+    return { true, id };
+}
+
+// IR-2: baseline allocation/update は MessageThread の単一書き手が行い、
+//   attempt baseline と wake baseline を分離して別世代の解除を防ぐ。
+void AudioEngine::noteIdlePublishCompletionBaseline(
+    convo::isr::PublicationSequenceId viewSequence,
+    std::uint64_t fadingRuntimeUuid,
+    std::uintptr_t fadingDspAddress) noexcept
+{
+    if (fadingRuntimeUuid != 0)
+    {
+        const auto allocation = allocateIdlePublishBaselineId();
+
+        if (allocation.allocated)
+        {
+            idlePublishAttemptBaseline_.active = true;
+            idlePublishAttemptBaseline_.baselineId = allocation.id;
+            idlePublishWakeBaseline_ = IdlePublishWakeBaseline {
+                true, fadingRuntimeUuid, fadingDspAddress, viewSequence, allocation.id };
+        }
+        else
+        {
+            // ★ C7: 採番失敗（UINT64_MAX 消費後の次要求）。attempt baseline は
+            //   FrozenRetained（直前の active/baselineId を保持）し、wake は新完了で更新する。
+            idlePublishWakeBaseline_ = IdlePublishWakeBaseline {
+                true, fadingRuntimeUuid, fadingDspAddress, viewSequence, 0 };
+        }
+    }
+    else
+    {
+        if (! idlePublishBaselineFrozen_)
+            idlePublishAttemptBaseline_ = IdlePublishAttemptBaseline {};
+        idlePublishWakeBaseline_ = IdlePublishWakeBaseline {};
+    }
+}
+
 void AudioEngine::finalizeDspCrossfadeCompletionNonRt(const TimerWorldView& view) noexcept
 {
     jassert(juce::MessageManager::existsAndIsCurrentThread());
@@ -764,13 +879,11 @@ void AudioEngine::finalizeDspCrossfadeCompletionNonRt(const TimerWorldView& view
         }
     }
 
-    // 5. deferred wake のベースライン（この World より新しい World で fading が消えたら wake）。
-    //    publish より先に置く（helper が enqueue した sequence を同じ baseline に記録する）。
-    dspCrossfadeIdlePublishBaseline_.active = (fadingUuid != 0);
-    dspCrossfadeIdlePublishBaseline_.fadingRuntimeUuid = fadingUuid;
-    dspCrossfadeIdlePublishBaseline_.fadingDspAddress = fadingAddress;
-    dspCrossfadeIdlePublishBaseline_.fadingWorldSequence = view.publicationSequenceId;
-    dspCrossfadeIdlePublishBaseline_.idlePublishSequence = 0;
+    // 5. attempt baseline / wake baseline を分離して更新する。
+    //    publish より先に置く（helper が enqueue した sequence を同じ世代で処理する）。
+    //    ★ C7: UINT64_MAX 割当直後は frozen せず初回予約を許可し、次の採番要求で
+    //    初めて frozen=true になる。失敗時は attempt baseline を FrozenRetained のまま保持する。
+    noteIdlePublishCompletionBaseline(view.publicationSequenceId, fadingUuid, fadingAddress);
 
     // 6. deferred rebuild が実際に待っている場合に限り idle World を publish する。
     //    ★ Phase 5 IRFix-R: 完了単独では publish しない。失敗した IR ロード中に publication が
@@ -778,7 +891,8 @@ void AudioEngine::finalizeDspCrossfadeCompletionNonRt(const TimerWorldView& view
     //    fading 参照は次の自然な publish まで残るが、次に rebuild が来た時点で Admission が
     //    DeferredFadingActive に落とし、Timer がここで idle World を出して解消する。
     //    退役は World 非参照と sequence で別途 gate される（publish は退役の許可ではない）。
-    const auto requiredSeq = publishIdleWorldForDeferredNonRt(view);
+    const auto idlePublishResult = publishIdleWorldForDeferredNonRt(view);
+    const auto requiredSeq = idlePublishResult.sequenceId;
 
     diagLog("[XFADE] dsp completion: generation="
             + juce::String(static_cast<juce::int64>(completedGeneration))
@@ -806,80 +920,64 @@ void AudioEngine::retryPendingDspCompletionRegisterNonRt() noexcept
                           std::memory_order_acq_rel);
 }
 
-convo::isr::PublicationSequenceId AudioEngine::publishIdleWorldForDeferredNonRt(
+// IR-2: wrapper は deferred 要求の存在を確認したうえで helper を呼び、
+//   enqueue 成功 Outcome のときだけ既存 telemetry と requiredSequence を伝播する。
+AudioEngine::IdlePublishAttemptResult AudioEngine::publishIdleWorldForDeferredNonRt(
     const TimerWorldView& view) noexcept
 {
     jassert(juce::MessageManager::existsAndIsCurrentThread());
 
     if (isShutdownInProgress() || runtimeOrchestrator_ == nullptr)
-        return 0;
+        return { IdlePublishAttemptOutcome::RejectedShutdown, 0 };
 
     // ★ Phase 5 IRFix-R: deferred rebuild が無いなら publish しない（STG-6-D1 の契約）。
     if (! runtimeOrchestrator_->hasDeferredRequest())
-        return 0;
+        return { IdlePublishAttemptOutcome::RejectedNoDeferredRequest, 0 };
 
     // 既に superseded（generation / sequence / TTL）な deferred 要求のために publication を
     // 増やさない。RebuildThread が evaluateDeferred で discard する。
     if (runtimeOrchestrator_->isDeferredRequestStale())
-        return 0;
+        return { IdlePublishAttemptOutcome::RejectedDeferredStale, 0 };
 
-    // 同じ published World に対して二重 enqueue しない（commit 待ちの間は再発行しない）。
-    if (dspCrossfadeIdlePublishBaseline_.active
-        && dspCrossfadeIdlePublishBaseline_.idlePublishSequence != 0)
-        return dspCrossfadeIdlePublishBaseline_.idlePublishSequence;
-
-    if (idlePublishForDeferredAtWorldSequence_ != 0
-        && idlePublishForDeferredAtWorldSequence_
-            == static_cast<std::uint64_t>(view.publicationSequenceId))
-        return 0;
-
-    const auto seq = tryPublishIdleWorldFireAndForget(view,
-                                                      convo::ObserveChannel::Message,
-                                                      mtTimerFadeTagId_);
-    if (seq == 0)
-        return 0;
+    // ★ PR-2: duplicate 判定は table の canonical key 検索へ移管。旧 scalar では抑止しない。
+    const auto result = tryPublishIdleWorldFireAndForget(view,
+                                                         convo::ObserveChannel::Message,
+                                                         mtTimerFadeTagId_);
+    if (! isIdlePublishEnqueuedOutcome (result.outcome))
+        return result;
 
     convo::fetchAddAtomic(idlePublishOnCompletionCount_, std::uint64_t{1},
                           std::memory_order_acq_rel);
-    idlePublishForDeferredAtWorldSequence_ = static_cast<std::uint64_t>(view.publicationSequenceId);
 
-    if (dspCrossfadeIdlePublishBaseline_.active)
-        dspCrossfadeIdlePublishBaseline_.idlePublishSequence = seq;
     if (pendingDspCompletionRetire_.active
         && pendingDspCompletionRetire_.requiredSequence == 0)
-        pendingDspCompletionRetire_.requiredSequence = seq;
+        pendingDspCompletionRetire_.requiredSequence = result.sequenceId;
 
     PendingDSPRetireRegistry::Entry entries[PendingDSPRetireRegistry::kCapacity] {};
     const auto count = pendingDspRetires_.snapshot(entries, PendingDSPRetireRegistry::kCapacity);
     for (std::size_t i = 0; i < count; ++i)
     {
         if (entries[i].requiredSequence == 0)
-            (void) pendingDspRetires_.setRequiredSequence(entries[i], seq);
+            (void) pendingDspRetires_.setRequiredSequence(entries[i], result.sequenceId);
     }
 
-    return seq;
+    return result;
 }
 
-// ★ Issue #314 follow-up: idle publish attempt の終端。Receipt の watermark が seq に
-//   到達した後（Pin 解放と同じ drain 経路）にだけ呼ばれる。enqueue 済みの sequence を
-//   Receipt 前に消さないため、二重 enqueue や Pin の二重管理にはならない。
+// ★ Issue #314 follow-up / PR-2: idle publish attempt の終端。Receipt の watermark が seq に
+//   到達した後（Pin 解放と同じ drain 経路）にだけ呼ばれる。table-only の完了通知であり、
+//   任意の NonRT スレッドから呼べる（MT assert を持たない）。
 void AudioEngine::noteIdlePublishAttemptCompleted(convo::isr::PublicationSequenceId seq) noexcept
 {
-    jassert(juce::MessageManager::existsAndIsCurrentThread());
-
-    if (dspCrossfadeIdlePublishBaseline_.active
-        && dspCrossfadeIdlePublishBaseline_.idlePublishSequence == seq)
-    {
-        dspCrossfadeIdlePublishBaseline_.idlePublishSequence = 0;
-        idlePublishForDeferredAtWorldSequence_ = 0;
+    const auto completion = idlePublishAttempts_.completeOnReceipt(seq);
+    if (completion == IdlePublishAttemptTable::CompletionOutcome::Completed)
         convo::fetchAddAtomic(idlePublishAttemptCompletedCount_, std::uint64_t{1},
                               std::memory_order_acq_rel);
-    }
 }
 
 void AudioEngine::maybeWakeDeferredAfterIdleWorldNonRt() noexcept
 {
-    if (! dspCrossfadeIdlePublishBaseline_.active)
+    if (! idlePublishWakeBaseline_.active)
         return;
     if (isShutdownInProgress() || runtimeOrchestrator_ == nullptr)
         return;
@@ -898,10 +996,10 @@ void AudioEngine::maybeWakeDeferredAfterIdleWorldNonRt() noexcept
         const auto* world = getRuntimeWorldFromReadHandle(readHandle);
         if (world != nullptr)
         {
-            const auto& baseline = dspCrossfadeIdlePublishBaseline_;
-            const auto* target = reinterpret_cast<const void*>(baseline.fadingDspAddress);
-            fadingResolved = (world->publication.sequenceId > baseline.fadingWorldSequence)
-                && (world->topology.fadingRuntimeUuid != baseline.fadingRuntimeUuid)
+            const auto& wake = idlePublishWakeBaseline_;
+            const auto* target = reinterpret_cast<const void*>(wake.fadingDspAddress);
+            fadingResolved = (world->publication.sequenceId > wake.fadingWorldSequence)
+                && (world->topology.fadingRuntimeUuid != wake.fadingRuntimeUuid)
                 && (target == nullptr
                     || (static_cast<const void*>(world->engine.fading) != target
                         && static_cast<const void*>(world->engine.transition.next) != target));
@@ -910,16 +1008,24 @@ void AudioEngine::maybeWakeDeferredAfterIdleWorldNonRt() noexcept
 
     if (! fadingResolved)
     {
-        // ★ Phase 5 IRFix-R: 旧 World のまま。deferred が待っているなら idle World を
-        //   1 回だけ補い、公開が置き換わってから次 tick で wake 判定する。
-        if (hasDeferred && dspCrossfadeIdlePublishBaseline_.idlePublishSequence == 0)
+        // ★ Phase 5 IRFix-R / PR-2: 旧 World のまま。deferred が待っているなら idle World を
+        //   補い、公開が置き換わってから次 tick で wake 判定する。二重発行は table の
+        //   canonical key duplicate 判定が抑止する（旧 idlePublishSequence 条件は持たない）。
+        if (hasDeferred)
             (void) publishIdleWorldForDeferredNonRt(sampleTimerWorldViewNonRt());
         return;
     }
 
-    dspCrossfadeIdlePublishBaseline_.active = false;
+    const auto attachedBaselineId = idlePublishWakeBaseline_.attachedBaselineId;
+    idlePublishWakeBaseline_.active = false;
     convo::fetchAddAtomic(idlePublishObservedOnCompletionCount_, std::uint64_t{1},
                           std::memory_order_acq_rel);
+
+    // ★ PR-2: wake 解消は対応する世代の attempt baseline だけを解除する。
+    if (attachedBaselineId != 0
+        && idlePublishAttemptBaseline_.active
+        && idlePublishAttemptBaseline_.baselineId == attachedBaselineId)
+        idlePublishAttemptBaseline_ = IdlePublishAttemptBaseline {};
 
     // deferred request が無ければ wake しない（F6-4 と同じ）。
     if (! hasDeferred)
@@ -1041,20 +1147,61 @@ void AudioEngine::finalizePendingDspRetiresNonRt(const TimerWorldView& view) noe
     }
 }
 
-convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
+// IR-2: idle publish World は helper の単一経路で build/enqueue し、
+//   enqueue 成功後だけ Attempt を Pending へ bind する。失敗時は取得済みリソースだけを返却する。
+AudioEngine::IdlePublishAttemptResult AudioEngine::tryPublishIdleWorldFireAndForget(
     const TimerWorldView& view,
     convo::ObserveChannel channel,
     std::uint32_t tagId) noexcept
 {
+    // ★ PR-2: helper 入口の shutdown 優先（basis 捕捉・key 生成より前）。
+    if (isShutdownInProgress())
+        return { IdlePublishAttemptOutcome::RejectedShutdown, 0 };
+
     // ★ Phase 5 Gate 2B: Guard B（MT:TimerFade）を共通化したもの。
-    //   identity → activeHandle → Pin → Build → Registry 登録 → Enqueue の順序を守る。
+    //   reserve → identity → activeHandle → Pin → hook → Lease → build → seq →
+    //   Pin Registry 登録 → Enqueue → bindPending の順序を守る。
     //   Receipt の同期待ちは行わない。Pin は registry が commit まで保持する。
     // ★ Timer residual UAF (Issue #313): basis は Reader の World 取得より前に取る。
-    //   buildLegacyWorld() は build 時点の last committed を basis にするため、
-    //   identity 検査後〜build の間に rebuild が commit すると「古い current + 新しい basis」
-    //   の World が staleIdleBasis を通過し得る。ここで先に basis を固定し、build 後に
-    //   previousSequenceId を上書きする。idleMirror=true で Executor の二重ガードを有効にする。
     const auto idleBasisSequence = getLastCommittedPublicationSequence();
+
+    IdlePublishAttemptKey attemptKey {
+        IdlePublishAttemptKeyKind::InactiveWorld,
+        static_cast<std::uint64_t>(view.publicationSequenceId) };
+
+    if (idlePublishAttemptBaseline_.active)
+    {
+        attemptKey.kind = IdlePublishAttemptKeyKind::ActiveBaseline;
+        attemptKey.value = idlePublishAttemptBaseline_.baselineId;
+    }
+
+    // ★ PR-2: Reserved 作成は共通 Gate G の同一複合文内で行う。
+    //   G 内は shutdown 再確認と tryReserve だけ（hook/Lease/build/enqueue を入れない）。
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+    convo::IdlePublishAttemptTestSeam::invokeBeforeReserve();
+#endif
+    IdlePublishAttemptTable::ReserveResult reserveResult {};
+    {
+        std::lock_guard<std::mutex> gate(idlePublishAttemptGateMutex_);
+        if (isShutdownInProgress())
+            return { IdlePublishAttemptOutcome::RejectedShutdown, 0 };
+        reserveResult = idlePublishAttempts_.tryReserve(attemptKey, idlePublishBaselineFrozen_);
+    }
+
+    if (! reserveResult.reserved())
+        return reserveResult.result;
+
+    IdlePublishReservationGuard reservationGuard { idlePublishAttempts_, reserveResult.reservation };
+
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+    convo::IdlePublishAttemptTestSeam::invokeAfterReserveBeforeIdentity(*this);
+#endif
+
+    // ★ C9: reserve 後、identity 判定前に shutdown を再確認する（真なら Reserved は
+    //   ReservationGuard が cancel し、skipped は加算しない）。
+    if (isShutdownInProgress())
+        return { IdlePublishAttemptOutcome::RejectedShutdown, 0 };
+
     const convo::RuntimeReaderContext fadeCtx{ messageThreadRcuReader, channel, tagId };
     const auto fadeHandle = makeRuntimeReadHandle(fadeCtx);
     const auto* latestWorld = getRuntimeWorldFromReadHandle(fadeHandle);
@@ -1070,17 +1217,32 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
 
     if (! identityOk || currentAfterFade == nullptr)
     {
+        if (isShutdownInProgress())
+            return { IdlePublishAttemptOutcome::RejectedShutdown, 0 };
+
         convo::fetchAddAtomic(idlePublishSkippedCount_, std::uint64_t{1}, std::memory_order_acq_rel);
-        return 0;
+        return { IdlePublishAttemptOutcome::RejectedIdentityMismatch, 0 };
     }
 
     const auto activeHandle = dspHandleRuntime_.getActiveRuntimeDSPHandle();
+
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+    if (convo::IdlePublishAttemptTestSeam::takeForcePinUnavailable())
+    {
+        // PR2_I §3.8 (T69): monotonic telemetry increment; acq_rel matches the
+        //   existing failure counters and AtomicAccess.h default rationale.
+        convo::fetchAddAtomic(idlePublishPinFailureCount_, std::uint64_t{1},
+                              std::memory_order_acq_rel);
+        return { IdlePublishAttemptOutcome::RejectedPinUnavailable, 0 };
+    }
+#endif
+
     auto pin = tryPinDSPHandle(activeHandle);
 
     if (! pin || pin.get() != currentAfterFade)
     {
         convo::fetchAddAtomic(idlePublishPinFailureCount_, std::uint64_t{1}, std::memory_order_acq_rel);
-        return 0;
+        return { IdlePublishAttemptOutcome::RejectedPinUnavailable, 0 };
     }
 
 #if CONVOPEQ_ENABLE_TEST_HOOKS
@@ -1100,8 +1262,20 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
         pin = convo::isr::DSPHandlePin{};
         convo::fetchAddAtomic(idlePublishEnqueueFailureCount_, std::uint64_t{1},
                               std::memory_order_acq_rel);
-        return 0;
+        return { IdlePublishAttemptOutcome::RejectedLeaseUnavailable, 0 };
     }
+
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+    if (convo::IdlePublishAttemptTestSeam::takeForceBuildFailed())
+    {
+        pin = convo::isr::DSPHandlePin{};
+        // PR2_I §3.8 (T69): monotonic telemetry increment; acq_rel matches the
+        //   existing failure counters and AtomicAccess.h default rationale.
+        convo::fetchAddAtomic(idlePublishBuildFailureCount_, std::uint64_t{1},
+                              std::memory_order_acq_rel);
+        return { IdlePublishAttemptOutcome::RejectedBuildFailed, 0 };
+    }
+#endif
 
     auto worldBuilder = convo::RuntimeBuilder(*this);
     // ★ P0-A (F1): idle World の dspProjection は active DSP を正本とする。
@@ -1119,7 +1293,7 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
     {
         pin = convo::isr::DSPHandlePin{};
         convo::fetchAddAtomic(idlePublishBuildFailureCount_, std::uint64_t{1}, std::memory_order_acq_rel);
-        return 0;
+        return { IdlePublishAttemptOutcome::RejectedBuildFailed, 0 };
     }
 
     // ★ Timer residual UAF (Issue #313): build 時の basis ではなく、Reader 取得前の basis を固定する。
@@ -1127,14 +1301,45 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
     worldOwner->publication.previousSequenceId = idleBasisSequence;
     const auto seq = worldOwner->publication.sequenceId;
 
+    if (seq == 0)
+    {
+        pin = convo::isr::DSPHandlePin{};
+        return { IdlePublishAttemptOutcome::RejectedIdentityConflict, 0 };
+    }
+
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+    if (convo::IdlePublishAttemptTestSeam::takeForceSequenceConflict())
+    {
+        pin = convo::isr::DSPHandlePin{};
+        return { IdlePublishAttemptOutcome::RejectedSequenceConflict, 0 };
+    }
+#endif
+
+    // ★ PR-2 / PR2_J §1: Pin Registry 登録前に統一 API hasSequenceConflict で
+    //   Pending との sequence 衝突をリーフロック 1 回で検査する。
+    if (idlePublishAttempts_.hasSequenceConflict(seq))
+    {
+        pin = convo::isr::DSPHandlePin{};
+        return { IdlePublishAttemptOutcome::RejectedSequenceConflict, 0 };
+    }
+
     PinToken pinToken {};
-    const auto insertOutcome = pendingPublishPins_.tryInsert (seq, pin, pinToken);
+    TryInsertOutcome insertOutcome = TryInsertOutcome::Inserted;
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+    const int forcedInsertOutcome = convo::IdlePublishAttemptTestSeam::takeForcedPinInsertOutcome();
+    if (forcedInsertOutcome >= 0)
+        insertOutcome = static_cast<TryInsertOutcome>(forcedInsertOutcome);
+    else
+#endif
+        insertOutcome = pendingPublishPins_.tryInsert (seq, pin, pinToken);
+
     if (insertOutcome != TryInsertOutcome::Inserted)
     {
+        const auto outcome = idlePublishOutcomeForPinInsertOutcome(insertOutcome);
         pin = convo::isr::DSPHandlePin{};
         convo::fetchAddAtomic(idlePublishPinRegistryRejectedCount_, std::uint64_t{1},
                               std::memory_order_acq_rel);
-        return 0;
+        return { outcome, 0 };
     }
 
     // 登録後は registry が Pin を所有する。Enqueue は handle 値だけを使い、
@@ -1164,16 +1369,52 @@ convo::isr::PublicationSequenceId AudioEngine::tryPublishIdleWorldFireAndForget(
     {
         convo::fetchAddAtomic(idlePublishEnqueueFailureCount_, std::uint64_t{1},
                               std::memory_order_acq_rel);
-        return 0;
+        return { IdlePublishAttemptOutcome::RejectedEnqueueFailed, 0 };
     }
 
-    return seq;
+    // ★ PR-2 / C1: enqueue 成功後にのみ bindPending を呼ぶ。bind 拒否でも Pin/World は
+    //   解放しない（Pin は Registry、World は Coordinator 所有のまま Receipt で回収）。
+    const auto bindOutcome = idlePublishAttempts_.bindPending(reserveResult.reservation, seq);
+
+    if (bindOutcome == IdlePublishAttemptTable::BindOutcome::Bound)
+    {
+        reservationGuard.commit();
+        return { IdlePublishAttemptOutcome::EnqueuedNew, seq };
+    }
+
+    if (bindOutcome == IdlePublishAttemptTable::BindOutcome::InvalidSequence)
+        return { IdlePublishAttemptOutcome::RejectedIdentityConflict, 0 };
+
+    // 非 terminal の Reserved が残る場合は reservationGuard が自分の token だけ cancel する。
+    // terminal の場合は table が既に clear 済みで cancel は no-op。
+    return { IdlePublishAttemptOutcome::EnqueuedNewBindRejected, seq };
 }
 
-void AudioEngine::driveDspCrossfadeTickForTestNonRt() noexcept
+// IR-2: Pin drain は同一 Engine の再入を owner ID で拒否し、Gate 所有かつ Reserved 不在の
+//   ときだけ実行する。owner は Reserved 確認後も Gate 解放前に必ず解除する。
+std::size_t AudioEngine::drainCompletedPinsGuardedNonRt() noexcept
 {
-    const TimerWorldView view = sampleTimerWorldViewNonRt();
-    pendingPublishPins_.drainCompletedNonRt(
+    // HB: owner 登録（release）の acquire 読み。Gate 取得前の再入判定専用で、
+    //   排他は Gate（try_lock）が担保する（PR2_M §5.1）。
+    if (convo::consumeAtomic(idlePublishDrainOwnerThread_, std::memory_order_acquire)
+        == std::this_thread::get_id())
+        return 0;
+
+    IdlePublishDrainGateGuard gate(idlePublishAttemptGateMutex_);
+    if (! gate.ownsLock())
+        return 0;
+
+    IdlePublishDrainOwnerGuard owner(
+        idlePublishDrainOwnerThread_, std::this_thread::get_id(), gate);
+
+    if (idlePublishAttempts_.hasReservedEntry())
+        return 0;
+
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+    convo::IdlePublishDrainTestSeam::invoke();
+#endif
+
+    return pendingPublishPins_.drainCompletedNonRt(
         [this](convo::isr::PublicationSequenceId seq) noexcept
         {
             const bool completed = waitForPublishReceipt(seq, 0);
@@ -1181,6 +1422,12 @@ void AudioEngine::driveDspCrossfadeTickForTestNonRt() noexcept
                 noteIdlePublishAttemptCompleted(seq);
             return completed;
         });
+}
+
+void AudioEngine::driveDspCrossfadeTickForTestNonRt() noexcept
+{
+    const TimerWorldView view = sampleTimerWorldViewNonRt();
+    (void) drainCompletedPinsGuardedNonRt();
     pollDspCrossfadeCompletionNonRt(view);
 }
 
@@ -1208,16 +1455,9 @@ void AudioEngine::timerCallback()
     //   AsyncUpdater と二重に呼ばれ得るが、pending の exchange で冪等。
     reevaluateDeferredDiscardNoticeNonRt();
 
-    // ★ Phase 5 Gate 2B: commit 済み idle publish の Pin を解放する。
-    //   Timer は Receipt を待たない。watermark の到達判定だけを行い、待機しない。
-    pendingPublishPins_.drainCompletedNonRt(
-        [this](convo::isr::PublicationSequenceId seq) noexcept
-        {
-            const bool completed = waitForPublishReceipt(seq, 0);
-            if (completed)
-                noteIdlePublishAttemptCompleted(seq);
-            return completed;
-        });
+    // ★ Phase 5 Gate 2B / PR-2: commit 済み idle publish の Pin を解放する。
+    //   Reserved 保持中は guard が drain をスキップする（Zombie Pending 防止）。
+    (void) drainCompletedPinsGuardedNonRt();
 
     // ★ Phase 5 Gate 3: DSP クロスフェードの完了は CrossfadeRuntime の AudioThread ack のみ。
     //   GlobalSnapshot の fade（m_coordinator.tryCompleteFade）とは独立に毎 tick 評価する。

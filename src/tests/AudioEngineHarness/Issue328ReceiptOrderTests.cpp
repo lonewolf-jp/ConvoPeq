@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
@@ -27,6 +28,7 @@
 
 #include "AudioEngineHarness.h"
 #include "DeferredPublicationTestAccess.h"
+#include "IdlePublishAttemptTestSeam.h"
 #include "audioengine/RuntimeBuilder.h"
 
 namespace {
@@ -169,6 +171,61 @@ std::size_t completionIndex(CompletionOrderState& s, Seq seq)
     return static_cast<std::size_t>(-1);
 }
 
+// ★ PR-2 / order-2 §2: deterministic barrier before receipt completion.
+//   The CoordinatorLoop thread pauses before publishReceiptWaiter_.complete(seq),
+//   so Test 2-A's duplicate call is guaranteed to run before seq1's receipt completes.
+struct ReceiptGateState {
+    std::mutex m;
+    std::condition_variable cv;
+    bool block = true;
+    bool hookEntered = false;
+    bool released = false;
+    bool timedOut = false;
+    Seq seq = 0;
+};
+
+void receiptGateHook(void* raw, std::uint64_t seq)
+{
+    auto* s = static_cast<ReceiptGateState*>(raw);
+    if (s == nullptr)
+        return;
+    try
+    {
+        std::unique_lock<std::mutex> lk(s->m);
+        s->seq = static_cast<Seq>(seq);
+        s->hookEntered = true;
+        s->cv.notify_all();
+        const bool ok = s->cv.wait_for(lk, std::chrono::seconds(15),
+                                       [&] { return !s->block; });
+        if (!ok)
+            s->timedOut = true;
+        s->released = true;
+        s->cv.notify_all();
+    }
+    catch (...)
+    {
+        s->timedOut = true;
+    }
+}
+
+bool waitReceiptGate(ReceiptGateState& s, int timeoutMs, bool wantReleased)
+{
+    std::unique_lock<std::mutex> lk(s.m);
+    return s.cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
+        return wantReleased ? s.released
+                            : (s.hookEntered && s.seq != 0);
+    });
+}
+
+void releaseReceiptGate(ReceiptGateState& s)
+{
+    {
+        std::lock_guard<std::mutex> lk(s.m);
+        s.block = false;
+    }
+    s.cv.notify_all();
+}
+
 void testLeaseSerializationAndTupleMonotonicity()
 {
     std::printf("== Issue #328 Test 1: Lease serialization / tuple / completion order ==\n");
@@ -275,7 +332,7 @@ void testLeaseSerializationAndTupleMonotonicity()
 // ============================================================================
 void testRealTimerPinsCompletionOrder()
 {
-    std::printf("== Issue #328 Test 2: real Timer helper Pin Registry completion order ==\n");
+    std::printf("== Issue #328 Test 2: real Timer helper duplicate + completion order ==\n");
     AudioEngineHarness h;
     if (!h.start(48000.0, 512))
     {
@@ -286,41 +343,119 @@ void testRealTimerPinsCompletionOrder()
     stabilizeHarness(e);
 
     const auto pinsBefore = e.pendingPublishPinCountersForTest();
+    const auto attemptCompletedBefore = e.idlePublishAttemptCompletedCountForTest();
     CompletionOrderState completion;
     e.setPublishReceiptObserverForTest(&completionObserver, &completion);
 
-    const Seq seq1 = DeferredPublicationTestAccess::runTimerIdleHelperForTest(e);
-    check328(seq1 != 0, "T2 real Timer helper enqueued first idle World");
-    const Seq seq2 = DeferredPublicationTestAccess::runTimerIdleHelperForTest(e);
-    check328(seq2 != 0, "T2 real Timer helper enqueued second idle World");
-    check328(seq1 != 0 && seq2 != 0 && seq1 < seq2,
-             "T2 Timer idle publish sequence order is monotonic");
+    // ---- Test 2-A: 同一固定 view の duplicate（Receipt 完了前） ----
+    ReceiptGateState gate;
+    const auto fixedView =
+        DeferredPublicationTestAccess::sampleTimerWorldViewForTest(e);
+    convo::IdlePublishAttemptTestSeam::setBeforeReceiptCompleteHook(&receiptGateHook, &gate);
+    const auto first = DeferredPublicationTestAccess::runTimerIdleHelperWithViewForTest(
+        e, fixedView);
+    const Seq seq1 = first.sequenceId;
+    check328(first.outcome == AudioEngine::IdlePublishAttemptOutcome::EnqueuedNew
+                 && seq1 != 0,
+             "T2-A fixed-view first helper call enqueued new idle World");
+    const std::uint64_t onCompletionAfterFirst = e.dspCrossfadeTelemetry().idlePublishOnCompletion;
+    const std::uint64_t seqCounterAfterFirst =
+        DeferredPublicationTestAccess::publicationSequenceCounterForTest(e);
+    const auto pinsAfterFirst = e.pendingPublishPinCountersForTest();
+    check328(pinsAfterFirst.inserted >= pinsBefore.inserted + 1,
+             "T2-A first helper registers one Pin in Registry");
+
+    const bool gateEntered = waitReceiptGate(gate, 10000, false);
+    check328(gateEntered && gate.seq == seq1,
+             "T2-A coordinator paused before seq1 receipt completion");
+    check328(!DeferredPublicationTestAccess::publishReceiptCompletedForTest(e, seq1),
+             "T2-A seq1 receipt is not complete before duplicate call");
+
+    const auto second = DeferredPublicationTestAccess::runTimerIdleHelperWithViewForTest(
+        e, fixedView);
+    check328(second.outcome == AudioEngine::IdlePublishAttemptOutcome::AlreadyPendingInactiveWorld
+                 && second.sequenceId == seq1,
+             "T2-A same fixed view duplicate returns existing seq1");
+    check328(e.pendingPublishPinCountForTest() == 1,
+             "T2-A duplicate does not add a Pin");
+    const auto snapAfterDuplicate =
+        DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e);
+    check328(snapAfterDuplicate.pendingCount == 1
+                 && snapAfterDuplicate.reservedCount == 0,
+             "T2-A duplicate leaves Pending(seq1) intact");
+    check328(e.dspCrossfadeTelemetry().idlePublishOnCompletion == onCompletionAfterFirst,
+             "T2-A duplicate does not increment onCompletion");
+    check328(DeferredPublicationTestAccess::publicationSequenceCounterForTest(e)
+                 == seqCounterAfterFirst,
+             "T2-A duplicate does not consume a publication sequence");
+    const auto pinsAfterDuplicate = e.pendingPublishPinCountersForTest();
+    check328(pinsAfterDuplicate.inserted == pinsAfterFirst.inserted
+                 && pinsAfterDuplicate.releasedByReceipt == pinsAfterFirst.releasedByReceipt,
+             "T2-A duplicate leaves Pin Registry inserted/releasedByReceipt unchanged");
+    releaseReceiptGate(gate);
+    const bool gateReleased = waitReceiptGate(gate, 10000, true);
+    check328(gateReleased && !gate.timedOut,
+             "T2-A seq1 receipt completion released after duplicate check");
+    convo::IdlePublishAttemptTestSeam::clearBeforeReceiptCompleteHook();
+
+    // ---- Test 2-B: 1回目 Receipt 完了・drain 後の新 view 連続 publish ----
+    const bool firstCompleted = waitUntilMs(10000, [&] {
+        return completionIndex(completion, seq1) != static_cast<std::size_t>(-1);
+    });
+    check328(firstCompleted, "T2-B first publish completed in CoordinatorLoop");
+    const bool firstDrained = waitUntilMs(5000, [&] {
+        DeferredPublicationTestAccess::driveFullTimerTick(e);
+        const auto snap = DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e);
+        return e.pendingPublishPinCountForTest() == 0 && snap.pendingCount == 0;
+    });
+    check328(firstDrained, "T2-B first idle attempt completed and Pin drained");
+    check328(e.idlePublishAttemptCompletedCountForTest() > attemptCompletedBefore,
+             "T2-B attemptCompleted counter advanced after receipt drain");
+
+    const bool viewAdvanced = waitUntilMs(5000, [&] {
+        return DeferredPublicationTestAccess::sampleTimerWorldViewForTest(e)
+                   .publicationSequenceId != fixedView.publicationSequenceId;
+    });
+    check328(viewAdvanced, "T2-B published World advanced after first idle publish");
+    const auto newView = DeferredPublicationTestAccess::sampleTimerWorldViewForTest(e);
+    const auto third = DeferredPublicationTestAccess::runTimerIdleHelperWithViewForTest(
+        e, newView);
+    const Seq seq2 = third.sequenceId;
+    check328(third.outcome == AudioEngine::IdlePublishAttemptOutcome::EnqueuedNew
+                 && seq2 != 0 && seq1 < seq2,
+             "T2-B new view after receipt completion enqueues seq2 > seq1");
+    check328(e.pendingPublishPinCountForTest() == 1,
+             "T2-B second publish owns one Pin");
 
     const bool bothCompleted = waitUntilMs(10000, [&] {
         return completionIndex(completion, seq1) != static_cast<std::size_t>(-1)
             && completionIndex(completion, seq2) != static_cast<std::size_t>(-1);
     });
-    check328(bothCompleted, "T2 both Timer publishes completed in CoordinatorLoop");
+    check328(bothCompleted, "T2-B both publish sequences completed in CoordinatorLoop");
     const std::size_t idx1 = completionIndex(completion, seq1);
     const std::size_t idx2 = completionIndex(completion, seq2);
     check328(idx1 != static_cast<std::size_t>(-1) && idx2 != static_cast<std::size_t>(-1)
                  && idx1 < idx2,
-             "T2 Timer Pin world completion order matches enqueue order (low before high)");
+             "T2-B Timer Pin world completion order matches enqueue order (low before high)");
 
     const bool drained = waitUntilMs(5000, [&] {
         DeferredPublicationTestAccess::driveFullTimerTick(e);
-        return e.pendingPublishPinCountForTest() == 0;
+        return e.pendingPublishPinCountForTest() == 0
+            && DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e).pendingCount == 0;
     });
-    check328(drained, "T2 Timer drain releases both Pins after receipts");
+    check328(drained, "T2-B Timer drain releases both Pins and Pending attempts");
     const auto pinsAfter = e.pendingPublishPinCountersForTest();
-    check328(pinsAfter.inserted >= pinsBefore.inserted + 2
-                 && pinsAfter.releasedByReceipt >= pinsBefore.releasedByReceipt + 2,
-             "T2 Pin Registry inserted/released counters advanced by 2");
+    check328(pinsBefore.removedByEnqueueFailure == 0u
+                 && pinsAfter.inserted >= pinsBefore.inserted + 2
+                 && pinsAfter.releasedByReceipt >= pinsBefore.releasedByReceipt + 2
+                 && pinsAfter.removedByEnqueueFailure == 0u,
+             "T2-B Pin Registry inserted/released advanced by 2 and removedByEnqueueFailure == 0");
     check328(e.pendingPublishPinCountForTest() == 0,
-             "T2 no Pins remain after real Timer drain");
+             "T2-B no Pins remain after real Timer drain");
 
     e.setPublishReceiptObserverForTest(nullptr, nullptr);
-    observed328(idx1 < idx2, "T2 real Timer Pin completion order observed");
+    observed328(idx1 < idx2 && firstDrained && drained,
+                "T2 real Timer duplicate + completion order observed");
     h.stop();
 }
 

@@ -719,11 +719,245 @@ public:
     }
 
     // 実 Timer helper 経路（tryPublishIdleWorldFireAndForget）を 1 回駆動する。
-    [[nodiscard]] static convo::isr::PublicationSequenceId runTimerIdleHelperForTest(AudioEngine& e) noexcept
+    [[nodiscard]] static AudioEngine::IdlePublishAttemptResult runTimerIdleHelperResultForTest(
+        AudioEngine& e) noexcept
     {
         const auto view = e.sampleTimerWorldViewNonRt();
         return e.tryPublishIdleWorldFireAndForget(
             view, convo::ObserveChannel::Message, e.mtTimerFadeTagId_);
+    }
+
+    [[nodiscard]] static convo::isr::PublicationSequenceId runTimerIdleHelperForTest(
+        AudioEngine& e) noexcept
+    {
+        return runTimerIdleHelperResultForTest(e).sequenceId;
+    }
+
+    // ★ PR-2: 固定 view での helper 呼出し（Issue #328 Test 2 / PR2-T70 duplicate 用）。
+    [[nodiscard]] static AudioEngine::TimerWorldView sampleTimerWorldViewForTest(
+        AudioEngine& e) noexcept
+    {
+        return e.sampleTimerWorldViewNonRt();
+    }
+
+    [[nodiscard]] static AudioEngine::IdlePublishAttemptResult runTimerIdleHelperWithViewForTest(
+        AudioEngine& e, const AudioEngine::TimerWorldView& view) noexcept
+    {
+        return e.tryPublishIdleWorldFireAndForget(
+            view, convo::ObserveChannel::Message, e.mtTimerFadeTagId_);
+    }
+
+    [[nodiscard]] static AudioEngine::IdlePublishAttemptResult runTimerIdleWrapperForTest(
+        AudioEngine& e, const AudioEngine::TimerWorldView& view) noexcept
+    {
+        return e.publishIdleWorldForDeferredNonRt(view);
+    }
+
+    [[nodiscard]] static AudioEngine::IdlePublishAttemptTable::BindOutcome
+    bindIdlePublishAttemptForTest(
+        AudioEngine& e,
+        const AudioEngine::IdlePublishAttemptReservation& reservation,
+        convo::isr::PublicationSequenceId seq) noexcept
+    {
+        return e.idlePublishAttempts_.bindPending(reservation, seq);
+    }
+
+    [[nodiscard]] static bool tryLockIdlePublishDrainGateForTest(AudioEngine& e) noexcept
+    {
+        if (! e.idlePublishAttemptGateMutex_.try_lock())
+            return false;
+        e.idlePublishAttemptGateMutex_.unlock();
+        return true;
+    }
+
+    static void seedPendingDspCompletionRetireForTest(
+        AudioEngine& e, std::uint64_t runtimeUuid) noexcept
+    {
+        e.pendingDspCompletionRetire_.active = true;
+        e.pendingDspCompletionRetire_.requiredSequence = 0;
+        e.pendingDspCompletionRetire_.runtimeUuid = runtimeUuid;
+    }
+
+    [[nodiscard]] static bool pendingDspCompletionRetireActiveForTest(
+        const AudioEngine& e) noexcept
+    {
+        return e.pendingDspCompletionRetire_.active;
+    }
+
+    [[nodiscard]] static convo::isr::PublicationSequenceId
+    pendingDspCompletionRetireRequiredSequenceForTest(const AudioEngine& e) noexcept
+    {
+        return e.pendingDspCompletionRetire_.requiredSequence;
+    }
+
+    static void clearPendingDspCompletionRetireForTest(AudioEngine& e) noexcept
+    {
+        e.pendingDspCompletionRetire_ = AudioEngine::PendingDspCompletionRetire {};
+    }
+
+    // ★ PR-2: table snapshot / テスト専用注入 / 観測。
+    [[nodiscard]] static AudioEngine::IdlePublishAttemptTable::Snapshot
+    idlePublishAttemptSnapshotForTest(AudioEngine& e) noexcept
+    {
+        return e.idlePublishAttempts_.snapshot();
+    }
+
+    // ★ PR-2 R6: テストからの直接予約も production と同じ G 複合文内で行う唯一の helper。
+    [[nodiscard]] static AudioEngine::IdlePublishAttemptTable::ReserveResult
+    reserveIdlePublishAttemptForTest(
+        AudioEngine& e, const AudioEngine::IdlePublishAttemptKey& key) noexcept
+    {
+        std::lock_guard<std::mutex> gate(e.idlePublishAttemptGateMutex_);
+        return e.idlePublishAttempts_.tryReserve(key, e.idlePublishBaselineFrozen_);
+    }
+
+    static bool injectPendingIdlePublishAttemptForTest(
+        AudioEngine& e,
+        const AudioEngine::IdlePublishAttemptKey& key,
+        convo::isr::PublicationSequenceId seq) noexcept
+    {
+        if (seq == 0)
+            return false;
+
+        auto& table = e.idlePublishAttempts_;
+        const std::lock_guard<std::mutex> lock(table.mutex_);
+
+        for (auto& entry : table.entries_)
+        {
+            if (entry.state == AudioEngine::IdlePublishAttemptState::Free)
+            {
+                entry = AudioEngine::IdlePublishAttemptEntry {};
+                entry.state = AudioEngine::IdlePublishAttemptState::Pending;
+                entry.key = key;
+                entry.publishSequence = seq;
+                entry.reservationGeneration = 1;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    static void clearIdlePublishAttemptsForTest(AudioEngine& e) noexcept
+    {
+        auto& table = e.idlePublishAttempts_;
+        const std::lock_guard<std::mutex> lock(table.mutex_);
+
+        for (auto& entry : table.entries_)
+            entry = AudioEngine::IdlePublishAttemptEntry {};
+
+        table.terminalShutdown_ = false;
+    }
+
+    static std::size_t cancelReservedIdlePublishAttemptsForTest(AudioEngine& e) noexcept
+    {
+        auto& table = e.idlePublishAttempts_;
+        const std::lock_guard<std::mutex> lock(table.mutex_);
+        std::size_t cancelled = 0;
+
+        for (auto& entry : table.entries_)
+        {
+            if (entry.state == AudioEngine::IdlePublishAttemptState::Reserved)
+            {
+                entry = AudioEngine::IdlePublishAttemptEntry {};
+                ++cancelled;
+            }
+        }
+
+        return cancelled;
+    }
+
+    static void terminalDiscardIdlePublishAttemptsForTest(AudioEngine& e) noexcept
+    {
+        e.idlePublishAttempts_.terminalDiscardForShutdown();
+    }
+
+    static void noteIdlePublishAttemptCompletedForTest(
+        AudioEngine& e, convo::isr::PublicationSequenceId seq) noexcept
+    {
+        e.noteIdlePublishAttemptCompleted(seq);
+    }
+
+    [[nodiscard]] static std::size_t invokeDrainCompletedPinsGuardedForTest(
+        AudioEngine& e) noexcept
+    {
+        return e.drainCompletedPinsGuardedNonRt();
+    }
+
+    // memory_order: owner 登録は release（IdlePublishDrainOwnerGuard ctor）、
+    //   観測は acquire。PR2_M §5.1 / §5.3 の HB 対を test-only で観測する。
+    [[nodiscard]] static std::thread::id idlePublishDrainOwnerThreadForTest(
+        const AudioEngine& e) noexcept
+    {
+        return convo::consumeAtomic(e.idlePublishDrainOwnerThread_, std::memory_order_acquire);
+    }
+
+    static void lockIdlePublishDrainGateForTest(AudioEngine& e) noexcept
+    {
+        e.idlePublishAttemptGateMutex_.lock();
+    }
+
+    static void unlockIdlePublishDrainGateForTest(AudioEngine& e) noexcept
+    {
+        e.idlePublishAttemptGateMutex_.unlock();
+    }
+
+    static void setNextIdlePublishBaselineIdForTest(
+        AudioEngine& e, std::uint64_t value) noexcept
+    {
+        e.nextIdlePublishBaselineId_ = value;
+    }
+
+    static void setIdlePublishBaselineFrozenForTest(AudioEngine& e, bool frozen) noexcept
+    {
+        e.idlePublishBaselineFrozen_ = frozen;
+    }
+
+    [[nodiscard]] static bool idlePublishBaselineFrozenForTest(const AudioEngine& e) noexcept
+    {
+        return e.idlePublishBaselineFrozen_;
+    }
+
+    [[nodiscard]] static std::uint64_t nextIdlePublishBaselineIdForTest(
+        const AudioEngine& e) noexcept
+    {
+        return e.nextIdlePublishBaselineId_;
+    }
+
+    [[nodiscard]] static AudioEngine::IdlePublishAttemptBaseline
+    idlePublishAttemptBaselineForTest(const AudioEngine& e) noexcept
+    {
+        return e.idlePublishAttemptBaseline_;
+    }
+
+    [[nodiscard]] static AudioEngine::IdlePublishWakeBaseline
+    idlePublishWakeBaselineForTest(const AudioEngine& e) noexcept
+    {
+        return e.idlePublishWakeBaseline_;
+    }
+
+    static void setIdlePublishBaselinesForTest(
+        AudioEngine& e,
+        AudioEngine::IdlePublishAttemptBaseline attemptBaseline,
+        AudioEngine::IdlePublishWakeBaseline wakeBaseline) noexcept
+    {
+        e.idlePublishAttemptBaseline_ = attemptBaseline;
+        e.idlePublishWakeBaseline_ = wakeBaseline;
+    }
+
+    [[nodiscard]] static AudioEngine::IdlePublishBaselineAllocation
+    allocateIdlePublishBaselineIdForTest(AudioEngine& e) noexcept
+    {
+        return e.allocateIdlePublishBaselineId();
+    }
+
+    static void noteIdlePublishCompletionBaselineForTest(
+        AudioEngine& e,
+        convo::isr::PublicationSequenceId viewSequence,
+        std::uint64_t fadingRuntimeUuid,
+        std::uintptr_t fadingDspAddress) noexcept
+    {
+        e.noteIdlePublishCompletionBaseline(viewSequence, fadingRuntimeUuid, fadingDspAddress);
     }
 
     // ★ Issue #328 候補1A 是正 (LINT-AE-011): TLS 置換後の所有者管理の検証用アクセサ。
