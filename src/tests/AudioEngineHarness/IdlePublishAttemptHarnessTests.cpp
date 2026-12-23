@@ -90,7 +90,7 @@ void stabilizeEngine(AudioEngine& e)
 bool createDeferredRequest(AudioEngine& e)
 {
     DeferredPublicationTestAccess::setFadingRuntimePresent(e, true);
-    e.requestRebuild(convo::RebuildKind::Structural);
+    e.requestStructuredRebuildIntent(convo::RebuildKind::Structural);
     const bool deferred = waitMs(30000, [&] {
         return DeferredPublicationTestAccess::orchestrator(e).hasDeferredRequest();
     });
