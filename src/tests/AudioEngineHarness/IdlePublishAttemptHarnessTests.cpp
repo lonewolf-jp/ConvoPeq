@@ -17,6 +17,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <mutex>
@@ -98,6 +99,70 @@ bool createDeferredRequest(AudioEngine& e)
     return deferred;
 }
 
+// PR-3 / R5 用: RebuildThread による deferred 消費・merge 吸収と競合せず、
+// wrapper の hasDeferredRequest / isDeferredRequestStale 前提を保持する。
+// fading 前提（test-only）を保持中は deferred 再投入が継続するため、
+// wrapper 実行中に deferred 要求が消えたり古い sequence のまま供給されない。
+struct ScopedDeferredRequestHold {
+    AudioEngine& engine;
+
+    explicit ScopedDeferredRequestHold(AudioEngine& e) : engine(e)
+    {
+        DeferredPublicationTestAccess::setFadingRuntimePresent(engine, true);
+    }
+
+    ~ScopedDeferredRequestHold()
+    {
+        DeferredPublicationTestAccess::setFadingRuntimePresent(engine, false);
+    }
+
+    bool waitUntilLive(int timeoutMs = 10000) const
+    {
+        auto& orch = DeferredPublicationTestAccess::orchestrator(engine);
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::milliseconds(timeoutMs);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (orch.hasDeferredRequest() && ! orch.isDeferredRequestStale())
+                return true;
+            engine.requestStructuredRebuildIntent(convo::RebuildKind::Structural);
+            // submitRebuildIntent の latest-wins window (既定 20ms) を跨いでから再投入する。
+            // 連続投入すると Replaceable merge が window を更新し続け受理されない。
+            for (int i = 0; i < 25 && std::chrono::steady_clock::now() < deadline; ++i)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                if (orch.hasDeferredRequest() && ! orch.isDeferredRequestStale())
+                    return true;
+            }
+        }
+        return orch.hasDeferredRequest() && ! orch.isDeferredRequestStale();
+    }
+};
+
+template <typename TimerWorldViewT>
+AudioEngine::IdlePublishAttemptResult runWrapperWithLiveDeferred(
+    AudioEngine& e, const TimerWorldViewT& view, ScopedDeferredRequestHold& hold)
+{
+    AudioEngine::IdlePublishAttemptResult last {
+        Outcome::RejectedNoDeferredRequest, 0 };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        auto& orch = DeferredPublicationTestAccess::orchestrator(e);
+        if (! orch.hasDeferredRequest() || orch.isDeferredRequestStale())
+        {
+            if (! hold.waitUntilLive(100))
+                continue;
+        }
+        last = DeferredPublicationTestAccess::runTimerIdleWrapperForTest(e, view);
+        if (last.outcome != Outcome::RejectedDeferredStale
+            && last.outcome != Outcome::RejectedNoDeferredRequest)
+            return last;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return last;
+}
+
 void setActiveBaselineForTest(AudioEngine& e, std::uint64_t id)
 {
     DeferredPublicationTestAccess::setIdlePublishBaselineFrozenForTest(e, false);
@@ -106,10 +171,76 @@ void setActiveBaselineForTest(AudioEngine& e, std::uint64_t id)
         AudioEngine::IdlePublishWakeBaseline {});
 }
 
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+struct ReceiptGateState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool release = false;
+    std::atomic<bool> timedOut { false };
+};
+
+void receiptGateHook(void* raw, std::uint64_t) noexcept
+{
+    auto* state = static_cast<ReceiptGateState*>(raw);
+    if (state == nullptr)
+        return;
+    std::unique_lock<std::mutex> lock(state->mutex);
+    if (!state->cv.wait_for(lock, std::chrono::seconds(15), [&] { return state->release; }))
+        state->timedOut.store(true, std::memory_order_release);
+}
+
+class ScopedReceiptGate {
+public:
+    ScopedReceiptGate() noexcept
+    {
+        convo::IdlePublishAttemptTestSeam::setBeforeReceiptCompleteHook(&receiptGateHook, &state_);
+    }
+
+    ~ScopedReceiptGate()
+    {
+        releaseAndClear();
+    }
+
+    ScopedReceiptGate(const ScopedReceiptGate&) = delete;
+    ScopedReceiptGate& operator=(const ScopedReceiptGate&) = delete;
+
+    void releaseAndClear() noexcept
+    {
+        if (!active_)
+            return;
+        {
+            std::lock_guard<std::mutex> lock(state_.mutex);
+            state_.release = true;
+        }
+        state_.cv.notify_all();
+        convo::IdlePublishAttemptTestSeam::clearBeforeReceiptCompleteHook();
+        active_ = false;
+    }
+
+    [[nodiscard]] bool timedOut() const noexcept
+    {
+        return state_.timedOut.load(std::memory_order_acquire);
+    }
+
+private:
+    ReceiptGateState state_;
+    bool active_ = true;
+};
+#endif
+
 bool createCompletedPin(AudioEngine& e, std::uint64_t baselineId, Seq& seqOut)
 {
     setActiveBaselineForTest(e, baselineId);
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+    ScopedReceiptGate gate;
+#endif
     const auto result = DeferredPublicationTestAccess::runTimerIdleHelperResultForTest(e);
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+    const bool gateTimedOut = gate.timedOut();
+    gate.releaseAndClear();
+    if (gateTimedOut)
+        return false;
+#endif
     if (result.outcome != Outcome::EnqueuedNew || result.sequenceId == 0)
         return false;
     seqOut = result.sequenceId;
@@ -312,9 +443,19 @@ void testT20NormalPath1Publish()
     setActiveBaselineForTest(e, 20);
     const auto pinsBefore = e.pendingPublishPinCountersForTest();
     const auto attemptBefore = e.idlePublishAttemptCompletedCountForTest();
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+    ScopedReceiptGate gate;
+#endif
     const auto result = DeferredPublicationTestAccess::runTimerIdleHelperResultForTest(e);
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+    const bool gateTimedOut = gate.timedOut();
+    gate.releaseAndClear();
+    checkIdle(!gateTimedOut, "T20 receipt gate did not time out");
+#endif
     checkIdle(result.outcome == Outcome::EnqueuedNew && result.sequenceId != 0,
               "T20 path1 helper returns EnqueuedNew with seq");
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+    // T26: Receipt 未完了で helper が戻った場合は Pending/Pin を保持し、次回 Timer tick に委ねる。
     const auto snapPending = DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e);
     checkIdle(snapPending.pendingCount == 1
                   && snapPending.entries[0].publishSequence == result.sequenceId,
@@ -322,6 +463,10 @@ void testT20NormalPath1Publish()
     checkIdle(e.pendingPublishPinCountForTest() == 1
                   && e.pendingPublishPinCountersForTest().inserted == pinsBefore.inserted + 1,
               "T20 Pin owned by Registry");
+#else
+    // hooks OFF では受信完了と helper 復帰の順序が実行時に決まるため、直後の中間状態は
+    // 一意に固定せず、下の最終状態（Pending 0 / Pin 0 / 完了通知 1 回）を検証する。
+#endif
     checkIdle(waitMs(15000, [&] {
                   return DeferredPublicationTestAccess::publishReceiptCompletedForTest(e, result.sequenceId);
               }),
@@ -539,6 +684,7 @@ void testT71_1ReservationBlockedDuringDrain()
 
     BeforeReserveCtx hState;
     convo::IdlePublishAttemptTestSeam::setBeforeReserveHook(&beforeReserveHook, &hState);
+    ScopedReceiptGate receiptGate;
     Result hResult {};
     std::atomic<bool> hDone { false };
     std::thread hThread([&] {
@@ -572,6 +718,7 @@ void testT71_1ReservationBlockedDuringDrain()
     checkIdle(e.pendingPublishPinCountForTest() == pinsBefore + 1,
               "T71-1 only H's Pin exists");
 
+    receiptGate.releaseAndClear();
     convo::IdlePublishDrainTestSeam::clear();
     convo::IdlePublishAttemptTestSeam::clearBeforeReserveHook();
     DeferredPublicationTestAccess::driveFullTimerTick(e);
@@ -611,6 +758,7 @@ void testT71_2DrainDoesNotCreateReservedAndBlockedHelper()
 
     BeforeReserveCtx hState;
     convo::IdlePublishAttemptTestSeam::setBeforeReserveHook(&beforeReserveHook, &hState);
+    ScopedReceiptGate receiptGate;
     Result hResult {};
     std::atomic<bool> hDone { false };
     std::thread hThread([&] {
@@ -645,6 +793,7 @@ void testT71_2DrainDoesNotCreateReservedAndBlockedHelper()
                   && countersAfter.inserted == countersBefore.inserted + 2,
               "T71-2 old Pin released once, H Pin inserted");
 
+    receiptGate.releaseAndClear();
     convo::IdlePublishDrainTestSeam::clear();
     convo::IdlePublishAttemptTestSeam::clearBeforeReserveHook();
     DeferredPublicationTestAccess::driveFullTimerTick(e);
@@ -1070,7 +1219,9 @@ void testT66T71_8BeforeBuildHookReentry()
     convo::publishAtomic(ctx.armed, true, std::memory_order_release);
     e.setIdlePublishBeforeBuildHookForTest(&beforeBuildReentryHook, &ctx);
     setActiveBaselineForTest(e, 161);
+    ScopedReceiptGate receiptGate;
     const auto result = DeferredPublicationTestAccess::runTimerIdleHelperResultForTest(e);
+    const bool gateTimedOut = receiptGate.timedOut();
     convo::publishAtomic(ctx.armed, false, std::memory_order_release);
     e.setIdlePublishBeforeBuildHookForTest(nullptr, nullptr);
 
@@ -1089,14 +1240,27 @@ void testT66T71_8BeforeBuildHookReentry()
               "T66 drain does not release existing completed Pin while Reserved");
     checkIdle(result.outcome == Outcome::EnqueuedNew && result.sequenceId != 0,
               "T66 helper completes and binds Pending after hook");
+    checkIdle(!gateTimedOut, "T66 receipt gate did not time out");
 
     const auto snap = DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e);
     checkIdle(snap.pendingCount == 2 && snap.reservedCount == 0,
-              "T66 no Zombie/extra Reserved; old+new Pending exist");
+              "T66 no Zombie/extra Reserved; old+new Pending exist while receipt gated");
+    checkIdle(e.pendingPublishPinCountForTest() == 2
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt
+                         == countersBefore.releasedByReceipt,
+              "T66 old+new Pins retained while new receipt incomplete");
+    receiptGate.releaseAndClear();
+    checkIdle(waitMs(15000, [&] {
+                  return DeferredPublicationTestAccess::publishReceiptCompletedForTest(
+                      e, result.sequenceId);
+              }),
+              "T66 new helper receipt completed after gate release");
     DeferredPublicationTestAccess::driveFullTimerTick(e);
     const auto countersAfter = e.pendingPublishPinCountersForTest();
-    checkIdle(countersAfter.releasedByReceipt >= countersBefore.releasedByReceipt + 1,
-              "T66 next timer tick releases completed Pin");
+    checkIdle(countersAfter.releasedByReceipt == countersBefore.releasedByReceipt + 2
+                  && e.pendingPublishPinCountForTest() == 0
+                  && DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e).occupiedCount == 0,
+              "T66 next timer tick releases both completed Pins");
     h.stop();
 }
 
@@ -1154,6 +1318,7 @@ void testT66LeasePhase1AndPhase2Success()
     Seq existingSeq = 0;
     checkIdle(createCompletedPin(e, 170, existingSeq), "T66-lease phase1/2 existing completed Pin");
     const auto countersBefore = e.pendingPublishPinCountersForTest();
+    const auto attemptCompletedBefore = e.idlePublishAttemptCompletedCountForTest();
 
     LeaseReentryHookCtx ctx;
     ctx.engine = &e;
@@ -1179,22 +1344,28 @@ void testT66LeasePhase1AndPhase2Success()
               "T66 phase2 Pin count includes old completed Pin and new Pin");
     checkIdle(result.outcome == Outcome::EnqueuedNew && result.sequenceId != 0,
               "T66/T71-8 helper completes after phase2 hook");
-    checkIdle(DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e).pendingCount == 2,
-              "T23/T66 bind leaves Pending for both attempts");
-    checkIdle(e.pendingPublishPinCountersForTest().releasedByReceipt
-                  == countersBefore.releasedByReceipt,
-              "T66 no Pin released during Reserved window");
+    // PR-3 / T26: bind 時に Receipt 完了済みのため、helper 内の即時再確認が Attempt 完了通知と
+    //   guarded drain を行い、旧完了 Pin と新 Pin の両方を 1 回ずつ解放する。
+    const auto snapAfterHelper = DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e);
+    checkIdle(snapAfterHelper.pendingCount == 0 && snapAfterHelper.reservedCount == 0
+                  && snapAfterHelper.occupiedCount == 0,
+              "T23/T66 bind-after-completed receipt leaves Immediate Attempt Free");
+    checkIdle(e.pendingPublishPinCountForTest() == 0
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt
+                         == countersBefore.releasedByReceipt + 2
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptCompletedBefore + 2,
+              "T26 immediate recheck releases old+new Pins once and completes both Pending attempts");
 
     checkIdle(waitMs(15000, [&] {
                   return DeferredPublicationTestAccess::publishReceiptCompletedForTest(e, existingSeq)
                       && DeferredPublicationTestAccess::publishReceiptCompletedForTest(e, result.sequenceId);
               }),
-              "T66 both receipts completed before drain tick");
+              "T66 both receipts completed");
+    const auto releasedAfterImmediate = e.pendingPublishPinCountersForTest().releasedByReceipt;
     DeferredPublicationTestAccess::driveFullTimerTick(e);
-    checkIdle(e.pendingPublishPinCountersForTest().releasedByReceipt
-                  == countersBefore.releasedByReceipt + 2
+    checkIdle(e.pendingPublishPinCountersForTest().releasedByReceipt == releasedAfterImmediate
                   && e.pendingPublishPinCountForTest() == 0,
-              "T66 next tick drains both completed Pins without Zombie Pending");
+              "T66 next tick is idempotent after immediate drain");
     const auto snap = DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e);
     checkIdle(snap.pendingCount == 0 && snap.reservedCount == 0 && snap.occupiedCount == 0,
               "T66 post-tick table is Free with no Reserved/Zombie state");
@@ -1210,6 +1381,7 @@ void testT66LeasePhase2SuccessOnly()
     stabilizeEngine(e);
     DeferredPublicationTestAccess::clearIdlePublishAttemptsForTest(e);
     const auto countersBefore = e.pendingPublishPinCountersForTest();
+    const auto attemptCompletedBefore = e.idlePublishAttemptCompletedCountForTest();
 
     LeaseReentryHookCtx ctx;
     ctx.engine = &e;
@@ -1226,18 +1398,21 @@ void testT66LeasePhase2SuccessOnly()
     checkIdle(convo::consumeAtomic(ctx.phase2ReceiptCompleted, std::memory_order_acquire)
                   && convo::consumeAtomic(ctx.phase2GuardResult, std::memory_order_acquire) == 0,
               "T66 phase2 receipt completed and drain skipped while Reserved");
-    checkIdle(e.pendingPublishPinCountForTest() == 1
+    checkIdle(convo::consumeAtomic(ctx.pinDuringPhase2, std::memory_order_acquire) == 1,
+              "T66 phase2 target Pin retained while Reserved");
+    // PR-3 / T26: bind 成功直後の即時 Receipt 再確認により Attempt 完了通知と guarded drain が走る。
+    checkIdle(e.pendingPublishPinCountForTest() == 0
                   && e.pendingPublishPinCountersForTest().releasedByReceipt
-                         == countersBefore.releasedByReceipt,
-              "T66 phase2 target Pin not released before bind");
-    checkIdle(DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e).pendingCount == 1,
-              "T66 phase2 Pending exists after bind (not Zombie)");
+                         == countersBefore.releasedByReceipt + 1
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptCompletedBefore + 1
+                  && DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e).pendingCount == 0,
+              "T26 phase2 immediate recheck removes Pending and releases Pin once");
+    const auto releasedAfterImmediate = e.pendingPublishPinCountersForTest().releasedByReceipt;
     DeferredPublicationTestAccess::driveFullTimerTick(e);
     checkIdle(e.pendingPublishPinCountForTest() == 0
                   && DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e).pendingCount == 0
-                  && e.pendingPublishPinCountersForTest().releasedByReceipt
-                         == countersBefore.releasedByReceipt + 1,
-              "T66 phase2 next tick removes Pending and releases Pin once");
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt == releasedAfterImmediate,
+              "T66 phase2 next tick is idempotent after immediate drain");
     h.stop();
 }
 
@@ -1452,6 +1627,14 @@ void testT63TerminalBindRejectedWrapper()
     const auto attemptCompletedBefore = e.idlePublishAttemptCompletedCountForTest();
     const auto pinsBefore = e.pendingPublishPinCountersForTest();
     DeferredPublicationTestAccess::seedPendingDspCompletionRetireForTest(e, 0xABCULL);
+    checkIdle(DeferredPublicationTestAccess::registerPendingDspRetireForTest(
+                  e, reinterpret_cast<AudioEngine::DSPCore*>(static_cast<std::uintptr_t>(0x7110)),
+                  {}, 0x7111ULL, 0),
+              "T63 U09 req0 retire entry E1 registered");
+    checkIdle(DeferredPublicationTestAccess::registerPendingDspRetireForTest(
+                  e, reinterpret_cast<AudioEngine::DSPCore*>(static_cast<std::uintptr_t>(0x7120)),
+                  {}, 0x7121ULL, 0x1234ULL),
+              "T63 U09 nonzero retire entry E2 registered");
 
     Phase2FailureCtx ctx;
     ctx.engine = &e;
@@ -1473,11 +1656,17 @@ void testT63TerminalBindRejectedWrapper()
     checkIdle(DeferredPublicationTestAccess::pendingDspCompletionRetireRequiredSequenceForTest(e) == seq,
               "T63 wrapper propagates seq to pendingDspCompletionRetire");
     DeferredPublicationTestAccess::clearPendingDspCompletionRetireForTest(e);
+    checkIdle(DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 0).requiredSequence == seq
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 1).requiredSequence
+                         == 0x1234ULL,
+              "T63 U09 EnqueuedNewBindRejected propagates req0 E1 and preserves nonzero E2");
     const auto snap = DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e);
     checkIdle(snap.terminalShutdown && snap.reservedCount == 0 && snap.pendingCount == 0,
               "T63 table Terminal/Free with no Pending");
     checkIdle(e.pendingPublishPinCountForTest() == 1,
               "T63 helper does not release Pin after bind rejection");
+    // 偽 DSP エントリを残したまま Drive tick / shutdown を走らせないよう、参照確認後にクリアする。
+    DeferredPublicationTestAccess::clearPendingDspRetiresForTest(e);
     checkIdle(waitMs(15000, [&] {
                   return DeferredPublicationTestAccess::publishReceiptCompletedForTest(e, seq);
               }),
@@ -1536,15 +1725,19 @@ void testT64NonTerminalBindRejectedAndRetry()
     // Immediate retry before old receipt completion: same canonical ActiveBaseline(220)
     // key is Free again; helper direct retry succeeds EnqueuedNew with seq2 > seq1.
     setActiveBaselineForTest(e, 220);
+    ScopedReceiptGate retryGate;
     const auto retry = DeferredPublicationTestAccess::runTimerIdleHelperResultForTest(e);
+    const bool retryGateTimedOut = retryGate.timedOut();
     checkIdle(retry.outcome == Outcome::EnqueuedNew && retry.sequenceId > seq1,
               "T64 immediate retry before old Receipt completion EnqueuedNew seq2>seq1");
     const auto seq2 = retry.sequenceId;
+    checkIdle(!retryGateTimedOut, "T64 retry receipt gate did not time out");
     checkIdle(e.pendingPublishPinCountForTest() == 2,
               "T64 retry registers independent second Pin");
     const auto snap2 = DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e);
     checkIdle(snap2.pendingCount == 1 && snap2.entries[0].publishSequence == seq2,
               "T64 retry Pending holds new seq2");
+    retryGate.releaseAndClear();
 
     checkIdle(waitMs(15000, [&] {
                   return DeferredPublicationTestAccess::publishReceiptCompletedForTest(e, seq1)
@@ -1890,11 +2083,14 @@ void testT69OutcomeTelemetryCoverage()
     DeferredPublicationTestAccess::setIdlePublishBaselinesForTest(
         e, AudioEngine::IdlePublishAttemptBaseline {}, AudioEngine::IdlePublishWakeBaseline {});
     const auto fixedView = DeferredPublicationTestAccess::sampleTimerWorldViewForTest(e);
+    ScopedReceiptGate inactiveGate;
     const auto firstHelper = DeferredPublicationTestAccess::runTimerIdleHelperWithViewForTest(
         e, fixedView);
+    const bool inactiveGateTimedOut = inactiveGate.timedOut();
     checkIdle(firstHelper.outcome == Outcome::EnqueuedNew && firstHelper.sequenceId != 0
                   && e.pendingPublishPinCountForTest() == 1,
               "T69 inactive first helper EnqueuedNew with Pin");
+    checkIdle(!inactiveGateTimedOut, "T69 inactive first helper receipt gate did not time out");
     const auto duplicateInactive = DeferredPublicationTestAccess::runTimerIdleHelperWithViewForTest(
         e, fixedView);
     checkIdle(duplicateInactive.outcome == Outcome::AlreadyPendingInactiveWorld
@@ -1902,6 +2098,7 @@ void testT69OutcomeTelemetryCoverage()
               "T69 AlreadyPendingInactiveWorld duplicate returns existing seq");
     checkIdle(e.pendingPublishPinCountForTest() == 1,
               "T69 inactive duplicate does not add Pin");
+    inactiveGate.releaseAndClear();
     checkIdle(waitMs(15000, [&] {
                   return DeferredPublicationTestAccess::publishReceiptCompletedForTest(
                       e, firstHelper.sequenceId);
@@ -1956,17 +2153,21 @@ void testT69OutcomeTelemetryCoverage()
         checkIdle(createDeferredRequest(e2), "T69 deferred request prepared");
         const auto onBeforeEnq = e2.dspCrossfadeTelemetry().idlePublishOnCompletion;
         const auto attemptBefore = e2.idlePublishAttemptCompletedCountForTest();
-        const auto enq = DeferredPublicationTestAccess::runTimerIdleWrapperForTest(
-            e2, DeferredPublicationTestAccess::sampleTimerWorldViewForTest(e2));
+        const auto view2 = DeferredPublicationTestAccess::sampleTimerWorldViewForTest(e2);
+        ScopedReceiptGate wrapperGate;
+        const auto enq = DeferredPublicationTestAccess::runTimerIdleWrapperForTest(e2, view2);
+        const bool wrapperGateTimedOut = wrapperGate.timedOut();
         checkIdle(enq.outcome == Outcome::EnqueuedNew && enq.sequenceId != 0
                       && e2.dspCrossfadeTelemetry().idlePublishOnCompletion == onBeforeEnq + 1
                       && e2.idlePublishAttemptCompletedCountForTest() == attemptBefore,
                   "T69 EnqueuedNew onCompletion +1 and attemptCompleted +0");
+        checkIdle(!wrapperGateTimedOut, "T69 wrapper receipt gate did not time out");
         const auto dupAfter = DeferredPublicationTestAccess::runTimerIdleHelperResultForTest(e2);
         checkIdle(dupAfter.outcome == Outcome::AlreadyPendingBaseline
                       && dupAfter.sequenceId == enq.sequenceId
                       && e2.dspCrossfadeTelemetry().idlePublishOnCompletion == onBeforeEnq + 1,
                   "T69 post-publish duplicate deterministically returns AlreadyPendingBaseline");
+        wrapperGate.releaseAndClear();
 
         checkIdle(waitMs(15000, [&] {
                       return DeferredPublicationTestAccess::publishReceiptCompletedForTest(e2, enq.sequenceId);
@@ -2045,6 +2246,707 @@ void testT69OutcomeTelemetryCoverage()
     }
 }
 
+// ============================================================================
+// PR-3 / R5 T26: bind 後の即時 Receipt 再確認（全ロック外・best-effort）
+// ============================================================================
+struct GateHoldCtx {
+    AudioEngine* engine = nullptr;
+    std::mutex m;
+    std::condition_variable cv;
+    std::atomic<bool> request { false };
+    std::atomic<bool> held { false };
+    std::atomic<bool> release { false };
+};
+
+void gateHolderThread(GateHoldCtx* ctx)
+{
+    if (ctx == nullptr || ctx->engine == nullptr)
+        return;
+    std::unique_lock<std::mutex> lk(ctx->m);
+    ctx->cv.wait(lk, [&] { return ctx->request.load(std::memory_order_acquire); });
+    lk.unlock();
+    DeferredPublicationTestAccess::lockIdlePublishDrainGateForTest(*ctx->engine);
+    lk.lock();
+    ctx->held.store(true, std::memory_order_release);
+    ctx->cv.notify_all();
+    ctx->cv.wait(lk, [&] { return ctx->release.load(std::memory_order_acquire); });
+    lk.unlock();
+    DeferredPublicationTestAccess::unlockIdlePublishDrainGateForTest(*ctx->engine);
+}
+
+struct AfterBindHookCtx {
+    enum class Mode {
+        RecordOnly,
+        WaitReceiptDrain,
+        WaitReceiptReserveOther,
+        WaitReceiptLockGate
+    };
+
+    AudioEngine* engine = nullptr;
+    std::thread::id expectedThread {};
+    Mode mode = Mode::RecordOnly;
+    GateHoldCtx* gate = nullptr;
+    std::atomic<int> calls { 0 };
+    std::atomic<Seq> observedSeq { 0 };
+    std::atomic<bool> receiptReady { false };
+    std::atomic<std::size_t> drainResult { 999 };
+    std::atomic<bool> otherReserved { false };
+};
+
+void afterBindHook(void* raw, AudioEngine& e, std::uint64_t seq)
+{
+    auto* c = static_cast<AfterBindHookCtx*>(raw);
+    if (c == nullptr || c->engine != &e
+        || std::this_thread::get_id() != c->expectedThread)
+        return;
+    c->calls.fetch_add(1, std::memory_order_acq_rel);
+    c->observedSeq.store(seq, std::memory_order_release);
+    if (c->mode == AfterBindHookCtx::Mode::RecordOnly)
+        return;
+
+    const bool ready = waitMs(15000, [&] {
+        return DeferredPublicationTestAccess::publishReceiptCompletedForTest(
+            e, static_cast<Seq>(seq));
+    });
+    c->receiptReady.store(ready, std::memory_order_release);
+    if (!ready)
+        return;
+
+    if (c->mode == AfterBindHookCtx::Mode::WaitReceiptDrain)
+    {
+        c->drainResult.store(
+            DeferredPublicationTestAccess::invokeDrainCompletedPinsGuardedForTest(e),
+            std::memory_order_release);
+    }
+    else if (c->mode == AfterBindHookCtx::Mode::WaitReceiptReserveOther)
+    {
+        const auto reserved = DeferredPublicationTestAccess::reserveIdlePublishAttemptForTest(
+            e, AudioEngine::IdlePublishAttemptKey {
+                   AudioEngine::IdlePublishAttemptKeyKind::ActiveBaseline, 990 });
+        c->otherReserved.store(reserved.reserved(), std::memory_order_release);
+    }
+    else if (c->mode == AfterBindHookCtx::Mode::WaitReceiptLockGate
+             && c->gate != nullptr)
+    {
+        std::unique_lock<std::mutex> lk(c->gate->m);
+        c->gate->request.store(true, std::memory_order_release);
+        c->gate->cv.notify_all();
+        c->gate->cv.wait(lk, [&] { return c->gate->held.load(std::memory_order_acquire); });
+    }
+}
+
+void testT26ReceiptIncompleteDefersToTimer()
+{
+    AudioEngineHarness h;
+    checkIdle(h.start(48000.0, 512), "T26 incomplete harness started");
+    AudioEngine& e = h.engine();
+    stabilizeEngine(e);
+    DeferredPublicationTestAccess::clearIdlePublishAttemptsForTest(e);
+    setActiveBaselineForTest(e, 900);
+    const auto pinsBefore = e.pendingPublishPinCountersForTest();
+    const auto attemptBefore = e.idlePublishAttemptCompletedCountForTest();
+
+    ScopedReceiptGate receiptGate;
+    AfterBindHookCtx ctx;
+    ctx.engine = &e;
+    ctx.expectedThread = std::this_thread::get_id();
+    ctx.mode = AfterBindHookCtx::Mode::RecordOnly;
+    convo::IdlePublishAttemptTestSeam::setAfterBindBeforeReceiptRecheckHook(&afterBindHook, &ctx);
+    const auto result = DeferredPublicationTestAccess::runTimerIdleHelperResultForTest(e);
+    convo::IdlePublishAttemptTestSeam::clearAfterBindBeforeReceiptRecheckHook();
+    const bool gateTimedOut = receiptGate.timedOut();
+
+    checkIdle(result.outcome == Outcome::EnqueuedNew && result.sequenceId != 0,
+              "T26 receipt-incomplete helper EnqueuedNew");
+    checkIdle(ctx.calls.load(std::memory_order_acquire) == 1
+                  && ctx.observedSeq.load(std::memory_order_acquire) == result.sequenceId,
+              "T26 after-bind hook fires once before recheck");
+    checkIdle(!gateTimedOut, "T26 receipt-incomplete gate did not time out");
+    const auto snapBefore = DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e);
+    checkIdle(snapBefore.pendingCount == 1
+                  && snapBefore.entries[0].publishSequence == result.sequenceId
+                  && e.pendingPublishPinCountForTest() == 1
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt
+                         == pinsBefore.releasedByReceipt
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptBefore,
+              "T26 receipt-incomplete leaves Pending/Pin for next drain");
+
+    receiptGate.releaseAndClear();
+    checkIdle(waitMs(15000, [&] {
+                  return DeferredPublicationTestAccess::publishReceiptCompletedForTest(
+                      e, result.sequenceId);
+              }),
+              "T26 receipt-incomplete receipt later completes");
+    DeferredPublicationTestAccess::driveFullTimerTick(e);
+    checkIdle(e.pendingPublishPinCountForTest() == 0
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt
+                         == pinsBefore.releasedByReceipt + 1
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptBefore + 1
+                  && DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e).pendingCount == 0,
+              "T26 receipt-incomplete next drain completes once");
+    h.stop();
+}
+
+void testT26GateConflictDefersPinRelease()
+{
+    AudioEngineHarness h;
+    checkIdle(h.start(48000.0, 512), "T26 gate-conflict harness started");
+    AudioEngine& e = h.engine();
+    stabilizeEngine(e);
+    DeferredPublicationTestAccess::clearIdlePublishAttemptsForTest(e);
+    setActiveBaselineForTest(e, 901);
+    const auto pinsBefore = e.pendingPublishPinCountersForTest();
+    const auto attemptBefore = e.idlePublishAttemptCompletedCountForTest();
+
+    GateHoldCtx gate;
+    gate.engine = &e;
+    std::thread holder(gateHolderThread, &gate);
+
+    AfterBindHookCtx ctx;
+    ctx.engine = &e;
+    ctx.expectedThread = std::this_thread::get_id();
+    ctx.mode = AfterBindHookCtx::Mode::WaitReceiptLockGate;
+    ctx.gate = &gate;
+    convo::IdlePublishAttemptTestSeam::setAfterBindBeforeReceiptRecheckHook(&afterBindHook, &ctx);
+    const auto result = DeferredPublicationTestAccess::runTimerIdleHelperResultForTest(e);
+    convo::IdlePublishAttemptTestSeam::clearAfterBindBeforeReceiptRecheckHook();
+
+    {
+        std::lock_guard<std::mutex> lk(gate.m);
+        gate.request.store(true, std::memory_order_release);
+        gate.release.store(true, std::memory_order_release);
+    }
+    gate.cv.notify_all();
+    holder.join();
+
+    checkIdle(result.outcome == Outcome::EnqueuedNew && result.sequenceId != 0,
+              "T26 gate-conflict helper EnqueuedNew");
+    checkIdle(ctx.calls.load(std::memory_order_acquire) == 1
+                  && ctx.receiptReady.load(std::memory_order_acquire),
+              "T26 gate-conflict receives Receipt before Guard attempt");
+    const auto snap = DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e);
+    checkIdle(snap.pendingCount == 0 && snap.reservedCount == 0
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptBefore + 1
+                  && e.pendingPublishPinCountForTest() == 1
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt
+                         == pinsBefore.releasedByReceipt,
+              "T26 gate-conflict completes Attempt but leaves Pin for next drain");
+    DeferredPublicationTestAccess::driveFullTimerTick(e);
+    checkIdle(e.pendingPublishPinCountForTest() == 0
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt
+                         == pinsBefore.releasedByReceipt + 1
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptBefore + 1,
+              "T26 gate-conflict next drain releases Pin once");
+    h.stop();
+}
+
+void testT26OtherReservedDefersPinRelease()
+{
+    AudioEngineHarness h;
+    checkIdle(h.start(48000.0, 512), "T26 other-reserved harness started");
+    AudioEngine& e = h.engine();
+    stabilizeEngine(e);
+    DeferredPublicationTestAccess::clearIdlePublishAttemptsForTest(e);
+    setActiveBaselineForTest(e, 902);
+    const auto pinsBefore = e.pendingPublishPinCountersForTest();
+    const auto attemptBefore = e.idlePublishAttemptCompletedCountForTest();
+
+    AfterBindHookCtx ctx;
+    ctx.engine = &e;
+    ctx.expectedThread = std::this_thread::get_id();
+    ctx.mode = AfterBindHookCtx::Mode::WaitReceiptReserveOther;
+    convo::IdlePublishAttemptTestSeam::setAfterBindBeforeReceiptRecheckHook(&afterBindHook, &ctx);
+    const auto result = DeferredPublicationTestAccess::runTimerIdleHelperResultForTest(e);
+    convo::IdlePublishAttemptTestSeam::clearAfterBindBeforeReceiptRecheckHook();
+
+    checkIdle(result.outcome == Outcome::EnqueuedNew && result.sequenceId != 0,
+              "T26 other-Reserved helper EnqueuedNew");
+    checkIdle(ctx.calls.load(std::memory_order_acquire) == 1
+                  && ctx.receiptReady.load(std::memory_order_acquire)
+                  && ctx.otherReserved.load(std::memory_order_acquire),
+              "T26 other-Reserved hook completes Receipt and creates a Reserve");
+    const auto snap = DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e);
+    checkIdle(snap.reservedCount == 1 && snap.pendingCount == 0
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptBefore + 1
+                  && e.pendingPublishPinCountForTest() == 1
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt
+                         == pinsBefore.releasedByReceipt,
+              "T26 other-Reserved completes Attempt and defers Pin release");
+    DeferredPublicationTestAccess::cancelReservedIdlePublishAttemptsForTest(e);
+    DeferredPublicationTestAccess::driveFullTimerTick(e);
+    checkIdle(e.pendingPublishPinCountForTest() == 0
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt
+                         == pinsBefore.releasedByReceipt + 1
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptBefore + 1,
+              "T26 other-Reserved next drain releases Pin once");
+    h.stop();
+}
+
+void testT26ConcurrentDrainBeforeRecheckIdempotent()
+{
+    AudioEngineHarness h;
+    checkIdle(h.start(48000.0, 512), "T26 concurrent-drain harness started");
+    AudioEngine& e = h.engine();
+    stabilizeEngine(e);
+    DeferredPublicationTestAccess::clearIdlePublishAttemptsForTest(e);
+    setActiveBaselineForTest(e, 903);
+    const auto pinsBefore = e.pendingPublishPinCountersForTest();
+    const auto attemptBefore = e.idlePublishAttemptCompletedCountForTest();
+
+    AfterBindHookCtx ctx;
+    ctx.engine = &e;
+    ctx.expectedThread = std::this_thread::get_id();
+    ctx.mode = AfterBindHookCtx::Mode::WaitReceiptDrain;
+    convo::IdlePublishAttemptTestSeam::setAfterBindBeforeReceiptRecheckHook(&afterBindHook, &ctx);
+    const auto result = DeferredPublicationTestAccess::runTimerIdleHelperResultForTest(e);
+    convo::IdlePublishAttemptTestSeam::clearAfterBindBeforeReceiptRecheckHook();
+
+    checkIdle(result.outcome == Outcome::EnqueuedNew && result.sequenceId != 0,
+              "T26 concurrent-drain helper EnqueuedNew");
+    checkIdle(ctx.calls.load(std::memory_order_acquire) == 1
+                  && ctx.receiptReady.load(std::memory_order_acquire)
+                  && ctx.drainResult.load(std::memory_order_acquire) == 1,
+              "T26 concurrent drain completes own Pending/Pin before helper recheck");
+    const auto snap = DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e);
+    checkIdle(snap.pendingCount == 0 && snap.reservedCount == 0
+                  && e.pendingPublishPinCountForTest() == 0
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt
+                         == pinsBefore.releasedByReceipt + 1
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptBefore + 1,
+              "T26 immediate recheck after concurrent drain is idempotent");
+    DeferredPublicationTestAccess::driveFullTimerTick(e);
+    checkIdle(e.pendingPublishPinCountersForTest().releasedByReceipt
+                      == pinsBefore.releasedByReceipt + 1
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptBefore + 1,
+              "T26 concurrent-drain tick adds no double completion/release");
+    h.stop();
+}
+
+// ============================================================================
+// PR-3 / D-PR3-11 / T26: EnqueuedNewBindRejected は即時 Receipt 再確認の対象外。
+// Receipt が bind 拒否前に完了していても、Attempt 完了通知と Pin 即時解放を行わない。
+// ============================================================================
+struct BindRejectReceiptHookCtx {
+    AudioEngine* engine = nullptr;
+    std::thread::id expectedThread {};
+    std::atomic<int> calls { 0 };
+    std::atomic<Seq> observedSeq { 0 };
+    std::atomic<bool> receiptReady { false };
+};
+
+void bindRejectReceiptPhase2Hook(void* raw, int phase)
+{
+    auto* c = static_cast<BindRejectReceiptHookCtx*>(raw);
+    if (c == nullptr || c->engine == nullptr || phase != 2
+        || std::this_thread::get_id() != c->expectedThread)
+        return;
+    c->calls.fetch_add(1, std::memory_order_acq_rel);
+    const Seq seq = DeferredPublicationTestAccess::publicationSequenceCounterForTest(*c->engine);
+    c->observedSeq.store(seq, std::memory_order_release);
+    const bool ready = waitMs(15000, [&] {
+        return DeferredPublicationTestAccess::publishReceiptCompletedForTest(*c->engine, seq);
+    });
+    c->receiptReady.store(ready, std::memory_order_release);
+    DeferredPublicationTestAccess::cancelReservedIdlePublishAttemptsForTest(*c->engine);
+}
+
+void testT26BindRejectedExcludedFromImmediateRecheck()
+{
+    AudioEngineHarness h;
+    checkIdle(h.start(48000.0, 512), "T26 bind-rejected harness started");
+    AudioEngine& e = h.engine();
+    stabilizeEngine(e);
+    DeferredPublicationTestAccess::clearIdlePublishAttemptsForTest(e);
+    setActiveBaselineForTest(e, 0x261);
+    const auto pinsBefore = e.pendingPublishPinCountersForTest();
+    const auto attemptBefore = e.idlePublishAttemptCompletedCountForTest();
+
+    BindRejectReceiptHookCtx ctx;
+    ctx.engine = &e;
+    ctx.expectedThread = std::this_thread::get_id();
+    e.setPublishProducerLeaseHookForTest(&bindRejectReceiptPhase2Hook, &ctx);
+    const auto result = DeferredPublicationTestAccess::runTimerIdleHelperResultForTest(e);
+    e.setPublishProducerLeaseHookForTest(nullptr, nullptr);
+
+    checkIdle(ctx.calls.load(std::memory_order_acquire) == 1,
+              "T26 bind-rejected phase2 hook fired once");
+    checkIdle(result.outcome == Outcome::EnqueuedNewBindRejected && result.sequenceId != 0,
+              "T26 bind-rejected helper returns EnqueuedNewBindRejected");
+    checkIdle(ctx.observedSeq.load(std::memory_order_acquire) == result.sequenceId
+                  && ctx.receiptReady.load(std::memory_order_acquire),
+              "T26 bind-rejected receipt completed before helper returned");
+    checkIdle(e.idlePublishAttemptCompletedCountForTest() == attemptBefore
+                  && e.pendingPublishPinCountForTest() == 1
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt
+                         == pinsBefore.releasedByReceipt
+                  && DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e).occupiedCount == 0,
+              "T26 bind-rejected skips immediate completion/drain; Pin retained until next tick");
+    DeferredPublicationTestAccess::driveFullTimerTick(e);
+    checkIdle(e.pendingPublishPinCountForTest() == 0
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt
+                         == pinsBefore.releasedByReceipt + 1
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptBefore,
+              "T26 bind-rejected next tick releases Pin once without Attempt completion");
+    h.stop();
+}
+
+// ============================================================================
+// PR-3 / R5 T17 / T22 / U-09: requiredSequence 暫定契約
+// ============================================================================
+struct IdleCompetitorHookCtx {
+    AudioEngine* engine = nullptr;
+    std::thread::id expectedThread {};
+    std::atomic<bool> ran { false };
+    std::atomic<bool> competitorOk { false };
+    std::atomic<Seq> competitorSeq { 0 };
+    std::unique_ptr<ScopedReceiptGate> receiptGate;
+};
+
+void idleCompetitorCommitHook(void* raw, int path)
+{
+    auto* c = static_cast<IdleCompetitorHookCtx*>(raw);
+    if (c == nullptr || c->engine == nullptr || path != 1
+        || std::this_thread::get_id() != c->expectedThread)
+        return;
+    c->ran.store(true, std::memory_order_release);
+    AudioEngine& e = *c->engine;
+    const auto* world = e.observePublishedWorld();
+    auto* current = (world != nullptr)
+        ? static_cast<AudioEngine::DSPCore*>(world->engine.current)
+        : nullptr;
+    const auto activeHandle = e.dspHandleRuntime().getActiveRuntimeDSPHandle();
+    if (current == nullptr || activeHandle.isNull())
+        return;
+    auto lease = e.acquirePublishProducerLease();
+    if (!lease.active())
+        return;
+    convo::RuntimeBuilder builder(e);
+    auto newer = builder.buildRuntimePublishWorld(
+        lease, current, nullptr, convo::TransitionPolicy::SmoothOnly, 0.0, false);
+    if (!newer)
+    {
+        lease.release();
+        return;
+    }
+    const Seq competitorSeq = newer->publication.sequenceId;
+    const auto result = e.commitRuntimePublication(
+        std::move(lease), std::move(newer),
+        AudioEngine::RegistrationContext::alreadyRegistered(activeHandle),
+        convo::isr::DSPHandle::null(), 0, false);
+    c->competitorSeq.store(competitorSeq, std::memory_order_release);
+    const bool ok = result.stage == convo::PublishStageResult::Success
+                 && result.commitConfirmed;
+    c->competitorOk.store(ok, std::memory_order_release);
+    if (ok)
+        c->receiptGate = std::make_unique<ScopedReceiptGate>();
+}
+
+void testR5T17InactiveSameWorldPropagation()
+{
+    AudioEngineHarness h;
+    checkIdle(h.start(48000.0, 512), "R5 T17 harness started");
+    AudioEngine& e = h.engine();
+    stabilizeEngine(e);
+    DeferredPublicationTestAccess::clearIdlePublishAttemptsForTest(e);
+    DeferredPublicationTestAccess::setIdlePublishBaselineFrozenForTest(e, false);
+    DeferredPublicationTestAccess::setIdlePublishBaselinesForTest(
+        e, AudioEngine::IdlePublishAttemptBaseline {}, AudioEngine::IdlePublishWakeBaseline {});
+    ScopedDeferredRequestHold deferredHold(e);
+    checkIdle(deferredHold.waitUntilLive(), "R5 T17 inactive deferred prepared");
+    const auto fixedView = DeferredPublicationTestAccess::sampleTimerWorldViewForTest(e);
+    const auto pinsBefore = e.pendingPublishPinCountersForTest();
+    const auto onBefore = e.dspCrossfadeTelemetry().idlePublishOnCompletion;
+    const auto attemptBefore = e.idlePublishAttemptCompletedCountForTest();
+
+    auto* e1 = reinterpret_cast<AudioEngine::DSPCore*>(static_cast<std::uintptr_t>(0x5100));
+    auto* e2 = reinterpret_cast<AudioEngine::DSPCore*>(static_cast<std::uintptr_t>(0x5200));
+    checkIdle(DeferredPublicationTestAccess::registerPendingDspRetireForTest(
+                  e, e1, {}, 0x5101ULL, 0),
+              "R5 T17 E1(req0) registered before S1");
+    ScopedReceiptGate s1Gate;
+    const auto s1 = runWrapperWithLiveDeferred(e, fixedView, deferredHold);
+    const bool s1GateTimedOut = s1Gate.timedOut();
+    checkIdle(s1.outcome == Outcome::EnqueuedNew && s1.sequenceId != 0,
+              "R5 T17 S1 EnqueuedNew on inactive baseline");
+    checkIdle(e.dspCrossfadeTelemetry().idlePublishOnCompletion == onBefore + 1,
+              "R5 T17 S1 onCompletion +1");
+    const Seq s1Seq = s1.sequenceId;
+    checkIdle(DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 0).requiredSequence == s1Seq,
+              "R5 T17 S1 EnqueuedNew propagates S1 to E1(req0)");
+    const auto snapKey = DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e);
+    checkIdle(snapKey.pendingCount == 1
+                  && snapKey.entries[0].key
+                         == AudioEngine::IdlePublishAttemptKey {
+                                AudioEngine::IdlePublishAttemptKeyKind::InactiveWorld,
+                                static_cast<std::uint64_t>(fixedView.publicationSequenceId) },
+              "R5 T17 baseline inactive uses InactiveWorld(W) key");
+
+    checkIdle(DeferredPublicationTestAccess::registerPendingDspRetireForTest(
+                  e, e2, {}, 0x5201ULL, 0),
+              "R5 T17 E2(req0) registered after S1 EnqueuedNew and before duplicate");
+    checkIdle(DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 0).dsp == e1
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 1).dsp == e2
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 1).requiredSequence == 0,
+              "R5 T17/T22 E1 then E2 registration order preserved, E2 still req0");
+
+    checkIdle(deferredHold.waitUntilLive(), "R5 T17 duplicate deferred precondition");
+    const auto dup = runWrapperWithLiveDeferred(e, fixedView, deferredHold);
+    checkIdle(dup.outcome == Outcome::AlreadyPendingInactiveWorld
+                  && dup.sequenceId == s1Seq,
+              "R5 T17 S1 duplicate returns existing S1 seq");
+    checkIdle(e.dspCrossfadeTelemetry().idlePublishOnCompletion == onBefore + 1
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 0).requiredSequence == s1Seq
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 1).requiredSequence == 0,
+              "R5 T17 S1 duplicate does not propagate S1 to E2 and preserves E1");
+    checkIdle(!s1GateTimedOut, "R5 T17 S1 receipt gate did not time out");
+    s1Gate.releaseAndClear();
+
+    checkIdle(waitMs(15000, [&] {
+                  return DeferredPublicationTestAccess::publishReceiptCompletedForTest(e, s1Seq);
+              }),
+              "R5 T17 S1 Receipt completed");
+    const auto drain1 = DeferredPublicationTestAccess::invokeDrainCompletedPinsGuardedForTest(e);
+    checkIdle(drain1 == 1
+                  && e.pendingPublishPinCountForTest() == 0
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptBefore + 1
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt
+                         == pinsBefore.releasedByReceipt + 1
+                  && DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e).occupiedCount == 0,
+              "R5 T17 S1 drain removes Attempt and releases Pin once before S2");
+
+    checkIdle(deferredHold.waitUntilLive(), "R5 T17 S2 deferred precondition");
+    const auto s2 = runWrapperWithLiveDeferred(e, fixedView, deferredHold);
+    checkIdle(s2.outcome == Outcome::EnqueuedNew && s2.sequenceId > s1Seq,
+              "R5 T17 S2 EnqueuedNew for same inactive W after S1 completion");
+    checkIdle(e.dspCrossfadeTelemetry().idlePublishOnCompletion == onBefore + 2
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 0).requiredSequence == s1Seq
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 1).requiredSequence == s2.sequenceId,
+              "R5 T17 S2 propagates S2 to E2(req0), preserves E1(S1)");
+    checkIdle(waitMs(15000, [&] {
+                  return DeferredPublicationTestAccess::publishReceiptCompletedForTest(e, s2.sequenceId);
+              }),
+              "R5 T17 S2 Receipt completed");
+    (void) DeferredPublicationTestAccess::invokeDrainCompletedPinsGuardedForTest(e);
+    DeferredPublicationTestAccess::clearPendingDspRetiresForTest(e);
+    h.stop();
+}
+
+void testR5T17S1CommitFailureAuxiliary()
+{
+    AudioEngineHarness h;
+    checkIdle(h.start(48000.0, 512), "R5 T17 commit-failure harness started");
+    AudioEngine& e = h.engine();
+    stabilizeEngine(e);
+    DeferredPublicationTestAccess::clearIdlePublishAttemptsForTest(e);
+    DeferredPublicationTestAccess::setIdlePublishBaselineFrozenForTest(e, false);
+    DeferredPublicationTestAccess::setIdlePublishBaselinesForTest(
+        e, AudioEngine::IdlePublishAttemptBaseline {}, AudioEngine::IdlePublishWakeBaseline {});
+    ScopedDeferredRequestHold deferredHold(e);
+    checkIdle(deferredHold.waitUntilLive(), "R5 T17 failure deferred prepared");
+    const auto fixedView = DeferredPublicationTestAccess::sampleTimerWorldViewForTest(e);
+    const auto pinsBefore = e.pendingPublishPinCountersForTest();
+    const auto onBefore = e.dspCrossfadeTelemetry().idlePublishOnCompletion;
+    const auto attemptBefore = e.idlePublishAttemptCompletedCountForTest();
+    const auto staleBefore = e.staleIdleBasisRejectCountForTest();
+
+    auto* e1 = reinterpret_cast<AudioEngine::DSPCore*>(static_cast<std::uintptr_t>(0x5300));
+    auto* e2 = reinterpret_cast<AudioEngine::DSPCore*>(static_cast<std::uintptr_t>(0x5400));
+    checkIdle(DeferredPublicationTestAccess::registerPendingDspRetireForTest(
+                  e, e1, {}, 0x5301ULL, 0),
+              "R5 T17 failure E1(req0) registered before S1");
+    IdleCompetitorHookCtx competitor;
+    competitor.engine = &e;
+    competitor.expectedThread = std::this_thread::get_id();
+    e.setIdlePublishBeforeBuildHookForTest(&idleCompetitorCommitHook, &competitor);
+    const auto s1 = runWrapperWithLiveDeferred(e, fixedView, deferredHold);
+    e.setIdlePublishBeforeBuildHookForTest(nullptr, nullptr);
+    const bool competitorOk = competitor.competitorOk.load(std::memory_order_acquire);
+    const Seq competitorSeq = competitor.competitorSeq.load(std::memory_order_acquire);
+
+    checkIdle(competitor.ran.load(std::memory_order_acquire) && competitorOk,
+              "R5 T17 S1 commit-failure: competitor Publisher committed first");
+    checkIdle(s1.outcome == Outcome::EnqueuedNew && s1.sequenceId > competitorSeq,
+              "R5 T17 S1 EnqueuedNew before later stale-basis commit failure");
+    const Seq s1Seq = s1.sequenceId;
+    checkIdle(competitor.receiptGate != nullptr,
+              "R5 T17 S1 commit-failure: S1 Receipt gate armed after competitor");
+    if (competitor.receiptGate == nullptr)
+    {
+        DeferredPublicationTestAccess::clearPendingDspRetiresForTest(e);
+        h.stop();
+        return;
+    }
+    checkIdle(DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 0).requiredSequence == s1Seq,
+              "R5 T17 failure S1 EnqueuedNew propagates S1 to E1");
+    checkIdle(DeferredPublicationTestAccess::registerPendingDspRetireForTest(
+                  e, e2, {}, 0x5401ULL, 0),
+              "R5 T17 failure E2(req0) registered after S1 before duplicate");
+
+    checkIdle(deferredHold.waitUntilLive(), "R5 T17 failure duplicate deferred precondition");
+    const auto dupFail = runWrapperWithLiveDeferred(e, fixedView, deferredHold);
+    checkIdle(dupFail.outcome == Outcome::AlreadyPendingInactiveWorld
+                  && dupFail.sequenceId == s1Seq
+                  && e.dspCrossfadeTelemetry().idlePublishOnCompletion == onBefore + 1
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 1).requiredSequence == 0,
+              "R5 T17 failure S1 duplicate does not propagate to E2");
+    competitor.receiptGate->releaseAndClear();
+    competitor.receiptGate.reset();
+
+    checkIdle(waitMs(15000, [&] {
+                  return DeferredPublicationTestAccess::publishReceiptCompletedForTest(e, s1Seq);
+              }),
+              "R5 T17 failure S1 Receipt completed despite commit failure");
+    checkIdle(waitMs(15000, [&] {
+                  return e.staleIdleBasisRejectCountForTest() > staleBefore;
+              }),
+              "R5 T17 failure S1 commit rejected by staleIdleBasis");
+    const auto drain1 = DeferredPublicationTestAccess::invokeDrainCompletedPinsGuardedForTest(e);
+    checkIdle(drain1 == 1
+                  && e.pendingPublishPinCountersForTest().releasedByReceipt
+                         == pinsBefore.releasedByReceipt + 1
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptBefore + 1
+                  && DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e).occupiedCount == 0,
+              "R5 T17 failure S1 receipt drains Attempt/Pin once");
+    checkIdle(DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 0).requiredSequence == s1Seq
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 1).requiredSequence == 0,
+              "R5 T17 failure preserves E1(S1) and E2(req0) after S1 drain");
+
+    checkIdle(deferredHold.waitUntilLive(), "R5 T17 failure S2 deferred precondition");
+    const auto s2 = runWrapperWithLiveDeferred(e, fixedView, deferredHold);
+    checkIdle(s2.outcome == Outcome::EnqueuedNew && s2.sequenceId > s1Seq
+                  && e.dspCrossfadeTelemetry().idlePublishOnCompletion == onBefore + 2,
+              "R5 T17 failure S2 EnqueuedNew after failed S1");
+    checkIdle(DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 0).requiredSequence == s1Seq
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 1).requiredSequence == s2.sequenceId,
+              "R5 T17 failure S2 propagates S2 to E2(req0), preserves E1(S1)");
+    checkIdle(waitMs(15000, [&] {
+                  return DeferredPublicationTestAccess::publishReceiptCompletedForTest(e, s2.sequenceId);
+              }),
+              "R5 T17 failure S2 Receipt completed");
+    (void) DeferredPublicationTestAccess::invokeDrainCompletedPinsGuardedForTest(e);
+    DeferredPublicationTestAccess::clearPendingDspRetiresForTest(e);
+    h.stop();
+}
+
+void testR5T22EntryOrderAndNonzeroInvariant()
+{
+    AudioEngineHarness h;
+    checkIdle(h.start(48000.0, 512), "R5 T22 harness started");
+    AudioEngine& e = h.engine();
+    stabilizeEngine(e);
+    DeferredPublicationTestAccess::clearIdlePublishAttemptsForTest(e);
+    setActiveBaselineForTest(e, 0x220);
+    ScopedDeferredRequestHold deferredHold(e);
+    checkIdle(deferredHold.waitUntilLive(), "R5 T22 deferred prepared");
+    const auto view = DeferredPublicationTestAccess::sampleTimerWorldViewForTest(e);
+    const auto onBefore = e.dspCrossfadeTelemetry().idlePublishOnCompletion;
+    DeferredPublicationTestAccess::seedPendingDspCompletionRetireForTest(e, 0x5599ULL);
+
+    auto* e1 = reinterpret_cast<AudioEngine::DSPCore*>(static_cast<std::uintptr_t>(0x5500));
+    auto* e2 = reinterpret_cast<AudioEngine::DSPCore*>(static_cast<std::uintptr_t>(0x5600));
+    auto* e3 = reinterpret_cast<AudioEngine::DSPCore*>(static_cast<std::uintptr_t>(0x5700));
+    checkIdle(DeferredPublicationTestAccess::registerPendingDspRetireForTest(
+                  e, e1, {}, 0x5501ULL, 0),
+              "R5 T22 E1(req0) registered before S1");
+    ScopedReceiptGate s1Gate;
+    const auto s1 = runWrapperWithLiveDeferred(e, view, deferredHold);
+    checkIdle(s1.outcome == Outcome::EnqueuedNew && s1.sequenceId != 0,
+              "R5 T22 S1 EnqueuedNew");
+    const Seq s1Seq = s1.sequenceId;
+    checkIdle(DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 0).requiredSequence == s1Seq,
+              "R5 T22 E1 receives S1");
+    checkIdle(DeferredPublicationTestAccess::pendingDspCompletionRetireRequiredSequenceForTest(e) == s1Seq,
+              "R5 T22 S1 EnqueuedNew propagates S1 to pendingDspCompletionRetire");
+
+    checkIdle(DeferredPublicationTestAccess::registerPendingDspRetireForTest(
+                  e, e2, {}, 0x5601ULL, 0),
+              "R5 T22 E2(req0) registered after S1");
+    checkIdle(DeferredPublicationTestAccess::registerPendingDspRetireForTest(
+                  e, e3, {}, 0x5701ULL, 0x7777ULL),
+              "R5 T22 E3(nonzero) registered after S1");
+    checkIdle(DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 0).dsp == e1
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 1).dsp == e2
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 2).dsp == e3,
+              "R5 T22 E1/E2/E3 registration order preserved");
+    // duplicate 時に latch が req0 でも非伝播（伝播対象は EnqueuedNew/BindRejected のみ）。
+    DeferredPublicationTestAccess::seedPendingDspCompletionRetireForTest(e, 0x55AAULL);
+    checkIdle(deferredHold.waitUntilLive(), "R5 T22 duplicate deferred precondition");
+    const auto dup = runWrapperWithLiveDeferred(e, view, deferredHold);
+    checkIdle(dup.outcome == Outcome::AlreadyPendingBaseline && dup.sequenceId == s1Seq
+                  && e.dspCrossfadeTelemetry().idlePublishOnCompletion == onBefore + 1
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 0).requiredSequence == s1Seq
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 1).requiredSequence == 0
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 2).requiredSequence == 0x7777ULL
+                  && DeferredPublicationTestAccess::pendingDspCompletionRetireRequiredSequenceForTest(e) == 0,
+              "R5 T22 duplicate non-propagates to latch; existing nonzero E3 unchanged");
+    s1Gate.releaseAndClear();
+    checkIdle(waitMs(15000, [&] {
+                  return DeferredPublicationTestAccess::publishReceiptCompletedForTest(e, s1Seq);
+              }),
+              "R5 T22 S1 Receipt completed");
+    (void) DeferredPublicationTestAccess::invokeDrainCompletedPinsGuardedForTest(e);
+    checkIdle(DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 1).requiredSequence == 0,
+              "R5 T22 drain does not alter req0 E2");
+    // 既存の非ゼロ latch は次の EnqueuedNew でも上書きしない。
+    DeferredPublicationTestAccess::seedPendingDspCompletionRetireForTest(e, 0x55BBULL, 0x8888ULL);
+
+    checkIdle(deferredHold.waitUntilLive(), "R5 T22 S2 deferred precondition");
+    const auto s2 = runWrapperWithLiveDeferred(e, view, deferredHold);
+    checkIdle(s2.outcome == Outcome::EnqueuedNew && s2.sequenceId > s1Seq
+                  && e.dspCrossfadeTelemetry().idlePublishOnCompletion == onBefore + 2,
+              "R5 T22 S2 EnqueuedNew");
+    checkIdle(DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 0).requiredSequence == s1Seq
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 1).requiredSequence == s2.sequenceId
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 2).requiredSequence == 0x7777ULL
+                  && DeferredPublicationTestAccess::pendingDspCompletionRetireRequiredSequenceForTest(e) == 0x8888ULL,
+              "R5 T22 S2 updates only req0 E2; E1(S1), E3(nonzero), latch non-zero invariant");
+    checkIdle(waitMs(15000, [&] {
+                  return DeferredPublicationTestAccess::publishReceiptCompletedForTest(e, s2.sequenceId);
+              }),
+              "R5 T22 S2 Receipt completed");
+    (void) DeferredPublicationTestAccess::invokeDrainCompletedPinsGuardedForTest(e);
+    DeferredPublicationTestAccess::clearPendingDspCompletionRetireForTest(e);
+    DeferredPublicationTestAccess::clearPendingDspRetiresForTest(e);
+    h.stop();
+}
+
+void testR5U09FailureNonPropagation()
+{
+    AudioEngineHarness h;
+    checkIdle(h.start(48000.0, 512), "R5 U09 failure harness started");
+    AudioEngine& e = h.engine();
+    stabilizeEngine(e);
+    DeferredPublicationTestAccess::clearIdlePublishAttemptsForTest(e);
+    setActiveBaselineForTest(e, 0x240);
+    ScopedDeferredRequestHold deferredHold(e);
+    checkIdle(deferredHold.waitUntilLive(), "R5 U09 failure deferred prepared");
+    const auto view = DeferredPublicationTestAccess::sampleTimerWorldViewForTest(e);
+    const auto onBefore = e.dspCrossfadeTelemetry().idlePublishOnCompletion;
+    const auto attemptBefore = e.idlePublishAttemptCompletedCountForTest();
+    DeferredPublicationTestAccess::seedPendingDspCompletionRetireForTest(e, 0x5801ULL);
+    auto* e1 = reinterpret_cast<AudioEngine::DSPCore*>(static_cast<std::uintptr_t>(0x5800));
+    checkIdle(DeferredPublicationTestAccess::registerPendingDspRetireForTest(
+                  e, e1, {}, 0x5801ULL, 0),
+              "R5 U09 failure req0 retire entry registered");
+
+    auto heldLease = e.acquirePublishProducerLease();
+    checkIdle(heldLease.active(), "R5 U09 failure holds Producer Lease");
+    const auto rejected = runWrapperWithLiveDeferred(e, view, deferredHold);
+    heldLease.release();
+    checkIdle(rejected.outcome == Outcome::RejectedLeaseUnavailable && rejected.sequenceId == 0,
+              "R5 U09 failure wrapper returns RejectedLeaseUnavailable");
+    checkIdle(e.dspCrossfadeTelemetry().idlePublishOnCompletion == onBefore
+                  && e.idlePublishAttemptCompletedCountForTest() == attemptBefore
+                  && DeferredPublicationTestAccess::pendingDspCompletionRetireRequiredSequenceForTest(e) == 0
+                  && DeferredPublicationTestAccess::pendingDspRetireEntryForTest(e, 0).requiredSequence == 0
+                  && e.pendingPublishPinCountForTest() == 0
+                  && DeferredPublicationTestAccess::idlePublishAttemptSnapshotForTest(e).occupiedCount == 0,
+              "R5 U09 failure does not propagate requiredSequence or change telemetry");
+    DeferredPublicationTestAccess::clearPendingDspCompletionRetireForTest(e);
+    DeferredPublicationTestAccess::clearPendingDspRetiresForTest(e);
+    h.stop();
+}
+
 #endif // CONVOPEQ_ENABLE_TEST_HOOKS
 
 } // namespace
@@ -2080,6 +2982,15 @@ int runIdlePublishAttemptHarnessTests()
     testT65ForcedPinOutcomeMappings();
     testT32ResourcePreservationMatrix();
     testT69OutcomeTelemetryCoverage();
+    testT26ReceiptIncompleteDefersToTimer();
+    testT26GateConflictDefersPinRelease();
+    testT26OtherReservedDefersPinRelease();
+    testT26ConcurrentDrainBeforeRecheckIdempotent();
+    testT26BindRejectedExcludedFromImmediateRecheck();
+    testR5T17InactiveSameWorldPropagation();
+    testR5T17S1CommitFailureAuxiliary();
+    testR5T22EntryOrderAndNonzeroInvariant();
+    testR5U09FailureNonPropagation();
 #else
     std::printf("  [SKIP] hook-dependent PR2-T63/T64/T66/T67/T69/T71 tests require CONVOPEQ_ENABLE_TEST_HOOKS=ON\n");
 #endif

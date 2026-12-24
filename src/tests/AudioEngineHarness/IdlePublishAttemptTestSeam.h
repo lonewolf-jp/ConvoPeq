@@ -88,6 +88,30 @@ struct IdlePublishAttemptTestSeam
             fn(consumeAtomic(beforeReceiptCtxSlot(), std::memory_order_acquire), seq);
     }
 
+    // PR-3 / T26: invoked after bindPending succeeds and reservationGuard.commit(),
+    // before the immediate timeout-0 Receipt watermark recheck. No engine lock is held.
+    using AfterBindBeforeReceiptRecheckFn = void (*)(void*, AudioEngine&, std::uint64_t);
+
+    static void setAfterBindBeforeReceiptRecheckHook(AfterBindBeforeReceiptRecheckFn fn, void* ctx) noexcept
+    {
+        publishAtomic(afterBindCtxSlot(), ctx, std::memory_order_release);
+        publishAtomic(afterBindFnSlot(), fn, std::memory_order_release);
+    }
+
+    static void clearAfterBindBeforeReceiptRecheckHook() noexcept
+    {
+        publishAtomic(afterBindCtxSlot(), static_cast<void*>(nullptr), std::memory_order_release);
+        publishAtomic(afterBindFnSlot(), static_cast<AfterBindBeforeReceiptRecheckFn>(nullptr),
+                      std::memory_order_release);
+    }
+
+    static void invokeAfterBindBeforeReceiptRecheck(AudioEngine& engine, std::uint64_t seq) noexcept
+    {
+        const auto fn = consumeAtomic(afterBindFnSlot(), std::memory_order_acquire);
+        if (fn != nullptr)
+            fn(consumeAtomic(afterBindCtxSlot(), std::memory_order_acquire), engine, seq);
+    }
+
     // Forced helper failure paths (T69 exhaustive telemetry coverage; hook builds only).
     static void setForcePinUnavailable(bool on) noexcept
     {
@@ -176,6 +200,18 @@ private:
     }
 
     static std::atomic<void*>& beforeReceiptCtxSlot() noexcept
+    {
+        static std::atomic<void*> slot { nullptr };
+        return slot;
+    }
+
+    static std::atomic<AfterBindBeforeReceiptRecheckFn>& afterBindFnSlot() noexcept
+    {
+        static std::atomic<AfterBindBeforeReceiptRecheckFn> slot { nullptr };
+        return slot;
+    }
+
+    static std::atomic<void*>& afterBindCtxSlot() noexcept
     {
         static std::atomic<void*> slot { nullptr };
         return slot;

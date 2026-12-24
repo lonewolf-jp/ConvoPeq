@@ -964,9 +964,10 @@ AudioEngine::IdlePublishAttemptResult AudioEngine::publishIdleWorldForDeferredNo
     return result;
 }
 
-// ★ Issue #314 follow-up / PR-2: idle publish attempt の終端。Receipt の watermark が seq に
-//   到達した後（Pin 解放と同じ drain 経路）にだけ呼ばれる。table-only の完了通知であり、
-//   任意の NonRT スレッドから呼べる（MT assert を持たない）。
+// ★ Issue #314 follow-up / PR-2 / PR-3: idle publish attempt の終端。Receipt の watermark が seq に
+//   到達した後、bind 成功直後の即時再確認（PR-3 / T26）または Pin 解放と同じ guarded drain
+//   経路から呼ばれる。table-only の完了通知であり、任意の NonRT スレッドから呼べる
+//   （MT assert を持たない）。
 void AudioEngine::noteIdlePublishAttemptCompleted(convo::isr::PublicationSequenceId seq) noexcept
 {
     const auto completion = idlePublishAttempts_.completeOnReceipt(seq);
@@ -1161,7 +1162,9 @@ AudioEngine::IdlePublishAttemptResult AudioEngine::tryPublishIdleWorldFireAndFor
     // ★ Phase 5 Gate 2B: Guard B（MT:TimerFade）を共通化したもの。
     //   reserve → identity → activeHandle → Pin → hook → Lease → build → seq →
     //   Pin Registry 登録 → Enqueue → bindPending の順序を守る。
-    //   Receipt の同期待ちは行わない。Pin は registry が commit まで保持する。
+    //   Receipt の同期待ちは行わない。bind 成功後、全ロック解放状態で timeout 0 の
+    //   Receipt watermark 再確認だけを行い、未完了なら次回 Timer tick の drain に委ねる。
+    //   Pin は registry が commit まで保持する。
     // ★ Timer residual UAF (Issue #313): basis は Reader の World 取得より前に取る。
     const auto idleBasisSequence = getLastCommittedPublicationSequence();
 
@@ -1379,6 +1382,20 @@ AudioEngine::IdlePublishAttemptResult AudioEngine::tryPublishIdleWorldFireAndFor
     if (bindOutcome == IdlePublishAttemptTable::BindOutcome::Bound)
     {
         reservationGuard.commit();
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+        convo::IdlePublishAttemptTestSeam::invokeAfterBindBeforeReceiptRecheck(
+            *this, static_cast<std::uint64_t>(seq));
+#endif
+        // ★ PR-3 / T26: bind 済み Pending について Receipt watermark を即時再確認する。
+        //   ここは全ロック解放状態。未完了なら既存の次回 Timer drain に委ねる。
+        //   Receipt 完了時は Attempt 完了通知を先に確定し、Pin 回収は既存の guarded drain
+        //   （Gate/Owner/Reserved 検査付き）へ委ねる。drain できない場合も Pin は Registry に
+        //   残り、次回回収経路で安全に解放される。
+        if (waitForPublishReceipt(seq, 0))
+        {
+            noteIdlePublishAttemptCompleted(seq);
+            (void) drainCompletedPinsGuardedNonRt();
+        }
         return { IdlePublishAttemptOutcome::EnqueuedNew, seq };
     }
 
