@@ -14,7 +14,6 @@
 // CoordinatorLoop retention, AudioEngine retention, retry, or retention cells
 // are implemented or verified.
 //==============================================================================
-
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -27,37 +26,34 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
-
 #include "audioengine/AudioEngine.h"
-
 #ifndef CONVOPEQ_REPO_ROOT
 #error "CONVOPEQ_REPO_ROOT must be defined by the build (repository root path)"
 #endif
-
 #if ! defined (CONVOPEQ_PENDING_PUBLISH_PIN_REGISTRY_TEST_ACCESS) \
     || ! CONVOPEQ_PENDING_PUBLISH_PIN_REGISTRY_TEST_ACCESS
 #error "CONVOPEQ_PENDING_PUBLISH_PIN_REGISTRY_TEST_ACCESS=1 must be defined for this test target"
 #endif
-
-// The private test-init constructor is the single test seam. This friend is
-// intentionally outside the anonymous namespace so its name matches the friend
-// declaration inside PendingPublishPinRegistry when the dedicated test-access
-// macro is enabled.
+// Test-only constructor and proof/fault helpers are guarded by the dedicated
+// test-access macro. This friend is intentionally outside the anonymous namespace
+// so its name matches the friend declaration inside PendingPublishPinRegistry when
+// that macro is enabled.
 struct PendingPublishPinRegistryTestAccess
 {
     using Registry = AudioEngine::PendingPublishPinRegistry;
     using Identity = Registry::PinRegistryIdentity;
     using Probe = Registry::PinRegistryEpochProbe;
-
+    using State = Registry::LifecycleState;
+    using JoinProof = Registry::JoinProofToken;
+    using FinalOutcome = Registry::FinalDrainOutcome;
+    static State lifecycleState (const Registry&) noexcept;
     static Registry make (std::uint64_t anchorId,
                           std::uint64_t registryEpoch,
                           bool epochAvailable,
                           std::uint64_t nextGeneration,
                           std::uint64_t highestIssuedGeneration,
                           bool generationExhausted,
-                          bool shutdownDrained,
-                          bool admissionClosed,
-                          bool joinFailurePinsRetained) noexcept
+                          Registry::LifecycleState state) noexcept
     {
         return Registry (Identity { anchorId, registryEpoch },
                          Probe {},
@@ -65,10 +61,14 @@ struct PendingPublishPinRegistryTestAccess
                          nextGeneration,
                          highestIssuedGeneration,
                          generationExhausted,
-                         shutdownDrained,
-                         admissionClosed,
-                         joinFailurePinsRetained);
+                         state);
     }
+    static JoinProof issueJoinProof (const Registry&, std::uint64_t) noexcept;
+    static JoinProof issueCurrentJoinProof (const Registry&) noexcept;
+    static JoinProof issueWrongIssuerJoinProof (const Registry&, std::uint64_t) noexcept;
+    static std::uint64_t shutdownAttemptId (const Registry&) noexcept;
+    static bool setEntryToken (Registry&, std::size_t, const Registry::PinToken&) noexcept;
+    static FinalOutcome finalDrainWithPreReleaseFailure (Registry&, const JoinProof&) noexcept;
 };
 
 namespace
@@ -395,7 +395,7 @@ void checkGenerationExhaustion()
         0x51A0u, 7u, true,
         std::numeric_limits<std::uint64_t>::max(),
         std::numeric_limits<std::uint64_t>::max() - 1u,
-        false, false, false, false);
+        false, Registry::LifecycleState::AdmissionOpen);
 
     Pin pin0 = pool.pin (0);
     Token token0 {};
@@ -557,7 +557,7 @@ void checkEpochUnavailable()
 {
     PinPool pool (1);
     Registry registry = PendingPublishPinRegistryTestAccess::make (
-        0x51A1u, 0u, false, 1u, 0u, false, false, false, false);
+        0x51A1u, 0u, false, 1u, 0u, false, Registry::LifecycleState::AdmissionOpen);
 
     Pin pin = pool.pin (0);
     Token token {};
@@ -777,6 +777,11 @@ void checkShutdownReceiptCompetition()
            "S-02 shutdown/receipt competition does not double release or lose a pin");
 }
 
+using Lifecycle = Registry::LifecycleState;
+using MarkOutcome = Registry::MarkJoinFailureOutcome;
+using FinalOutcome = Registry::FinalDrainOutcome;
+using JoinProof = Registry::JoinProofToken;
+
 void checkShutdownDrainIdempotence()
 {
     PinPool pool (1);
@@ -838,12 +843,19 @@ void checkJoinFailurePinsRetainedRegistry()
     Token token {};
     check (registry.tryInsert (241, pin, token) == InsertOutcome::Inserted,
            "S-05 active entry inserted");
-    registry.markJoinFailurePinsRetained();
-
+    const auto markOutcome = registry.markJoinFailurePinsRetained();
+    check (markOutcome == MarkOutcome::Applied, "S-05 AdmissionOpen -> JoinFailedRetained returns Applied");
+    check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::JoinFailedRetained,
+           "S-05 lifecycleState is JoinFailedRetained");
     check (registry.admissionClosed(),
            "S-05 markJoinFailurePinsRetained closes admission (invariant)");
     check (registry.joinFailurePinsRetained(), "S-05 joinFailurePinsRetained is true");
     check (! registry.shutdownDrained(), "S-05 join failure does not set shutdownDrained");
+    const auto alreadyRetained = registry.markJoinFailurePinsRetained();
+    check (alreadyRetained == MarkOutcome::AlreadyRetained,
+           "S-05 JoinFailedRetained re-mark returns AlreadyRetained");
+    check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::JoinFailedRetained,
+           "S-05 JoinFailedRetained re-mark is idempotent");
 
     const auto before = registry.counters();
     check (registry.releaseByToken (staleToken, Reason::EnqueueFailure) == ReleaseOutcome::StaleToken,
@@ -874,24 +886,25 @@ void checkJoinFailurePinsRetainedRegistry()
     check (countersEqual (registry.counters(), before),
            "S-05 frozen shutdown drain leaves counters unchanged");
 
-    // Constructor invariant: even a test-seam state cannot create
-    // joinFailurePinsRetained_ == true with admissionClosed_ == false.
+    // The test-access constructor takes one LifecycleState; old multi-bool
+    // combinations are not part of the constructor API.
     Registry seamRegistry = PendingPublishPinRegistryTestAccess::make (
-        0x51A2u, 7u, true, 1u, 0u, false, false, false, true);
-    check (seamRegistry.admissionClosed() && seamRegistry.joinFailurePinsRetained(),
-           "S-05 test-init state normalizes joinFailurePinsRetained => admissionClosed");
+        0x51A2u, 7u, true, 1u, 0u, false, Registry::LifecycleState::JoinFailedRetained);
+    check (PendingPublishPinRegistryTestAccess::lifecycleState (seamRegistry) == Lifecycle::JoinFailedRetained
+               && seamRegistry.admissionClosed() && seamRegistry.joinFailurePinsRetained()
+               && ! seamRegistry.shutdownDrained(),
+           "S-05 test-init JoinFailedRetained derives admissionClosed/retained/drained flags");
     PinPool seamPool (1);
     Pin seamPin = seamPool.pin (0);
     Token seamToken {};
     check (seamRegistry.tryInsert (242, seamPin, seamToken) == InsertOutcome::RejectedAdmissionClosed,
-           "S-05 normalized join-failure state rejects new insert");
+           "S-05 JoinFailedRetained test-init state rejects new insert");
     check (isZeroToken (seamToken) && static_cast<bool> (seamPin),
-           "S-05 normalized join-failure insert keeps pin and zero token");
+           "S-05 JoinFailedRetained test-init insert keeps pin and zero token");
 
-    // The Registry unit contract does not implement Coordinator join failure,
-    // CoordinatorLoop retention, Engine/Registry lifetime, retry, or PR-4 E2E.
-    // Retry-join confirmation, retention release, and the final drain transition
-    // are PR-4 / NR-02 handoff items.
+    // PR-4a verifies Registry-only final drain; Coordinator join failure,
+    // CoordinatorLoop retention, Engine/Registry lifetime, retry and S-05..S-07
+    // E2E remain PR-4b work and are not claimed here.
 }
 
 // ---- S-05b (Registry-only): AdmissionClosed -> JoinFailedRetained ----
@@ -910,8 +923,12 @@ void checkJoinFailurePinsRetainedFromAdmissionClosed()
            "S-05b fixture is AdmissionClosed");
 
     const auto before = registry.counters();
-    registry.markJoinFailurePinsRetained();
+    const auto markOutcome = registry.markJoinFailurePinsRetained();
+    check (markOutcome == MarkOutcome::Applied,
+           "S-05b AdmissionClosed -> JoinFailedRetained returns Applied");
 
+    check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::JoinFailedRetained,
+           "S-05b lifecycleState is JoinFailedRetained");
     check (registry.admissionClosed(),
            "S-05b AdmissionClosed -> JoinFailedRetained keeps admissionClosed true");
     check (registry.joinFailurePinsRetained(),
@@ -984,7 +1001,7 @@ void checkRejectionPrecedence()
 
     {
         Registry registry = PendingPublishPinRegistryTestAccess::make (
-            0x51A3u, 7u, false, 1u, 0u, true, false, false, false);
+            0x51A3u, 7u, false, 1u, 0u, true, Registry::LifecycleState::AdmissionOpen);
         PinPool pool (1);
         Pin pin = pool.pin (0);
         Token token {};
@@ -999,7 +1016,7 @@ void checkRejectionPrecedence()
 
     {
         Registry registry = PendingPublishPinRegistryTestAccess::make (
-            0x51A4u, 7u, false, 0u, 0u, true, false, true, false);
+            0x51A4u, 7u, false, 0u, 0u, true, Registry::LifecycleState::AdmissionClosed);
         PinPool pool (1);
         Pin pin = pool.pin (0);
         Token token {};
@@ -1016,7 +1033,7 @@ void checkRejectionPrecedence()
 
     {
         Registry registry = PendingPublishPinRegistryTestAccess::make (
-            0x51A5u, 7u, false, 0u, 0u, true, false, true, false);
+            0x51A5u, 7u, false, 0u, 0u, true, Registry::LifecycleState::AdmissionClosed);
         PinPool pool (1);
         Pin pin = pool.pin (0);
         Token token {};
@@ -1031,7 +1048,7 @@ void checkRejectionPrecedence()
 
     {
         Registry registry = PendingPublishPinRegistryTestAccess::make (
-            0x51A6u, 7u, false, 1u, 0u, false, false, false, false);
+            0x51A6u, 7u, false, 1u, 0u, false, Registry::LifecycleState::AdmissionOpen);
         PinPool pool (1);
         Pin pin = pool.pin (0);
         Token token {};
@@ -1069,7 +1086,7 @@ void checkRejectionPrecedence()
         PinPool pool (9);
         const auto maxGeneration = std::numeric_limits<std::uint64_t>::max();
         Registry registry = PendingPublishPinRegistryTestAccess::make (
-            0x51B0u, 7u, true, maxGeneration - 7u, 0u, false, false, false, false);
+            0x51B0u, 7u, true, maxGeneration - 7u, 0u, false, Registry::LifecycleState::AdmissionOpen);
         const bool filled = fillEight (registry, pool, 360);
         check (filled,
                "R-12 capacity + generationExhausted fixture filled 8 entries and exhausted generation");
@@ -1116,6 +1133,429 @@ void checkRejectionPrecedence()
         check (countersEqual (registry.counters(), before),
                "R-12 invalid + admissionClosed leaves counters unchanged");
     }
+}
+
+// ---- PR-4a LifecycleState / JoinProofToken / final drain contract tests ----
+
+void checkLifecycleStateTransitions()
+{
+    static_assert (! std::is_constructible_v<JoinProof,
+                                             std::uint64_t,
+                                             std::uint64_t,
+                                             std::uint64_t,
+                                             std::uint64_t,
+                                             std::uint64_t>,
+                   "JoinProofToken must not be constructible through a public value constructor");
+    static_assert (std::is_default_constructible_v<JoinProof>,
+                   "JoinProofToken default construction is the invalid/unissued proof");
+    static_assert (std::is_invocable_v<decltype (&PendingPublishPinRegistryTestAccess::make),
+                                       std::uint64_t,
+                                       std::uint64_t,
+                                       bool,
+                                       std::uint64_t,
+                                       std::uint64_t,
+                                       bool,
+                                       Lifecycle>,
+                   "test-access constructor accepts one LifecycleState");
+    static_assert (! std::is_invocable_v<decltype (&PendingPublishPinRegistryTestAccess::make),
+                                         std::uint64_t,
+                                         std::uint64_t,
+                                         bool,
+                                         std::uint64_t,
+                                         std::uint64_t,
+                                         bool,
+                                         bool,
+                                         bool,
+                                         bool>,
+                   "old multi-bool lifecycle state arguments must not be constructible");
+
+    {
+        Registry registry;
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::AdmissionOpen,
+               "L-01 fresh registry is AdmissionOpen");
+        check (! registry.admissionClosed() && ! registry.shutdownDrained()
+                   && ! registry.joinFailurePinsRetained(),
+               "L-01 AdmissionOpen derives all closed/retained/drained accessors false");
+
+        registry.closeNewEntryAdmission();
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::AdmissionClosed,
+               "L-02 AdmissionOpen -> AdmissionClosed");
+        check (registry.admissionClosed() && ! registry.shutdownDrained()
+                   && ! registry.joinFailurePinsRetained(),
+               "L-02 AdmissionClosed derives admissionClosed only");
+
+        const auto before = registry.counters();
+        registry.closeNewEntryAdmission();
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::AdmissionClosed,
+               "L-03 AdmissionClosed close is idempotent");
+        check (registry.pendingCount() == 0u && countersEqual (registry.counters(), before),
+               "L-03 AdmissionClosed close leaves state/counters unchanged");
+    }
+
+    {
+        Registry registry;
+        const auto mark = registry.markJoinFailurePinsRetained();
+        check (mark == MarkOutcome::Applied,
+               "L-04 AdmissionOpen -> JoinFailedRetained returns Applied");
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::JoinFailedRetained
+                   && registry.admissionClosed() && registry.joinFailurePinsRetained()
+                   && ! registry.shutdownDrained(),
+               "L-04 AdmissionOpen -> JoinFailedRetained derivations");
+    }
+
+    {
+        Registry registry;
+        registry.closeNewEntryAdmission();
+        const auto before = registry.counters();
+        const auto mark = registry.markJoinFailurePinsRetained();
+        check (mark == MarkOutcome::Applied,
+               "L-05 AdmissionClosed -> JoinFailedRetained returns Applied");
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::JoinFailedRetained,
+               "L-05 AdmissionClosed -> JoinFailedRetained state");
+        check (registry.pendingCount() == 0u && countersEqual (registry.counters(), before),
+               "L-05 AdmissionClosed -> JoinFailedRetained keeps counters unchanged");
+    }
+
+    {
+        Registry registry;
+        check (registry.markJoinFailurePinsRetained() == MarkOutcome::Applied,
+               "L-06 first mark is Applied");
+        const auto before = registry.counters();
+        const auto again = registry.markJoinFailurePinsRetained();
+        check (again == MarkOutcome::AlreadyRetained,
+               "L-06 JoinFailedRetained -> JoinFailedRetained returns AlreadyRetained");
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::JoinFailedRetained
+                   && registry.pendingCount() == 0u
+                   && countersEqual (registry.counters(), before),
+               "L-06 retained re-mark leaves state/pin/counter unchanged");
+    }
+
+    {
+        PinPool pool (1);
+        Registry registry;
+        Pin pin = pool.pin (0);
+        Token token {};
+        check (registry.tryInsert (300, pin, token) == InsertOutcome::Inserted,
+               "L-07 fixture inserted");
+        registry.closeNewEntryAdmission();
+        registry.drainAllForShutdown();
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::ShutdownDrained
+                   && registry.shutdownDrained() && ! registry.joinFailurePinsRetained()
+                   && registry.pendingCount() == 0u,
+               "L-07 ShutdownDrained fixture is terminal and empty");
+
+        const auto before = registry.counters();
+        const auto mark = registry.markJoinFailurePinsRetained();
+        check (mark == MarkOutcome::RejectedTerminal,
+               "L-08 ShutdownDrained -> JoinFailedRetained returns RejectedTerminal");
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::ShutdownDrained,
+               "L-08 RejectedTerminal keeps ShutdownDrained");
+        check (registry.admissionClosed() && registry.shutdownDrained()
+                   && ! registry.joinFailurePinsRetained(),
+               "L-08 RejectedTerminal keeps derived flags unchanged");
+        check (registry.pendingCount() == 0u && countersEqual (registry.counters(), before),
+               "L-08 RejectedTerminal keeps pin count/counters unchanged");
+        check (pool.pinned (0) == 0u, "L-08 RejectedTerminal does not release/resurrect pin");
+    }
+
+    {
+        Registry open = PendingPublishPinRegistryTestAccess::make (
+            0x51C0u, 7u, true, 1u, 0u, false, Lifecycle::AdmissionOpen);
+        Registry closed = PendingPublishPinRegistryTestAccess::make (
+            0x51C1u, 7u, true, 1u, 0u, false, Lifecycle::AdmissionClosed);
+        Registry retained = PendingPublishPinRegistryTestAccess::make (
+            0x51C2u, 7u, true, 1u, 0u, false, Lifecycle::JoinFailedRetained);
+        Registry drained = PendingPublishPinRegistryTestAccess::make (
+            0x51C3u, 7u, true, 1u, 0u, false, Lifecycle::ShutdownDrained);
+
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (open) == Lifecycle::AdmissionOpen
+                   && PendingPublishPinRegistryTestAccess::lifecycleState (closed) == Lifecycle::AdmissionClosed
+                   && PendingPublishPinRegistryTestAccess::lifecycleState (retained) == Lifecycle::JoinFailedRetained
+                   && PendingPublishPinRegistryTestAccess::lifecycleState (drained) == Lifecycle::ShutdownDrained,
+               "L-09 test-access constructor takes exactly one valid LifecycleState");
+        check (PendingPublishPinRegistryTestAccess::shutdownAttemptId (retained) != 0u
+                   && PendingPublishPinRegistryTestAccess::shutdownAttemptId (drained) != 0u,
+               "L-09 test-access constructor assigns shutdownAttemptId for retained/drained states");
+    }
+}
+
+void checkFinalDrainAndProofContract()
+{
+    PinPool pool (2);
+    Registry registry;
+    Pin pin0 = pool.pin (0);
+    Pin pin1 = pool.pin (1);
+    Token token0 {};
+    Token token1 {};
+
+    check (registry.tryInsert (310, pin0, token0) == InsertOutcome::Inserted
+               && registry.tryInsert (311, pin1, token1) == InsertOutcome::Inserted,
+           "F-01 final drain fixture inserted 2 entries");
+    check (registry.markJoinFailurePinsRetained() == MarkOutcome::Applied,
+           "F-01 fixture enters JoinFailedRetained");
+
+    const auto before = registry.counters();
+    check (registry.releaseByToken (token0, Reason::EnqueueFailure) == ReleaseOutcome::RetentionPending,
+           "F-02 retention blocks normal releaseByToken");
+    check (registry.drainCompletedNonRt ([](Seq) { return true; }) == 0u,
+           "F-02 retention blocks receipt drain");
+    registry.drainAllForShutdown();
+    check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::JoinFailedRetained
+               && registry.pendingCount() == 2u && pool.pinned (0) == 1u && pool.pinned (1) == 1u,
+           "F-02 retention blocks drainAllForShutdown and keeps both pins");
+    check (countersEqual (registry.counters(), before),
+           "F-02 retention leaves counters unchanged");
+
+    const auto attemptId = PendingPublishPinRegistryTestAccess::shutdownAttemptId (registry);
+    check (attemptId != 0u, "F-03 JoinFailedRetained has a shutdown attempt id");
+    JoinProof proof = PendingPublishPinRegistryTestAccess::issueCurrentJoinProof (registry);
+    JoinProof proofCopy = proof;
+
+    check (registry.finalDrainForShutdown (proof) == FinalOutcome::Drained,
+           "F-03 valid test proof final drain completes");
+    check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::ShutdownDrained
+               && registry.shutdownDrained() && ! registry.joinFailurePinsRetained()
+               && registry.admissionClosed(),
+           "F-03 final drain transitions to ShutdownDrained");
+    check (registry.pendingCount() == 0u && pool.pinned (0) == 0u && pool.pinned (1) == 0u,
+           "F-03 final drain removes all entries and releases all pins");
+
+    auto expected = before;
+    expected.releasedByShutdown += 2u;
+    check (countersEqual (registry.counters(), expected),
+           "F-03 final drain counts exactly two ShutdownDrain releases");
+
+    const auto afterDrain = registry.counters();
+    check (registry.finalDrainForShutdown (proofCopy) == FinalOutcome::AlreadyDrained,
+           "F-04 copied/reused proof on ShutdownDrained returns AlreadyDrained");
+    check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::ShutdownDrained
+               && registry.pendingCount() == 0u
+               && pool.pinned (0) == 0u && pool.pinned (1) == 0u
+               && countersEqual (registry.counters(), afterDrain),
+           "F-04 second final drain is state/pin/counter no-op");
+}
+
+void checkJoinProofRejections()
+{
+    PinPool pool (2);
+    Registry registry;
+    Pin pin0 = pool.pin (0);
+    Pin pin1 = pool.pin (1);
+    Token token0 {};
+    Token token1 {};
+    check (registry.tryInsert (320, pin0, token0) == InsertOutcome::Inserted
+               && registry.tryInsert (321, pin1, token1) == InsertOutcome::Inserted,
+           "F-10 proof rejection fixture inserted 2 entries");
+    check (registry.markJoinFailurePinsRetained() == MarkOutcome::Applied,
+           "F-10 proof rejection fixture retained");
+
+    auto rejectAndCheckUnchanged = [&] (const JoinProof& proof,
+                                        FinalOutcome expected,
+                                        const char* label)
+    {
+        const auto before = registry.counters();
+        const auto stateBefore = PendingPublishPinRegistryTestAccess::lifecycleState (registry);
+        const auto pendingBefore = registry.pendingCount();
+        const auto outcome = registry.finalDrainForShutdown (proof);
+        check (outcome == expected, label);
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == stateBefore
+                   && registry.pendingCount() == pendingBefore
+                   && countersEqual (registry.counters(), before)
+                   && pool.pinned (0) == 1u && pool.pinned (1) == 1u,
+               "F-10 rejected proof/final drain leaves state/pins/counters unchanged");
+    };
+
+    rejectAndCheckUnchanged (JoinProof {}, FinalOutcome::RejectedProof,
+                             "F-11 unissued/default JoinProofToken is RejectedProof");
+
+    const auto attemptId = PendingPublishPinRegistryTestAccess::shutdownAttemptId (registry);
+    rejectAndCheckUnchanged (
+        PendingPublishPinRegistryTestAccess::issueWrongIssuerJoinProof (registry, attemptId),
+        FinalOutcome::RejectedProof,
+        "F-12 wrong-issuer JoinProofToken is RejectedProof");
+    rejectAndCheckUnchanged (
+        PendingPublishPinRegistryTestAccess::issueJoinProof (registry, attemptId + 1u),
+        FinalOutcome::RejectedProof,
+        "F-13 different shutdown attempt proof is RejectedProof");
+
+    Registry otherRegistry;
+    rejectAndCheckUnchanged (
+        PendingPublishPinRegistryTestAccess::issueJoinProof (otherRegistry, attemptId),
+        FinalOutcome::RejectedProof,
+        "F-14 proof from another Registry is RejectedProof");
+
+    {
+        Registry openRegistry;
+        const auto openProof = PendingPublishPinRegistryTestAccess::issueCurrentJoinProof (openRegistry);
+        const auto before = openRegistry.counters();
+        check (openRegistry.finalDrainForShutdown (openProof) == FinalOutcome::RejectedState,
+               "F-15 valid proof with AdmissionOpen state is RejectedState");
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (openRegistry) == Lifecycle::AdmissionOpen
+                   && openRegistry.pendingCount() == 0u
+                   && countersEqual (openRegistry.counters(), before),
+               "F-15 RejectedState leaves state/pin/counter unchanged");
+    }
+
+    {
+        Registry closedRegistry;
+        closedRegistry.closeNewEntryAdmission();
+        const auto closedProof = PendingPublishPinRegistryTestAccess::issueCurrentJoinProof (closedRegistry);
+        const auto before = closedRegistry.counters();
+        check (closedRegistry.finalDrainForShutdown (closedProof) == FinalOutcome::RejectedState,
+               "F-16 valid proof with AdmissionClosed state is RejectedState");
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (closedRegistry) == Lifecycle::AdmissionClosed
+                   && closedRegistry.pendingCount() == 0u
+                   && countersEqual (closedRegistry.counters(), before),
+               "F-16 RejectedState leaves state/pin/counter unchanged");
+    }
+}
+
+void checkFinalDrainPrevalidationAndFaultInjection()
+{
+    {
+        PinPool pool (2);
+        Registry registry;
+        Pin pin0 = pool.pin (0);
+        Pin pin1 = pool.pin (1);
+        Token token0 {};
+        Token token1 {};
+        check (registry.tryInsert (330, pin0, token0) == InsertOutcome::Inserted
+                   && registry.tryInsert (331, pin1, token1) == InsertOutcome::Inserted,
+               "F-20 prevalidation failure fixture inserted 2 entries");
+        check (registry.markJoinFailurePinsRetained() == MarkOutcome::Applied,
+               "F-20 fixture retained");
+
+        const auto before = registry.counters();
+        Token corruptedToken {};
+        check (PendingPublishPinRegistryTestAccess::setEntryToken (registry, 1u, corruptedToken),
+               "F-20 corrupt second entry token through test access");
+        const auto proof = PendingPublishPinRegistryTestAccess::issueCurrentJoinProof (registry);
+
+        check (registry.finalDrainForShutdown (proof) == FinalOutcome::Incomplete,
+               "F-21 entry prevalidation failure returns Incomplete");
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::JoinFailedRetained
+                   && ! registry.shutdownDrained(),
+               "F-21 prevalidation failure does not transition to ShutdownDrained");
+        check (registry.pendingCount() == 2u && pool.pinned (0) == 1u && pool.pinned (1) == 1u,
+               "F-21 prevalidation failure releases no pin before validation completes");
+        check (countersEqual (registry.counters(), before),
+               "F-21 prevalidation failure leaves counters unchanged");
+    }
+
+    {
+        PinPool pool (2);
+        Registry registry;
+        Pin pin0 = pool.pin (0);
+        Pin pin1 = pool.pin (1);
+        Token token0 {};
+        Token token1 {};
+        check (registry.tryInsert (340, pin0, token0) == InsertOutcome::Inserted
+                   && registry.tryInsert (341, pin1, token1) == InsertOutcome::Inserted,
+               "F-22 injected failure fixture inserted 2 entries");
+        check (registry.markJoinFailurePinsRetained() == MarkOutcome::Applied,
+               "F-22 fixture retained");
+        const auto before = registry.counters();
+        const auto proof = PendingPublishPinRegistryTestAccess::issueCurrentJoinProof (registry);
+
+        check (PendingPublishPinRegistryTestAccess::finalDrainWithPreReleaseFailure (
+                   registry, proof) == FinalOutcome::Incomplete,
+               "F-23 pre-release failure inside final drain returns Incomplete");
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::JoinFailedRetained
+                   && ! registry.shutdownDrained(),
+               "F-23 final drain failure does not transition to ShutdownDrained");
+        check (registry.pendingCount() == 2u && pool.pinned (0) == 1u && pool.pinned (1) == 1u,
+               "F-23 final drain failure leaves both entries and pins unchanged");
+        check (countersEqual (registry.counters(), before),
+               "F-23 final drain failure leaves counters unchanged");
+
+        check (registry.finalDrainForShutdown (proof) == FinalOutcome::Drained,
+               "F-24 same join proof can complete final drain after pre-release failure");
+        check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::ShutdownDrained
+                   && registry.pendingCount() == 0u
+                   && pool.pinned (0) == 0u && pool.pinned (1) == 0u,
+               "F-24 recovery final drain reaches ShutdownDrained and releases both pins");
+        auto expectedComplete = before;
+        expectedComplete.releasedByShutdown += 2u;
+        check (countersEqual (registry.counters(), expectedComplete),
+               "F-24 recovery final drain counts exactly two shutdown releases");
+        const auto afterComplete = registry.counters();
+        check (registry.finalDrainForShutdown (proof) == FinalOutcome::AlreadyDrained
+                   && countersEqual (registry.counters(), afterComplete),
+               "F-24 terminal final drain is an idempotent no-op");
+    }
+}
+
+void checkRetentionReleaseCompetition()
+{
+    PinPool pool (2);
+    Registry registry;
+    Pin pin0 = pool.pin (0);
+    Pin pin1 = pool.pin (1);
+    Token token0 {};
+    Token token1 {};
+    check (registry.tryInsert (350, pin0, token0) == InsertOutcome::Inserted
+               && registry.tryInsert (351, pin1, token1) == InsertOutcome::Inserted,
+           "F-30 retention competition fixture inserted 2 entries");
+    check (registry.markJoinFailurePinsRetained() == MarkOutcome::Applied,
+           "F-30 retention competition fixture retained");
+    const auto proof = PendingPublishPinRegistryTestAccess::issueCurrentJoinProof (registry);
+
+    std::atomic<bool> go { false };
+    std::atomic<int> nonReleasedOutcomes { 0 };
+    std::atomic<int> unexpectedNormalRelease { 0 };
+    std::atomic<int> finalDrainOutcomes { 0 };
+
+    std::thread normalReleaseThread ([&]
+    {
+        while (! go.load (std::memory_order_acquire))
+            std::this_thread::yield();
+
+        const auto outcome = registry.releaseByToken (token0, Reason::EnqueueFailure);
+        if (outcome == ReleaseOutcome::RetentionPending
+            || outcome == ReleaseOutcome::StaleToken)
+            ++nonReleasedOutcomes;
+        else
+            ++unexpectedNormalRelease;
+
+        const auto removed = registry.drainCompletedNonRt ([](Seq) { return true; });
+        if (removed != 0u)
+            ++unexpectedNormalRelease;
+
+        registry.drainAllForShutdown();
+    });
+
+    std::thread finalDrainThread ([&]
+    {
+        while (! go.load (std::memory_order_acquire))
+            std::this_thread::yield();
+
+        const auto outcome = registry.finalDrainForShutdown (proof);
+        if (outcome == FinalOutcome::Drained)
+            ++finalDrainOutcomes;
+    });
+
+    go.store (true, std::memory_order_release);
+    normalReleaseThread.join();
+    finalDrainThread.join();
+
+    check (nonReleasedOutcomes.load() == 1 && unexpectedNormalRelease.load() == 0,
+           "F-31 concurrent normal release/receipt/shutdown drain never releases retained pin");
+    check (finalDrainOutcomes.load() == 1,
+           "F-31 concurrent final drain completes once with the valid proof");
+    check (PendingPublishPinRegistryTestAccess::lifecycleState (registry) == Lifecycle::ShutdownDrained
+               && registry.pendingCount() == 0u
+               && pool.pinned (0) == 0u && pool.pinned (1) == 0u,
+           "F-31 competition ends in ShutdownDrained with no retained pin");
+    const auto finalCounters = registry.counters();
+    check (finalCounters.inserted == 2u
+               && finalCounters.releasedByShutdown == 2u
+               && finalCounters.releasedByReceipt == 0u
+               && finalCounters.removedByEnqueueFailure == 0u,
+           "F-31 only final drain releases both entries under retention competition");
+    const auto afterRace = registry.counters();
+    check (registry.finalDrainForShutdown (proof) == FinalOutcome::AlreadyDrained
+               && countersEqual (registry.counters(), afterRace),
+           "F-31 repeated final drain after competition is a no-op");
 }
 
 // Placed after F-01-A fixed line numbers (626..765) to keep those lines unchanged.
@@ -4271,23 +4711,57 @@ void checkSourceContracts()
            "T-06 PinToken type constraints are compiled into AudioEngine.h");
 
     // T-07: static source-pattern checks only (not a full semantic proof).
-    // Verify tryInsert does not use shutdownDrained_, and production callers do
-    // not connect joinFailurePinsRetained to runtime.
+    // Verify enum-based lifecycle, final drain/proof API and production non-connection.
     const auto tryInsertBody = extractFunctionBody (header, "TryInsertOutcome tryInsert");
     const auto releaseBody = extractFunctionBody (header, "ReleaseByTokenOutcome releaseByToken");
     check (! tryInsertBody.empty() && ! releaseBody.empty(),
            "T-07 tryInsert/releaseByToken bodies are found");
-    check (tryInsertBody.find ("admissionClosed_") != std::string::npos
+    check (tryInsertBody.find ("lifecycleState_") != std::string::npos
+               && tryInsertBody.find ("LifecycleState::AdmissionOpen") != std::string::npos
+               && tryInsertBody.find ("admissionClosed_") == std::string::npos
                && tryInsertBody.find ("shutdownDrained_") == std::string::npos,
-           "T-07 tryInsert body uses admissionClosed_ and not shutdownDrained_ (source pattern check)");
+           "T-07 tryInsert uses LifecycleState enum and legacy lifecycle bools are absent");
     check (releaseBody.find ("releaseEntryByTokenLocked") != std::string::npos,
            "T-07 releaseByToken delegates to the locked single helper");
-    check (header.find ("joinFailurePinsRetained_") != std::string::npos
+    check (header.find ("enum class LifecycleState") != std::string::npos
+               && header.find ("enum class MarkJoinFailureOutcome") != std::string::npos
+               && header.find ("enum class FinalDrainOutcome") != std::string::npos
+               && header.find ("class JoinProofToken") != std::string::npos
+               && header.find ("MarkJoinFailureOutcome markJoinFailurePinsRetained() noexcept")
+                      != std::string::npos
+               && header.find ("FinalDrainOutcome finalDrainForShutdown (const JoinProofToken& joinProof)")
+                      != std::string::npos
+               && header.find ("JoinProofToken() noexcept = default;") != std::string::npos
                && header.find ("ReleaseByTokenOutcome::RetentionPending") != std::string::npos,
-           "T-07 Registry has joinFailurePinsRetained/RetentionPending contract");
+           "T-07 Registry has enum lifecycle, JoinProofToken final drain and RetentionPending contract");
+    check (header.find ("admissionClosed_") == std::string::npos
+               && header.find ("shutdownDrained_") == std::string::npos
+               && header.find ("joinFailurePinsRetained_") == std::string::npos
+               && header.find ("bool shutdownDrained,") == std::string::npos
+               && header.find ("bool admissionClosed,") == std::string::npos
+               && header.find ("bool joinFailurePinsRetained) noexcept") == std::string::npos,
+           "T-07 legacy lifecycle bool fields and old multi-bool constructor parameters are absent");
     check (threading.find ("joinFailurePinsRetained") == std::string::npos
-               && timer.find ("joinFailurePinsRetained") == std::string::npos,
-           "T-07 PR-1 production callers do not connect joinFailurePinsRetained to runtime");
+               && timer.find ("joinFailurePinsRetained") == std::string::npos
+               && threading.find ("markJoinFailurePinsRetained") == std::string::npos
+               && timer.find ("markJoinFailurePinsRetained") == std::string::npos
+               && threading.find ("finalDrainForShutdown") == std::string::npos
+               && timer.find ("finalDrainForShutdown") == std::string::npos
+               && threading.find ("JoinProofToken") == std::string::npos
+               && timer.find ("JoinProofToken") == std::string::npos,
+           "T-07 PR-1 production callers do not connect PR-4a Registry lifecycle/final drain");
+    const auto joinProofTokenAt = header.find ("class JoinProofToken");
+    const auto joinProofTokenEnd = header.find ("static constexpr std::size_t kCapacity", joinProofTokenAt);
+    const auto joinProofTokenText = (joinProofTokenAt != std::string::npos
+                                     && joinProofTokenEnd != std::string::npos
+                                     && joinProofTokenEnd > joinProofTokenAt)
+                                        ? header.substr (joinProofTokenAt, joinProofTokenEnd - joinProofTokenAt)
+                                        : std::string {};
+    check (! joinProofTokenText.empty()
+               && joinProofTokenText.find ("friend class AudioEngine") == std::string::npos
+               && joinProofTokenText.find ("friend class PendingPublishPinRegistry") == std::string::npos
+               && joinProofTokenText.find ("friend struct JoinProofIssuer") != std::string::npos,
+           "T-07 JoinProofToken is mintable only through the guarded JoinProofIssuer");
     const std::string testAccessGuard =
         "#if defined(CONVOPEQ_PENDING_PUBLISH_PIN_REGISTRY_TEST_ACCESS) && CONVOPEQ_PENDING_PUBLISH_PIN_REGISTRY_TEST_ACCESS";
     const auto insideTestAccessGuard = [&] (const char* needle) -> bool
@@ -4305,8 +4779,13 @@ void checkSourceContracts()
     };
     check (insideTestAccessGuard ("friend struct PendingPublishPinRegistryTestAccess;")
                && insideTestAccessGuard ("struct PinRegistryIdentity")
-               && insideTestAccessGuard ("PendingPublishPinRegistry (PinRegistryIdentity identity"),
-           "T-07 private test-init seam is guarded by the dedicated test-access macro");
+               && insideTestAccessGuard ("PendingPublishPinRegistry (PinRegistryIdentity identity")
+               && insideTestAccessGuard ("LifecycleState lifecycleState")
+               && insideTestAccessGuard ("struct JoinProofIssuer\n        {")
+               && insideTestAccessGuard ("issueWrongIssuer")
+               && insideTestAccessGuard ("setEntryTokenForTest")
+               && insideTestAccessGuard ("finalDrainWithPreReleaseFailureForTest"),
+           "T-07 test-init/proof/fault seams are guarded by the dedicated test-access macro");
 
     const auto pinRegistryTargetAt = cmake.find ("add_executable(PendingPublishPinRegistryTests");
     const auto pinRegistryTargetEnd = (pinRegistryTargetAt == std::string::npos)
@@ -4335,6 +4814,59 @@ void checkSourceContracts()
 
 } // namespace
 
+AudioEngine::PendingPublishPinRegistry::JoinProofToken
+PendingPublishPinRegistryTestAccess::issueJoinProof (
+    const PendingPublishPinRegistryTestAccess::Registry& registry,
+    std::uint64_t shutdownAttemptIdValue) noexcept
+{
+    return PendingPublishPinRegistryTestAccess::Registry::JoinProofIssuer::issue (
+        registry, shutdownAttemptIdValue);
+}
+
+AudioEngine::PendingPublishPinRegistry::JoinProofToken
+PendingPublishPinRegistryTestAccess::issueCurrentJoinProof (
+    const PendingPublishPinRegistryTestAccess::Registry& registry) noexcept
+{
+    return issueJoinProof (registry, registry.shutdownAttemptId_);
+}
+
+AudioEngine::PendingPublishPinRegistry::JoinProofToken
+PendingPublishPinRegistryTestAccess::issueWrongIssuerJoinProof (
+    const PendingPublishPinRegistryTestAccess::Registry& registry,
+    std::uint64_t shutdownAttemptIdValue) noexcept
+{
+    return PendingPublishPinRegistryTestAccess::Registry::JoinProofIssuer::issueWrongIssuer (
+        registry, shutdownAttemptIdValue);
+}
+
+PendingPublishPinRegistryTestAccess::State PendingPublishPinRegistryTestAccess::lifecycleState (
+    const PendingPublishPinRegistryTestAccess::Registry& registry) noexcept
+{
+    return registry.lifecycleState();
+}
+
+std::uint64_t PendingPublishPinRegistryTestAccess::shutdownAttemptId (
+    const PendingPublishPinRegistryTestAccess::Registry& registry) noexcept
+{
+    return registry.shutdownAttemptId_;
+}
+
+bool PendingPublishPinRegistryTestAccess::setEntryToken (
+    PendingPublishPinRegistryTestAccess::Registry& registry,
+    std::size_t index,
+    const PendingPublishPinRegistryTestAccess::Registry::PinToken& token) noexcept
+{
+    return registry.setEntryTokenForTest (index, token);
+}
+
+AudioEngine::PendingPublishPinRegistry::FinalDrainOutcome
+PendingPublishPinRegistryTestAccess::finalDrainWithPreReleaseFailure (
+    PendingPublishPinRegistryTestAccess::Registry& registry,
+    const PendingPublishPinRegistryTestAccess::JoinProof& proof) noexcept
+{
+    return registry.finalDrainWithPreReleaseFailureForTest (proof);
+}
+
 int main()
 {
     std::printf ("== PendingPublishPinRegistryTests (PR-1 R5R2_43) ==\n");
@@ -4358,8 +4890,13 @@ int main()
     checkShutdownReceiptCompetition();            // S-02
     checkShutdownDrainIdempotence();              // S-03
     checkIncompleteDrainRetention();              // S-04
-    checkJoinFailurePinsRetainedRegistry();       // S-05 Registry-only (PR-4 E2E pending)
+    checkJoinFailurePinsRetainedRegistry();       // S-05 Registry-only (PR-4b E2E pending)
     checkJoinFailurePinsRetainedFromAdmissionClosed(); // S-05b AdmissionClosed start
+    checkLifecycleStateTransitions();             // PR-4a L-01..L-09
+    checkFinalDrainAndProofContract();            // PR-4a F-01..F-04
+    checkJoinProofRejections();                   // PR-4a F-10..F-16
+    checkFinalDrainPrevalidationAndFaultInjection(); // PR-4a F-20..F-24
+    checkRetentionReleaseCompetition();           // PR-4a F-30..F-31
     checkSourceContracts();                       // T-01..T-07
 
     if (g_failures != 0)
