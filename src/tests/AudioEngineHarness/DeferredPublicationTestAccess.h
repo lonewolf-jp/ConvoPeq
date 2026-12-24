@@ -771,12 +771,41 @@ public:
     }
 
     static void seedPendingDspCompletionRetireForTest(
-        AudioEngine& e, std::uint64_t runtimeUuid) noexcept
+        AudioEngine& e, std::uint64_t runtimeUuid,
+        convo::isr::PublicationSequenceId requiredSequence = 0) noexcept
     {
         e.pendingDspCompletionRetire_.active = true;
-        e.pendingDspCompletionRetire_.requiredSequence = 0;
+        e.pendingDspCompletionRetire_.requiredSequence = requiredSequence;
         e.pendingDspCompletionRetire_.runtimeUuid = runtimeUuid;
     }
+
+#if defined(CONVOPEQ_ENABLE_TEST_HOOKS) && CONVOPEQ_ENABLE_TEST_HOOKS
+    [[nodiscard]] static bool registerPendingDspRetireForTest(
+        AudioEngine& e,
+        AudioEngine::DSPCore* dsp,
+        convo::isr::DSPHandle handle,
+        std::uint64_t runtimeUuid,
+        convo::isr::PublicationSequenceId requiredSequence) noexcept
+    {
+        return e.pendingDspRetires_.tryRegister(
+            dsp, handle, convo::isr::CrossfadeId {}, runtimeUuid, requiredSequence);
+    }
+
+    [[nodiscard]] static AudioEngine::PendingDSPRetireRegistry::Entry
+    pendingDspRetireEntryForTest(AudioEngine& e, std::size_t index) noexcept
+    {
+        AudioEngine::PendingDSPRetireRegistry::Entry entries[AudioEngine::PendingDSPRetireRegistry::kCapacity] {};
+        const auto count = e.pendingDspRetires_.snapshot(
+            entries, AudioEngine::PendingDSPRetireRegistry::kCapacity);
+        return index < count ? entries[index] : AudioEngine::PendingDSPRetireRegistry::Entry {};
+    }
+
+    static void clearPendingDspRetiresForTest(AudioEngine& e) noexcept
+    {
+        for (std::size_t i = 0; i < AudioEngine::PendingDSPRetireRegistry::kCapacity; ++i)
+            e.pendingDspRetires_.atForTest(i) = AudioEngine::PendingDSPRetireRegistry::Entry {};
+    }
+#endif
 
     [[nodiscard]] static bool pendingDspCompletionRetireActiveForTest(
         const AudioEngine& e) noexcept
