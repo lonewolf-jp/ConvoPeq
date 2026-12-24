@@ -6114,7 +6114,7 @@ public:
     // ★ PR-1 (R5R2_43): Pending Publish Pin Registry。
     //   idle World の enqueue から commit（Receipt watermark 到達）まで DSPCore の寿命を保持する。
     //   Receipt timeout は解放条件にしない。解放は token の active entry 一致と
-    //   admissionClosed_ / shutdownDrained_ / joinFailurePinsRetained_ の分離で管理する。
+    //   LifecycleState（AdmissionOpen / AdmissionClosed / JoinFailedRetained / ShutdownDrained）で管理する。
     //   Non-RT 専用（Timer と shutdown が競合するため mutex で排他する）。
     //   ★ メンバ宣言は dspHandleRuntime_ より後（PIN-4: 破棄順で registry が先）。
     class PendingPublishPinRegistry
@@ -6130,6 +6130,95 @@ public:
         using ReleaseByTokenOutcome = AudioEngine::ReleaseByTokenOutcome;
         using TryInsertOutcome = AudioEngine::TryInsertOutcome;
         using ReleaseReason = AudioEngine::ReleaseReason;
+
+        enum class LifecycleState : std::uint8_t
+        {
+            AdmissionOpen = 0,
+            AdmissionClosed,
+            JoinFailedRetained,
+            ShutdownDrained
+        };
+
+        enum class MarkJoinFailureOutcome : std::uint8_t
+        {
+            Applied = 0,
+            AlreadyRetained,
+            RejectedTerminal
+        };
+
+        enum class FinalDrainOutcome : std::uint8_t
+        {
+            Drained = 0,
+            AlreadyDrained,
+            RejectedState,
+            RejectedProof,
+            Incomplete
+        };
+
+    private:
+        // PR-4a: test-access issuer. Production build では前方宣言のみで定義されない。
+        struct JoinProofIssuer;
+
+    public:
+        // PR-4a: final drain capability value type. 有効な token はテスト用 issuer だけが
+        // 発行する。PR-4b で production join proof issuer を接続し、producer join 確認の
+        // 責任も PR-4b 側で持つ。同一 Registry / shutdown attempt 内の再利用は許可し、
+        // final drain 自体の冪等性で二回目以降の no-op を保証する。
+        class JoinProofToken
+        {
+        public:
+            JoinProofToken() noexcept = default;
+            JoinProofToken (const JoinProofToken&) noexcept = default;
+            JoinProofToken& operator= (const JoinProofToken&) noexcept = default;
+
+            [[nodiscard]] bool matches (std::uint64_t expectedRegistryInstanceId,
+                                        std::uint64_t expectedProcessAnchorId,
+                                        std::uint64_t expectedRegistryEpoch,
+                                        std::uint64_t expectedShutdownAttemptId) const noexcept
+            {
+                return issuerId_ != 0
+                    && issuerId_ == expectedIssuerId()
+                    && registryInstanceId_ != 0
+                    && registryInstanceId_ == expectedRegistryInstanceId
+                    && processAnchorId_ == expectedProcessAnchorId
+                    && registryEpoch_ == expectedRegistryEpoch
+                    && shutdownAttemptId_ == expectedShutdownAttemptId;
+            }
+
+        private:
+            friend struct JoinProofIssuer;
+
+            struct Binding
+            {
+                std::uint64_t issuerId = 0;
+                std::uint64_t registryInstanceId = 0;
+                std::uint64_t processAnchorId = 0;
+                std::uint64_t registryEpoch = 0;
+                std::uint64_t shutdownAttemptId = 0;
+            };
+
+            explicit JoinProofToken (Binding binding) noexcept
+                : issuerId_ (binding.issuerId)
+                , registryInstanceId_ (binding.registryInstanceId)
+                , processAnchorId_ (binding.processAnchorId)
+                , registryEpoch_ (binding.registryEpoch)
+                , shutdownAttemptId_ (binding.shutdownAttemptId)
+            {
+            }
+
+            [[nodiscard]] static std::uint64_t expectedIssuerId() noexcept
+            {
+                static const std::uint8_t issuerIdentity = 0;
+                return static_cast<std::uint64_t> (
+                    reinterpret_cast<std::uintptr_t> (&issuerIdentity));
+            }
+
+            std::uint64_t issuerId_ = 0;
+            std::uint64_t registryInstanceId_ = 0;
+            std::uint64_t processAnchorId_ = 0;
+            std::uint64_t registryEpoch_ = 0;
+            std::uint64_t shutdownAttemptId_ = 0;
+        };
 
         static constexpr std::size_t kCapacity = 8;
 
@@ -6169,6 +6258,7 @@ public:
             }
 
             epochProbe_.wasIssued = &AudioEngine::processAnchorEpochWasIssued;
+            initialiseRegistryInstanceId();
         }
 
 #if defined(CONVOPEQ_PENDING_PUBLISH_PIN_REGISTRY_TEST_ACCESS) && CONVOPEQ_PENDING_PUBLISH_PIN_REGISTRY_TEST_ACCESS
@@ -6189,9 +6279,7 @@ public:
                                    std::uint64_t nextGeneration,
                                    std::uint64_t highestIssuedGeneration,
                                    bool generationExhausted,
-                                   bool shutdownDrained,
-                                   bool admissionClosed,
-                                   bool joinFailurePinsRetained) noexcept
+                                   LifecycleState lifecycleState) noexcept
             : processAnchorId_ (identity.anchorId)
             , registryEpoch_ (identity.registryEpoch)
             , epochProbe_ (epochProbe)
@@ -6199,10 +6287,66 @@ public:
             , nextGeneration_ (nextGeneration)
             , highestIssuedGeneration_ (highestIssuedGeneration)
             , generationExhausted_ (generationExhausted)
-            , admissionClosed_ (admissionClosed || joinFailurePinsRetained)
-            , shutdownDrained_ (shutdownDrained)
-            , joinFailurePinsRetained_ (joinFailurePinsRetained)
+            , lifecycleState_ (lifecycleState)
         {
+            initialiseRegistryInstanceId();
+
+            if (lifecycleState_ == LifecycleState::JoinFailedRetained
+                || lifecycleState_ == LifecycleState::ShutdownDrained)
+            {
+                shutdownAttemptId_ = 1u;
+                nextShutdownAttemptId_ = 2u;
+            }
+        }
+
+        struct JoinProofIssuer
+        {
+            [[nodiscard]] static JoinProofToken make (const PendingPublishPinRegistry& registry,
+                                                      std::uint64_t shutdownAttemptId,
+                                                      bool wrongIssuer) noexcept
+            {
+                JoinProofToken::Binding binding {};
+                const auto expectedIssuer = JoinProofToken::expectedIssuerId();
+                binding.issuerId = wrongIssuer ? (expectedIssuer ^ 1u) : expectedIssuer;
+                binding.registryInstanceId = registry.registryInstanceId_;
+                binding.processAnchorId = registry.processAnchorId_;
+                binding.registryEpoch = registry.registryEpoch_;
+                binding.shutdownAttemptId = shutdownAttemptId;
+                return JoinProofToken { binding };
+            }
+
+            [[nodiscard]] static JoinProofToken issue (
+                const PendingPublishPinRegistry& registry,
+                std::uint64_t shutdownAttemptId) noexcept
+            {
+                return make (registry, shutdownAttemptId, false);
+            }
+
+            [[nodiscard]] static JoinProofToken issueWrongIssuer (
+                const PendingPublishPinRegistry& registry,
+                std::uint64_t shutdownAttemptId) noexcept
+            {
+                return make (registry, shutdownAttemptId, true);
+            }
+        };
+
+        bool setEntryTokenForTest (std::size_t index, const PinToken& token) noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+            if (index >= count_)
+                return false;
+
+            entries_[index].token = token;
+            return true;
+        }
+
+        // 事前検証は完了したが、production では失敗不能な解放開始前に Incomplete を
+        // 返す test-access 専用 seam。pin は 1 件も解放しない。
+        [[nodiscard]] FinalDrainOutcome finalDrainWithPreReleaseFailureForTest (
+            const JoinProofToken& joinProof) noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+            return finalDrainForShutdownLocked<true> (joinProof);
         }
 #endif
 
@@ -6221,7 +6365,7 @@ public:
 
             const std::lock_guard<std::mutex> lock (mutex_);
 
-            if (admissionClosed_)
+            if (lifecycleState_ != LifecycleState::AdmissionOpen)
             {
                 ++counters_.rejectedShutdown;
                 return TryInsertOutcome::RejectedAdmissionClosed;
@@ -6271,35 +6415,42 @@ public:
         }
 
         // Transition:
-        // Open -> AdmissionClosed
-        // AdmissionClosed -> AdmissionClosed (idempotent)
-        // JoinFailedRetained -> JoinFailedRetained (admissionClosed_ already true)
-        // ShutdownDrained -> ShutdownDrained (terminal; admissionClosed_ already true)
+        // AdmissionOpen -> AdmissionClosed
+        // AdmissionClosed / JoinFailedRetained / ShutdownDrained -> unchanged (idempotent)
         void closeNewEntryAdmission() noexcept
         {
             const std::lock_guard<std::mutex> lock (mutex_);
-            admissionClosed_ = true;
+            if (lifecycleState_ == LifecycleState::AdmissionOpen)
+                lifecycleState_ = LifecycleState::AdmissionClosed;
         }
 
         // Transition:
-        // AdmissionOpen -> JoinFailedRetained
-        // AdmissionClosed -> JoinFailedRetained
-        // Precondition: shutdownDrained_ == false.
-        // ShutdownDrained -> JoinFailedRetained is forbidden.
-        // AdmissionOpen and AdmissionClosed may transition to JoinFailedRetained;
-        // this function closes admission (if still open) and sets retention within
-        // the same mutex. ShutdownDrained is terminal and must not transition here
-        // (forbidden shutdownDrained_ && joinFailurePinsRetained_ state).
-        // Release-build runtime defense for violating calls is PR-4 / NR-02 scope.
-        void markJoinFailurePinsRetained() noexcept
+        // AdmissionOpen -> JoinFailedRetained (Applied)
+        // AdmissionClosed -> JoinFailedRetained (Applied)
+        // JoinFailedRetained -> JoinFailedRetained (AlreadyRetained, no-op)
+        // ShutdownDrained -> ShutdownDrained (RejectedTerminal, no-op)
+        // RejectedTerminal is a normal outcome; it is not an assertion.
+        [[nodiscard]] MarkJoinFailureOutcome markJoinFailurePinsRetained() noexcept
         {
             const std::lock_guard<std::mutex> lock (mutex_);
-            // PR-1 invariant: joinFailurePinsRetained_ == true implies admissionClosed_ == true.
-            // Retry-join confirmation, retention release (before final drain), and the
-            // final drain transition remain the PR-4 / NR-02 handoff; this Registry
-            // does not complete that transition.
-            admissionClosed_ = true;
-            joinFailurePinsRetained_ = true;
+
+            switch (lifecycleState_)
+            {
+                case LifecycleState::AdmissionOpen:
+                case LifecycleState::AdmissionClosed:
+                    lifecycleState_ = LifecycleState::JoinFailedRetained;
+                    shutdownAttemptId_ = nextShutdownAttemptId_;
+                    ++nextShutdownAttemptId_;
+                    return MarkJoinFailureOutcome::Applied;
+
+                case LifecycleState::JoinFailedRetained:
+                    return MarkJoinFailureOutcome::AlreadyRetained;
+
+                case LifecycleState::ShutdownDrained:
+                    return MarkJoinFailureOutcome::RejectedTerminal;
+            }
+
+            return MarkJoinFailureOutcome::RejectedTerminal;
         }
 
         // 完了済み（isCompleted(seqId) == true）の entry だけを token helper で解放する。
@@ -6310,7 +6461,7 @@ public:
         {
             const std::lock_guard<std::mutex> lock (mutex_);
 
-            if (joinFailurePinsRetained_)
+            if (lifecycleState_ == LifecycleState::JoinFailedRetained)
                 return 0;
 
             std::size_t removed = 0;
@@ -6337,19 +6488,21 @@ public:
         }
 
         // Shutdown 専用。全件を同じ token helper で解放し、drain 完了後にだけ
-        // shutdownDrained_ = true とする。joinFailurePinsRetained_ 中は解放しない。
+        // ShutdownDrained へ遷移する。JoinFailedRetained 中は解放しない。
         // Transition:
-        // Open -> ShutdownDrained (after all active entries are released and count_ == 0)
+        // AdmissionOpen -> AdmissionClosed -> ShutdownDrained (after all active entries are released and count_ == 0)
         // AdmissionClosed -> ShutdownDrained (same; requires count_ == 0)
-        // JoinFailedRetained -> JoinFailedRetained (returns without release; shutdownDrained_ stays false)
+        // JoinFailedRetained -> JoinFailedRetained (returns without release; no ShutdownDrained transition)
         // ShutdownDrained -> ShutdownDrained (idempotent no-op)
         void drainAllForShutdown() noexcept
         {
             const std::lock_guard<std::mutex> lock (mutex_);
 
-            admissionClosed_ = true;
+            if (lifecycleState_ == LifecycleState::AdmissionOpen)
+                lifecycleState_ = LifecycleState::AdmissionClosed;
 
-            if (shutdownDrained_ || joinFailurePinsRetained_)
+            if (lifecycleState_ == LifecycleState::ShutdownDrained
+                || lifecycleState_ == LifecycleState::JoinFailedRetained)
                 return;
 
             while (count_ > 0)
@@ -6362,7 +6515,21 @@ public:
                     return;
             }
 
-            shutdownDrained_ = true;
+            // count_ == 0 confirmation after all entries are removed.
+            // cppcheck-suppress knownConditionTrueFalse
+            if (count_ != 0)
+                return;
+
+            lifecycleState_ = LifecycleState::ShutdownDrained;
+        }
+
+        // Join 成功証明を必須とする final drain。検証・全 entry 事前検証・解放・
+        // count_==0 確認・遷移を同一 mutex 区間で行う。token は同一 Registry /
+        // shutdown attempt に対して再利用可能で、二回目は AlreadyDrained no-op。
+        [[nodiscard]] FinalDrainOutcome finalDrainForShutdown (const JoinProofToken& joinProof) noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+            return finalDrainForShutdownLocked<false> (joinProof);
         }
 
         [[nodiscard]] std::size_t pendingCount() const noexcept
@@ -6380,22 +6547,28 @@ public:
         [[nodiscard]] bool admissionClosed() const noexcept
         {
             const std::lock_guard<std::mutex> lock (mutex_);
-            return admissionClosed_;
+            return lifecycleState_ != LifecycleState::AdmissionOpen;
         }
 
         [[nodiscard]] bool shutdownDrained() const noexcept
         {
             const std::lock_guard<std::mutex> lock (mutex_);
-            return shutdownDrained_;
+            return lifecycleState_ == LifecycleState::ShutdownDrained;
         }
 
         [[nodiscard]] bool joinFailurePinsRetained() const noexcept
         {
             const std::lock_guard<std::mutex> lock (mutex_);
-            return joinFailurePinsRetained_;
+            return lifecycleState_ == LifecycleState::JoinFailedRetained;
         }
 
     private:
+        [[nodiscard]] LifecycleState lifecycleState() const noexcept
+        {
+            const std::lock_guard<std::mutex> lock (mutex_);
+            return lifecycleState_;
+        }
+
         struct Entry
         {
             convo::isr::PublicationSequenceId seqId = 0;
@@ -6429,34 +6602,10 @@ public:
                 if (! (entries_[i].token == token))
                     continue;
 
-                if (joinFailurePinsRetained_)
+                if (lifecycleState_ == LifecycleState::JoinFailedRetained)
                     return ReleaseByTokenOutcome::RetentionPending;
 
-                entries_[i].pin = convo::isr::DSPHandlePin {};
-                entries_[i].token = PinToken {};
-                entries_[i].seqId = 0;
-
-                if (i != count_ - 1)
-                    entries_[i] = std::move (entries_[count_ - 1]);
-
-                entries_[count_ - 1] = Entry {};
-                --count_;
-
-                switch (reason)
-                {
-                    case ReleaseReason::EnqueueFailure:
-                        ++counters_.removedByEnqueueFailure;
-                        break;
-                    case ReleaseReason::ReceiptCompleted:
-                        ++counters_.releasedByReceipt;
-                        break;
-                    case ReleaseReason::ShutdownDrain:
-                        ++counters_.releasedByShutdown;
-                        break;
-                    default:
-                        break;
-                }
-
+                releaseEntryAtLocked (i, reason);
                 return ReleaseByTokenOutcome::Released;
             }
 
@@ -6466,6 +6615,121 @@ public:
             return ReleaseByTokenOutcome::StaleToken;
         }
 
+        // 事前検証済みの entry を 1 件だけ解放する失敗不能 helper。
+        // pin/token/seq の消去と圧縮、count_ 減算、理由別 counter 更新だけを行う。
+        void releaseEntryAtLocked (std::size_t index, ReleaseReason reason) noexcept
+        {
+            entries_[index].pin = convo::isr::DSPHandlePin {};
+            entries_[index].token = PinToken {};
+            entries_[index].seqId = 0;
+
+            if (index != count_ - 1)
+                entries_[index] = std::move (entries_[count_ - 1]);
+
+            entries_[count_ - 1] = Entry {};
+            --count_;
+
+            switch (reason)
+            {
+                case ReleaseReason::EnqueueFailure:
+                    ++counters_.removedByEnqueueFailure;
+                    break;
+                case ReleaseReason::ReceiptCompleted:
+                    ++counters_.releasedByReceipt;
+                    break;
+                case ReleaseReason::ShutdownDrain:
+                    ++counters_.releasedByShutdown;
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        void initialiseRegistryInstanceId() noexcept
+        {
+            registryInstanceId_ = static_cast<std::uint64_t> (
+                reinterpret_cast<std::uintptr_t> (this));
+        }
+
+        [[nodiscard]] bool isValidJoinProofLocked (const JoinProofToken& joinProof) const noexcept
+        {
+            return joinProof.matches (registryInstanceId_, processAnchorId_,
+                                      registryEpoch_, shutdownAttemptId_);
+        }
+
+        // 最初の pin を解放する前に全 entry を検証する。ここで失敗した場合は
+        // pin・entry・counter・状態を一切変更しない。
+        [[nodiscard]] bool allEntriesValidForFinalDrainLocked() const noexcept
+        {
+            if (count_ > kCapacity)
+                return false;
+
+            for (std::size_t i = 0; i < count_; ++i)
+            {
+                const auto& entry = entries_[i];
+                if (entry.seqId == 0 || ! static_cast<bool> (entry.pin))
+                    return false;
+
+                if (entry.token.processAnchorId == 0
+                    || entry.token.registryEpoch == 0
+                    || entry.token.generation == 0)
+                    return false;
+
+                if (entry.token.processAnchorId != processAnchorId_
+                    || entry.token.registryEpoch != registryEpoch_
+                    || entry.token.generation > highestIssuedGeneration_)
+                    return false;
+
+                if (nextGeneration_ != 0 && entry.token.generation >= nextGeneration_)
+                    return false;
+
+                for (std::size_t j = 0; j < i; ++j)
+                {
+                    // cppcheck-suppress useStlAlgorithm
+                    if (entries_[j].token == entry.token)
+                        return false;
+                }
+            }
+
+            return true;
+        }
+
+        // 呼出し側が Registry mutex を保持している前提。
+        // 事前検証後は失敗不能な releaseEntryAtLocked だけを実行する。
+        // TestFailAfterPrevalidation は test-access の事前検証後・初回解放前の
+        // 失敗確認専用で、production は false のみをインスタンス化する。
+        template <bool TestFailAfterPrevalidation = false>
+        [[nodiscard]] FinalDrainOutcome finalDrainForShutdownLocked (
+            const JoinProofToken& joinProof) noexcept
+        {
+            if (! isValidJoinProofLocked (joinProof))
+                return FinalDrainOutcome::RejectedProof;
+
+            if (lifecycleState_ == LifecycleState::ShutdownDrained)
+                return FinalDrainOutcome::AlreadyDrained;
+
+            if (lifecycleState_ != LifecycleState::JoinFailedRetained)
+                return FinalDrainOutcome::RejectedState;
+
+            if (! allEntriesValidForFinalDrainLocked())
+                return FinalDrainOutcome::Incomplete;
+
+#if defined(CONVOPEQ_PENDING_PUBLISH_PIN_REGISTRY_TEST_ACCESS) && CONVOPEQ_PENDING_PUBLISH_PIN_REGISTRY_TEST_ACCESS
+            if constexpr (TestFailAfterPrevalidation)
+                return FinalDrainOutcome::Incomplete;
+#endif
+            while (count_ > 0)
+                releaseEntryAtLocked (0, ReleaseReason::ShutdownDrain);
+
+            // count_ == 0 confirmation after all entries are removed.
+            // cppcheck-suppress knownConditionTrueFalse
+            if (count_ != 0)
+                return FinalDrainOutcome::Incomplete;
+
+            lifecycleState_ = LifecycleState::ShutdownDrained;
+            return FinalDrainOutcome::Drained;
+        }
+
         std::uint64_t processAnchorId_ = 0;
         std::uint64_t registryEpoch_ = 0;
         PinRegistryEpochProbe epochProbe_ {};
@@ -6473,9 +6737,10 @@ public:
         std::uint64_t nextGeneration_ = 1;
         std::uint64_t highestIssuedGeneration_ = 0;
         bool generationExhausted_ = false;
-        bool admissionClosed_ = false;
-        bool shutdownDrained_ = false;
-        bool joinFailurePinsRetained_ = false;
+        LifecycleState lifecycleState_ = LifecycleState::AdmissionOpen;
+        std::uint64_t registryInstanceId_ = 0;
+        std::uint64_t shutdownAttemptId_ = 0;
+        std::uint64_t nextShutdownAttemptId_ = 1;
 
         mutable std::mutex mutex_;
         std::array<Entry, kCapacity> entries_ {};
